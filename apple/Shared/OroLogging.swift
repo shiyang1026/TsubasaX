@@ -110,8 +110,8 @@ private enum OroURIRedactor {
             }
 
             let uriEnd = findURIEnd(in: bytes, afterSep: sepPos + 3)
-            let candidate = String(decoding: bytes[schemeStart..<uriEnd], as: UTF8.self)
-            if let redacted = redactSingleURI(candidate) {
+            let candidate = String(bytes: bytes[schemeStart..<uriEnd], encoding: .utf8)
+            if let candidate, let redacted = redactSingleURI(candidate) {
                 if changed {
                     result.append(contentsOf: bytes[cursor..<schemeStart])
                 } else {
@@ -132,7 +132,7 @@ private enum OroURIRedactor {
 
         guard changed else { return raw }
         result.append(contentsOf: bytes[cursor..<bytes.count])
-        return String(decoding: result, as: UTF8.self)
+        return String(bytes: result, encoding: .utf8) ?? raw
     }
 
     private static func findSeparator(in bytes: [UInt8], from start: Int) -> Int? {
