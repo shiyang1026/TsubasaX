@@ -1,0 +1,10 @@
+self-hosted-runner:
+  labels:
+    - oro-linux-x64
+    - oro-macos-arm64
+    - yamabiko-windows-x64
+
+config-variables:
+  - CI_LINUX_RUNNER
+  - CI_MACOS_RUNNER
+  - CI_WINDOWS_RUNNER

@@ -1,0 +1,307 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scope:
+    name: Detect changed scopes
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    timeout-minutes: 5
+    outputs:
+      go: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go == 'true' }}
+      desktop: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.desktop == 'true' }}
+      apple: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.apple == 'true' }}
+      android: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.android == 'true' }}
+      workflows: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.workflows == 'true' }}
+    steps:
+      - name: Checkout repository for push diff
+        if: github.event_name == 'push'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: filter
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@v4
+        with:
+          token: ${{ github.token }}
+          filters: |
+            go:
+              - 'go.work'
+              - 'core/**'
+              - 'server/**'
+              - '.github/workflows/ci.yml'
+            desktop:
+              - 'desktop/**'
+              - '.github/workflows/ci.yml'
+            apple:
+              - 'apple/**'
+              - '.github/workflows/ci.yml'
+            android:
+              - 'android/**'
+              - '.github/workflows/ci.yml'
+            workflows:
+              - '.github/workflows/**'
+              - '.github/actionlint.yaml'
+
+  workflows-lint:
+    name: Lint GitHub Actions workflows
+    needs: scope
+    if: needs.scope.outputs.workflows == 'true'
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: raven-actions/actionlint@v2
+        with:
+          version: '1.7.12'
+          shellcheck: true
+          pyflakes: false
+
+  go-check:
+    name: Go lint, test and cross-build
+    needs: scope
+    if: needs.scope.outputs.go == 'true'
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: |
+            core/go.sum
+            server/go.sum
+
+      - name: Configure isolated Go caches on self-hosted runner
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          mkdir -p "$cache_root/go-build" "$cache_root/go-mod"
+          printf 'GOCACHE=%s\n' "$cache_root/go-build" >> "$GITHUB_ENV"
+          printf 'GOMODCACHE=%s\n' "$cache_root/go-mod" >> "$GITHUB_ENV"
+
+      - name: Check Go formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l core server)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet, race tests and cross-platform builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./core/... ./server/...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./core/... ./server/...
+          go test -race -count=1 ./core/... ./server/...
+          go build ./core/... ./server/...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./core/... ./server/...
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./core/... ./server/...
+
+  rust-check:
+    name: Rust check (${{ matrix.os }})
+    needs: scope
+    if: needs.scope.outputs.desktop == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux-x64
+            runner: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+          - os: windows-x64
+            runner: ${{ vars.CI_WINDOWS_RUNNER || 'windows-2025' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+
+      - name: Configure per-runner isolated Rust caches on self-hosted Linux
+        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          mkdir -p "$cache_root/cargo-home/bin" "$cache_root/sccache"
+          if [ -x "$cache_root/cargo-home/bin/sccache" ]; then
+            "$cache_root/cargo-home/bin/sccache" --stop-server >/dev/null 2>&1 || true
+          fi
+          printf '%s\n' "$cache_root/cargo-home/bin" >> "$GITHUB_PATH"
+          printf 'CARGO_HOME=%s\n' "$cache_root/cargo-home" >> "$GITHUB_ENV"
+          printf 'SCCACHE_DIR=%s\n' "$cache_root/sccache" >> "$GITHUB_ENV"
+          printf 'SCCACHE_CACHE_SIZE=10G\n' >> "$GITHUB_ENV"
+          printf 'RUSTC_WRAPPER=sccache\n' >> "$GITHUB_ENV"
+
+      - name: Configure per-runner isolated Rust caches on self-hosted Windows
+        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $baseCache = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { $env:RUNNER_TEMP }
+          $cacheRoot = Join-Path (Join-Path $baseCache 'oro-proxy') $env:RUNNER_NAME
+          $cargoHome = Join-Path $cacheRoot 'cargo-home'
+          $cargoBin = Join-Path $cargoHome 'bin'
+          $sccacheDir = Join-Path $cacheRoot 'sccache'
+          New-Item -ItemType Directory -Force -Path $cargoBin, $sccacheDir | Out-Null
+          $sccacheExe = Join-Path $cargoBin 'sccache.exe'
+          if (Test-Path $sccacheExe) {
+            & $sccacheExe --stop-server 2>$null | Out-Null
+            $global:LASTEXITCODE = 0
+          }
+          $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CARGO_HOME=$cargoHome" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SCCACHE_DIR=$sccacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SCCACHE_CACHE_SIZE=10G" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTC_WRAPPER=sccache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: ${{ runner.environment == 'self-hosted' && 'sccache, cargo-nextest' || 'cargo-nextest' }}
+
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+        with:
+          workspaces: desktop
+
+      - name: Check Rust formatting
+        working-directory: desktop
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        working-directory: desktop
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run nextest
+        working-directory: desktop
+        run: cargo nextest run --workspace
+
+      - name: Stop sccache server on self-hosted Linux
+        if: always() && runner.environment == 'self-hosted' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --stop-server >/dev/null 2>&1 || true
+          fi
+
+      - name: Stop sccache server on self-hosted Windows
+        if: always() && runner.environment == 'self-hosted' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            sccache --stop-server 2>$null | Out-Null
+            $global:LASTEXITCODE = 0
+          }
+
+  apple-check:
+    name: Apple Swift typecheck and tests
+    needs: scope
+    if: needs.scope.outputs.apple == 'true'
+    runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Typecheck or test Apple modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f apple/Package.swift ]; then
+            swift test --package-path apple
+          else
+            sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
+            arch="$(uname -m)"
+            swift_files=()
+            swift_count=0
+            while IFS= read -r file; do
+              swift_files+=("$file")
+              swift_count=$((swift_count + 1))
+            done < <(find apple -type f -name '*.swift' | sort)
+            if [ "$swift_count" -gt 0 ]; then
+              swiftc -typecheck -parse-as-library -sdk "$sdk_path" -target "${arch}-apple-macos14.0" "${swift_files[@]}"
+            fi
+          fi
+
+  android-check:
+    name: Android Kotlin checks
+    needs: scope
+    if: needs.scope.outputs.android == 'true'
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: android
+          persist-credentials: false
+
+      - name: Run Gradle tests when Android project is initialized
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f android/gradlew ]; then
+            chmod +x android/gradlew
+            (cd android && ./gradlew test --no-daemon --console=plain)
+          else
+            echo "Android Gradle project not yet initialized; skipping until #14."
+          fi
+
+  ci-result:
+    name: CI result
+    needs:
+      - scope
+      - workflows-lint
+      - go-check
+      - rust-check
+      - apple-check
+      - android-check
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate upstream job outcomes
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          HAS_FAILURE: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$NEEDS_JSON"
+          if [ "$HAS_FAILURE" = "true" ]; then
+            exit 1
+          fi
