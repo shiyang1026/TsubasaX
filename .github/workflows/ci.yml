@@ -108,7 +108,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@v10
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
           version: v2.16.0
           install-only: true
