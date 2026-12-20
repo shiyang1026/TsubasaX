@@ -1,0 +1,32 @@
+name: Feature / Epic
+description: 新增产品功能、协议支持或工程能力
+title: "[Feat] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 需求目标
+      description: 清晰描述该功能解决的用户或架构需求
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 功能范围与验收标准（DoD）
+      placeholder: |
+        - [ ] 验收项 1
+        - [ ] 验收项 2
+    validations:
+      required: true
+  - type: checkboxes
+    id: platforms
+    attributes:
+      label: 涉及平台
+      options:
+        - label: macOS
+        - label: iOS
+        - label: Windows x64
+        - label: Android
+        - label: Linux
+        - label: Core / 跨平台通用

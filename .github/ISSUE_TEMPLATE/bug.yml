@@ -1,0 +1,29 @@
+name: Bug Report
+description: 反馈客户端、内核、特权服务或协议缺陷
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台
+      options:
+        - macOS
+        - iOS
+        - Windows x64
+        - Android
+        - Linux
+        - Core / Protocol
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤与预期/实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与环境信息
+      description: 版本号、系统版本、网络环境（Wi-Fi/5G/Proxy/TUN）及相关日志

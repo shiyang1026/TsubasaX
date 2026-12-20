@@ -1,0 +1,44 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Build outputs
+dist/
+build/
+out/
+target/
+*.exe
+*.dmg
+*.pkg
+*.ipa
+*.apk
+*.aab
+*.AppImage
+*.deb
+*.rpm
+*.zip
+
+# Go / Rust / Flutter / Node
+bin/
+*.test
+*.prof
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+node_modules/
+
+# Secrets & local configs
+.env
+.env.local
+*.pem
+*.p12
+*.mobileprovision
+*.keystore
+*.jks
+local.properties

@@ -1,0 +1,25 @@
+name: Architecture RFC
+description: 提出架构设计、技术选型或核心协议方案评审
+title: "[RFC] "
+labels: ["rfc"]
+body:
+  - type: textarea
+    id: context
+    attributes:
+      label: 背景与问题
+      description: 为什么要做这个决策？解决什么痛点？
+    validations:
+      required: true
+  - type: textarea
+    id: options
+    attributes:
+      label: 备选方案与权衡
+      description: 列出关键方案及优缺点（性能、维护成本、跨平台兼容性、合规等）
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 推荐方案与验收标准
+    validations:
+      required: true
