@@ -51,6 +51,6 @@ fn main() -> ExitCode {
         endpoint = %endpoint,
         "starting oro-windows-ui gpui-kit shell"
     );
-    run_shell(endpoint);
+    run_shell(&endpoint);
     ExitCode::SUCCESS
 }

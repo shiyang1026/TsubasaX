@@ -72,7 +72,8 @@ impl Render for OroShellView {
 }
 
 #[cfg(target_os = "windows")]
-pub fn run_shell(endpoint: Endpoint) {
+pub fn run_shell(endpoint: &Endpoint) {
+    let endpoint = endpoint.clone();
     application().with_assets(Assets).run(move |cx| {
         init(cx);
         let initial_endpoint = endpoint.clone();
@@ -84,7 +85,7 @@ pub fn run_shell(endpoint: Endpoint) {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn run_shell(endpoint: Endpoint) {
+pub fn run_shell(endpoint: &Endpoint) {
     tracing::warn!(
         event = "ui_shell_unsupported_platform",
         endpoint = %endpoint,
