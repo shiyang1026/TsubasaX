@@ -40,6 +40,7 @@ jobs:
           filters: |
             go:
               - 'go.work'
+              - '.golangci.yml'
               - 'core/**'
               - 'server/**'
               - '.github/workflows/ci.yml'
@@ -51,6 +52,7 @@ jobs:
               - '.github/workflows/ci.yml'
             android:
               - 'android/**'
+              - '.editorconfig'
               - '.github/workflows/ci.yml'
             workflows:
               - '.github/workflows/**'
@@ -98,27 +100,52 @@ jobs:
         run: |
           set -euo pipefail
           cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
-          mkdir -p "$cache_root/go-build" "$cache_root/go-mod"
-          printf 'GOCACHE=%s\n' "$cache_root/go-build" >> "$GITHUB_ENV"
-          printf 'GOMODCACHE=%s\n' "$cache_root/go-mod" >> "$GITHUB_ENV"
+          mkdir -p "$cache_root/go-build" "$cache_root/go-mod" "$cache_root/golangci-lint"
+          {
+            printf 'GOCACHE=%s\n' "$cache_root/go-build"
+            printf 'GOMODCACHE=%s\n' "$cache_root/go-mod"
+            printf 'GOLANGCI_LINT_CACHE=%s\n' "$cache_root/golangci-lint"
+          } >> "$GITHUB_ENV"
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16.0
+          install-only: true
+          skip-cache: true
 
       - name: Check Go formatting
         shell: bash
         run: |
           set -euo pipefail
-          unformatted="$(gofmt -l core server)"
-          if [ -n "$unformatted" ]; then
-            echo "Unformatted Go files:"
-            echo "$unformatted"
-            exit 1
-          fi
+          golangci-lint config verify
+          failed=0
+          for mod in core server; do
+            status=0
+            diff_out="$(cd "$mod" && golangci-lint fmt --diff -c ../.golangci.yml ./...)" || status=$?
+            if [ -n "$diff_out" ]; then
+              printf '%s\n' "$diff_out"
+              failed=1
+            fi
+            if [ "$status" -ne 0 ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
 
-      - name: Run go vet, race tests and cross-platform builds
+      - name: Run golangci-lint
         shell: bash
         run: |
           set -euo pipefail
-          go vet ./core/... ./server/...
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./core/... ./server/...
+          for mod in core server; do
+            (cd "$mod" && golangci-lint run -c ../.golangci.yml ./...)
+            (cd "$mod" && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 golangci-lint run -c ../.golangci.yml ./...)
+          done
+
+      - name: Run Go tests and cross-platform builds
+        shell: bash
+        run: |
+          set -euo pipefail
           go test -race -count=1 ./core/... ./server/...
           go build ./core/... ./server/...
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./core/... ./server/...
@@ -154,10 +181,12 @@ jobs:
             "$cache_root/cargo-home/bin/sccache" --stop-server >/dev/null 2>&1 || true
           fi
           printf '%s\n' "$cache_root/cargo-home/bin" >> "$GITHUB_PATH"
-          printf 'CARGO_HOME=%s\n' "$cache_root/cargo-home" >> "$GITHUB_ENV"
-          printf 'SCCACHE_DIR=%s\n' "$cache_root/sccache" >> "$GITHUB_ENV"
-          printf 'SCCACHE_CACHE_SIZE=10G\n' >> "$GITHUB_ENV"
-          printf 'RUSTC_WRAPPER=sccache\n' >> "$GITHUB_ENV"
+          {
+            printf 'CARGO_HOME=%s\n' "$cache_root/cargo-home"
+            printf 'SCCACHE_DIR=%s\n' "$cache_root/sccache"
+            printf 'SCCACHE_CACHE_SIZE=10G\n'
+            printf 'RUSTC_WRAPPER=sccache\n'
+          } >> "$GITHUB_ENV"
 
       - uses: taiki-e/install-action@v2
         with:
@@ -260,15 +289,76 @@ jobs:
           }
 
   apple-check:
-    name: Apple Swift typecheck and tests
+    name: Apple Swift format, lint and tests
     needs: scope
     if: needs.scope.outputs.apple == 'true'
     runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
     timeout-minutes: 15
+    env:
+      SWIFTFORMAT_VERSION: '0.64.8'
+      SWIFTLINT_VERSION: '0.65.1'
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Install cached SwiftFormat and SwiftLint
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          sf_dir="$cache_root/tools/swiftformat-${SWIFTFORMAT_VERSION}"
+          sl_dir="$cache_root/tools/swiftlint-${SWIFTLINT_VERSION}"
+          sl_cache="$cache_root/swiftlint-${SWIFTLINT_VERSION}"
+          mkdir -p "$cache_root/tools" "$sl_cache"
+
+          if [ ! -x "$sf_dir/swiftformat" ]; then
+            tmp_dir="$(mktemp -d "${cache_root}/tools/.sf.XXXXXX")"
+            trap 'rm -rf "${tmp_dir:-}"' EXIT
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/nicklockwood/SwiftFormat/releases/download/${SWIFTFORMAT_VERSION}/swiftformat.zip" \
+              -o "$tmp_dir/swiftformat.zip"
+            unzip -qo "$tmp_dir/swiftformat.zip" -d "$tmp_dir/out"
+            chmod +x "$tmp_dir/out/swiftformat"
+            xattr -dr com.apple.quarantine "$tmp_dir/out" 2>/dev/null || true
+            "$tmp_dir/out/swiftformat" --version >/dev/null
+            rm -rf "$sf_dir"
+            mv "$tmp_dir/out" "$sf_dir"
+            rm -rf "$tmp_dir"
+            trap - EXIT
+          fi
+
+          if [ ! -x "$sl_dir/swiftlint" ]; then
+            tmp_dir="$(mktemp -d "${cache_root}/tools/.sl.XXXXXX")"
+            trap 'rm -rf "${tmp_dir:-}"' EXIT
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/realm/SwiftLint/releases/download/${SWIFTLINT_VERSION}/portable_swiftlint.zip" \
+              -o "$tmp_dir/portable_swiftlint.zip"
+            unzip -qo "$tmp_dir/portable_swiftlint.zip" -d "$tmp_dir/out"
+            chmod +x "$tmp_dir/out/swiftlint"
+            xattr -dr com.apple.quarantine "$tmp_dir/out" 2>/dev/null || true
+            "$tmp_dir/out/swiftlint" version >/dev/null
+            rm -rf "$sl_dir"
+            mv "$tmp_dir/out" "$sl_dir"
+            rm -rf "$tmp_dir"
+            trap - EXIT
+          fi
+
+          {
+            printf '%s\n' "$sf_dir"
+            printf '%s\n' "$sl_dir"
+          } >> "$GITHUB_PATH"
+          printf 'SWIFTLINT_CACHE_DIR=%s\n' "$sl_cache" >> "$GITHUB_ENV"
+
+      - name: Check Swift formatting
+        working-directory: apple
+        shell: bash
+        run: swiftformat --lint --config .swiftformat .
+
+      - name: Run SwiftLint
+        working-directory: apple
+        shell: bash
+        run: swiftlint lint --strict --cache-path "$SWIFTLINT_CACHE_DIR"
 
       - name: Typecheck or test Apple modules
         shell: bash
@@ -302,13 +392,13 @@ jobs:
           sparse-checkout: android
           persist-credentials: false
 
-      - name: Run Gradle tests when Android project is initialized
+      - name: Run Gradle format, lint and tests when Android project is initialized
         shell: bash
         run: |
           set -euo pipefail
           if [ -f android/gradlew ]; then
             chmod +x android/gradlew
-            (cd android && ./gradlew test --no-daemon --console=plain)
+            (cd android && ./gradlew spotlessCheck detekt test --no-daemon --console=plain)
           else
             echo "Android Gradle project not yet initialized; skipping until #14."
           fi
