@@ -1,0 +1,350 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/dns"
+	boxlog "github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/filemanager"
+
+	"github.com/allrealai/oro-proxy/core/internal/registry"
+	"github.com/allrealai/oro-proxy/pkg/logging"
+)
+
+var Version = "dev"
+
+type (
+	OutboundPlugin = registry.OutboundPlugin
+	Capabilities   = registry.Capabilities
+)
+
+type Options struct {
+	ConfigJSON           []byte
+	WorkingDir           string
+	TempDir              string
+	SetFileOwner         bool
+	UserID               int
+	GroupID              int
+	PlatformInterface    adapter.PlatformInterface
+	PlatformLogWriter    boxlog.PlatformWriter
+	AttachLogWriter      boxlog.PlatformWriter
+	LocalDNSTransport    dns.TransportConstructorFunc[option.LocalDNSServerOptions]
+	ExtraOutboundPlugins []OutboundPlugin
+}
+
+type instanceState uint8
+
+const (
+	stateInit instanceState = iota
+	stateStarting
+	stateStarted
+	stateClosing
+	stateClosed
+)
+
+type Instance struct {
+	mu        sync.Mutex
+	box       *box.Box
+	cancel    context.CancelFunc
+	state     instanceState
+	startDone chan struct{}
+	closeDone chan struct{}
+	closeErr  error
+}
+
+func RegisterPlugin(plugin OutboundPlugin) error {
+	return registry.RegisterPlugin(plugin)
+}
+
+func BuildCapabilities(extraPlugins ...OutboundPlugin) Capabilities {
+	return registry.InspectCapabilities(extraPlugins...)
+}
+
+func SingBoxVersion() string {
+	if C.Version != "" && C.Version != "unknown" {
+		return C.Version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range info.Deps {
+			if dep.Path == "github.com/sagernet/sing-box" && dep.Version != "" {
+				return strings.TrimPrefix(dep.Version, "v")
+			}
+		}
+	}
+	return C.Version
+}
+
+func FullVersion() string {
+	caps := BuildCapabilities()
+	tags := "none"
+	if len(caps.BuildTags) > 0 {
+		tags = strings.Join(caps.BuildTags, ",")
+	}
+	return fmt.Sprintf(
+		"oro-core %s (sing-box %s, %s %s/%s, tags: %s)",
+		Version,
+		SingBoxVersion(),
+		runtime.Version(),
+		runtime.GOOS,
+		runtime.GOARCH,
+		tags,
+	)
+}
+
+func ApplyMemoryPolicy(limitBytes int64, gcPercent int) (prevLimit int64, prevGC int) {
+	prevLimit = debug.SetMemoryLimit(-1)
+	if limitBytes > 0 {
+		prevLimit = debug.SetMemoryLimit(limitBytes)
+	}
+	prevGC = -1
+	if gcPercent > 0 {
+		prevGC = debug.SetGCPercent(gcPercent)
+	}
+	return prevLimit, prevGC
+}
+
+func buildContext(ctx context.Context, opts Options) (context.Context, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.WorkingDir != "" || opts.TempDir != "" {
+		// Default to current process UID/GID so sing filemanager does not attempt Chown(0, 0) on non-root Unix or Windows.
+		uid, gid := os.Getuid(), os.Getgid()
+		if opts.SetFileOwner {
+			uid, gid = opts.UserID, opts.GroupID
+		}
+		ctx = filemanager.WithDefault(ctx, opts.WorkingDir, opts.TempDir, uid, gid)
+	}
+	regCtx, err := registry.Context(ctx, registry.Options{
+		ExtraOutboundPlugins: opts.ExtraOutboundPlugins,
+		LocalDNSTransport:    opts.LocalDNSTransport,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build core registry context: %w", err)
+	}
+	return regCtx, nil
+}
+
+func ParseConfig(ctx context.Context, configJSON []byte, extraPlugins ...OutboundPlugin) (option.Options, error) {
+	if len(bytes.TrimSpace(configJSON)) == 0 {
+		return option.Options{}, errors.New("config json must not be empty")
+	}
+	regCtx, err := buildContext(ctx, Options{ExtraOutboundPlugins: extraPlugins})
+	if err != nil {
+		return option.Options{}, err
+	}
+	parsed, err := json.UnmarshalExtendedContext[option.Options](regCtx, configJSON)
+	if err != nil {
+		return option.Options{}, fmt.Errorf("decode config: %w", err)
+	}
+	return parsed, nil
+}
+
+func CheckConfig(ctx context.Context, opts Options) error {
+	if len(bytes.TrimSpace(opts.ConfigJSON)) == 0 {
+		return errors.New("config json must not be empty")
+	}
+	regCtx, err := buildContext(ctx, opts)
+	if err != nil {
+		return err
+	}
+	parsed, err := json.UnmarshalExtendedContext[option.Options](regCtx, opts.ConfigJSON)
+	if err != nil {
+		return fmt.Errorf("decode config: %w", err)
+	}
+
+	checkCtx, cancel := context.WithCancel(regCtx)
+	defer cancel()
+
+	pif := opts.PlatformInterface
+	if pif == nil {
+		pif = (*platformInterfaceStub)(nil)
+	}
+	checkCtx = service.ContextWith[adapter.PlatformInterface](checkCtx, pif)
+
+	instance, err := box.New(box.Options{
+		Context: checkCtx,
+		Options: parsed,
+	})
+	if err != nil {
+		return fmt.Errorf("validate core config: %w", err)
+	}
+	if closeErr := instance.Close(); closeErr != nil {
+		return fmt.Errorf("close validated instance: %w", closeErr)
+	}
+	return nil
+}
+
+func New(ctx context.Context, opts Options) (*Instance, error) {
+	if len(bytes.TrimSpace(opts.ConfigJSON)) == 0 {
+		return nil, errors.New("config json must not be empty")
+	}
+	regCtx, err := buildContext(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := json.UnmarshalExtendedContext[option.Options](regCtx, opts.ConfigJSON)
+	if err != nil {
+		return nil, fmt.Errorf("decode config: %w", err)
+	}
+
+	runCtx, cancel := context.WithCancel(regCtx)
+	if opts.PlatformInterface != nil {
+		runCtx = service.ContextWith[adapter.PlatformInterface](runCtx, opts.PlatformInterface)
+	}
+
+	b, err := box.New(box.Options{
+		Context:           runCtx,
+		Options:           parsed,
+		PlatformLogWriter: opts.PlatformLogWriter,
+	})
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("create sing-box instance: %w", err)
+	}
+	if opts.AttachLogWriter != nil {
+		b.LogFactory().AttachPlatformWriter(opts.AttachLogWriter)
+	}
+
+	return &Instance{
+		box:    b,
+		cancel: cancel,
+		state:  stateInit,
+	}, nil
+}
+
+func (i *Instance) Start() error {
+	i.mu.Lock()
+	switch i.state {
+	case stateInit:
+		i.state = stateStarting
+		i.startDone = make(chan struct{})
+		b := i.box
+		startDone := i.startDone
+		i.mu.Unlock()
+
+		err := b.Start()
+
+		i.mu.Lock()
+		defer close(startDone)
+		if err != nil {
+			if i.state == stateStarting {
+				i.state = stateClosed
+				i.cancel()
+			}
+			i.mu.Unlock()
+			return fmt.Errorf("start core instance: %w", err)
+		}
+		if i.state == stateStarting {
+			i.state = stateStarted
+			i.mu.Unlock()
+			return nil
+		}
+		// Close was requested while Start was running; Close owns box.Close once startDone closes.
+		i.mu.Unlock()
+		return errors.New("core instance closed during start")
+	case stateStarting:
+		i.mu.Unlock()
+		return errors.New("core instance start already in progress")
+	case stateStarted:
+		i.mu.Unlock()
+		return errors.New("core instance already started")
+	default:
+		i.mu.Unlock()
+		return errors.New("core instance already closed")
+	}
+}
+
+func (i *Instance) Close() error {
+	i.mu.Lock()
+	switch i.state {
+	case stateClosed:
+		i.mu.Unlock()
+		return nil
+	case stateClosing:
+		closeDone := i.closeDone
+		i.mu.Unlock()
+		<-closeDone
+		i.mu.Lock()
+		err := i.closeErr
+		i.mu.Unlock()
+		return err
+	}
+
+	prevState := i.state
+	startDone := i.startDone
+	closeDone := make(chan struct{})
+	i.state = stateClosing
+	i.closeDone = closeDone
+	b := i.box
+	i.cancel()
+	i.mu.Unlock()
+
+	if prevState == stateStarting && startDone != nil {
+		<-startDone
+	}
+
+	var closeErr error
+	if err := b.Close(); err != nil {
+		closeErr = fmt.Errorf("close core instance: %w", err)
+	}
+
+	i.mu.Lock()
+	i.closeErr = closeErr
+	i.state = stateClosed
+	close(closeDone)
+	i.mu.Unlock()
+	return closeErr
+}
+
+func (i *Instance) Box() *box.Box {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.state == stateClosing || i.state == stateClosed {
+		return nil
+	}
+	return i.box
+}
+
+type slogPlatformWriter struct {
+	logger *slog.Logger
+}
+
+func NewSlogPlatformWriter(logger *slog.Logger) boxlog.PlatformWriter {
+	if logger == nil {
+		return nil
+	}
+	return &slogPlatformWriter{logger: logger}
+}
+
+func (w *slogPlatformWriter) WriteMessage(level boxlog.Level, message string) {
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		return
+	}
+	switch {
+	case level <= boxlog.LevelError:
+		w.logger.Error(msg, logging.KeyEvent, "core_log")
+	case level == boxlog.LevelWarn:
+		w.logger.Warn(msg, logging.KeyEvent, "core_log")
+	case level == boxlog.LevelInfo:
+		w.logger.Info(msg, logging.KeyEvent, "core_log")
+	default:
+		w.logger.Debug(msg, logging.KeyEvent, "core_log")
+	}
+}

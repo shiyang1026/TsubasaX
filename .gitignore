@@ -18,6 +18,9 @@ target/
 *.ipa
 *.apk
 *.aab
+*.aar
+*.xcframework/
+*-sources.jar
 *.AppImage
 *.deb
 *.rpm

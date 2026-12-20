@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       go: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go == 'true' }}
+      core_mobile: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.core_mobile == 'true' }}
       desktop: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.desktop == 'true' }}
       apple: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.apple == 'true' }}
       android: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.android == 'true' }}
@@ -41,8 +42,14 @@ jobs:
             go:
               - 'go.work'
               - '.golangci.yml'
+              - 'pkg/**'
               - 'core/**'
               - 'server/**'
+              - '.github/workflows/ci.yml'
+            core_mobile:
+              - 'go.work'
+              - 'pkg/logging/**'
+              - 'core/**'
               - '.github/workflows/ci.yml'
             desktop:
               - 'desktop/**'
@@ -81,6 +88,9 @@ jobs:
     if: needs.scope.outputs.go == 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
     timeout-minutes: 15
+    env:
+      CORE_TAGS: with_gvisor,with_quic,with_wireguard,with_clash_api,http2legacy,badlinkname,tfogo_checklinkname0
+      CORE_LDFLAGS: -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0
     steps:
       - uses: actions/checkout@v7
         with:
@@ -91,6 +101,7 @@ jobs:
           go-version: '1.27.5'
           cache: ${{ runner.environment != 'self-hosted' }}
           cache-dependency-path: |
+            pkg/logging/go.sum
             core/go.sum
             server/go.sum
 
@@ -118,11 +129,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          repo_root="$(pwd)"
           golangci-lint config verify
           failed=0
-          for mod in core server; do
+          for mod in pkg/logging core server; do
             status=0
-            diff_out="$(cd "$mod" && golangci-lint fmt --diff -c ../.golangci.yml ./...)" || status=$?
+            diff_out="$(cd "$mod" && golangci-lint fmt --diff -c "$repo_root/.golangci.yml" ./...)" || status=$?
             if [ -n "$diff_out" ]; then
               printf '%s\n' "$diff_out"
               failed=1
@@ -137,19 +149,244 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for mod in core server; do
-            (cd "$mod" && golangci-lint run -c ../.golangci.yml ./...)
-            (cd "$mod" && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 golangci-lint run -c ../.golangci.yml ./...)
+          repo_root="$(pwd)"
+          for mod in pkg/logging server; do
+            (cd "$mod" && golangci-lint run -c "$repo_root/.golangci.yml" ./...)
+            (cd "$mod" && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 golangci-lint run -c "$repo_root/.golangci.yml" ./...)
           done
+          (cd core && golangci-lint run -c "$repo_root/.golangci.yml" --build-tags "$CORE_TAGS" ./...)
+          (cd core && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 golangci-lint run -c "$repo_root/.golangci.yml" --build-tags "$CORE_TAGS" ./...)
+          (cd core && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 golangci-lint run -c "$repo_root/.golangci.yml" --build-tags "$CORE_TAGS" ./...)
 
-      - name: Run Go tests and cross-platform builds
+      - name: Run Go tests and cross-platform desktop builds
         shell: bash
         run: |
           set -euo pipefail
-          go test -race -count=1 ./core/... ./server/...
-          go build ./core/... ./server/...
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./core/... ./server/...
-          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./core/... ./server/...
+          go test -race -count=1 ./pkg/logging/... ./server/...
+          go test -race -count=1 -tags "$CORE_TAGS" -ldflags "$CORE_LDFLAGS" ./core/...
+          go test -count=1 -tags "${CORE_TAGS},with_low_memory" -ldflags "$CORE_LDFLAGS" ./core/...
+
+          go build ./pkg/logging/... ./server/...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./pkg/logging/... ./server/...
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./pkg/logging/... ./server/...
+
+          short_sha="${GITHUB_SHA:0:7}"
+          for target in linux/amd64 darwin/arm64 windows/amd64; do
+            (cd core && go run ./cmd/build-liboro -target desktop -platform "$target" -version "${short_sha:-dev}")
+          done
+          test -s core/dist/oro-core-linux-amd64
+          test -s core/dist/oro-core-darwin-arm64
+          test -s core/dist/oro-core-windows-amd64.exe
+          ./core/dist/oro-core-linux-amd64 version -json
+
+  core-mobile-ios:
+    name: Core iOS XCFramework build
+    needs: scope
+    if: needs.scope.outputs.core_mobile == 'true'
+    runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
+    timeout-minutes: 25
+    env:
+      GOMOBILE_VERSION: v0.1.13
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: |
+            pkg/logging/go.sum
+            core/go.sum
+
+      - name: Configure isolated caches and gomobile on macOS
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          gm_bin="$cache_root/tools/gomobile-${GOMOBILE_VERSION}/bin"
+          mkdir -p "$gm_bin"
+          if [ "$RUNNER_ENV" = "self-hosted" ]; then
+            mkdir -p "$cache_root/go-build" "$cache_root/go-mod"
+            export GOCACHE="$cache_root/go-build"
+            export GOMODCACHE="$cache_root/go-mod"
+            {
+              printf 'GOCACHE=%s\n' "$GOCACHE"
+              printf 'GOMODCACHE=%s\n' "$GOMODCACHE"
+            } >> "$GITHUB_ENV"
+          fi
+
+          if [ ! -x "$gm_bin/gomobile" ] || [ ! -x "$gm_bin/gobind" ]; then
+            tmp_bin="$(mktemp -d "${cache_root}/tools/.gm.XXXXXX")"
+            trap 'rm -rf "${tmp_bin:-}"' EXIT
+            GOBIN="$tmp_bin" GOWORK=off go install "github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}"
+            GOBIN="$tmp_bin" GOWORK=off go install "github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}"
+            mv -f "$tmp_bin/gomobile" "$gm_bin/gomobile"
+            mv -f "$tmp_bin/gobind" "$gm_bin/gobind"
+            rm -rf "$tmp_bin"
+            trap - EXIT
+          fi
+          printf '%s\n' "$gm_bin" >> "$GITHUB_PATH"
+
+      - name: Build and verify liboro.xcframework
+        shell: bash
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          (cd core && go run ./cmd/build-liboro -target ios -platform ios,iossimulator -version "${short_sha:-dev}")
+          test -f core/dist/liboro.xcframework/Info.plist
+          ios_bin="$(find core/dist/liboro.xcframework -path '*/ios-arm64/Liboro.framework/Liboro' -size +0c)"
+          sim_bin="$(find core/dist/liboro.xcframework -path '*/ios-*-simulator/Liboro.framework/Liboro' -size +0c)"
+          test -n "$ios_bin"
+          test -n "$sim_bin"
+
+  core-mobile-android:
+    name: Core Android AAR build
+    needs: scope
+    if: needs.scope.outputs.core_mobile == 'true'
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    timeout-minutes: 25
+    env:
+      GOMOBILE_VERSION: v0.1.13
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: |
+            pkg/logging/go.sum
+            core/go.sum
+
+      - name: Detect preinstalled JDK 17 and Android SDK/NDK
+        id: detect_android
+        shell: bash
+        run: |
+          set -euo pipefail
+          has_jdk17=false
+          if command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1; then
+            if java -version 2>&1 | grep -q 'version "17\.' && javac -version 2>&1 | grep -q ' 17\.'; then
+              has_jdk17=true
+            fi
+          fi
+
+          sdk_path=""
+          for candidate in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk" "/opt/android-sdk"; do
+            if [ -z "$candidate" ] || [ ! -d "$candidate/platforms" ]; then
+              continue
+            fi
+            for jar in "$candidate"/platforms/android-*/android.jar; do
+              if [ ! -f "$jar" ]; then
+                continue
+              fi
+              api_dir="$(basename "$(dirname "$jar")")"
+              api_num="${api_dir#android-}"
+              if [[ "$api_num" =~ ^[0-9]+$ ]] && [ "$api_num" -ge 26 ]; then
+                sdk_path="$candidate"
+                break 2
+              fi
+            done
+          done
+
+          ndk_path=""
+          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -f "${ANDROID_NDK_HOME}/source.properties" ]; then
+            ndk_path="$ANDROID_NDK_HOME"
+          elif [ -n "$sdk_path" ] && [ -d "$sdk_path/ndk" ]; then
+            for props in "$sdk_path"/ndk/*/source.properties; do
+              if [ -f "$props" ]; then
+                ndk_path="$(dirname "$props")"
+                break
+              fi
+            done
+          fi
+
+          if [ -n "$sdk_path" ]; then
+            printf 'ANDROID_HOME=%s\n' "$sdk_path" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$ndk_path" ]; then
+            printf 'ANDROID_NDK_HOME=%s\n' "$ndk_path" >> "$GITHUB_ENV"
+          fi
+
+          {
+            printf 'has_jdk17=%s\n' "$has_jdk17"
+            printf 'sdk_path=%s\n' "$sdk_path"
+            printf 'ndk_path=%s\n' "$ndk_path"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup OpenJDK 17
+        if: steps.detect_android.outputs.has_jdk17 != 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        if: steps.detect_android.outputs.sdk_path == ''
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platforms;android-26'
+
+      - name: Setup Android NDK
+        id: setup_ndk
+        if: steps.detect_android.outputs.ndk_path == ''
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28
+          link-to-sdk: false
+
+      - name: Configure isolated caches and gomobile on Linux
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          SETUP_NDK: ${{ steps.setup_ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          gm_bin="$cache_root/tools/gomobile-${GOMOBILE_VERSION}/bin"
+          mkdir -p "$gm_bin"
+          if [ "$RUNNER_ENV" = "self-hosted" ]; then
+            mkdir -p "$cache_root/go-build" "$cache_root/go-mod"
+            export GOCACHE="$cache_root/go-build"
+            export GOMODCACHE="$cache_root/go-mod"
+            {
+              printf 'GOCACHE=%s\n' "$GOCACHE"
+              printf 'GOMODCACHE=%s\n' "$GOMODCACHE"
+            } >> "$GITHUB_ENV"
+          fi
+
+          if [ -n "$SETUP_NDK" ]; then
+            printf 'ANDROID_NDK_HOME=%s\n' "$SETUP_NDK" >> "$GITHUB_ENV"
+          fi
+
+          if [ ! -x "$gm_bin/gomobile" ] || [ ! -x "$gm_bin/gobind" ]; then
+            tmp_bin="$(mktemp -d "${cache_root}/tools/.gm.XXXXXX")"
+            trap 'rm -rf "${tmp_bin:-}"' EXIT
+            GOBIN="$tmp_bin" GOWORK=off go install "github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}"
+            GOBIN="$tmp_bin" GOWORK=off go install "github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}"
+            mv -f "$tmp_bin/gomobile" "$gm_bin/gomobile"
+            mv -f "$tmp_bin/gobind" "$gm_bin/gobind"
+            rm -rf "$tmp_bin"
+            trap - EXIT
+          fi
+          printf '%s\n' "$gm_bin" >> "$GITHUB_PATH"
+
+      - name: Build and verify liboro.aar
+        shell: bash
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          (cd core && go run ./cmd/build-liboro -target android -platform android -version "${short_sha:-dev}")
+          test -s core/dist/liboro.aar
+          aar_entries="$(unzip -Z1 core/dist/liboro.aar)"
+          for expected in AndroidManifest.xml classes.jar jni/arm64-v8a/liboro.so jni/armeabi-v7a/liboro.so jni/x86_64/liboro.so; do
+            grep -Fxq "$expected" <<< "$aar_entries"
+          done
 
   rust-check-linux:
     name: Rust check (linux-x64)
@@ -409,6 +646,8 @@ jobs:
       - scope
       - workflows-lint
       - go-check
+      - core-mobile-ios
+      - core-mobile-android
       - rust-check-linux
       - rust-check-windows
       - apple-check

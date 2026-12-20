@@ -1,0 +1,262 @@
+package registry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/certificate"
+	"github.com/sagernet/sing-box/adapter/endpoint"
+	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/adapter/service"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/dns/transport"
+	"github.com/sagernet/sing-box/dns/transport/fakeip"
+	"github.com/sagernet/sing-box/dns/transport/hosts"
+	"github.com/sagernet/sing-box/dns/transport/local"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/block"
+	"github.com/sagernet/sing-box/protocol/direct"
+	"github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing-box/protocol/mixed"
+	"github.com/sagernet/sing-box/protocol/tun"
+	"github.com/sagernet/sing-box/service/oomkiller"
+)
+
+type OutboundPlugin struct {
+	Name     string
+	Register func(r *outbound.Registry)
+}
+
+type Options struct {
+	ExtraOutboundPlugins []OutboundPlugin
+	LocalDNSTransport    dns.TransportConstructorFunc[option.LocalDNSServerOptions]
+}
+
+type Capabilities struct {
+	Inbounds      []string
+	Outbounds     []string
+	Endpoints     []string
+	DNSTransports []string
+	Services      []string
+	BuildTags     []string
+	Plugins       []string
+	ClashAPI      bool
+	LowMemory     bool
+}
+
+var (
+	pluginMu          sync.RWMutex
+	registeredPlugins []OutboundPlugin
+)
+
+func RegisterPlugin(plugin OutboundPlugin) error {
+	name := strings.TrimSpace(plugin.Name)
+	if name == "" {
+		return errors.New("outbound plugin name must not be empty")
+	}
+	if plugin.Register == nil {
+		return fmt.Errorf("outbound plugin %q register callback must not be nil", name)
+	}
+
+	pluginMu.Lock()
+	defer pluginMu.Unlock()
+
+	for _, existing := range registeredPlugins {
+		if existing.Name == name {
+			return fmt.Errorf("outbound plugin %q already registered", name)
+		}
+	}
+	registeredPlugins = append(registeredPlugins, OutboundPlugin{
+		Name:     name,
+		Register: plugin.Register,
+	})
+	return nil
+}
+
+func RegisteredPlugins() []OutboundPlugin {
+	pluginMu.RLock()
+	defer pluginMu.RUnlock()
+	return slices.Clone(registeredPlugins)
+}
+
+func mergePlugins(extra []OutboundPlugin) ([]OutboundPlugin, error) {
+	base := RegisteredPlugins()
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	merged := make([]OutboundPlugin, 0, len(base)+len(extra))
+
+	for _, p := range base {
+		seen[p.Name] = struct{}{}
+		merged = append(merged, p)
+	}
+	for _, p := range extra {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			return nil, errors.New("outbound plugin name must not be empty")
+		}
+		if p.Register == nil {
+			return nil, fmt.Errorf("outbound plugin %q register callback must not be nil", name)
+		}
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("duplicate outbound plugin %q", name)
+		}
+		seen[name] = struct{}{}
+		merged = append(merged, OutboundPlugin{
+			Name:     name,
+			Register: p.Register,
+		})
+	}
+	return merged, nil
+}
+
+func Context(ctx context.Context, opts Options) (context.Context, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	plugins, err := mergePlugins(opts.ExtraOutboundPlugins)
+	if err != nil {
+		return nil, err
+	}
+
+	return box.Context(
+		ctx,
+		InboundRegistry(),
+		OutboundRegistry(plugins...),
+		EndpointRegistry(),
+		DNSTransportRegistry(opts.LocalDNSTransport),
+		ServiceRegistry(),
+		CertificateProviderRegistry(),
+	), nil
+}
+
+func InboundRegistry() *inbound.Registry {
+	r := inbound.NewRegistry()
+	tun.RegisterInbound(r)
+	mixed.RegisterInbound(r)
+	return r
+}
+
+func OutboundRegistry(plugins ...OutboundPlugin) *outbound.Registry {
+	r := outbound.NewRegistry()
+	direct.RegisterOutbound(r)
+	block.RegisterOutbound(r)
+	group.RegisterSelector(r)
+	group.RegisterURLTest(r)
+	for _, plugin := range plugins {
+		if plugin.Register != nil {
+			plugin.Register(r)
+		}
+	}
+	return r
+}
+
+func EndpointRegistry() *endpoint.Registry {
+	r := endpoint.NewRegistry()
+	registerWireGuardEndpoint(r)
+	return r
+}
+
+func DNSTransportRegistry(localOverride dns.TransportConstructorFunc[option.LocalDNSServerOptions]) *dns.TransportRegistry {
+	r := dns.NewTransportRegistry()
+	transport.RegisterTCP(r)
+	transport.RegisterUDP(r)
+	transport.RegisterTLS(r)
+	transport.RegisterHTTPS(r)
+	hosts.RegisterTransport(r)
+	if localOverride != nil {
+		dns.RegisterTransport(r, C.DNSTypeLocal, localOverride)
+	} else {
+		local.RegisterTransport(r)
+	}
+	fakeip.RegisterTransport(r)
+	registerQUICDNSTransports(r)
+	return r
+}
+
+func ServiceRegistry() *service.Registry {
+	r := service.NewRegistry()
+	oomkiller.RegisterService(r)
+	return r
+}
+
+func CertificateProviderRegistry() *certificate.Registry {
+	return certificate.NewRegistry()
+}
+
+func InspectCapabilities(extraPlugins ...OutboundPlugin) Capabilities {
+	inbounds := []string{C.TypeTun, C.TypeMixed}
+	outbounds := []string{C.TypeDirect, C.TypeBlock, C.TypeSelector, C.TypeURLTest}
+
+	var endpoints []string
+	if wireGuardEnabled {
+		endpoints = append(endpoints, C.TypeWireGuard)
+	}
+
+	dnsTransports := []string{
+		C.DNSTypeTCP,
+		C.DNSTypeUDP,
+		C.DNSTypeTLS,
+		C.DNSTypeHTTPS,
+		C.DNSTypeHosts,
+		C.DNSTypeLocal,
+		C.DNSTypeFakeIP,
+	}
+	if quicEnabled {
+		dnsTransports = append(dnsTransports, C.DNSTypeQUIC, C.DNSTypeHTTP3)
+	}
+
+	services := []string{C.TypeOOMKiller}
+
+	var tags []string
+	if gvisorEnabled {
+		tags = append(tags, "with_gvisor")
+	}
+	if quicEnabled {
+		tags = append(tags, "with_quic")
+	}
+	if wireGuardEnabled {
+		tags = append(tags, "with_wireguard")
+	}
+	if clashAPIEnabled {
+		tags = append(tags, "with_clash_api")
+	}
+	if http2LegacyEnabled {
+		tags = append(tags, "http2legacy")
+	}
+	if lowMemoryEnabled {
+		tags = append(tags, "with_low_memory")
+	}
+
+	base := RegisteredPlugins()
+	pluginNames := make([]string, 0, len(base)+len(extraPlugins))
+	for _, p := range base {
+		pluginNames = append(pluginNames, p.Name)
+	}
+	for _, p := range extraPlugins {
+		if name := strings.TrimSpace(p.Name); name != "" && !slices.Contains(pluginNames, name) {
+			pluginNames = append(pluginNames, name)
+		}
+	}
+
+	return Capabilities{
+		Inbounds:      inbounds,
+		Outbounds:     outbounds,
+		Endpoints:     endpoints,
+		DNSTransports: dnsTransports,
+		Services:      services,
+		BuildTags:     tags,
+		Plugins:       pluginNames,
+		ClashAPI:      clashAPIEnabled,
+		LowMemory:     lowMemoryEnabled,
+	}
+}
+
+var _ adapter.InboundRegistry = (*inbound.Registry)(nil)

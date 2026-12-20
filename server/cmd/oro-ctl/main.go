@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"os"
 
-	"github.com/allrealai/oro-proxy/core/pkg/logging"
+	"github.com/allrealai/oro-proxy/pkg/logging"
 )
 
 func main() {

@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/core/pkg/logging"
+	"github.com/allrealai/oro-proxy/pkg/logging"
 )
 
 type sampleTextMarshaler string
