@@ -1,0 +1,19 @@
+[package]
+name = "oro-windows-ui"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+oro-ipc.workspace = true
+oro-logging.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+oro-helper = { path = "../oro-helper" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

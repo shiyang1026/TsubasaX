@@ -1,0 +1,17 @@
+[package]
+name = "oro-helper"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+oro-ipc.workspace = true
+oro-logging.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
