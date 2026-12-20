@@ -1,33 +1,66 @@
-# Oro Proxy (`oro-proxy`)
+<div align="center">
 
-全平台、产品级的下一代通用代理客户端与网络加速底座，面向 **macOS / iOS / Windows x64 / Android**（兼顾 Linux）。
+# Oro Proxy
 
-## 项目愿景
+Cross-platform proxy client and loss-resilient network transport built on a unified Go data plane and native platform interfaces.
 
-`oro-proxy` 旨在取代早期原型 [`allrealai/yamabiko`](https://github.com/allrealai/yamabiko)，解决多端重复实现协议栈、单协议孤岛、缺乏订阅/规则引擎与可观测性等架构短板，同时满足两大核心目标：
+**English** · [简体中文](./README.zh-CN.md)
 
-1. **全功能通用代理客户端**：对标 [FlClash](https://github.com/concord-net/FlClash) 等成熟产品的体验与工程完备度，提供订阅管理、多协议出站、策略组、规则引擎、TUN/系统代理双模、实时连接/DNS/日志可观测性与多端配置同步。
-2. **一等公民兼容 `tsubasa` 抗丢包协议**：原生集成 [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) 弱网加速协议（BBR Streams + GF(256) FEC + 多路径端口跳跃 + TCP/TLS 回落），既满足日常跨境代理，也为后续 Oro Agent ↔ VPS 的高丢包/长距离低延迟加速预留能力底座。
+[Features](#features) · [Architecture](#architecture) · [Supported Platforms](#supported-platforms) · [Build from Source](#build-from-source) · [Documentation](#documentation) · [License](#license)
 
-## 目标平台
+</div>
 
-| 平台 | 优先级 | 关键系统能力 |
+> **Status**: Active architecture & scaffolding phase (M0). Binary releases are not yet published; track progress in [GitHub Issues](https://github.com/allrealai/oro-proxy/issues) and [Milestones](https://github.com/allrealai/oro-proxy/milestones).
+
+## Features
+
+- **Unified Data Plane**: A single Go proxy core based on trimmed [`sing-box`](https://github.com/SagerNet/sing-box) shared across desktop and mobile platforms, eliminating multi-language protocol duplication.
+- **First-Class `tsubasa` Transport**: Pluggable outbound integration for [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) (Streams BBR, adaptive GF(256) FEC + HARQ, multi-path port hopping, obfuscation, and TCP/TLS fallback) engineered for high-loss links.
+- **Routing, Policy Groups & DNS**: Rule / Global / Direct modes; Selector, URLTest, Fallback, and LoadBalance groups; binary `.srs` Rule-Sets, GeoIP/GeoSite, and process-based routing; FakeIP, DoH/DoT/DoQ, and TLS/HTTP/QUIC protocol sniffing.
+- **System Proxy & Privileged TUN Mode**: Seamless switching between system proxy and TUN virtual interfaces, backed by an isolated Rust privileged helper on desktop (ACL authentication, firewall/route management, crash recovery) and minimal native VPN shells on mobile.
+- **Real-Time Observability**: Live throughput and usage metrics, active connection inspection (matched rule, process, outbound chain, manual disconnect), DNS query tracing, structured logs, and `tsubasa` link telemetry.
+- **Native Platform Experience**: Built with native UI toolkits per platform family for minimal overhead and OS-native ergonomics rather than mobile WebViews.
+
+## Architecture
+
+Oro Proxy enforces strict three-layer isolation:
+
+| Layer | Implementation | Responsibility |
 | :--- | :--- | :--- |
-| **macOS** (Apple Silicon / Intel) | P0（高频主力） | MenuBar 托盘、System Proxy、特权 Helper + `utun` TUN 模式、规则/进程分流 |
-| **iOS** (17+) | P0（高频主力） | `NEPacketTunnelProvider`（严格遵守 50 MiB 内存红线）、Wi-Fi ↔ 5G 无缝切换、按需连接 |
-| **Windows x64** (10/11) | P0（高频主力） | 系统托盘、System Proxy、Windows Service 特权 Helper + WinTun TUN 模式、端口冲突自愈 |
-| **Android** (8.0+) | P1（按需支持） | `VpnService`、分应用代理（Per-App Proxy）、Quick Settings Tile |
-| **Linux** (x64 / arm64) | P2（自然延伸） | `systemd` 特权 Helper + TUN + 托盘 |
+| **Proxy Core** | Trimmed `sing-box` (Go) + pluggable `outbound/tsubasa` | Inbound (Mixed/TUN), DNS/FakeIP/Sniffer, rule & policy engine, outbound protocols, Control API (`oro-core`, `liboro.xcframework`, `liboro.aar`) |
+| **Platform Helper** | Desktop: Rust service (`oro-helper`)<br>Mobile: Swift `NEPacketTunnelProvider` / Kotlin `VpnService` | Desktop privilege isolation (Windows Service / LaunchDaemon / systemd), ACL checks, route & firewall recovery; thin mobile TUN FD acquisition |
+| **UI** | Apple: SwiftUI (macOS & iOS)<br>Windows / Linux: Rust + [`longbridge/gpui-kit`](https://github.com/longbridge/gpui-kit)<br>Android: Kotlin + Jetpack Compose | Presentation, profile/subscription management, latency tests, and real-time observability (zero wire-protocol or routing logic) |
 
-## 文档索引
+## Supported Platforms
 
-- [RFC-0001：产品愿景、分层架构与核心引擎选型](docs/architecture/0001-vision-and-architecture-rfc.md)
-- [对标 FlClash 的需求矩阵与里程碑规划](docs/requirements/flclash-benchmark-and-scope.md)
+| Platform | Minimum OS | Architecture | Network Takeover |
+| :--- | :--- | :--- | :--- |
+| **macOS** | macOS 14+ | Apple Silicon (`arm64`), Intel (`x64`) | System Proxy, `utun` TUN via LaunchDaemon helper |
+| **iOS** | iOS 17+ | `arm64` | `NEPacketTunnelProvider` (target steady-state RSS < 30 MiB) |
+| **Windows** | Windows 10/11 | `x64` | System Proxy, WinTun TUN via Windows Service helper |
+| **Android** | Android 8.0+ (API 26+) | `arm64-v8a` | `VpnService`, per-app proxy, Quick Settings Tile |
+| **Linux** | Modern systemd distros | `x64`, `arm64` | System Proxy, TUN via `systemd` helper |
 
-## 项目管理约定
+## Build from Source
 
-本项目的所有需求规划、架构 RFC、任务拆解与缺陷追踪均在 **GitHub Issues** 与 **Milestones** 中进行：
+Prerequisites vary by target platform (build scripts will be added in Milestone M0):
 
-- **RFC / 架构决策**：使用 `RFC` 模板（标签 `rfc`），结论沉淀至 `docs/architecture/`。
-- **Epic / Feature**：使用 `Feature` 模板，按 `area/*`、`platform/*`、`priority/*` 分类并关联 Milestone。
-- **Bug**：使用 `Bug` 模板，附平台版本、复现路径与核心日志。
+| Target | Required Toolchain |
+| :--- | :--- |
+| **Proxy Core (`oro-core`)** | Go 1.24+, `gomobile` (for iOS `XCFramework` and Android `AAR`) |
+| **Desktop Helper & Windows UI** | Rust stable toolchain (MSVC on Windows) |
+| **macOS / iOS UI** | macOS host with Xcode 16+ |
+| **Android UI** | JDK 17+, Android SDK & NDK |
+
+## Documentation
+
+- [RFC-0001: Layered Architecture & Core Stack Selection](./docs/architecture/0001-vision-and-architecture-rfc.md)
+- [Product Requirements & Milestone Exit Criteria](./docs/requirements/flclash-benchmark-and-scope.md)
+
+## License
+
+This repository is currently private during active development. Key upstream components carry distinct licenses that are respected through explicit architectural boundaries:
+
+- [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) — `GPL-3.0`
+- [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) — `PolyForm-Noncommercial-1.0.0` (isolated behind a pluggable outbound interface; noncommercial evaluation only unless a separate commercial license is obtained)
+- [`longbridge/gpui-kit`](https://github.com/longbridge/gpui-kit) — `Apache-2.0`
