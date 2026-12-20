@@ -12,6 +12,7 @@
 --self remove
 --importgrouping testable-bottom
 --disable blankLinesAtStartOfScope
+--disable docComments
 --enable isEmpty
 --enable redundantSendable
 --exclude **/.build,**/DerivedData,**/Generated
