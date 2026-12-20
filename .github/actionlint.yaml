@@ -2,6 +2,7 @@ self-hosted-runner:
   labels:
     - oro-linux-x64
     - oro-macos-arm64
+    - oro-windows-x64
     - yamabiko-windows-x64
 
 config-variables:

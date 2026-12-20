@@ -124,19 +124,11 @@ jobs:
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./core/... ./server/...
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./core/... ./server/...
 
-  rust-check:
-    name: Rust check (${{ matrix.os }})
+  rust-check-linux:
+    name: Rust check (linux-x64)
     needs: scope
     if: needs.scope.outputs.desktop == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux-x64
-            runner: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
-          - os: windows-x64
-            runner: ${{ vars.CI_WINDOWS_RUNNER || 'windows-2025' }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
     timeout-minutes: 25
     env:
       CARGO_TERM_COLOR: always
@@ -152,7 +144,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Configure per-runner isolated Rust caches on self-hosted Linux
-        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+        if: runner.environment == 'self-hosted'
         shell: bash
         run: |
           set -euo pipefail
@@ -167,8 +159,56 @@ jobs:
           printf 'SCCACHE_CACHE_SIZE=10G\n' >> "$GITHUB_ENV"
           printf 'RUSTC_WRAPPER=sccache\n' >> "$GITHUB_ENV"
 
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: ${{ runner.environment == 'self-hosted' && 'sccache, cargo-nextest' || 'cargo-nextest' }}
+
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+        with:
+          workspaces: desktop
+
+      - name: Check Rust formatting
+        working-directory: desktop
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        working-directory: desktop
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run nextest
+        working-directory: desktop
+        run: cargo nextest run --workspace
+
+      - name: Stop sccache server on self-hosted Linux
+        if: always() && runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --stop-server >/dev/null 2>&1 || true
+          fi
+
+  rust-check-windows:
+    name: Rust check (windows-x64)
+    needs: scope
+    if: needs.scope.outputs.desktop == 'true' && vars.CI_WINDOWS_RUNNER != ''
+    runs-on: ${{ vars.CI_WINDOWS_RUNNER }}
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+
       - name: Configure per-runner isolated Rust caches on self-hosted Windows
-        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
+        if: runner.environment == 'self-hosted'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -210,16 +250,8 @@ jobs:
         working-directory: desktop
         run: cargo nextest run --workspace
 
-      - name: Stop sccache server on self-hosted Linux
-        if: always() && runner.environment == 'self-hosted' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          if command -v sccache >/dev/null 2>&1; then
-            sccache --stop-server >/dev/null 2>&1 || true
-          fi
-
       - name: Stop sccache server on self-hosted Windows
-        if: always() && runner.environment == 'self-hosted' && runner.os == 'Windows'
+        if: always() && runner.environment == 'self-hosted'
         shell: pwsh
         run: |
           if (Get-Command sccache -ErrorAction SilentlyContinue) {
@@ -287,7 +319,8 @@ jobs:
       - scope
       - workflows-lint
       - go-check
-      - rust-check
+      - rust-check-linux
+      - rust-check-windows
       - apple-check
       - android-check
     if: ${{ always() && !cancelled() }}
