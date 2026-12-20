@@ -1,7 +1,7 @@
 import Foundation
 import OSLog
 
-// Callers invoke os.Logger directly so the Swift compiler preserves OSLogMessage privacy annotations and source metadata.
+// Callers invoke os.Logger directly so OSLogMessage privacy annotations and source metadata stay intact.
 public enum OroLogging {
     public static let subsystem = "ai.allreal.oroproxy"
     public static let redactedPlaceholder = "[REDACTED]"
@@ -40,12 +40,16 @@ public enum OroLogging {
             if sensitiveKeyTokens.contains(tok) {
                 return true
             }
-            if idx > 0 && sensitiveKeyTokens.contains(tokens[idx - 1] + tok) {
+            if idx > 0, sensitiveKeyTokens.contains(tokens[idx - 1] + tok) {
                 return true
             }
             joined += tok
         }
         return sensitiveKeyTokens.contains(joined)
+    }
+
+    public static func redactURI(_ raw: String) -> String {
+        OroURIRedactor.redactURI(raw)
     }
 
     private static func splitIdentifierTokens(_ raw: String) -> [String] {
@@ -61,17 +65,14 @@ public enum OroLogging {
 
         for i in scalars.indices {
             let s = scalars[i]
-            if s == "_" || s == "-" || s == "." || CharacterSet.whitespacesAndNewlines.contains(s) {
+            if isSeparatorScalar(s) {
                 flush()
                 continue
             }
-            if !cur.isEmpty && CharacterSet.uppercaseLetters.contains(s) {
+            if !cur.isEmpty, CharacterSet.uppercaseLetters.contains(s) {
                 let prev = scalars[i - 1]
-                let nextIsLower = (i + 1 < scalars.count) && CharacterSet.lowercaseLetters.contains(scalars[i + 1])
-                if CharacterSet.lowercaseLetters.contains(prev)
-                    || CharacterSet.decimalDigits.contains(prev)
-                    || (CharacterSet.uppercaseLetters.contains(prev) && nextIsLower)
-                {
+                let nextIsLower = i + 1 < scalars.count && CharacterSet.lowercaseLetters.contains(scalars[i + 1])
+                if isCamelBoundary(prev: prev, nextIsLower: nextIsLower) {
                     flush()
                 }
             }
@@ -81,7 +82,19 @@ public enum OroLogging {
         return tokens
     }
 
-    public static func redactURI(_ raw: String) -> String {
+    private static func isSeparatorScalar(_ scalar: UnicodeScalar) -> Bool {
+        scalar == "_" || scalar == "-" || scalar == "." || CharacterSet.whitespacesAndNewlines.contains(scalar)
+    }
+
+    private static func isCamelBoundary(prev: UnicodeScalar, nextIsLower: Bool) -> Bool {
+        CharacterSet.lowercaseLetters.contains(prev)
+            || CharacterSet.decimalDigits.contains(prev)
+            || (CharacterSet.uppercaseLetters.contains(prev) && nextIsLower)
+    }
+}
+
+private enum OroURIRedactor {
+    static func redactURI(_ raw: String) -> String {
         guard raw.contains("://") else { return raw }
         let bytes = Array(raw.utf8)
         var result: [UInt8] = []
@@ -126,7 +139,7 @@ public enum OroLogging {
         guard start + 2 < bytes.count else { return nil }
         var i = start
         while i + 2 < bytes.count {
-            if bytes[i] == 0x3A && bytes[i + 1] == 0x2F && bytes[i + 2] == 0x2F {
+            if bytes[i] == 0x3A, bytes[i + 1] == 0x2F, bytes[i + 2] == 0x2F {
                 return i
             }
             i += 1
@@ -136,10 +149,10 @@ public enum OroLogging {
 
     private static func findSchemeStart(in bytes: [UInt8], sepPos: Int) -> Int {
         var start = sepPos
-        while start > 0 && isSchemeByte(bytes[start - 1]) {
+        while start > 0, isSchemeByte(bytes[start - 1]) {
             start -= 1
         }
-        while start < sepPos && !isASCIIAlpha(bytes[start]) {
+        while start < sepPos, !isASCIIAlpha(bytes[start]) {
             start += 1
         }
         return start
@@ -147,11 +160,7 @@ public enum OroLogging {
 
     private static func findURIEnd(in bytes: [UInt8], afterSep: Int) -> Int {
         var end = afterSep
-        while end < bytes.count {
-            let b = bytes[end]
-            if b <= 0x20 || b == 0x7F || b == 0x22 || b == 0x27 || b == 0x3C || b == 0x3E || b == 0x60 {
-                break
-            }
+        while end < bytes.count, !isURIDelimiter(bytes[end]) {
             end += 1
         }
         while end > afterSep {
@@ -165,6 +174,10 @@ public enum OroLogging {
         return end
     }
 
+    private static func isURIDelimiter(_ b: UInt8) -> Bool {
+        b <= 0x20 || b == 0x7F || b == 0x22 || b == 0x27 || b == 0x3C || b == 0x3E || b == 0x60
+    }
+
     private static func isASCIIAlpha(_ b: UInt8) -> Bool {
         (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
     }
@@ -173,81 +186,57 @@ public enum OroLogging {
         isASCIIAlpha(b) || (b >= 0x30 && b <= 0x39) || b == 0x2B || b == 0x2D || b == 0x2E
     }
 
+    private static func splitAt(_ text: Substring, separator: Character) -> (Substring, Substring?) {
+        guard let idx = text.firstIndex(of: separator) else {
+            return (text, nil)
+        }
+        return (text[..<idx], text[idx...])
+    }
+
+    private static func redactNested(_ value: String) -> (String, Bool) {
+        guard value.contains("://") else { return (value, false) }
+        let scrubbed = redactURI(value)
+        return (scrubbed, scrubbed != value)
+    }
+
     private static func redactSingleURI(_ uri: String) -> String? {
         guard let sepRange = uri.range(of: "://") else { return nil }
         let schemePrefix = String(uri[..<sepRange.upperBound])
         let rest = uri[sepRange.upperBound...]
 
-        let withoutFrag: Substring
-        let frag: String
-        if let fIdx = rest.firstIndex(of: "#") {
-            withoutFrag = rest[..<fIdx]
-            frag = String(rest[fIdx...])
-        } else {
-            withoutFrag = rest
-            frag = ""
-        }
-
-        let beforeQuery: Substring
-        let query: Substring?
-        if let qIdx = withoutFrag.firstIndex(of: "?") {
-            beforeQuery = withoutFrag[..<qIdx]
-            query = withoutFrag[withoutFrag.index(after: qIdx)...]
-        } else {
-            beforeQuery = withoutFrag
-            query = nil
-        }
-
-        let authority: Substring
-        let path: String
-        if let pIdx = beforeQuery.firstIndex(of: "/") {
-            authority = beforeQuery[..<pIdx]
-            path = String(beforeQuery[pIdx...])
-        } else {
-            authority = beforeQuery
-            path = ""
-        }
+        let (withoutFrag, fragPart) = splitAt(rest, separator: "#")
+        let (beforeQuery, queryPart) = splitAt(withoutFrag, separator: "?")
+        let (authority, pathPart) = splitAt(beforeQuery, separator: "/")
 
         var changed = false
         var newAuthority = String(authority)
         if let atIdx = authority.lastIndex(of: "@") {
             let hostPart = authority[authority.index(after: atIdx)...]
-            newAuthority = "\(redactedPlaceholder)@\(hostPart)"
+            newAuthority = "\(OroLogging.redactedPlaceholder)@\(hostPart)"
             changed = true
         }
 
-        var newPath = path
-        if newPath.contains("://") {
-            let scrubbedPath = redactURI(newPath)
-            if scrubbedPath != newPath {
-                newPath = scrubbedPath
-                changed = true
-            }
-        }
+        let (newPath, pathChanged) = redactNested(pathPart.map(String.init) ?? "")
+        changed = changed || pathChanged
 
         var newQuery: String?
-        if let q = query {
-            if let scrubbed = redactQueryString(String(q)) {
+        if let queryPart {
+            let rawQuery = String(queryPart.dropFirst())
+            if let scrubbed = redactQueryString(rawQuery) {
                 newQuery = scrubbed
                 changed = true
             } else {
-                newQuery = String(q)
+                newQuery = rawQuery
             }
         }
 
-        var newFrag = frag
-        if newFrag.contains("://") {
-            let scrubbedFrag = redactURI(newFrag)
-            if scrubbedFrag != newFrag {
-                newFrag = scrubbedFrag
-                changed = true
-            }
-        }
+        let (newFrag, fragChanged) = redactNested(fragPart.map(String.init) ?? "")
+        changed = changed || fragChanged
 
         guard changed else { return nil }
         var out = schemePrefix + newAuthority + newPath
-        if let q = newQuery {
-            out += "?" + q
+        if let newQuery {
+            out += "?" + newQuery
         }
         out += newFrag
         return out
@@ -260,45 +249,16 @@ public enum OroLogging {
 
         while start <= query.endIndex {
             var end = start
-            while end < query.endIndex && query[end] != "&" && query[end] != ";" {
+            while end < query.endIndex, query[end] != "&", query[end] != ";" {
                 end = query.index(after: end)
             }
             let pair = query[start..<end]
-            if let eqIdx = pair.firstIndex(of: "=") {
-                let key = String(pair[..<eqIdx])
-                let val = String(pair[pair.index(after: eqIdx)...])
-                if isSensitiveKey(key) {
-                    if !changed {
-                        out.append(contentsOf: query[..<start])
-                        changed = true
-                    }
-                    out += "\(key)=\(redactedPlaceholder)"
-                } else if val.contains("://") {
-                    let scrubbedVal = redactURI(val)
-                    if scrubbedVal != val {
-                        if !changed {
-                            out.append(contentsOf: query[..<start])
-                            changed = true
-                        }
-                        out += "\(key)=\(scrubbedVal)"
-                    } else if changed {
-                        out.append(contentsOf: pair)
-                    }
-                } else if changed {
-                    out.append(contentsOf: pair)
+            if let redacted = redactQueryPair(pair) {
+                if !changed {
+                    out.append(contentsOf: query[..<start])
+                    changed = true
                 }
-            } else if pair.contains("://") {
-                let rawPair = String(pair)
-                let scrubbedPair = redactURI(rawPair)
-                if scrubbedPair != rawPair {
-                    if !changed {
-                        out.append(contentsOf: query[..<start])
-                        changed = true
-                    }
-                    out += scrubbedPair
-                } else if changed {
-                    out.append(contentsOf: pair)
-                }
+                out += redacted
             } else if changed {
                 out.append(contentsOf: pair)
             }
@@ -312,6 +272,21 @@ public enum OroLogging {
             start = query.index(after: end)
         }
         return changed ? out : nil
+    }
+
+    private static func redactQueryPair(_ pair: Substring) -> String? {
+        guard let eqIdx = pair.firstIndex(of: "=") else {
+            let rawPair = String(pair)
+            let (scrubbed, changed) = redactNested(rawPair)
+            return changed ? scrubbed : nil
+        }
+        let key = String(pair[..<eqIdx])
+        if OroLogging.isSensitiveKey(key) {
+            return "\(key)=\(OroLogging.redactedPlaceholder)"
+        }
+        let val = String(pair[pair.index(after: eqIdx)...])
+        let (scrubbedVal, changed) = redactNested(val)
+        return changed ? "\(key)=\(scrubbedVal)" : nil
     }
 }
 
@@ -336,7 +311,7 @@ public struct OroLogEntry: Codable, Sendable, Equatable {
         self.component = component
         self.event = event
         self.message = OroLogging.redactURI(message)
-        self.context = context.reduce(into: [String: String]()) { acc, pair in
+        self.context = context.reduce(into: [:]) { acc, pair in
             if OroLogging.isSensitiveKey(pair.key) {
                 acc[pair.key] = OroLogging.redactedPlaceholder
             } else {
@@ -356,7 +331,7 @@ public final class OroLogRingBuffer: @unchecked Sendable {
     public init(capacity: Int) {
         let cap = max(1, capacity)
         self.capacity = cap
-        self.slots = Array(repeating: nil, count: cap)
+        slots = Array(repeating: nil, count: cap)
     }
 
     public func append(_ entry: OroLogEntry) {

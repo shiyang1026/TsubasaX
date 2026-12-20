@@ -1,0 +1,17 @@
+--swiftversion 6.0
+--indent 4
+--ranges no-space
+--maxwidth 120
+--wraparguments before-first
+--wrapparameters before-first
+--wrapcollections before-first
+--closingparen balanced
+--commas always
+--trimwhitespace always
+--stripunusedargs closure-only
+--self remove
+--importgrouping testable-bottom
+--disable blankLinesAtStartOfScope
+--enable isEmpty
+--enable redundantSendable
+--exclude **/.build,**/DerivedData,**/Generated
