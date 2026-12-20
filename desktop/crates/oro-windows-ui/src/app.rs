@@ -1,7 +1,12 @@
+#[cfg(target_os = "windows")]
 use gpui_kit::assets::Assets;
+#[cfg(target_os = "windows")]
 use gpui_kit::component::button::{Button, ButtonVariants};
+#[cfg(target_os = "windows")]
 use gpui_kit::component::label::Label;
+#[cfg(target_os = "windows")]
 use gpui_kit::component::{IconName, StyledExt};
+#[cfg(target_os = "windows")]
 use gpui_kit::{
     AppContext, Context, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
     WindowOptions, application, div, init, open_window,
@@ -35,6 +40,7 @@ impl OroShellView {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Render for OroShellView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let endpoint = self.endpoint_display();
@@ -65,6 +71,7 @@ impl Render for OroShellView {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub fn run_shell(endpoint: Endpoint) {
     application().with_assets(Assets).run(move |cx| {
         init(cx);
@@ -74,4 +81,14 @@ pub fn run_shell(endpoint: Endpoint) {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn run_shell(endpoint: Endpoint) {
+    tracing::warn!(
+        event = "ui_shell_unsupported_platform",
+        endpoint = %endpoint,
+        platform = std::env::consts::OS,
+        "gpui-kit desktop shell is enabled on Windows builds only"
+    );
 }

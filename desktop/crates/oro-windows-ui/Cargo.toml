@@ -5,10 +5,12 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
-gpui-kit.workspace = true
 oro-ipc.workspace = true
 oro-logging.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui-kit.workspace = true
 
 [dev-dependencies]
 oro-helper = { path = "../oro-helper" }
