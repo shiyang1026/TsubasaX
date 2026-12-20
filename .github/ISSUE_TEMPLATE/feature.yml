@@ -1,32 +1,27 @@
-name: Feature / Epic
-description: 新增产品功能、协议支持或工程能力
+name: 功能与任务（Feature）
+description: 新增产品功能、模块实现或工程任务
 title: "[Feat] "
-labels: ["enhancement"]
+labels: ["type/feat"]
 body:
   - type: textarea
     id: goal
     attributes:
-      label: 需求目标
-      description: 清晰描述该功能解决的用户或架构需求
+      label: 目标
+      description: 说明该任务解决的用户需求或工程问题（模块归属通过 scope/* 标签标注）
     validations:
       required: true
   - type: textarea
-    id: scope
+    id: dod
     attributes:
-      label: 功能范围与验收标准（DoD）
+      label: 范围与验收标准（DoD）
       placeholder: |
-        - [ ] 验收项 1
-        - [ ] 验收项 2
+        - [ ] 验收条件 1
+        - [ ] 验收条件 2
+        - [ ] 单元测试与 Subagent Code Review 通过
     validations:
       required: true
-  - type: checkboxes
-    id: platforms
+  - type: input
+    id: refs
     attributes:
-      label: 涉及平台
-      options:
-        - label: macOS
-        - label: iOS
-        - label: Windows x64
-        - label: Android
-        - label: Linux
-        - label: Core / 跨平台通用
+      label: 关联 RFC 或前置依赖
+      placeholder: "例如：RFC-0001 / #1"

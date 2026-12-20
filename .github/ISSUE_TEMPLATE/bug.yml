@@ -1,29 +1,40 @@
-name: Bug Report
-description: 反馈客户端、内核、特权服务或协议缺陷
+name: 缺陷报告（Bug）
+description: 反馈客户端、内核、特权服务或服务端缺陷
 title: "[Bug] "
-labels: ["bug"]
+labels: ["type/bug"]
 body:
   - type: dropdown
-    id: platform
+    id: module
     attributes:
-      label: 平台
+      label: 所属模块
       options:
-        - macOS
-        - iOS
-        - Windows x64
-        - Android
-        - Linux
-        - Core / Protocol
+        - Core（oro-core / outbound）
+        - Server（oro-node / oro-control / oro-ctl）
+        - Desktop（oro-helper / Windows & Linux UI）
+        - Apple（macOS / iOS / PacketTunnel）
+        - Android（Compose UI / VpnService）
+        - CI/CD
     validations:
       required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 运行模式（客户端相关）
+      options:
+        - 不适用（服务端 / 构建）
+        - System Proxy + Rule
+        - System Proxy + Global
+        - TUN + Rule
+        - TUN + Global
+        - Direct
   - type: textarea
     id: repro
     attributes:
-      label: 复现步骤与预期/实际行为
+      label: 复现步骤、预期行为与实际行为
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: 日志与环境信息
-      description: 版本号、系统版本、网络环境（Wi-Fi/5G/Proxy/TUN）及相关日志
+      label: 环境信息与结构化日志
+      description: 版本号、操作系统版本、网络环境（Wi-Fi / 5G）及脱敏后的结构化日志片段
