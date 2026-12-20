@@ -115,7 +115,10 @@ impl HelperRuntime {
                 inbound_mode,
                 outbound_mode,
                 ..
-            } => self.start_core(config_path, inbound_mode, outbound_mode).await,
+            } => {
+                self.start_core(config_path, inbound_mode, outbound_mode)
+                    .await
+            }
             Request::StopCore { .. } => self.stop_core().await,
             Request::RestartCore { config_path, .. } => self.restart_core(config_path).await,
             Request::ReloadConfig { config_path } => self.reload_config(config_path).await,

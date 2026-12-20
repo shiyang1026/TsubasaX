@@ -3,8 +3,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{IconName, StyledExt};
 use gpui_kit::{
-    AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, WindowOptions,
-    application, div, init, open_window,
+    AppContext, Context, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
+    WindowOptions, application, div, init, open_window,
 };
 use oro_ipc::Endpoint;
 

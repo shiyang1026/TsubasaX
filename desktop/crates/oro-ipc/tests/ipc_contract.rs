@@ -216,7 +216,10 @@ fn invalid_envelope_cases() -> Vec<RequestEnvelope> {
 #[test]
 fn protocol_validation_rejects_boundary_and_malformed_inputs() {
     for env in invalid_envelope_cases() {
-        assert!(env.validate().is_err(), "expected validation failure for {env:?}");
+        assert!(
+            env.validate().is_err(),
+            "expected validation failure for {env:?}"
+        );
     }
 
     let valid_tun_min_mtu = RequestEnvelope::new(
@@ -251,7 +254,10 @@ fn protocol_rejects_unknown_json_fields() {
 
 #[test]
 fn endpoint_validation_rejects_malformed_names() {
-    assert!(matches!(Endpoint::from_raw(""), Err(IpcError::InvalidEndpoint(_))));
+    assert!(matches!(
+        Endpoint::from_raw(""),
+        Err(IpcError::InvalidEndpoint(_))
+    ));
     #[cfg(windows)]
     {
         for bad in [
@@ -294,7 +300,10 @@ async fn framed_transport_rejects_empty_and_oversized_frames() {
         panic!("failed to create framed transport");
     };
     assert!(writer.write_all(&0u32.to_be_bytes()).await.is_ok());
-    assert!(matches!(transport.recv_message::<RequestEnvelope>().await, Err(IpcError::EmptyFrame)));
+    assert!(matches!(
+        transport.recv_message::<RequestEnvelope>().await,
+        Err(IpcError::EmptyFrame)
+    ));
 
     let (mut writer, reader) = tokio::io::duplex(256);
     let Ok(mut transport) = FramedTransport::new(reader, cfg) else {
@@ -354,7 +363,9 @@ async fn framed_transport_rejects_truncated_non_utf8_and_malformed_json() {
 async fn live_ipc_roundtrip_version_error_and_corrupt_frame_isolation() {
     let guard = allocate_test_endpoint("roundtrip");
     let server_cfg = ServerConfig::new(guard.endpoint.clone())
-        .with_frame_config(FrameConfig { max_frame_len: 4096 })
+        .with_frame_config(FrameConfig {
+            max_frame_len: 4096,
+        })
         .with_io_timeout(Duration::from_secs(5));
     let Ok(server) = IpcServer::bind(server_cfg) else {
         panic!("failed to bind ipc server");
@@ -368,13 +379,20 @@ async fn live_ipc_roundtrip_version_error_and_corrupt_frame_isolation() {
     });
 
     let client_cfg = ClientConfig::new(guard.endpoint.clone())
-        .with_frame_config(FrameConfig { max_frame_len: 4096 })
+        .with_frame_config(FrameConfig {
+            max_frame_len: 4096,
+        })
         .with_io_timeout(Duration::from_secs(5));
 
     let Ok(mut raw_stream) = connect_client(&client_cfg).await else {
         panic!("failed to connect raw client");
     };
-    assert!(raw_stream.write_all(&999_999u32.to_be_bytes()).await.is_ok());
+    assert!(
+        raw_stream
+            .write_all(&999_999u32.to_be_bytes())
+            .await
+            .is_ok()
+    );
     assert!(raw_stream.write_all(b"junk").await.is_ok());
     drop(raw_stream);
 
@@ -474,8 +492,14 @@ async fn live_ipc_supports_concurrent_clients_and_poisons_client_on_timeout() {
     let Ok(mut timed_out_client) = IpcClient::connect(&short_cfg).await else {
         panic!("failed to connect short-timeout client");
     };
-    assert!(matches!(timed_out_client.ping().await, Err(IpcError::Timeout)));
-    assert!(matches!(timed_out_client.ping().await, Err(IpcError::ConnectionClosed)));
+    assert!(matches!(
+        timed_out_client.ping().await,
+        Err(IpcError::Timeout)
+    ));
+    assert!(matches!(
+        timed_out_client.ping().await,
+        Err(IpcError::ConnectionClosed)
+    ));
 
     assert!(shutdown_tx.send(true).is_ok());
     assert!(matches!(server_task.await, Ok(Ok(()))));

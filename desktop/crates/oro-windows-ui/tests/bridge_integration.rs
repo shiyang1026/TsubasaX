@@ -85,7 +85,10 @@ async fn ui_helper_bridge_reports_error_when_helper_is_offline() {
     let res = bridge.probe_status().await;
     assert!(res.is_err());
 
-    assert_eq!(format_status_summary(&UiConnectionState::Disconnected), "Helper: disconnected");
+    assert_eq!(
+        format_status_summary(&UiConnectionState::Disconnected),
+        "Helper: disconnected"
+    );
     assert_eq!(
         format_status_summary(&UiConnectionState::Error("pipe unavailable".to_string())),
         "Helper error: pipe unavailable"

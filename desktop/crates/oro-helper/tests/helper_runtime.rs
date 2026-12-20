@@ -77,7 +77,9 @@ async fn helper_runtime_enforces_core_lifecycle_transitions() {
     for invalid_call in [
         client.stop_core(1_000).await,
         client.reload_config("/tmp/oro.json").await,
-        client.restart_core("/tmp/oro.json", None, None, 1_000).await,
+        client
+            .restart_core("/tmp/oro.json", None, None, 1_000)
+            .await,
     ] {
         assert!(matches!(
             invalid_call,
@@ -129,7 +131,10 @@ async fn helper_runtime_enforces_core_lifecycle_transitions() {
     let Ok(status) = client.get_status().await else {
         panic!("get_status failed");
     };
-    assert_eq!(status.active_config_path.as_deref(), Some("/etc/oro/v2.json"));
+    assert_eq!(
+        status.active_config_path.as_deref(),
+        Some("/etc/oro/v2.json")
+    );
 
     let Ok(stopped) = client.stop_core(2_000).await else {
         panic!("stop_core failed");
@@ -181,7 +186,10 @@ async fn helper_runtime_handles_snapshot_backed_and_forced_network_recovery() {
         panic!("recover_network(false) failed");
     };
     assert!(!skipped.recovered);
-    assert!(!skipped.warnings.is_empty());
+    assert!(
+        !skipped.warnings.is_empty(),
+        "expected warning when recovering without a captured snapshot"
+    );
 
     let Ok(snapshot) = client.capture_network_snapshot().await else {
         panic!("capture_network_snapshot failed");

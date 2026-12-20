@@ -70,12 +70,11 @@ impl WindowsIpcListener {
     }
 
     pub async fn accept(&mut self) -> Result<(NamedPipeServer, PeerIdentity), IpcError> {
-        let server = match self.pending_server.as_mut() {
-            Some(server) => server,
-            None => {
-                let fresh = create_secure_pipe_server(&self.pipe_name, &self.sddl, false)?;
-                self.pending_server.insert(fresh)
-            }
+        let server = if let Some(server) = self.pending_server.as_mut() {
+            server
+        } else {
+            let fresh = create_secure_pipe_server(&self.pipe_name, &self.sddl, false)?;
+            self.pending_server.insert(fresh)
         };
         let connect_result = server.connect().await;
 
@@ -157,7 +156,9 @@ pub async fn connect_windows(config: &ClientConfig) -> Result<NamedPipeClient, I
                         if now >= limit {
                             return Err(IpcError::Timeout);
                         }
-                        limit.saturating_duration_since(now).min(PIPE_BUSY_RETRY_DELAY)
+                        limit
+                            .saturating_duration_since(now)
+                            .min(PIPE_BUSY_RETRY_DELAY)
                     }
                     None => PIPE_BUSY_RETRY_DELAY,
                 };

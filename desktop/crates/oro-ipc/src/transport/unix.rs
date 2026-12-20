@@ -47,7 +47,10 @@ impl PeerAuthorizer for UnixPeerPolicy {
         if self.allowed_uids.contains(&peer.uid) {
             return Ok(());
         }
-        Err(format!("peer uid {} is not in allowed uid set {:?}", peer.uid, self.allowed_uids))
+        Err(format!(
+            "peer uid {} is not in allowed uid set {:?}",
+            peer.uid, self.allowed_uids
+        ))
     }
 }
 
@@ -59,7 +62,9 @@ pub fn current_effective_uid() -> u32 {
 pub fn validate_socket_path(path: &Path) -> Result<(), IpcError> {
     let raw = path.as_os_str().as_bytes();
     if raw.is_empty() {
-        return Err(IpcError::InvalidEndpoint("unix socket path must not be empty".to_string()));
+        return Err(IpcError::InvalidEndpoint(
+            "unix socket path must not be empty".to_string(),
+        ));
     }
     if raw.contains(&0) {
         return Err(IpcError::InvalidEndpoint(
@@ -257,7 +262,10 @@ mod tests {
 
     #[test]
     fn socket_path_validation_rejects_empty_and_oversized_paths() {
-        assert!(matches!(validate_socket_path(Path::new("")), Err(IpcError::InvalidEndpoint(_))));
+        assert!(matches!(
+            validate_socket_path(Path::new("")),
+            Err(IpcError::InvalidEndpoint(_))
+        ));
         let too_long = format!("/tmp/{}.sock", "a".repeat(110));
         assert!(matches!(
             validate_socket_path(Path::new(&too_long)),
@@ -286,7 +294,10 @@ mod tests {
         let regular = tmp.path().join("regular-file");
         assert!(fs::write(&regular, b"keep").is_ok());
         let bad_cfg = ServerConfig::new(Endpoint::unix(&regular));
-        assert!(matches!(UnixIpcListener::bind(&bad_cfg), Err(IpcError::InvalidEndpoint(_))));
+        assert!(matches!(
+            UnixIpcListener::bind(&bad_cfg),
+            Err(IpcError::InvalidEndpoint(_))
+        ));
         assert_eq!(fs::read(&regular).ok().as_deref(), Some(b"keep".as_slice()));
     }
 
@@ -301,7 +312,10 @@ mod tests {
         let Ok(active_listener) = UnixIpcListener::bind(&cfg) else {
             panic!("failed to bind primary unix listener");
         };
-        assert!(matches!(UnixIpcListener::bind(&cfg), Err(IpcError::InvalidEndpoint(_))));
+        assert!(matches!(
+            UnixIpcListener::bind(&cfg),
+            Err(IpcError::InvalidEndpoint(_))
+        ));
         drop(active_listener);
     }
 
@@ -315,7 +329,10 @@ mod tests {
         assert!(fs::set_permissions(&unsafe_dir, Permissions::from_mode(0o777)).is_ok());
         let sock_path = unsafe_dir.join("oro.sock");
         let cfg = ServerConfig::new(Endpoint::unix(&sock_path));
-        assert!(matches!(UnixIpcListener::bind(&cfg), Err(IpcError::InvalidEndpoint(_))));
+        assert!(matches!(
+            UnixIpcListener::bind(&cfg),
+            Err(IpcError::InvalidEndpoint(_))
+        ));
     }
 
     #[tokio::test]

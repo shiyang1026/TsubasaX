@@ -33,7 +33,9 @@ impl RequestEnvelope {
             });
         }
         if self.id == 0 {
-            return Err(IpcError::InvalidPayload("request id must be non-zero".to_string()));
+            return Err(IpcError::InvalidPayload(
+                "request id must be non-zero".to_string(),
+            ));
         }
         self.payload.validate()
     }
@@ -74,7 +76,9 @@ impl ResponseEnvelope {
             });
         }
         if self.id == 0 && matches!(self.result, ResponseResult::Ok(_)) {
-            return Err(IpcError::InvalidPayload("response id must be non-zero".to_string()));
+            return Err(IpcError::InvalidPayload(
+                "response id must be non-zero".to_string(),
+            ));
         }
         Ok(())
     }
@@ -392,7 +396,9 @@ pub struct RecoveryReport {
 
 fn validate_non_empty_no_control(field: &str, value: &str) -> Result<(), IpcError> {
     if value.trim().is_empty() {
-        return Err(IpcError::InvalidPayload(format!("{field} must not be empty")));
+        return Err(IpcError::InvalidPayload(format!(
+            "{field} must not be empty"
+        )));
     }
     if value.chars().any(char::is_control) {
         return Err(IpcError::InvalidPayload(format!(
@@ -405,7 +411,9 @@ fn validate_non_empty_no_control(field: &str, value: &str) -> Result<(), IpcErro
 fn validate_non_empty_token(field: &str, value: &str) -> Result<(), IpcError> {
     validate_non_empty_no_control(field, value)?;
     if value.chars().any(char::is_whitespace) {
-        return Err(IpcError::InvalidPayload(format!("{field} must not contain whitespace")));
+        return Err(IpcError::InvalidPayload(format!(
+            "{field} must not contain whitespace"
+        )));
     }
     Ok(())
 }
@@ -425,7 +433,9 @@ fn validate_interface_name(name: &str) -> Result<(), IpcError> {
 
 fn validate_path_string(field: &str, path: &str) -> Result<(), IpcError> {
     if path.trim().is_empty() {
-        return Err(IpcError::InvalidPayload(format!("{field} must not be empty")));
+        return Err(IpcError::InvalidPayload(format!(
+            "{field} must not be empty"
+        )));
     }
     if path.contains('\0') || path.chars().any(char::is_control) {
         return Err(IpcError::InvalidPayload(format!(

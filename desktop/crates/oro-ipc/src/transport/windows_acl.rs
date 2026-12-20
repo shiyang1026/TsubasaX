@@ -87,7 +87,7 @@ pub fn current_process_user_sid() -> Result<String, IpcError> {
     // SAFETY: GetCurrentProcess returns a pseudo-handle valid for the calling process;
     // OpenProcessToken writes a real token handle into `raw_token` when non-zero is returned.
     #[allow(unsafe_code)]
-    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) };
     if opened == FALSE {
         return Err(IpcError::Io(io::Error::last_os_error()));
     }
@@ -96,7 +96,8 @@ pub fn current_process_user_sid() -> Result<String, IpcError> {
     let mut needed: u32 = 0;
     // SAFETY: Querying required buffer length with null buffer and zero length is documented Win32 usage.
     #[allow(unsafe_code)]
-    let probe = unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed) };
+    let probe =
+        unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &raw mut needed) };
     if probe == FALSE {
         // SAFETY: Reading thread-local Win32 error code immediately after failed Win32 call.
         #[allow(unsafe_code)]
@@ -129,7 +130,7 @@ pub fn current_process_user_sid() -> Result<String, IpcError> {
             TokenUser,
             aligned_buf.as_mut_ptr().cast::<c_void>(),
             byte_len,
-            &mut needed,
+            &raw mut needed,
         )
     };
     if ok == FALSE {
@@ -145,13 +146,15 @@ pub fn current_process_user_sid() -> Result<String, IpcError> {
     #[allow(unsafe_code)]
     let sid: PSID = unsafe { (*aligned_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     if sid.is_null() {
-        return Err(IpcError::InvalidAcl("current process token has null user SID".to_string()));
+        return Err(IpcError::InvalidAcl(
+            "current process token has null user SID".to_string(),
+        ));
     }
 
     let mut sid_wide: PWSTR = ptr::null_mut();
     // SAFETY: `sid` points inside `aligned_buf` which remains alive; Win32 allocates `sid_wide` via LocalAlloc.
     #[allow(unsafe_code)]
-    let converted = unsafe { ConvertSidToStringSidW(sid, &mut sid_wide) };
+    let converted = unsafe { ConvertSidToStringSidW(sid, &raw mut sid_wide) };
     if converted == FALSE {
         return Err(IpcError::Io(io::Error::last_os_error()));
     }
@@ -161,25 +164,31 @@ pub fn current_process_user_sid() -> Result<String, IpcError> {
 
 pub fn validate_sid_string(sid: &str) -> Result<(), IpcError> {
     if !sid.starts_with("S-1-")
-        || sid.chars().any(|ch| {
-            ch.is_whitespace() || ch.is_control() || matches!(ch, '(' | ')' | ';' | ':')
-        })
+        || sid
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '(' | ')' | ';' | ':'))
     {
-        return Err(IpcError::InvalidAcl(format!("invalid numeric SID syntax: {sid}")));
+        return Err(IpcError::InvalidAcl(format!(
+            "invalid numeric SID syntax: {sid}"
+        )));
     }
     if DISALLOWED_CLIENT_SIDS
         .iter()
         .any(|blocked| sid.eq_ignore_ascii_case(blocked))
     {
-        return Err(IpcError::InvalidAcl(format!("disallowed broad Windows SID: {sid}")));
+        return Err(IpcError::InvalidAcl(format!(
+            "disallowed broad Windows SID: {sid}"
+        )));
     }
     let wide: Vec<u16> = sid.encode_utf16().chain(std::iter::once(0)).collect();
     let mut psid: PSID = ptr::null_mut();
     // SAFETY: `wide` is NUL-terminated UTF-16; on success Win32 allocates `psid` to be freed with LocalFree.
     #[allow(unsafe_code)]
-    let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) };
+    let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &raw mut psid) };
     if ok == FALSE {
-        return Err(IpcError::InvalidAcl(format!("unrecognized Windows SID: {sid}")));
+        return Err(IpcError::InvalidAcl(format!(
+            "unrecognized Windows SID: {sid}"
+        )));
     }
     let _guard = OwnedLocalMem(psid);
     Ok(())
@@ -237,7 +246,7 @@ pub fn create_secure_pipe_server(
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             wide_sddl.as_ptr(),
             SDDL_REVISION_1,
-            &mut sd_ptr,
+            &raw mut sd_ptr,
             ptr::null_mut(),
         )
     };
@@ -262,10 +271,8 @@ pub fn create_secure_pipe_server(
     // SAFETY: `sa` and its pointed-to `sd_ptr` remain valid for the synchronous duration of CreateNamedPipeW.
     #[allow(unsafe_code)]
     let server = unsafe {
-        options.create_with_security_attributes_raw(
-            pipe_name,
-            ptr::from_mut(&mut sa).cast::<c_void>(),
-        )
+        options
+            .create_with_security_attributes_raw(pipe_name, ptr::from_mut(&mut sa).cast::<c_void>())
     }?;
     Ok(server)
 }
@@ -275,7 +282,7 @@ pub fn client_process_id(server: &NamedPipeServer) -> Result<u32, IpcError> {
     let handle: HANDLE = server.as_raw_handle();
     // SAFETY: `server` holds an open connected Named Pipe server handle for the duration of this call.
     #[allow(unsafe_code)]
-    let ok = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) };
+    let ok = unsafe { GetNamedPipeClientProcessId(handle, &raw mut pid) };
     if ok == FALSE {
         return Err(IpcError::Io(io::Error::last_os_error()));
     }
@@ -284,7 +291,9 @@ pub fn client_process_id(server: &NamedPipeServer) -> Result<u32, IpcError> {
 
 fn wide_ptr_to_string(ptr: PWSTR) -> Result<String, IpcError> {
     if ptr.is_null() {
-        return Err(IpcError::InvalidAcl("Win32 returned null wide string".to_string()));
+        return Err(IpcError::InvalidAcl(
+            "Win32 returned null wide string".to_string(),
+        ));
     }
     // SAFETY: Win32 ConvertSidToStringSidW / ConvertSecurityDescriptorToStringSecurityDescriptorW
     // guarantees a NUL-terminated UTF-16 buffer valid until LocalFree.
@@ -304,8 +313,7 @@ fn wide_ptr_to_string(ptr: PWSTR) -> Result<String, IpcError> {
 #[cfg(test)]
 pub(crate) fn read_pipe_dacl_sddl(pipe_name: &str) -> Result<String, IpcError> {
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
-        SE_FILE_OBJECT,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 
@@ -323,7 +331,7 @@ pub(crate) fn read_pipe_dacl_sddl(pipe_name: &str) -> Result<String, IpcError> {
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null_mut(),
-            &mut sd_ptr,
+            &raw mut sd_ptr,
         )
     };
     if status != 0 {
@@ -341,7 +349,7 @@ pub(crate) fn read_pipe_dacl_sddl(pipe_name: &str) -> Result<String, IpcError> {
             sd_ptr,
             SDDL_REVISION_1,
             DACL_SECURITY_INFORMATION,
-            &mut text_ptr,
+            &raw mut text_ptr,
             ptr::null_mut(),
         )
     };
@@ -361,7 +369,7 @@ pub(crate) fn sids_equal(a: &str, b: &str) -> bool {
         let mut psid: PSID = ptr::null_mut();
         // SAFETY: `wide` is NUL-terminated UTF-16; `psid` is freed by OwnedLocalMem on drop.
         #[allow(unsafe_code)]
-        let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) };
+        let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &raw mut psid) };
         if ok == FALSE {
             None
         } else {
@@ -389,7 +397,10 @@ mod tests {
 
     fn unique_pipe_name(label: &str) -> String {
         let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!(r"\\.\pipe\oro-ipc-test-{label}-{}-{seq}", std::process::id())
+        format!(
+            r"\\.\pipe\oro-ipc-test-{label}-{}-{seq}",
+            std::process::id()
+        )
     }
 
     fn parse_allow_trustees(dacl_sddl: &str) -> Vec<&str> {
@@ -401,7 +412,10 @@ mod tests {
                 break;
             };
             let ace = &after[..end];
-            if let Some(trustee) = ace.strip_prefix("A;").and_then(|body| body.rsplit(';').next()) {
+            if let Some(trustee) = ace
+                .strip_prefix("A;")
+                .and_then(|body| body.rsplit(';').next())
+            {
                 trustees.push(trustee);
             }
             rest = &after[end + 1..];
@@ -474,28 +488,43 @@ mod tests {
         let Ok(dacl) = read_pipe_dacl_sddl(&pipe_name) else {
             panic!("failed to query pipe DACL via GetNamedSecurityInfoW");
         };
-        assert!(is_protected_dacl(&dacl), "expected protected DACL, got {dacl}");
+        assert!(
+            is_protected_dacl(&dacl),
+            "expected protected DACL, got {dacl}"
+        );
 
         let Ok(current_sid) = current_process_user_sid() else {
             panic!("failed to resolve current process user SID");
         };
         let trustees = parse_allow_trustees(&dacl);
-        assert!(!trustees.is_empty(), "expected at least one allow ACE in {dacl}");
+        assert!(
+            !trustees.is_empty(),
+            "expected at least one allow ACE in {dacl}"
+        );
 
         let mut saw_system = false;
         let mut saw_current_user = false;
         for trustee in &trustees {
             let is_sys = sids_equal(trustee, SYSTEM_SID);
             let is_cur = sids_equal(trustee, &current_sid);
-            assert!(is_sys || is_cur, "unexpected trustee {trustee} in DACL {dacl}");
+            assert!(
+                is_sys || is_cur,
+                "unexpected trustee {trustee} in DACL {dacl}"
+            );
             saw_system |= is_sys;
             saw_current_user |= is_cur;
         }
         assert!(saw_system, "SYSTEM trustee missing from DACL {dacl}");
-        assert!(saw_current_user, "current user {current_sid} missing from DACL {dacl}");
+        assert!(
+            saw_current_user,
+            "current user {current_sid} missing from DACL {dacl}"
+        );
 
         let squat = WindowsIpcListener::bind(&cfg);
-        assert!(squat.is_err(), "duplicate bind on active pipe name must fail");
+        assert!(
+            squat.is_err(),
+            "duplicate bind on active pipe name must fail"
+        );
         drop(listener);
     }
 }

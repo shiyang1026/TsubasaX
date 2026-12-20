@@ -1,11 +1,9 @@
-use std::io;
-
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::codec::{Framed, LengthDelimitedCodec, LengthDelimitedCodecError};
+use tokio_util::codec::{Decoder, Encoder, Framed};
 
 use crate::error::IpcError;
 
@@ -33,7 +31,9 @@ impl FrameConfig {
             ));
         }
         if u32::try_from(self.max_frame_len).is_err() {
-            return Err(IpcError::InvalidPayload("max_frame_len must fit in u32".to_string()));
+            return Err(IpcError::InvalidPayload(
+                "max_frame_len must fit in u32".to_string(),
+            ));
         }
         Ok(())
     }
@@ -84,8 +84,83 @@ pub fn decode_payload<T: DeserializeOwned>(
     Ok(serde_json::from_str(text)?)
 }
 
+struct OroFrameCodec {
+    max_frame_len: usize,
+}
+
+impl Decoder for OroFrameCodec {
+    type Item = Bytes;
+    type Error = IpcError;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        if src.len() < FRAME_HEADER_LEN {
+            return Ok(None);
+        }
+
+        // Keep header bytes buffered until the full payload arrives so decode_eof detects header-only truncation.
+        let header = [src[0], src[1], src[2], src[3]];
+        let frame_len = u32::from_be_bytes(header) as usize;
+        if frame_len == 0 {
+            src.advance(FRAME_HEADER_LEN);
+            return Err(IpcError::EmptyFrame);
+        }
+        if frame_len > self.max_frame_len {
+            return Err(IpcError::FrameTooLarge {
+                size: Some(frame_len),
+                limit: self.max_frame_len,
+            });
+        }
+
+        let total_len = FRAME_HEADER_LEN
+            .checked_add(frame_len)
+            .ok_or(IpcError::FrameTooLarge {
+                size: Some(frame_len),
+                limit: self.max_frame_len,
+            })?;
+        if src.len() < total_len {
+            src.reserve(total_len - src.len());
+            return Ok(None);
+        }
+
+        src.advance(FRAME_HEADER_LEN);
+        Ok(Some(src.split_to(frame_len).freeze()))
+    }
+
+    fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.decode(src)? {
+            Some(frame) => Ok(Some(frame)),
+            None if src.is_empty() => Ok(None),
+            None => Err(IpcError::TruncatedFrame),
+        }
+    }
+}
+
+impl Encoder<Bytes> for OroFrameCodec {
+    type Error = IpcError;
+
+    fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        if item.is_empty() {
+            return Err(IpcError::EmptyFrame);
+        }
+        if item.len() > self.max_frame_len {
+            return Err(IpcError::FrameTooLarge {
+                size: Some(item.len()),
+                limit: self.max_frame_len,
+            });
+        }
+        let payload_len = u32::try_from(item.len()).map_err(|_| IpcError::FrameTooLarge {
+            size: Some(item.len()),
+            limit: self.max_frame_len,
+        })?;
+        dst.reserve(FRAME_HEADER_LEN + item.len());
+        dst.put_u32(payload_len);
+        dst.extend_from_slice(&item);
+        Ok(())
+    }
+}
+
 pub struct FramedTransport<S> {
-    framed: Framed<S, LengthDelimitedCodec>,
+    framed: Framed<S, OroFrameCodec>,
     max_frame_len: usize,
 }
 
@@ -95,11 +170,9 @@ where
 {
     pub fn new(stream: S, config: FrameConfig) -> Result<Self, IpcError> {
         config.validate()?;
-        let codec = LengthDelimitedCodec::builder()
-            .length_field_length(FRAME_HEADER_LEN)
-            .big_endian()
-            .max_frame_length(config.max_frame_len)
-            .new_codec();
+        let codec = OroFrameCodec {
+            max_frame_len: config.max_frame_len,
+        };
         Ok(Self {
             framed: Framed::new(stream, codec),
             max_frame_len: config.max_frame_len,
@@ -108,33 +181,14 @@ where
 
     pub async fn send_message<T: Serialize>(&mut self, message: &T) -> Result<(), IpcError> {
         let payload = encode_payload(message, self.max_frame_len)?;
-        self.framed
-            .send(payload)
-            .await
-            .map_err(|err| map_codec_io_error(err, self.max_frame_len))
+        self.framed.send(payload).await
     }
 
     pub async fn recv_message<T: DeserializeOwned>(&mut self) -> Result<T, IpcError> {
         match self.framed.next().await {
             Some(Ok(frame)) => decode_payload(&frame, self.max_frame_len),
-            Some(Err(err)) => Err(map_codec_io_error(err, self.max_frame_len)),
+            Some(Err(err)) => Err(err),
             None => Err(IpcError::ConnectionClosed),
         }
     }
-}
-
-fn map_codec_io_error(err: io::Error, max_frame_len: usize) -> IpcError {
-    if err
-        .get_ref()
-        .is_some_and(|inner| inner.is::<LengthDelimitedCodecError>())
-    {
-        return IpcError::FrameTooLarge {
-            size: None,
-            limit: max_frame_len,
-        };
-    }
-    if err.kind() == io::ErrorKind::UnexpectedEof {
-        return IpcError::TruncatedFrame;
-    }
-    IpcError::Io(err)
 }
