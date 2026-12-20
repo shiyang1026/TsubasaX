@@ -129,7 +129,9 @@ impl fmt::Display for InitError {
             Self::InvalidFormat(v) => write!(f, "invalid log format: {v}"),
             Self::InvalidFilter(v) => write!(f, "invalid log filter: {v}"),
             Self::FileAppender(v) => write!(f, "failed to initialize rolling file appender: {v}"),
-            Self::AlreadyInitialized => f.write_str("global tracing subscriber already initialized"),
+            Self::AlreadyInitialized => {
+                f.write_str("global tracing subscriber already initialized")
+            }
         }
     }
 }
@@ -220,7 +222,9 @@ fn split_identifier_tokens(raw: &str) -> Vec<String> {
         if !cur.is_empty() && c.is_uppercase() {
             let prev = chars[i - 1];
             let next_is_lower = chars.get(i + 1).copied().is_some_and(char::is_lowercase);
-            if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_is_lower)
+            if prev.is_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_uppercase() && next_is_lower)
             {
                 tokens.push(std::mem::take(&mut cur));
             }
@@ -517,7 +521,11 @@ impl Visit for FieldCollector {
 struct RedactingFields;
 
 impl<'writer> FormatFields<'writer> for RedactingFields {
-    fn format_fields<R: RecordFields>(&self, mut writer: Writer<'writer>, fields: R) -> fmt::Result {
+    fn format_fields<R: RecordFields>(
+        &self,
+        mut writer: Writer<'writer>,
+        fields: R,
+    ) -> fmt::Result {
         let mut collector = FieldCollector::new();
         fields.record(&mut collector);
         let mut first = true;
@@ -940,9 +948,9 @@ mod tests {
         });
 
         let guard = buf.0.lock().ok();
-        let text = guard.as_deref().map_or_else(String::new, |b| {
-            String::from_utf8_lossy(b).into_owned()
-        });
+        let text = guard
+            .as_deref()
+            .map_or_else(String::new, |b| String::from_utf8_lossy(b).into_owned());
         for leaked in ["span-secret", "raw-psk-999", "raw-tok-888", "inline-psk"] {
             assert!(!text.contains(leaked), "leaked {leaked} in {text}");
         }
@@ -974,9 +982,9 @@ mod tests {
         });
 
         let guard = buf.0.lock().ok();
-        let text = guard.as_deref().map_or_else(String::new, |b| {
-            String::from_utf8_lossy(b).into_owned()
-        });
+        let text = guard
+            .as_deref()
+            .map_or_else(String::new, |b| String::from_utf8_lossy(b).into_owned());
         assert!(!text.contains("  detail="));
         assert!(text.contains("detail=\"line1\\nline2\""));
     }
