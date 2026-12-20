@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -190,12 +191,7 @@ func redactSingleURI(uri string) (string, bool) {
 		frag = rest[idx:]
 	}
 
-	beforeQuery, query, hasQuery := withoutFrag, "", false
-	if idx := strings.IndexByte(withoutFrag, '?'); idx >= 0 {
-		beforeQuery = withoutFrag[:idx]
-		query = withoutFrag[idx+1:]
-		hasQuery = true
-	}
+	beforeQuery, query, hasQuery := strings.Cut(withoutFrag, "?")
 
 	authority, path := beforeQuery, ""
 	if idx := strings.IndexByte(beforeQuery, '/'); idx >= 0 {
@@ -259,9 +255,7 @@ func redactQueryString(query string) (string, bool) {
 			end++
 		}
 		pair := query[start:end]
-		if eqIdx := strings.IndexByte(pair, '='); eqIdx >= 0 {
-			key := pair[:eqIdx]
-			val := pair[eqIdx+1:]
+		if key, val, ok := strings.Cut(pair, "="); ok {
 			if IsSensitiveKey(key) {
 				if !changed {
 					b.Grow(len(query) + 16)
@@ -318,10 +312,8 @@ func redactQueryString(query string) (string, bool) {
 }
 
 func redactAttr(groups []string, a slog.Attr) slog.Attr {
-	for _, g := range groups {
-		if IsSensitiveKey(g) {
-			return slog.String(a.Key, RedactedPlaceholder)
-		}
+	if slices.ContainsFunc(groups, IsSensitiveKey) {
+		return slog.String(a.Key, RedactedPlaceholder)
 	}
 	if IsSensitiveKey(a.Key) {
 		return slog.String(a.Key, RedactedPlaceholder)
