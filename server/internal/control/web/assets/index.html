@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Oro Control Plane</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Oro Control</h1>
+      <span class="badge" id="version-badge">{{.Version}}</span>
+    </div>
+    <div class="topbar-actions" id="session-bar" hidden>
+      <span class="meta" id="principal-info"></span>
+      <button type="button" class="btn btn-secondary" id="refresh-btn">刷新</button>
+      <button type="button" class="btn btn-danger" id="logout-btn">退出</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="login-view" class="card login-card">
+      <h2>控制面登录</h2>
+      <p class="muted">输入管理或只读 API 令牌登录。会话采用 HttpOnly Cookie 管理，不写入本地存储。</p>
+      <form id="login-form">
+        <label for="token-input">API 令牌</label>
+        <input id="token-input" name="token" type="password" autocomplete="off" required placeholder="oroc_adm_... 或引导令牌">
+        <button type="submit" class="btn btn-primary">登录</button>
+      </form>
+      <p class="error" id="login-error" hidden></p>
+    </section>
+
+    <section id="app-view" hidden>
+      <div class="status-banner" id="notice-banner" hidden></div>
+
+      <section class="grid-summary" id="summary-cards"></section>
+
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="nodes">节点管理</button>
+        <button type="button" class="tab" data-tab="users">用户与密钥</button>
+        <button type="button" class="tab" data-tab="tokens">令牌与订阅</button>
+        <button type="button" class="tab" data-tab="sync">同步审计</button>
+      </nav>
+
+      <section class="tab-panel" id="panel-nodes">
+        <div class="panel-header">
+          <h2>节点列表</h2>
+          <div class="actions admin-only">
+            <button type="button" class="btn btn-primary" id="sync-all-btn">同步全部节点</button>
+            <button type="button" class="btn btn-secondary" id="toggle-add-node">新增节点</button>
+          </div>
+        </div>
+
+        <form id="add-node-form" class="card form-grid admin-only" hidden>
+          <input name="id" required placeholder="节点 ID (如 jp-tokyo-1)">
+          <input name="name" required placeholder="显示名 (如 Tokyo-01)">
+          <input name="region" placeholder="区域 (如 ap-northeast)">
+          <input name="tags" placeholder="标签 (逗号分隔)">
+          <input name="public_host" required placeholder="公网地址/域名">
+          <input name="udp_port" type="number" min="1" max="65535" value="443" placeholder="UDP 端口">
+          <input name="tcp_port" type="number" min="0" max="65535" value="443" placeholder="TCP 端口">
+          <input name="sni" placeholder="TLS SNI">
+          <select name="tls_mode">
+            <option value="self-signed">self-signed</option>
+            <option value="acme">acme</option>
+            <option value="none">none</option>
+          </select>
+          <input name="tls_pin" placeholder="TLS Pin (64位小写hex，可选)">
+          <input name="ssh_host" placeholder="SSH 主机 (可选)">
+          <input name="ssh_user" placeholder="SSH 用户 (默认 root)">
+          <input name="ssh_host_key" placeholder="SSH HostKey SHA256:... (可选)">
+          <button type="submit" class="btn btn-primary">保存节点</button>
+        </form>
+
+        <div class="table-wrap">
+          <table id="nodes-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>名称 / 区域</th>
+                <th>端点</th>
+                <th>健康状态</th>
+                <th>延迟 / 证书</th>
+                <th>最近同步</th>
+                <th class="admin-only">操作</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="tab-panel" id="panel-users" hidden>
+        <div class="panel-header">
+          <h2>代理用户</h2>
+          <div class="actions admin-only">
+            <button type="button" class="btn btn-secondary" id="toggle-add-user">新增用户</button>
+          </div>
+        </div>
+
+        <form id="add-user-form" class="card form-grid admin-only" hidden>
+          <input name="name" required placeholder="用户名 (A-Z,a-z,0-9,_,-)">
+          <input name="node_tags" placeholder="授权节点标签 (空=全部)">
+          <button type="submit" class="btn btn-primary">创建用户</button>
+        </form>
+
+        <div class="table-wrap">
+          <table id="users-table">
+            <thead>
+              <tr>
+                <th>用户名</th>
+                <th>状态</th>
+                <th>节点标签</th>
+                <th>最近轮换</th>
+                <th class="admin-only">操作</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="tab-panel" id="panel-tokens" hidden>
+        <div class="panel-header">
+          <h2>订阅令牌 (/sub/&lt;token&gt;)</h2>
+        </div>
+
+        <form id="add-sub-token-form" class="card form-grid admin-only">
+          <input name="name" required placeholder="令牌名称 (如 phone-sub)">
+          <input name="user_name" required placeholder="绑定用户名">
+          <input name="node_tags" placeholder="节点标签过滤 (可选)">
+          <button type="submit" class="btn btn-primary">签发订阅令牌</button>
+        </form>
+
+        <div class="table-wrap">
+          <table id="sub-tokens-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>名称</th>
+                <th>绑定用户</th>
+                <th>标签过滤</th>
+                <th>状态</th>
+                <th class="admin-only">操作</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+
+        <div class="panel-header">
+          <h2>API 令牌</h2>
+        </div>
+
+        <form id="add-api-token-form" class="card form-grid admin-only">
+          <input name="name" required placeholder="令牌名称 (如 prometheus-ro)">
+          <select name="role">
+            <option value="readonly">readonly</option>
+            <option value="admin">admin</option>
+          </select>
+          <button type="submit" class="btn btn-primary">签发 API 令牌</button>
+        </form>
+
+        <div class="table-wrap">
+          <table id="api-tokens-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>名称</th>
+                <th>角色</th>
+                <th>状态</th>
+                <th class="admin-only">操作</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="tab-panel" id="panel-sync" hidden>
+        <div class="panel-header">
+          <h2>同步与轮换记录</h2>
+        </div>
+        <div class="table-wrap">
+          <table id="sync-table">
+            <thead>
+              <tr>
+                <th>记录 ID</th>
+                <th>动作</th>
+                <th>状态</th>
+                <th>完成时间</th>
+                <th>节点详情</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <dialog id="secret-dialog" class="card dialog-card">
+      <h3 id="dialog-title">一次性凭据</h3>
+      <p class="muted" id="dialog-hint"></p>
+      <pre id="dialog-content" class="code-box"></pre>
+      <div class="actions">
+        <button type="button" class="btn btn-primary" id="dialog-copy-btn">复制</button>
+        <button type="button" class="btn btn-secondary" id="dialog-close-btn">关闭</button>
+      </div>
+    </dialog>
+  </main>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

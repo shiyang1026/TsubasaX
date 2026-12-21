@@ -1,0 +1,965 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/allrealai/oro-proxy/pkg/logging"
+	"github.com/allrealai/oro-proxy/server/internal/control/auth"
+	"github.com/allrealai/oro-proxy/server/internal/control/health"
+	"github.com/allrealai/oro-proxy/server/internal/control/model"
+	"github.com/allrealai/oro-proxy/server/internal/control/store"
+	"github.com/allrealai/oro-proxy/server/internal/control/sub"
+	"github.com/allrealai/oro-proxy/server/internal/control/syncer"
+	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+)
+
+type Options struct {
+	Store          store.Store
+	Syncer         *syncer.Syncer
+	Health         *health.Aggregator
+	Sessions       *auth.SessionManager
+	BootstrapToken string
+	Logger         *slog.Logger
+	Now            func() time.Time
+}
+
+type Service struct {
+	store         store.Store
+	syncer        *syncer.Syncer
+	health        *health.Aggregator
+	sessions      *auth.SessionManager
+	bootstrapHash string
+	logger        *slog.Logger
+	now           func() time.Time
+
+	syncMu sync.Mutex
+	ready  atomic.Bool
+}
+
+func New(opts Options) (*Service, error) {
+	if opts.Store == nil {
+		return nil, fmt.Errorf("%w: store must not be nil", model.ErrInvalidInput)
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	syn := opts.Syncer
+	if syn == nil {
+		syn = syncer.New(nil, logger)
+	}
+	agg := opts.Health
+	if agg == nil {
+		agg = health.NewAggregator(opts.Store.Snapshot, nil, health.DefaultProbeInterval, logger)
+	}
+	sess := opts.Sessions
+	if sess == nil {
+		sess = auth.NewSessionManager(auth.DefaultSessionTTL, nowFn)
+	}
+
+	svc := &Service{
+		store:    opts.Store,
+		syncer:   syn,
+		health:   agg,
+		sessions: sess,
+		logger:   logger,
+		now:      nowFn,
+	}
+	if bt := strings.TrimSpace(opts.BootstrapToken); bt != "" {
+		svc.bootstrapHash = auth.HashSecret(bt)
+	}
+	svc.ready.Store(true)
+	return svc, nil
+}
+
+func (s *Service) SetReady(ready bool) {
+	s.ready.Store(ready)
+}
+
+func (s *Service) Ready() error {
+	if !s.ready.Load() {
+		return errors.New("service is shutting down")
+	}
+	return s.store.Ping()
+}
+
+func (s *Service) Sessions() *auth.SessionManager {
+	return s.sessions
+}
+
+func (s *Service) HealthAggregator() *health.Aggregator {
+	return s.health
+}
+
+func (s *Service) AuthenticateAPI(rawToken string) (auth.Principal, error) {
+	raw := strings.TrimSpace(rawToken)
+	if raw == "" {
+		return auth.Principal{}, model.ErrUnauthorized
+	}
+
+	if s.bootstrapHash != "" && auth.ConstantTimeHashEqual(raw, s.bootstrapHash) {
+		return auth.Principal{
+			TokenID:   "bootstrap",
+			TokenName: "bootstrap-admin",
+			Role:      model.RoleAdmin,
+			Bootstrap: true,
+		}, nil
+	}
+
+	parsed, ok := auth.ParseToken(raw)
+	if !ok {
+		return auth.Principal{}, model.ErrUnauthorized
+	}
+	if parsed.Kind != auth.TokenKindAPIAdmin && parsed.Kind != auth.TokenKindAPIReadOnly {
+		return auth.Principal{}, model.ErrUnauthorized
+	}
+
+	st := s.store.Snapshot()
+	now := s.now().UTC()
+	for _, t := range st.APITokens {
+		if t.ID != parsed.ID {
+			continue
+		}
+		if t.Revoked {
+			return auth.Principal{}, model.ErrUnauthorized
+		}
+		if !t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt) {
+			return auth.Principal{}, model.ErrUnauthorized
+		}
+		if parsed.Kind == auth.TokenKindAPIAdmin && t.Role != model.RoleAdmin {
+			return auth.Principal{}, model.ErrUnauthorized
+		}
+		if parsed.Kind == auth.TokenKindAPIReadOnly && t.Role != model.RoleReadOnly {
+			return auth.Principal{}, model.ErrUnauthorized
+		}
+		if !auth.ConstantTimeHashEqual(parsed.Secret, t.SecretHash) {
+			return auth.Principal{}, model.ErrUnauthorized
+		}
+		return auth.Principal{
+			TokenID:   t.ID,
+			TokenName: t.Name,
+			Role:      t.Role,
+			ExpiresAt: t.ExpiresAt,
+		}, nil
+	}
+	return auth.Principal{}, model.ErrUnauthorized
+}
+
+// AuthenticateSession validates a Web UI session cookie and re-checks the backing
+// API token against the latest on-disk state so CLI revocations and expirations take effect immediately.
+func (s *Service) AuthenticateSession(rawSessionID string) (auth.Principal, error) {
+	principal, ok := s.sessions.Lookup(rawSessionID)
+	if !ok {
+		return auth.Principal{}, model.ErrUnauthorized
+	}
+	if principal.Bootstrap {
+		return principal, nil
+	}
+	st := s.store.Snapshot()
+	now := s.now().UTC()
+	for _, t := range st.APITokens {
+		if t.ID != principal.TokenID {
+			continue
+		}
+		if t.Revoked || (!t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt)) {
+			s.sessions.RevokeByTokenID(t.ID)
+			return auth.Principal{}, model.ErrUnauthorized
+		}
+		principal.Role = t.Role
+		principal.ExpiresAt = t.ExpiresAt
+		return principal, nil
+	}
+	s.sessions.RevokeByTokenID(principal.TokenID)
+	return auth.Principal{}, model.ErrUnauthorized
+}
+
+func (s *Service) ListNodes() []model.NodeView {
+	st := s.store.Snapshot()
+	out := make([]model.NodeView, 0, len(st.Nodes))
+	for _, n := range st.Nodes {
+		out = append(out, n.View())
+	}
+	slices.SortFunc(out, func(a, b model.NodeView) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
+func (s *Service) GetNode(id string) (model.NodeView, error) {
+	st := s.store.Snapshot()
+	for _, n := range st.Nodes {
+		if n.ID == id {
+			return n.View(), nil
+		}
+	}
+	return model.NodeView{}, fmt.Errorf("%w: node %q", model.ErrNotFound, id)
+}
+
+func (s *Service) CreateNode(n model.Node) (model.NodeView, error) {
+	now := s.now().UTC()
+	n.CreatedAt = now
+	n.UpdatedAt = now
+	if err := n.NormalizeAndValidate(); err != nil {
+		return model.NodeView{}, err
+	}
+
+	err := s.store.Mutate(func(st *model.State) error {
+		for _, existing := range st.Nodes {
+			if existing.ID == n.ID {
+				return fmt.Errorf("%w: node %q", model.ErrAlreadyExists, n.ID)
+			}
+		}
+		st.Nodes = append(st.Nodes, n)
+		return nil
+	})
+	if err != nil {
+		return model.NodeView{}, err
+	}
+	s.logger.Info("created node", logging.KeyEvent, "node_created", logging.KeyNodeID, n.ID)
+	return n.View(), nil
+}
+
+func (s *Service) UpdateNode(id string, updated model.Node) (model.NodeView, error) {
+	updated.ID = id
+	now := s.now().UTC()
+	var saved model.Node
+
+	err := s.store.Mutate(func(st *model.State) error {
+		idx := slices.IndexFunc(st.Nodes, func(n model.Node) bool { return n.ID == id })
+		if idx < 0 {
+			return fmt.Errorf("%w: node %q", model.ErrNotFound, id)
+		}
+		prev := st.Nodes[idx]
+		updated.CreatedAt = prev.CreatedAt
+		updated.UpdatedAt = now
+		updated.LastSyncedAt = prev.LastSyncedAt
+		updated.LastSyncHash = prev.LastSyncHash
+		updated.LastSyncError = prev.LastSyncError
+		if updated.Via == "" {
+			updated.Via = prev.Via
+		}
+		if !updated.SSH.Configured() && prev.SSH.Configured() {
+			updated.SSH = prev.SSH
+		} else if updated.SSH.Configured() && updated.SSH.Host == prev.SSH.Host {
+			if updated.SSH.KeyPath == "" {
+				updated.SSH.KeyPath = prev.SSH.KeyPath
+			}
+			if updated.SSH.PassphraseEnv == "" {
+				updated.SSH.PassphraseEnv = prev.SSH.PassphraseEnv
+			}
+			if updated.SSH.KnownHostsPath == "" {
+				updated.SSH.KnownHostsPath = prev.SSH.KnownHostsPath
+			}
+			if updated.SSH.HostKeySHA256 == "" {
+				updated.SSH.HostKeySHA256 = prev.SSH.HostKeySHA256
+			}
+		}
+		if err := updated.NormalizeAndValidate(); err != nil {
+			return err
+		}
+		st.Nodes[idx] = updated
+		saved = updated
+		return nil
+	})
+	if err != nil {
+		return model.NodeView{}, err
+	}
+	s.logger.Info("updated node", logging.KeyEvent, "node_updated", logging.KeyNodeID, id)
+	return saved.View(), nil
+}
+
+func (s *Service) DeleteNode(id string) error {
+	err := s.store.Mutate(func(st *model.State) error {
+		idx := slices.IndexFunc(st.Nodes, func(n model.Node) bool { return n.ID == id })
+		if idx < 0 {
+			return fmt.Errorf("%w: node %q", model.ErrNotFound, id)
+		}
+		st.Nodes = slices.Delete(st.Nodes, idx, idx+1)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.logger.Info("deleted node", logging.KeyEvent, "node_deleted", logging.KeyNodeID, id)
+	return nil
+}
+
+func (s *Service) ProbeNode(ctx context.Context, id string) (model.NodeHealth, error) {
+	st := s.store.Snapshot()
+	idx := slices.IndexFunc(st.Nodes, func(n model.Node) bool { return n.ID == id })
+	if idx < 0 {
+		return model.NodeHealth{}, fmt.Errorf("%w: node %q", model.ErrNotFound, id)
+	}
+	return s.health.ProbeNodeNow(ctx, st.Nodes[idx]), nil
+}
+
+func (s *Service) ListUsers() []model.UserView {
+	st := s.store.Snapshot()
+	out := make([]model.UserView, 0, len(st.Users))
+	for _, u := range st.Users {
+		out = append(out, u.View())
+	}
+	slices.SortFunc(out, func(a, b model.UserView) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
+func (s *Service) GetUser(name string) (model.UserView, error) {
+	st := s.store.Snapshot()
+	for _, u := range st.Users {
+		if u.Name == name {
+			return u.View(), nil
+		}
+	}
+	return model.UserView{}, fmt.Errorf("%w: user %q", model.ErrNotFound, name)
+}
+
+type CreateUserRequest struct {
+	Name         string   `json:"name"`
+	Password     string   `json:"password,omitempty"`
+	IPs          []string `json:"ips,omitempty"`
+	Enabled      *bool    `json:"enabled,omitempty"`
+	RefuseReason string   `json:"refuse_reason,omitempty"`
+	NodeTags     []string `json:"node_tags,omitempty"`
+}
+
+func (s *Service) CreateUser(req CreateUserRequest) (model.UserView, error) {
+	pw := req.Password
+	if pw == "" {
+		var err error
+		pw, err = peers.GeneratePassword()
+		if err != nil {
+			return model.UserView{}, err
+		}
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	now := s.now().UTC()
+	u := model.User{
+		Name:         req.Name,
+		Password:     pw,
+		IPs:          req.IPs,
+		Enabled:      enabled,
+		RefuseReason: req.RefuseReason,
+		NodeTags:     req.NodeTags,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := u.NormalizeAndValidate(); err != nil {
+		return model.UserView{}, err
+	}
+
+	err := s.store.Mutate(func(st *model.State) error {
+		for _, existing := range st.Users {
+			if existing.Name == u.Name {
+				return fmt.Errorf("%w: user %q", model.ErrAlreadyExists, u.Name)
+			}
+		}
+		st.Users = append(st.Users, u)
+		return nil
+	})
+	if err != nil {
+		return model.UserView{}, err
+	}
+	s.logger.Info("created user", logging.KeyEvent, "user_created", "user", u.Name)
+	return u.View(), nil
+}
+
+type UpdateUserRequest struct {
+	IPs          []string `json:"ips,omitempty"`
+	Enabled      *bool    `json:"enabled,omitempty"`
+	RefuseReason *string  `json:"refuse_reason,omitempty"`
+	NodeTags     []string `json:"node_tags,omitempty"`
+	HasIPs       bool     `json:"-"`
+	HasNodeTags  bool     `json:"-"`
+}
+
+func (s *Service) UpdateUser(name string, req UpdateUserRequest) (model.UserView, error) {
+	now := s.now().UTC()
+	var saved model.User
+	err := s.store.Mutate(func(st *model.State) error {
+		idx := slices.IndexFunc(st.Users, func(u model.User) bool { return u.Name == name })
+		if idx < 0 {
+			return fmt.Errorf("%w: user %q", model.ErrNotFound, name)
+		}
+		u := st.Users[idx]
+		if req.Enabled != nil {
+			u.Enabled = *req.Enabled
+			if u.Enabled && req.RefuseReason == nil {
+				u.RefuseReason = ""
+			}
+		}
+		if req.RefuseReason != nil {
+			u.RefuseReason = *req.RefuseReason
+		}
+		if req.HasIPs {
+			u.IPs = req.IPs
+		}
+		if req.HasNodeTags {
+			u.NodeTags = req.NodeTags
+		}
+		u.UpdatedAt = now
+		if err := u.NormalizeAndValidate(); err != nil {
+			return err
+		}
+		st.Users[idx] = u
+		saved = u
+		return nil
+	})
+	if err != nil {
+		return model.UserView{}, err
+	}
+	s.logger.Info("updated user", logging.KeyEvent, "user_updated", "user", name, "enabled", saved.Enabled)
+	return saved.View(), nil
+}
+
+func (s *Service) DeleteUser(name string) error {
+	err := s.store.Mutate(func(st *model.State) error {
+		idx := slices.IndexFunc(st.Users, func(u model.User) bool { return u.Name == name })
+		if idx < 0 {
+			return fmt.Errorf("%w: user %q", model.ErrNotFound, name)
+		}
+		st.Users = slices.Delete(st.Users, idx, idx+1)
+		// Cascade delete subscription tokens tied to the removed user so state stays consistent.
+		st.SubTokens = slices.DeleteFunc(st.SubTokens, func(t model.SubToken) bool {
+			return t.UserName == name
+		})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.logger.Info("deleted user", logging.KeyEvent, "user_deleted", "user", name)
+	return nil
+}
+
+func (s *Service) UserLinks(name, transportOverride string) ([]sub.RenderedLink, error) {
+	st := s.store.Snapshot()
+	idx := slices.IndexFunc(st.Users, func(u model.User) bool { return u.Name == name })
+	if idx < 0 {
+		return nil, fmt.Errorf("%w: user %q", model.ErrNotFound, name)
+	}
+	rendered, err := sub.Render(st.Nodes, st.Users[idx], sub.RenderOptions{
+		TransportOverride: transportOverride,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rendered.Links, nil
+}
+
+type RotateUserRequest struct {
+	NewPassword string   `json:"new_password,omitempty"`
+	NodeIDs     []string `json:"node_ids,omitempty"`
+	NoSync      bool     `json:"no_sync,omitempty"`
+	NoReload    bool     `json:"no_reload,omitempty"`
+	Concurrency int      `json:"concurrency,omitempty"`
+}
+
+type RotateUserResult struct {
+	User      model.UserView    `json:"user"`
+	Committed bool              `json:"committed"`
+	Sync      *model.SyncRecord `json:"sync,omitempty"`
+}
+
+// RotateUserPassword implements Commit-After-Sync two-phase key rotation:
+// 1. Prepare candidate state with the new password without mutating committed subscriptions.
+// 2. Push and verify peers.toml across all affected nodes with automatic rollback on failure.
+// 3. Atomically commit the new password only after every target node succeeds.
+func (s *Service) RotateUserPassword(ctx context.Context, userName, actorTokenID string, req RotateUserRequest) (RotateUserResult, error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	newPW := req.NewPassword
+	if newPW == "" {
+		var err error
+		newPW, err = peers.GeneratePassword()
+		if err != nil {
+			return RotateUserResult{}, err
+		}
+	}
+
+	snap := s.store.Snapshot()
+	baseRevision := snap.Revision
+	userIdx := slices.IndexFunc(snap.Users, func(u model.User) bool { return u.Name == userName })
+	if userIdx < 0 {
+		return RotateUserResult{}, fmt.Errorf("%w: user %q", model.ErrNotFound, userName)
+	}
+
+	candidate := snap.Clone()
+	now := s.now().UTC()
+	candidate.Users[userIdx].Password = newPW
+	candidate.Users[userIdx].UpdatedAt = now
+	candidate.Users[userIdx].RotatedAt = now
+	if err := candidate.Validate(); err != nil {
+		return RotateUserResult{}, err
+	}
+
+	if req.NoSync {
+		var saved model.User
+		if err := s.store.Mutate(func(st *model.State) error {
+			if st.Revision != baseRevision {
+				return fmt.Errorf("%w: concurrent state modification detected during offline rotation", model.ErrConflict)
+			}
+			idx := slices.IndexFunc(st.Users, func(u model.User) bool { return u.Name == userName })
+			if idx < 0 {
+				return fmt.Errorf("%w: user %q", model.ErrNotFound, userName)
+			}
+			st.Users[idx].Password = newPW
+			st.Users[idx].UpdatedAt = now
+			st.Users[idx].RotatedAt = now
+			saved = st.Users[idx]
+			return nil
+		}); err != nil {
+			return RotateUserResult{}, err
+		}
+		s.logger.Info("rotated user password without node sync",
+			logging.KeyEvent, "user_password_rotated_offline",
+			"user", userName,
+			"actor", actorTokenID,
+		)
+		return RotateUserResult{User: saved.View(), Committed: true}, nil
+	}
+
+	var expectedNodeIDs []string
+	allNodeIDs := make(map[string]struct{}, len(candidate.Nodes))
+	for _, n := range candidate.Nodes {
+		allNodeIDs[n.ID] = struct{}{}
+		if n.Enabled && candidate.Users[userIdx].MatchesNode(n) {
+			expectedNodeIDs = append(expectedNodeIDs, n.ID)
+		}
+	}
+
+	targetNodeIDs := expectedNodeIDs
+	if len(req.NodeIDs) > 0 {
+		requested := make(map[string]struct{}, len(req.NodeIDs))
+		for _, id := range req.NodeIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := allNodeIDs[trimmed]; !ok {
+				return RotateUserResult{}, fmt.Errorf("%w: node %q", model.ErrNotFound, trimmed)
+			}
+			requested[trimmed] = struct{}{}
+		}
+		for _, expID := range expectedNodeIDs {
+			if _, ok := requested[expID]; !ok {
+				return RotateUserResult{}, fmt.Errorf("%w: rotation node_ids must cover all authorized enabled nodes (missing %q)", model.ErrInvalidInput, expID)
+			}
+		}
+		targetNodeIDs = expectedNodeIDs
+	}
+
+	// If no enabled node matches this user, commit immediately without invoking fleet sync.
+	if len(targetNodeIDs) == 0 {
+		var saved model.User
+		if err := s.store.Mutate(func(st *model.State) error {
+			if st.Revision != baseRevision {
+				return fmt.Errorf("%w: concurrent state modification detected during rotation", model.ErrConflict)
+			}
+			idx := slices.IndexFunc(st.Users, func(u model.User) bool { return u.Name == userName })
+			if idx < 0 {
+				return fmt.Errorf("%w: user %q", model.ErrNotFound, userName)
+			}
+			st.Users[idx].Password = newPW
+			st.Users[idx].UpdatedAt = s.now().UTC()
+			st.Users[idx].RotatedAt = st.Users[idx].UpdatedAt
+			saved = st.Users[idx]
+			return nil
+		}); err != nil {
+			return RotateUserResult{}, err
+		}
+		return RotateUserResult{User: saved.View(), Committed: true}, nil
+	}
+
+	var saved model.User
+	rec, syncErr := s.syncer.SyncFleetWithCommit(ctx, candidate.Nodes, candidate.Users, syncer.SyncOptions{
+		Action:            "rotate",
+		ActorTokenID:      actorTokenID,
+		TargetUser:        userName,
+		NodeIDs:           targetNodeIDs,
+		Concurrency:       req.Concurrency,
+		NoReload:          req.NoReload,
+		RollbackOnFailure: true,
+	}, func(committedRec model.SyncRecord) error {
+		return s.store.Mutate(func(st *model.State) error {
+			if st.Revision != baseRevision {
+				return fmt.Errorf("%w: concurrent state modification detected during rotation; rolling back nodes", model.ErrConflict)
+			}
+			idx := slices.IndexFunc(st.Users, func(u model.User) bool { return u.Name == userName })
+			if idx < 0 {
+				return fmt.Errorf("%w: user %q", model.ErrNotFound, userName)
+			}
+			st.Users[idx].Password = newPW
+			st.Users[idx].UpdatedAt = s.now().UTC()
+			st.Users[idx].RotatedAt = st.Users[idx].UpdatedAt
+			saved = st.Users[idx]
+			applySyncRecordLocked(st, committedRec)
+			return nil
+		})
+	})
+	s.health.RecordSyncResult(rec.Status)
+
+	if syncErr != nil {
+		_ = s.recordSyncMetadata(rec)
+		s.logger.Warn("two-phase password rotation aborted and rolled back",
+			logging.KeyEvent, "user_password_rotate_aborted",
+			"user", userName,
+			"status", rec.Status,
+			logging.KeyErr, syncErr,
+		)
+		return RotateUserResult{
+			User:      snap.Users[userIdx].View(),
+			Committed: false,
+			Sync:      &rec,
+		}, syncErr
+	}
+
+	s.logger.Info("two-phase password rotation committed",
+		logging.KeyEvent, "user_password_rotated",
+		"user", userName,
+		"actor", actorTokenID,
+		"synced_nodes", len(rec.Nodes),
+	)
+	return RotateUserResult{
+		User:      saved.View(),
+		Committed: true,
+		Sync:      &rec,
+	}, nil
+}
+
+type SyncRequest struct {
+	NodeIDs           []string `json:"node_ids,omitempty"`
+	DryRun            bool     `json:"dry_run,omitempty"`
+	NoReload          bool     `json:"no_reload,omitempty"`
+	RollbackOnFailure *bool    `json:"rollback_on_failure,omitempty"`
+	Concurrency       int      `json:"concurrency,omitempty"`
+}
+
+func (s *Service) SyncFleet(ctx context.Context, actorTokenID string, req SyncRequest) (model.SyncRecord, error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	snap := s.store.Snapshot()
+	rollback := true
+	if req.RollbackOnFailure != nil {
+		rollback = *req.RollbackOnFailure
+	}
+
+	rec, err := s.syncer.SyncFleet(ctx, snap.Nodes, snap.Users, syncer.SyncOptions{
+		Action:            "sync",
+		ActorTokenID:      actorTokenID,
+		NodeIDs:           req.NodeIDs,
+		Concurrency:       req.Concurrency,
+		DryRun:            req.DryRun,
+		NoReload:          req.NoReload,
+		RollbackOnFailure: rollback,
+	})
+	if !req.DryRun {
+		s.health.RecordSyncResult(rec.Status)
+		_ = s.recordSyncMetadata(rec)
+	}
+	s.logger.Info("fleet sync completed",
+		logging.KeyEvent, "fleet_sync_completed",
+		"status", rec.Status,
+		"dry_run", req.DryRun,
+		"nodes", len(rec.Nodes),
+	)
+	return rec, err
+}
+
+func (s *Service) recordSyncMetadata(rec model.SyncRecord) error {
+	return s.store.Mutate(func(st *model.State) error {
+		applySyncRecordLocked(st, rec)
+		return nil
+	})
+}
+
+func applySyncRecordLocked(st *model.State, rec model.SyncRecord) {
+	st.SyncHistory = append(st.SyncHistory, rec)
+	byID := make(map[string]model.NodeSyncResult, len(rec.Nodes))
+	for _, nr := range rec.Nodes {
+		byID[nr.NodeID] = nr
+	}
+	for i := range st.Nodes {
+		nr, ok := byID[st.Nodes[i].ID]
+		if !ok || nr.Skipped || nr.DryRun {
+			continue
+		}
+		if nr.Success {
+			st.Nodes[i].LastSyncedAt = rec.FinishedAt
+			st.Nodes[i].LastSyncHash = nr.PeersHash
+			st.Nodes[i].LastSyncError = ""
+		} else if nr.Error != "" {
+			st.Nodes[i].LastSyncError = nr.Error
+		}
+	}
+}
+
+func (s *Service) SyncHistory() []model.SyncRecord {
+	st := s.store.Snapshot()
+	out := slices.Clone(st.SyncHistory)
+	slices.Reverse(out)
+	return out
+}
+
+type CreateAPITokenRequest struct {
+	Name      string     `json:"name"`
+	Role      model.Role `json:"role"`
+	ExpiresAt time.Time  `json:"expires_at,omitzero"`
+}
+
+type CreatedAPIToken struct {
+	Token     model.APITokenView `json:"token"`
+	Plaintext string             `json:"plaintext"`
+}
+
+func (s *Service) ListAPITokens() []model.APITokenView {
+	st := s.store.Snapshot()
+	out := make([]model.APITokenView, 0, len(st.APITokens))
+	for _, t := range st.APITokens {
+		out = append(out, t.View())
+	}
+	return out
+}
+
+func (s *Service) CreateAPIToken(req CreateAPITokenRequest) (CreatedAPIToken, error) {
+	if err := model.ValidateTokenName(req.Name); err != nil {
+		return CreatedAPIToken{}, err
+	}
+	if err := model.ValidateRole(req.Role); err != nil {
+		return CreatedAPIToken{}, err
+	}
+	id, raw, hash, err := auth.GenerateAPIToken(req.Role)
+	if err != nil {
+		return CreatedAPIToken{}, err
+	}
+	tok := model.APIToken{
+		ID:         id,
+		Name:       strings.TrimSpace(req.Name),
+		Role:       req.Role,
+		SecretHash: hash,
+		ExpiresAt:  req.ExpiresAt.UTC(),
+		CreatedAt:  s.now().UTC(),
+	}
+	if err := s.store.Mutate(func(st *model.State) error {
+		st.APITokens = append(st.APITokens, tok)
+		return nil
+	}); err != nil {
+		return CreatedAPIToken{}, err
+	}
+	s.logger.Info("issued api token", logging.KeyEvent, "api_token_created", "token_id", tok.ID, "role", tok.Role)
+	return CreatedAPIToken{Token: tok.View(), Plaintext: raw}, nil
+}
+
+func (s *Service) RevokeAPIToken(id string) error {
+	err := s.store.Mutate(func(st *model.State) error {
+		idx := slices.IndexFunc(st.APITokens, func(t model.APIToken) bool { return t.ID == id })
+		if idx < 0 {
+			return fmt.Errorf("%w: api token %q", model.ErrNotFound, id)
+		}
+		st.APITokens[idx].Revoked = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.sessions.RevokeByTokenID(id)
+	s.logger.Info("revoked api token", logging.KeyEvent, "api_token_revoked", "token_id", id)
+	return nil
+}
+
+type CreateSubTokenRequest struct {
+	Name              string    `json:"name"`
+	UserName          string    `json:"user_name"`
+	NodeTags          []string  `json:"node_tags,omitempty"`
+	TransportOverride string    `json:"transport_override,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at,omitzero"`
+}
+
+type CreatedSubToken struct {
+	Token     model.SubTokenView `json:"token"`
+	Plaintext string             `json:"plaintext"`
+	Path      string             `json:"path"`
+}
+
+func (s *Service) ListSubTokens() []model.SubTokenView {
+	st := s.store.Snapshot()
+	out := make([]model.SubTokenView, 0, len(st.SubTokens))
+	for _, t := range st.SubTokens {
+		out = append(out, t.View())
+	}
+	return out
+}
+
+func (s *Service) CreateSubToken(req CreateSubTokenRequest) (CreatedSubToken, error) {
+	if err := model.ValidateTokenName(req.Name); err != nil {
+		return CreatedSubToken{}, err
+	}
+	if err := model.ValidateTransport(req.TransportOverride, true); err != nil {
+		return CreatedSubToken{}, err
+	}
+	tags, err := model.NormalizeTags(req.NodeTags)
+	if err != nil {
+		return CreatedSubToken{}, err
+	}
+	id, raw, hash, err := auth.GenerateSubToken()
+	if err != nil {
+		return CreatedSubToken{}, err
+	}
+	tok := model.SubToken{
+		ID:                id,
+		Name:              strings.TrimSpace(req.Name),
+		UserName:          strings.TrimSpace(req.UserName),
+		NodeTags:          tags,
+		TransportOverride: strings.ToLower(strings.TrimSpace(req.TransportOverride)),
+		SecretHash:        hash,
+		ExpiresAt:         req.ExpiresAt.UTC(),
+		CreatedAt:         s.now().UTC(),
+	}
+	if err := s.store.Mutate(func(st *model.State) error {
+		if !slices.ContainsFunc(st.Users, func(u model.User) bool { return u.Name == tok.UserName }) {
+			return fmt.Errorf("%w: user %q", model.ErrNotFound, tok.UserName)
+		}
+		st.SubTokens = append(st.SubTokens, tok)
+		return nil
+	}); err != nil {
+		return CreatedSubToken{}, err
+	}
+	s.logger.Info("issued subscription token",
+		logging.KeyEvent, "sub_token_created",
+		"token_id", tok.ID,
+		"user", tok.UserName,
+	)
+	return CreatedSubToken{
+		Token:     tok.View(),
+		Plaintext: raw,
+		Path:      "/sub/" + raw,
+	}, nil
+}
+
+func (s *Service) RevokeSubToken(id string) error {
+	err := s.store.Mutate(func(st *model.State) error {
+		idx := slices.IndexFunc(st.SubTokens, func(t model.SubToken) bool { return t.ID == id })
+		if idx < 0 {
+			return fmt.Errorf("%w: subscription token %q", model.ErrNotFound, id)
+		}
+		st.SubTokens[idx].Revoked = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.logger.Info("revoked subscription token", logging.KeyEvent, "sub_token_revoked", "token_id", id)
+	return nil
+}
+
+func (s *Service) RotateSubToken(id string) (CreatedSubToken, error) {
+	newID, raw, hash, err := auth.GenerateSubToken()
+	if err != nil {
+		return CreatedSubToken{}, err
+	}
+	var replacement model.SubToken
+	err = s.store.Mutate(func(st *model.State) error {
+		idx := slices.IndexFunc(st.SubTokens, func(t model.SubToken) bool { return t.ID == id })
+		if idx < 0 {
+			return fmt.Errorf("%w: subscription token %q", model.ErrNotFound, id)
+		}
+		old := st.SubTokens[idx]
+		st.SubTokens[idx].Revoked = true
+		replacement = model.SubToken{
+			ID:                newID,
+			Name:              old.Name,
+			UserName:          old.UserName,
+			NodeTags:          slices.Clone(old.NodeTags),
+			TransportOverride: old.TransportOverride,
+			SecretHash:        hash,
+			ExpiresAt:         old.ExpiresAt,
+			CreatedAt:         s.now().UTC(),
+		}
+		st.SubTokens = append(st.SubTokens, replacement)
+		return nil
+	})
+	if err != nil {
+		return CreatedSubToken{}, err
+	}
+	s.logger.Info("rotated subscription token",
+		logging.KeyEvent, "sub_token_rotated",
+		"old_token_id", id,
+		"new_token_id", replacement.ID,
+		"user", replacement.UserName,
+	)
+	return CreatedSubToken{
+		Token:     replacement.View(),
+		Plaintext: raw,
+		Path:      "/sub/" + raw,
+	}, nil
+}
+
+// ResolveSubscription validates the subscription token in constant time and renders
+// the user's tsubasa:// node list.
+func (s *Service) ResolveSubscription(rawToken string, asBase64 bool) (sub.RenderedSubscription, string, error) {
+	parsed, ok := auth.ParseToken(rawToken)
+	if !ok || parsed.Kind != auth.TokenKindSub {
+		return sub.RenderedSubscription{}, "", model.ErrUnauthorized
+	}
+
+	st := s.store.Snapshot()
+	now := s.now().UTC()
+	var matchedTok *model.SubToken
+	for i := range st.SubTokens {
+		t := &st.SubTokens[i]
+		if t.ID != parsed.ID {
+			continue
+		}
+		if t.Revoked {
+			return sub.RenderedSubscription{}, parsed.ID, model.ErrUnauthorized
+		}
+		if !t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt) {
+			return sub.RenderedSubscription{}, parsed.ID, model.ErrUnauthorized
+		}
+		if !auth.ConstantTimeHashEqual(parsed.Secret, t.SecretHash) {
+			return sub.RenderedSubscription{}, parsed.ID, model.ErrUnauthorized
+		}
+		matchedTok = t
+		break
+	}
+	if matchedTok == nil {
+		return sub.RenderedSubscription{}, parsed.ID, model.ErrUnauthorized
+	}
+
+	userIdx := slices.IndexFunc(st.Users, func(u model.User) bool { return u.Name == matchedTok.UserName })
+	if userIdx < 0 {
+		return sub.RenderedSubscription{}, matchedTok.ID, model.ErrUnauthorized
+	}
+	user := st.Users[userIdx]
+	if !user.Enabled {
+		return sub.RenderedSubscription{}, matchedTok.ID, fmt.Errorf("%w: user disabled", model.ErrForbidden)
+	}
+
+	rendered, err := sub.Render(st.Nodes, user, sub.RenderOptions{
+		NodeTags:          matchedTok.NodeTags,
+		TransportOverride: matchedTok.TransportOverride,
+		Base64:            asBase64,
+	})
+	if err != nil {
+		return sub.RenderedSubscription{}, matchedTok.ID, err
+	}
+	return rendered, matchedTok.ID, nil
+}

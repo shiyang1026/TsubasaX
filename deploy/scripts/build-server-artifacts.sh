@@ -63,15 +63,25 @@ build_third_party_notice() {
 
 for arch in "${ARCHES[@]}"; do
 	oro_bin="${OUT_DIR}/oro-node-${VERSION}-linux-${arch}"
+	control_bin="${OUT_DIR}/oro-control-${VERSION}-linux-${arch}"
+	ctl_bin="${OUT_DIR}/oro-ctl-${VERSION}-linux-${arch}"
 	ts_bin="${tmp_root}/tsubasa-tun-${VERSION}-linux-${arch}"
 
-	echo "Building oro-node (${VERSION}, linux/${arch}) ..."
+	echo "Building oro-node, oro-control, and oro-ctl (${VERSION}, linux/${arch}) ..."
 	(
 		cd "${REPO_ROOT}/server"
 		CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
 			go build -trimpath \
 			-ldflags="-s -w -X main.buildVersion=${VERSION} -X main.buildCommit=${COMMIT}" \
 			-o "$oro_bin" ./cmd/oro-node
+		CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+			go build -trimpath \
+			-ldflags="-s -w -X main.buildVersion=${VERSION} -X main.buildCommit=${COMMIT}" \
+			-o "$control_bin" ./cmd/oro-control
+		CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+			go build -trimpath \
+			-ldflags="-s -w -X main.buildVersion=${VERSION} -X main.buildCommit=${COMMIT}" \
+			-o "$ctl_bin" ./cmd/oro-ctl
 	)
 
 	echo "Building isolated noncommercial tsubasa-tun (${TSUBASA_VERSION}, linux/${arch}) ..."
@@ -100,7 +110,7 @@ for arch in "${ARCHES[@]}"; do
 	cp "${TSUBASA_MOD_DIR}/LICENSE" "${bundle_dir}/LICENSE"
 	cp "${TSUBASA_MOD_DIR}/NOTICE" "${bundle_dir}/NOTICE"
 	build_third_party_notice "$ts_bin" "${bundle_dir}/THIRD-PARTY-LICENSES.txt"
-	cp "${REPO_ROOT}/deploy/systemd/"*.service "${REPO_ROOT}/deploy/systemd/"*.timer "${bundle_dir}/systemd/"
+	cp "${REPO_ROOT}/deploy/systemd/"oro-node*.service "${REPO_ROOT}/deploy/systemd/"oro-node*.timer "${bundle_dir}/systemd/"
 	tar -C "$tmp_root" -czf "${OUT_DIR}/${bundle_name}.tar.gz" "$bundle_name"
 done
 
@@ -108,6 +118,8 @@ done
 	cd "$OUT_DIR"
 	sha256sum \
 		"oro-node-${VERSION}-linux-"* \
+		"oro-control-${VERSION}-linux-"* \
+		"oro-ctl-${VERSION}-linux-"* \
 		"oro-node-tsubasa-noncommercial-${VERSION}-linux-"*.tar.gz \
 		> SHA256SUMS
 	sha256sum -c SHA256SUMS

@@ -1,0 +1,27 @@
+services:
+  oro-control:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.control
+    image: ${ORO_CONTROL_IMAGE:-ghcr.io/allrealai/oro-control:latest}
+    container_name: oro-control
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    env_file:
+      - .env.control
+    ports:
+      - "${ORO_CONTROL_BIND:-127.0.0.1:8080}:8080"
+    volumes:
+      - ./data/control:/var/lib/oro-control
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/oro-control", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

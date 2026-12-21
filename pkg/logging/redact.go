@@ -211,6 +211,10 @@ func redactSingleURI(uri string) (string, bool) {
 			changed = true
 		}
 	}
+	if scrubbedSub, subChanged := redactSubscriptionPath(path); subChanged {
+		path = scrubbedSub
+		changed = true
+	}
 
 	if hasQuery && query != "" {
 		redactedQuery, qChanged := redactQueryString(query)
@@ -242,6 +246,22 @@ func redactSingleURI(uri string) (string, bool) {
 	}
 	b.WriteString(frag)
 	return b.String(), true
+}
+
+func redactSubscriptionPath(p string) (string, bool) {
+	if p == "" {
+		return p, false
+	}
+	lower := strings.ToLower(p)
+	idx := strings.Index(lower, "/sub/")
+	if idx < 0 {
+		return p, false
+	}
+	after := idx + len("/sub/")
+	if after >= len(p) || p[after:] == RedactedPlaceholder {
+		return p, false
+	}
+	return p[:after] + RedactedPlaceholder, true
 }
 
 func redactQueryString(query string) (string, bool) {

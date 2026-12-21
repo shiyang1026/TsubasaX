@@ -282,6 +282,11 @@ func TestRedactURIEdgeCases(t *testing.T) {
 			input: "https://gw.example.com/proxy?next=tsubasa://psk@198.51.100.10:443?via=relay-pass",
 			want:  "https://gw.example.com/proxy?next=tsubasa://[REDACTED]@198.51.100.10:443?via=[REDACTED]",
 		},
+		{
+			name:  "subscription path token redacted",
+			input: `Get "https://control.example.com/sub/oros_123456_secretvalue?format=base64": dial tcp timeout`,
+			want:  `Get "https://control.example.com/sub/[REDACTED]?format=base64": dial tcp timeout`,
+		},
 	}
 
 	for _, tc := range cases {

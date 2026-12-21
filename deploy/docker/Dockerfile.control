@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1.7
+
+ARG GO_VERSION=1.27.5
+ARG BUILD_VERSION=dev
+ARG BUILD_COMMIT=unknown
+
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG BUILD_VERSION
+ARG BUILD_COMMIT
+
+WORKDIR /src
+COPY pkg/logging ./pkg/logging
+COPY server ./server
+
+WORKDIR /src/server
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+    go build -trimpath \
+      -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION} -X main.buildCommit=${BUILD_COMMIT}" \
+      -o /out/oro-control ./cmd/oro-control && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+    go build -trimpath \
+      -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION} -X main.buildCommit=${BUILD_COMMIT}" \
+      -o /out/oro-ctl ./cmd/oro-ctl
+
+FROM debian:bookworm-slim AS runtime
+
+LABEL org.opencontainers.image.title="oro-control" \
+      org.opencontainers.image.description="Oro Proxy multi-node control plane (Web UI, REST API, health aggregation, and subscription server)" \
+      org.opencontainers.image.source="https://github.com/allrealai/oro-proxy"
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --system --uid 10001 --home-dir /var/lib/oro-control --shell /usr/sbin/nologin oro-control && \
+    mkdir -p /var/lib/oro-control && \
+    chown -R oro-control:oro-control /var/lib/oro-control
+
+COPY --from=builder /out/oro-control /usr/local/bin/oro-control
+COPY --from=builder /out/oro-ctl /usr/local/bin/oro-ctl
+
+USER 10001:10001
+VOLUME ["/var/lib/oro-control"]
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/oro-control"]
+CMD ["serve", "--listen", "0.0.0.0:8080", "--state-file", "/var/lib/oro-control/state.json", "--log-format", "json"]
