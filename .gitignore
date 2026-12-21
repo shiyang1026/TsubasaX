@@ -45,3 +45,8 @@ node_modules/
 *.keystore
 *.jks
 local.properties
+
+# Local architecture, product specs, and design docs
+docs/architecture/
+docs/requirements/
+docs/testing/
