@@ -1,0 +1,376 @@
+name: Release Windows Client
+
+on:
+  push:
+    tags:
+      - 'windows-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. windows-v0.1.0-alpha.1)'
+        required: true
+        default: 'dev'
+      without_tsubasa:
+        description: 'Build commercial-clean bundle without tsubasa'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build and publish Windows x64 client release
+    runs-on: ${{ vars.CI_WINDOWS_RUNNER || 'oro-windows-x64' }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      INNO_SETUP_MIN_VERSION: '6.3.0'
+      INNO_SETUP_PINNED_VERSION: '6.4.3'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: |
+            pkg/logging/go.sum
+            core/go.sum
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+
+      - name: Configure isolated Go and Rust caches on self-hosted Windows
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $baseCache = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { $env:RUNNER_TEMP }
+          $cacheRoot = Join-Path (Join-Path $baseCache 'oro-proxy') $env:RUNNER_NAME
+          $goBuild = Join-Path $cacheRoot 'go-build'
+          $goMod = Join-Path $cacheRoot 'go-mod'
+          $cargoHome = Join-Path $cacheRoot 'cargo-home'
+          $cargoBin = Join-Path $cargoHome 'bin'
+          $sccacheDir = Join-Path $cacheRoot 'sccache'
+          New-Item -ItemType Directory -Force -Path $goBuild, $goMod, $cargoBin, $sccacheDir | Out-Null
+
+          $sccacheExe = Join-Path $cargoBin 'sccache.exe'
+          if (Test-Path $sccacheExe) {
+            & $sccacheExe --stop-server 2>$null | Out-Null
+            $global:LASTEXITCODE = 0
+          }
+
+          $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "GOCACHE=$goBuild" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GOMODCACHE=$goMod" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_HOME=$cargoHome" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SCCACHE_DIR=$sccacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SCCACHE_CACHE_SIZE=10G" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTC_WRAPPER=sccache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - uses: taiki-e/install-action@v2
+        if: runner.environment == 'self-hosted'
+        with:
+          tool: sccache
+
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+        with:
+          workspaces: desktop
+
+      - name: Ensure Inno Setup 6 (ISCC.exe >= 6.3.0) is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Find-IsccExe {
+            $cmd = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            $dirs = @(
+              'C:\Program Files (x86)\Inno Setup 6',
+              'C:\Program Files\Inno Setup 6'
+            )
+            if ($env:LOCALAPPDATA) {
+              $dirs += (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6')
+            }
+            foreach ($dir in $dirs) {
+              $candidate = Join-Path $dir 'ISCC.exe'
+              if (Test-Path $candidate) { return $candidate }
+            }
+            return $null
+          }
+
+          function Get-IsccVersion([string]$ExePath) {
+            $raw = (Get-Item $ExePath).VersionInfo.ProductVersion
+            if ($raw -match '^(\d+\.\d+\.\d+)') {
+              return [Version]$Matches[1]
+            }
+            return [Version]'0.0.0'
+          }
+
+          $minVer = [Version]$env:INNO_SETUP_MIN_VERSION
+          $pinnedVer = $env:INNO_SETUP_PINNED_VERSION
+          $isccExe = Find-IsccExe
+          if ($isccExe -and (Get-IsccVersion $isccExe) -lt $minVer) {
+            Write-Host "Found older ISCC.exe at $isccExe ($(Get-IsccVersion $isccExe) < $minVer); upgrading..."
+            $isccExe = $null
+          }
+
+          if (-not $isccExe) {
+            $installed = $false
+            if (Get-Command 'choco' -ErrorAction SilentlyContinue) {
+              Write-Host "Installing Inno Setup $pinnedVer via Chocolatey..."
+              & choco install innosetup --version $pinnedVer --no-progress -y
+              if ($LASTEXITCODE -eq 0) {
+                $installed = $true
+              } else {
+                Write-Warning "Chocolatey install exited with code $LASTEXITCODE; trying fallback..."
+              }
+            }
+            if (-not $installed -and (Get-Command 'winget' -ErrorAction SilentlyContinue)) {
+              Write-Host "Installing Inno Setup $pinnedVer via winget..."
+              & winget install --id JRSoftware.InnoSetup --exact --scope machine --version $pinnedVer --silent --accept-package-agreements --accept-source-agreements
+              if ($LASTEXITCODE -eq 0) {
+                $installed = $true
+              } else {
+                Write-Warning "winget machine-scope install exited with code $LASTEXITCODE; retrying user scope..."
+                & winget install --id JRSoftware.InnoSetup --exact --version $pinnedVer --silent --accept-package-agreements --accept-source-agreements
+                if ($LASTEXITCODE -eq 0) {
+                  $installed = $true
+                }
+              }
+            }
+            if (-not $installed) {
+              $setupUrl = "https://github.com/jrsoftware/issrc/releases/download/is-$($pinnedVer -replace '\.', '_')/innosetup-$pinnedVer.exe"
+              $tmpInstaller = Join-Path $env:RUNNER_TEMP "innosetup-$pinnedVer.exe"
+              Write-Host "Downloading Inno Setup $pinnedVer from $setupUrl..."
+              Invoke-WebRequest -Uri $setupUrl -OutFile $tmpInstaller -UseBasicParsing
+              $proc = Start-Process -FilePath $tmpInstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait -PassThru
+              Remove-Item -Force $tmpInstaller -ErrorAction SilentlyContinue
+              if ($proc.ExitCode -ne 0) {
+                throw "Direct Inno Setup installer exited with code $($proc.ExitCode)"
+              }
+            }
+            $isccExe = Find-IsccExe
+          }
+
+          if (-not $isccExe) {
+            throw 'Failed to locate ISCC.exe after Inno Setup installation.'
+          }
+          $actualVer = Get-IsccVersion $isccExe
+          if ($actualVer -lt $minVer) {
+            throw "ISCC.exe at $isccExe has version $actualVer, which is lower than required $minVer."
+          }
+          $isccDir = Split-Path -Parent $isccExe
+          $isccDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Using Inno Setup compiler $actualVer from: $isccDir"
+
+      - name: Resolve and validate release metadata
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          WITHOUT_TSUBASA: ${{ inputs.without_tsubasa }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rawTag = if ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:INPUT_VERSION) {
+            $env:INPUT_VERSION.Trim()
+          } else {
+            $env:REF_NAME.Trim()
+          }
+          if ([string]::IsNullOrWhiteSpace($rawTag) -or $rawTag -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$' -or $rawTag.Contains('..')) {
+            throw "Invalid release tag or version input: '$rawTag'"
+          }
+          $semVer = $rawTag -replace '^windows-v', '' -replace '^v', ''
+          if ([string]::IsNullOrWhiteSpace($semVer) -or $semVer -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$' -or $semVer.Contains('..')) {
+            throw "Invalid derived semver: '$semVer'"
+          }
+          $isPre = if ($semVer -match '-') { 'true' } else { 'false' }
+          $bundlePrefix = if ($env:WITHOUT_TSUBASA -eq 'true') {
+            "oro-proxy-$semVer-windows-amd64"
+          } else {
+            "oro-proxy-tsubasa-noncommercial-$semVer-windows-amd64"
+          }
+
+          $prevTag = ''
+          $winTags = @(& git tag --list 'windows-v*' --sort=-v:refname)
+          if ($LASTEXITCODE -eq 0) {
+            $candidate = $winTags | Where-Object { $_ -and $_ -ne $rawTag } | Select-Object -First 1
+            if ($candidate) {
+              $prevTag = $candidate.Trim()
+            }
+          }
+
+          "tag_name=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "semver=$semVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "is_prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "artifact_prefix=$bundlePrefix" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "prev_tag=$prevTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "tag=$rawTag semver=$semVer prerelease=$isPre prev_tag=$prevTag prefix=$bundlePrefix"
+
+      - name: Build Windows installer, portable archive, and checksums
+        shell: pwsh
+        env:
+          SEMVER_VERSION: ${{ steps.meta.outputs.semver }}
+          WITHOUT_TSUBASA: ${{ inputs.without_tsubasa }}
+          WIN_SIGN_CERT_PFX: ${{ secrets.WIN_SIGN_CERT_PFX }}
+          WIN_SIGN_CERT_PASSWORD: ${{ secrets.WIN_SIGN_CERT_PASSWORD }}
+          WIN_SIGN_TIMESTAMP_URL: ${{ secrets.WIN_SIGN_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $PWD 'dist\windows-release'
+          if (Test-Path $outDir) {
+            Remove-Item -Recurse -Force $outDir
+          }
+          $scriptArgs = @(
+            '-Version', $env:SEMVER_VERSION,
+            '-OutDir', $outDir,
+            '-RequireInstaller'
+          )
+          if ($env:WITHOUT_TSUBASA -eq 'true') {
+            $scriptArgs += '-WithoutTsubasa'
+          }
+          & '.\deploy\scripts\build-windows-client.ps1' @scriptArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Verify release artifacts and SHA256SUMS
+        shell: pwsh
+        env:
+          ARTIFACT_PREFIX: ${{ steps.meta.outputs.artifact_prefix }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $PWD 'dist\windows-release'
+          $setupExe = Join-Path $outDir "$($env:ARTIFACT_PREFIX)-setup.exe"
+          $portableZip = Join-Path $outDir "$($env:ARTIFACT_PREFIX)-portable.zip"
+          $sumsFile = Join-Path $outDir 'SHA256SUMS'
+
+          foreach ($path in @($setupExe, $portableZip, $sumsFile)) {
+            if (-not (Test-Path $path) -or (Get-Item $path).Length -le 0) {
+              throw "Missing or empty release artifact: $path"
+            }
+          }
+
+          $lines = Get-Content $sumsFile | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          if ($lines.Count -lt 2) {
+            throw "Expected at least 2 entries in SHA256SUMS, got $($lines.Count)"
+          }
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([0-9a-f]{64})\s+(.+)$') {
+              throw "Malformed SHA256SUMS line: $line"
+            }
+            $expectedHash = $Matches[1]
+            $fileName = $Matches[2].Trim()
+            $actualHash = (Get-FileHash -Path (Join-Path $outDir $fileName) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "SHA256 mismatch for $fileName (expected $expectedHash, got $actualHash)"
+            }
+          }
+          Get-Content $sumsFile
+
+      - name: Upload workflow artifact for manual dispatch runs
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v5
+        with:
+          name: oro-proxy-windows-release-${{ steps.meta.outputs.semver }}
+          path: |
+            dist/windows-release/*.exe
+            dist/windows-release/*.zip
+            dist/windows-release/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release for windows-v* tags
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/windows-v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          SEMVER_VERSION: ${{ steps.meta.outputs.semver }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          ARTIFACT_PREFIX: ${{ steps.meta.outputs.artifact_prefix }}
+          PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $PWD 'dist\windows-release'
+          $assets = @(
+            (Join-Path $outDir "$($env:ARTIFACT_PREFIX)-setup.exe"),
+            (Join-Path $outDir "$($env:ARTIFACT_PREFIX)-portable.zip"),
+            (Join-Path $outDir 'SHA256SUMS')
+          )
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'windows-release-notes.md'
+          $notes = @"
+          ## Oro Proxy Windows Client ($($env:SEMVER_VERSION))
+
+          ### Downloads
+          - **Installer**: ``$($env:ARTIFACT_PREFIX)-setup.exe`` (self-extracting archive launching the native Oro Proxy Setup Wizard)
+          - **Portable**: ``$($env:ARTIFACT_PREFIX)-portable.zip`` (extract and run ``oro-windows-ui.exe``, data stays local)
+          - **Checksums**: ``SHA256SUMS``
+
+          ### Integrity Verification (PowerShell)
+          ``````powershell
+          Get-FileHash .\$($env:ARTIFACT_PREFIX)-setup.exe -Algorithm SHA256
+          ``````
+
+          > Noncommercial bundle notice: builds with ``tsubasa-noncommercial`` include ``github.com/AFK-in-RL/tsubasa`` under ``PolyForm-Noncommercial-1.0.0`` (``LICENSE-TSUBASA.txt`` and ``NOTICE.txt`` are bundled inside the installer and ZIP archive).
+          "@
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
+          $viewOut = & gh release view $env:TAG_NAME --repo $env:REPO_NAME 2>&1
+          $viewCode = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          $exists = $false
+          if ($viewCode -eq 0) {
+            $exists = $true
+          } elseif (($viewOut | Out-String) -notmatch 'release not found') {
+            throw "Failed to query GitHub Release status (exit $viewCode): $($viewOut | Out-String)"
+          }
+
+          if ($exists) {
+            & gh release upload $env:TAG_NAME @assets --clobber --repo $env:REPO_NAME
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & gh release edit $env:TAG_NAME --notes-file $notesFile --repo $env:REPO_NAME
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $createArgs = @(
+              'release', 'create', $env:TAG_NAME
+            ) + $assets + @(
+              '--repo', $env:REPO_NAME,
+              '--title', "Oro Proxy Windows $($env:SEMVER_VERSION)",
+              '--notes-file', $notesFile,
+              '--generate-notes'
+            )
+            if (-not [string]::IsNullOrWhiteSpace($env:PREV_TAG)) {
+              $createArgs += @('--notes-start-tag', $env:PREV_TAG)
+            }
+            if ($env:IS_PRERELEASE -eq 'true') {
+              $createArgs += '--prerelease'
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Stop sccache server on self-hosted Windows
+        if: always() && runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            sccache --stop-server 2>$null | Out-Null
+            $global:LASTEXITCODE = 0
+          }
