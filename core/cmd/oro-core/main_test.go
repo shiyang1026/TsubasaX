@@ -37,6 +37,8 @@ func TestCLICheckAndVersionCommands(t *testing.T) {
 		assert.Contains(t, payload.Capabilities.Inbounds, "tun")
 		assert.Contains(t, payload.Capabilities.Inbounds, "mixed")
 		assert.Contains(t, payload.Capabilities.Outbounds, "direct")
+		assert.Contains(t, payload.Capabilities.Outbounds, "fallback")
+		assert.Contains(t, payload.Capabilities.Outbounds, "loadbalance")
 	})
 
 	t.Run("check valid config file", func(t *testing.T) {

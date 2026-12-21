@@ -15,6 +15,7 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	boxlog "github.com/sagernet/sing-box/log"
@@ -31,8 +32,9 @@ import (
 var Version = "dev"
 
 type (
-	OutboundPlugin = registry.OutboundPlugin
-	Capabilities   = registry.Capabilities
+	OutboundPlugin       = registry.OutboundPlugin
+	Capabilities         = registry.Capabilities
+	ControlRouteProvider = controlapi.RouteProvider
 )
 
 type Options struct {
@@ -47,6 +49,7 @@ type Options struct {
 	AttachLogWriter      boxlog.PlatformWriter
 	LocalDNSTransport    dns.TransportConstructorFunc[option.LocalDNSServerOptions]
 	ExtraOutboundPlugins []OutboundPlugin
+	ExtraControlRoutes   []ControlRouteProvider
 }
 
 type instanceState uint8
@@ -135,6 +138,7 @@ func buildContext(ctx context.Context, opts Options) (context.Context, error) {
 	}
 	regCtx, err := registry.Context(ctx, registry.Options{
 		ExtraOutboundPlugins: opts.ExtraOutboundPlugins,
+		ExtraControlRoutes:   opts.ExtraControlRoutes,
 		LocalDNSTransport:    opts.LocalDNSTransport,
 	})
 	if err != nil {
@@ -207,6 +211,9 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 	}
 
 	runCtx, cancel := context.WithCancel(regCtx)
+	runCtx = service.ContextWithDefaultRegistry(runCtx)
+	historyStorage := urltest.NewHistoryStorage()
+	runCtx = service.ContextWithPtr(runCtx, historyStorage)
 	controlRuntime := controlapi.NewRuntime()
 	runCtx = controlapi.WithRuntime(runCtx, controlRuntime)
 	if opts.PlatformInterface != nil {
@@ -226,15 +233,14 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 		b.LogFactory().AttachPlatformWriter(opts.AttachLogWriter)
 	}
 	if controlRuntime.Handler() == nil {
-		if providers := controlapi.RouteProvidersFromContext(regCtx); len(providers) > 0 {
-			extMux, muxErr := controlapi.BuildExtensionMux(b.Outbound(), providers)
-			if muxErr != nil {
-				cancel()
-				_ = b.Close()
-				return nil, fmt.Errorf("build in-process control api routes: %w", muxErr)
-			}
-			controlRuntime.SetHandler(extMux)
+		providers := append([]controlapi.RouteProvider{controlapi.CoreGroupsProvider(historyStorage)}, controlapi.RouteProvidersFromContext(regCtx)...)
+		extMux, muxErr := controlapi.BuildExtensionMux(b.Outbound(), providers)
+		if muxErr != nil {
+			cancel()
+			_ = b.Close()
+			return nil, fmt.Errorf("build in-process control api routes: %w", muxErr)
 		}
+		controlRuntime.SetHandler(extMux)
 	}
 
 	return &Instance{
@@ -347,6 +353,28 @@ func (i *Instance) ControlAPIAddr() string {
 		return ""
 	}
 	return rt.Addr()
+}
+
+func (i *Instance) ControlAPISecret() string {
+	i.mu.Lock()
+	rt := i.controlAPI
+	closed := i.state == stateClosing || i.state == stateClosed
+	i.mu.Unlock()
+	if closed || rt == nil {
+		return ""
+	}
+	return rt.Secret()
+}
+
+func (i *Instance) ControlAPITransport() string {
+	i.mu.Lock()
+	rt := i.controlAPI
+	closed := i.state == stateClosing || i.state == stateClosed
+	i.mu.Unlock()
+	if closed || rt == nil {
+		return ""
+	}
+	return rt.Transport()
 }
 
 func (i *Instance) ControlAPIHandler() http.Handler {

@@ -2,25 +2,40 @@ package controlapi
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
+	sgroup "github.com/sagernet/sing-box/protocol/group"
+	N "github.com/sagernet/sing/common/network"
+
+	orogroup "github.com/allrealai/oro-proxy/core/internal/group"
 )
 
-const ExtensionPrefix = "/oro/"
+const (
+	ExtensionPrefix  = "/oro/"
+	bearerTokenBytes = 32
+	groupsRoutePath  = "/oro/groups"
+)
 
 type RouteProvider func(outbounds adapter.OutboundManager) map[string]http.Handler
 
 type Runtime struct {
-	mu      sync.RWMutex
-	addr    string
-	handler http.Handler
+	mu        sync.RWMutex
+	addr      string
+	secret    string
+	transport string
+	handler   http.Handler
 }
 
 func NewRuntime() *Runtime {
@@ -45,6 +60,42 @@ func (r *Runtime) Addr() string {
 	return r.addr
 }
 
+func (r *Runtime) SetSecret(secret string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.secret = secret
+	r.mu.Unlock()
+}
+
+func (r *Runtime) Secret() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.secret
+}
+
+func (r *Runtime) SetTransport(transport string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.transport = transport
+	r.mu.Unlock()
+}
+
+func (r *Runtime) Transport() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.transport
+}
+
 func (r *Runtime) SetHandler(handler http.Handler) {
 	if r == nil {
 		return
@@ -61,6 +112,14 @@ func (r *Runtime) Handler() http.Handler {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.handler
+}
+
+func GenerateBearerToken() (string, error) {
+	raw := make([]byte, bearerTokenBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate control api bearer token: %w", err)
+	}
+	return hex.EncodeToString(raw), nil
 }
 
 type (
@@ -110,7 +169,7 @@ func BuildExtensionMux(outbounds adapter.OutboundManager, providers []RouteProvi
 		routes := provider(outbounds)
 		for pattern, handler := range routes {
 			if !strings.HasPrefix(pattern, ExtensionPrefix) {
-				return nil, fmt.Errorf("control api extension route %q must start with %q", pattern, ExtensionPrefix)
+				return nil, fmt.Errorf("%w: %q", ErrExtensionPrefix, pattern)
 			}
 			if handler == nil {
 				return nil, fmt.Errorf("control api extension route %q handler must not be nil", pattern)
@@ -125,6 +184,135 @@ func BuildExtensionMux(outbounds adapter.OutboundManager, providers []RouteProvi
 	return mux, nil
 }
 
+type GroupInfo struct {
+	Tag         string            `json:"tag"`
+	Type        string            `json:"type"`
+	DisplayType string            `json:"display_type"`
+	Now         string            `json:"now"`
+	All         []string          `json:"all"`
+	UDP         bool              `json:"udp"`
+	Strategy    string            `json:"strategy,omitempty"`
+	DelayMS     uint16            `json:"delay_ms,omitempty"`
+	Delays      map[string]uint16 `json:"delays,omitempty"`
+}
+
+func CoreGroupsProvider(history *urltest.HistoryStorage) RouteProvider {
+	return func(outbounds adapter.OutboundManager) map[string]http.Handler {
+		return map[string]http.Handler{
+			groupsRoutePath: GroupsHandler(outbounds, history),
+		}
+	}
+}
+
+func BuildGroupInfo(ob adapter.Outbound, outbounds adapter.OutboundManager, history *urltest.HistoryStorage) (GroupInfo, bool) {
+	var (
+		all      []string
+		now      string
+		strategy string
+	)
+	switch typed := ob.(type) {
+	case adapter.OutboundGroup:
+		all = typed.All()
+		if selected := typed.Selected(N.NetworkTCP); selected != nil {
+			now = selected.Tag()
+		}
+	case orogroup.Inspector:
+		all = typed.All()
+		now = typed.Now(N.NetworkTCP)
+		strategy = typed.Strategy()
+	default:
+		return GroupInfo{}, false
+	}
+
+	info := GroupInfo{
+		Tag:         ob.Tag(),
+		Type:        ob.Type(),
+		DisplayType: orogroup.DisplayName(ob.Type()),
+		Now:         now,
+		All:         all,
+		UDP:         slices.Contains(ob.Network(), N.NetworkUDP),
+		Strategy:    strategy,
+	}
+	if history != nil {
+		if h := history.LoadURLTestHistory(sgroup.RealTag(ob, N.NetworkTCP)); h != nil {
+			info.DelayMS = h.Delay
+		}
+		delays := make(map[string]uint16)
+		for _, memberTag := range info.All {
+			if outbounds == nil {
+				continue
+			}
+			member, loaded := outbounds.Outbound(memberTag)
+			if !loaded {
+				continue
+			}
+			if mh := history.LoadURLTestHistory(sgroup.RealTag(member, N.NetworkTCP)); mh != nil {
+				delays[memberTag] = mh.Delay
+			}
+		}
+		if len(delays) > 0 {
+			info.Delays = delays
+		}
+	}
+	return info, true
+}
+
+func GroupsHandler(outbounds adapter.OutboundManager, history *urltest.HistoryStorage) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": "method not allowed"})
+			return
+		}
+
+		items := make([]GroupInfo, 0)
+		if outbounds != nil {
+			for _, ob := range outbounds.Outbounds() {
+				if info, ok := BuildGroupInfo(ob, outbounds, history); ok {
+					items = append(items, info)
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"groups": items})
+	})
+}
+
+func isWebSocketStreamRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		return false
+	}
+	if !headerContainsToken(r.Header, "Connection", "upgrade") {
+		return false
+	}
+	if slices.Contains(strings.Split(r.URL.Path, "/"), "..") {
+		return false
+	}
+	switch path.Clean(r.URL.Path) {
+	case "/traffic", "/logs", "/connections":
+		return true
+	default:
+		return false
+	}
+}
+
+func headerContainsToken(hdr http.Header, key, token string) bool {
+	for _, raw := range hdr.Values(key) {
+		for part := range strings.SplitSeq(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func AuthMiddleware(secret string) func(http.Handler) http.Handler {
 	secretBytes := []byte(secret)
 	return func(next http.Handler) http.Handler {
@@ -134,9 +322,8 @@ func AuthMiddleware(secret string) func(http.Handler) http.Handler {
 				return
 			}
 
-			// Allow WebSocket ?token= only on non-/oro/ Clash streaming endpoints when query token is supplied;
-			// native clients using Authorization: Bearer on WebSocket upgrades fall through to header auth.
-			if !strings.HasPrefix(r.URL.Path, ExtensionPrefix) && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			// Allow ?token= strictly on GET WebSocket upgrades for Clash streaming endpoints.
+			if isWebSocketStreamRequest(r) {
 				if token := r.URL.Query().Get("token"); token != "" {
 					if constantTimeEquals(token, secretBytes) {
 						next.ServeHTTP(w, r)

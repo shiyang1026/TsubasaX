@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	github.com/AFK-in-RL/tsubasa v1.300.7
+	github.com/Microsoft/go-winio v0.6.4
 	github.com/allrealai/oro-proxy/pkg/logging v0.0.0
 	github.com/sagernet/cors v1.2.1
 	github.com/sagernet/gomobile v0.1.13
@@ -11,6 +12,7 @@ require (
 	github.com/sagernet/sing v0.9.7-0.20261215065025-7151e5119da6
 	github.com/sagernet/sing-box v1.14.10
 	github.com/sagernet/sing-tun v0.9.7-0.20261215065133-72d5a0b1f096
+	github.com/sagernet/ws v0.0.0-20231204124109-acfe8907c854
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/sys v0.50.0
 )
@@ -61,7 +63,6 @@ require (
 	github.com/sagernet/sing-vmess v0.2.9-0.20261130040717-f97239c0f17e // indirect
 	github.com/sagernet/smux v1.5.50-sing-box-mod.1 // indirect
 	github.com/sagernet/wireguard-go v0.0.8-0.20261213132849-e688beddfd07 // indirect
-	github.com/sagernet/ws v0.0.0-20231204124109-acfe8907c854 // indirect
 	github.com/vishvananda/netns v0.0.5 // indirect
 	github.com/zeebo/blake3 v0.2.4 // indirect
 	go.uber.org/multierr v1.11.0 // indirect

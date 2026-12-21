@@ -1,0 +1,257 @@
+package group_test
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/log"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/allrealai/oro-proxy/core/internal/group"
+)
+
+type fakeOutbound struct {
+	outbound.Adapter
+	failDial atomic.Bool
+	usePipe  atomic.Bool
+	dialed   atomic.Int64
+	dialFn   func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error)
+}
+
+func newFakeOutbound(tag string, dialFn func(context.Context, string, M.Socksaddr) (net.Conn, error)) *fakeOutbound {
+	return &fakeOutbound{
+		Adapter: outbound.NewAdapter("stub", tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
+		dialFn:  dialFn,
+	}
+}
+
+func (f *fakeOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	f.dialed.Add(1)
+	if f.failDial.Load() {
+		return nil, errors.New("dial failed")
+	}
+	if !f.usePipe.Load() && f.dialFn != nil {
+		return f.dialFn(ctx, network, destination)
+	}
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, nil
+}
+
+func (f *fakeOutbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.New("unsupported")
+}
+
+type fakeOutboundManager struct {
+	items map[string]adapter.Outbound
+	order []adapter.Outbound
+}
+
+func newFakeOutboundManager(obs ...adapter.Outbound) *fakeOutboundManager {
+	m := &fakeOutboundManager{
+		items: make(map[string]adapter.Outbound, len(obs)),
+		order: obs,
+	}
+	for _, ob := range obs {
+		m.items[ob.Tag()] = ob
+	}
+	return m
+}
+
+func (m *fakeOutboundManager) Start(adapter.StartStage, *adapter.Scope) error { return nil }
+func (m *fakeOutboundManager) Outbounds() []adapter.Outbound                  { return m.order }
+func (m *fakeOutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
+	ob, ok := m.items[tag]
+	return ob, ok
+}
+func (m *fakeOutboundManager) Default() adapter.Outbound { return m.order[0] }
+func (m *fakeOutboundManager) Create(context.Context, adapter.Router, log.ContextLogger, string, string, any) error {
+	return nil
+}
+
+func newTestGroupContext(t *testing.T, mgr adapter.OutboundManager) (context.Context, *urltest.HistoryStorage) {
+	t.Helper()
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	history := urltest.NewHistoryStorage()
+	ctx = service.ContextWithPtr(ctx, history)
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, mgr)
+	return ctx, history
+}
+
+func TestFallbackSelectsFirstHealthyNodeAndFailsOver(t *testing.T) {
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer probeSrv.Close()
+
+	realDial := func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, dst.String())
+	}
+
+	n1 := newFakeOutbound("node-1", realDial)
+	n2 := newFakeOutbound("node-2", realDial)
+	n3 := newFakeOutbound("node-3", realDial)
+	mgr := newFakeOutboundManager(n1, n2, n3)
+	ctx, history := newTestGroupContext(t, mgr)
+	logger := log.NewNOPFactory().NewLogger("fallback-test")
+
+	raw, err := group.NewFallback(ctx, nil, logger, "fb", group.FallbackOutboundOptions{
+		Outbounds: []string{"node-1", "node-2", "node-3"},
+		URL:       probeSrv.URL,
+	})
+	require.NoError(t, err)
+	fb := raw.(*group.Fallback)
+
+	scope := adapter.NewScope(ctx, logger)
+	require.NoError(t, fb.Start(adapter.StartStateStart, scope))
+	require.NoError(t, fb.Start(adapter.StartStateStarted, scope))
+	defer func() { assert.NoError(t, scope.Close()) }()
+
+	// Wait briefly for PostStart probe or trigger forced check with node-1 down.
+	n1.failDial.Store(true)
+	require.Eventually(t, func() bool {
+		delays, testErr := fb.URLTest(context.Background())
+		return testErr == nil && len(delays) > 0
+	}, 3*time.Second, 20*time.Millisecond)
+	assert.Equal(t, "node-2", fb.Selected(N.NetworkTCP).Tag())
+
+	// If node-2 fails during dial, Fallback invalidates node-2 and fails over to node-3.
+	n2.failDial.Store(true)
+	_, dialErr := fb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:80"))
+	require.Error(t, dialErr)
+	assert.Nil(t, history.LoadURLTestHistory("node-2"))
+	assert.Equal(t, "node-3", fb.Selected(N.NetworkTCP).Tag())
+
+	// Once node-1 recovers and InterfaceUpdated runs, priority order restores node-1.
+	n1.failDial.Store(false)
+	fb.InterfaceUpdated(context.Background())
+	require.Eventually(t, func() bool {
+		return fb.Selected(N.NetworkTCP).Tag() == "node-1"
+	}, 3*time.Second, 20*time.Millisecond)
+}
+
+func TestLoadBalanceRoundRobinAndConsistentHashing(t *testing.T) {
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer probeSrv.Close()
+
+	realDial := func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, dst.String())
+	}
+
+	t.Run("round-robin excludes unhealthy nodes and distributes sequentially", func(t *testing.T) {
+		n1 := newFakeOutbound("n1", realDial)
+		n2 := newFakeOutbound("n2", realDial)
+		n3 := newFakeOutbound("n3", realDial)
+		n2.failDial.Store(true)
+
+		mgr := newFakeOutboundManager(n1, n2, n3)
+		ctx, _ := newTestGroupContext(t, mgr)
+		logger := log.NewNOPFactory().NewLogger("lb-rr")
+
+		raw, err := group.NewLoadBalance(ctx, nil, logger, "lb", group.LoadBalanceOutboundOptions{
+			Outbounds: []string{"n1", "n2", "n3"},
+			URL:       probeSrv.URL,
+			Strategy:  group.StrategyRoundRobin,
+		})
+		require.NoError(t, err)
+		lb := raw.(*group.LoadBalance)
+
+		scope := adapter.NewScope(ctx, logger)
+		require.NoError(t, lb.Start(adapter.StartStateStart, scope))
+		require.NoError(t, lb.Start(adapter.StartStateStarted, scope))
+		defer func() { assert.NoError(t, scope.Close()) }()
+
+		require.Eventually(t, func() bool {
+			delays, testErr := lb.URLTest(context.Background())
+			return testErr == nil && len(delays) == 2
+		}, 3*time.Second, 20*time.Millisecond)
+
+		n1.dialed.Store(0)
+		n2.dialed.Store(0)
+		n3.dialed.Store(0)
+		n1.usePipe.Store(true)
+		n3.usePipe.Store(true)
+
+		for range 4 {
+			conn, dialErr := lb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:443"))
+			require.NoError(t, dialErr)
+			_ = conn.Close()
+		}
+		assert.Equal(t, int64(2), n1.dialed.Load())
+		assert.Equal(t, int64(0), n2.dialed.Load())
+		assert.Equal(t, int64(2), n3.dialed.Load())
+	})
+
+	t.Run("consistent-hashing maps identical destination to same healthy node", func(t *testing.T) {
+		n1 := newFakeOutbound("n1", nil)
+		n2 := newFakeOutbound("n2", nil)
+		n3 := newFakeOutbound("n3", nil)
+		mgr := newFakeOutboundManager(n1, n2, n3)
+		ctx, history := newTestGroupContext(t, mgr)
+		now := time.Now()
+		for _, tag := range []string{"n1", "n2", "n3"} {
+			history.StoreURLTestHistory(tag, &adapter.URLTestHistory{Time: now, Delay: 20})
+		}
+
+		logger := log.NewNOPFactory().NewLogger("lb-hash")
+		raw, err := group.NewLoadBalance(ctx, nil, logger, "lb-hash", group.LoadBalanceOutboundOptions{
+			Outbounds: []string{"n1", "n2", "n3"},
+			Strategy:  group.StrategyConsistentHashing,
+		})
+		require.NoError(t, err)
+		lb := raw.(*group.LoadBalance)
+
+		scope := adapter.NewScope(ctx, logger)
+		require.NoError(t, lb.Start(adapter.StartStateStart, scope))
+
+		dst := M.ParseSocksaddr("api.example.com:443")
+		for range 5 {
+			conn, dialErr := lb.DialContext(context.Background(), N.NetworkTCP, dst)
+			require.NoError(t, dialErr)
+			_ = conn.Close()
+		}
+		totalDials := n1.dialed.Load() + n2.dialed.Load() + n3.dialed.Load()
+		assert.Equal(t, int64(5), totalDials)
+		var activeNodes int
+		for _, n := range []*fakeOutbound{n1, n2, n3} {
+			if n.dialed.Load() > 0 {
+				activeNodes++
+				assert.Equal(t, int64(5), n.dialed.Load())
+			}
+		}
+		assert.Equal(t, 1, activeNodes)
+	})
+
+	t.Run("rejects invalid strategy and duplicate tags", func(t *testing.T) {
+		ctx, _ := newTestGroupContext(t, newFakeOutboundManager())
+		logger := log.NewNOPFactory().NewLogger("lb-err")
+
+		_, err := group.NewLoadBalance(ctx, nil, logger, "bad", group.LoadBalanceOutboundOptions{
+			Outbounds: []string{"a"},
+			Strategy:  "random-invalid",
+		})
+		require.Error(t, err)
+
+		_, err = group.NewFallback(ctx, nil, logger, "dup", group.FallbackOutboundOptions{
+			Outbounds: []string{"a", "a"},
+		})
+		require.Error(t, err)
+	})
+}

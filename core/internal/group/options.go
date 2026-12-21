@@ -1,0 +1,80 @@
+package group
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/common/json/badoption"
+)
+
+const (
+	TypeFallback    = "fallback"
+	TypeLoadBalance = "loadbalance"
+
+	StrategyRoundRobin        = "round-robin"
+	StrategyConsistentHashing = "consistent-hashing"
+)
+
+type Inspector interface {
+	adapter.Outbound
+	All() []string
+	Now(network string) string
+	Strategy() string
+}
+
+type DelayTestable interface {
+	Inspector
+	URLTest(ctx context.Context) (map[string]uint16, error)
+	PerformUpdateCheck()
+}
+
+type FallbackOutboundOptions struct {
+	Outbounds                 []string           `json:"outbounds" reference:"outbound"`
+	URL                       string             `json:"url,omitempty"`
+	Interval                  badoption.Duration `json:"interval,omitempty"`
+	IdleTimeout               badoption.Duration `json:"idle_timeout,omitempty"`
+	InterruptExistConnections bool               `json:"interrupt_exist_connections,omitempty"`
+}
+
+type LoadBalanceOutboundOptions struct {
+	Outbounds                 []string           `json:"outbounds" reference:"outbound"`
+	URL                       string             `json:"url,omitempty"`
+	Interval                  badoption.Duration `json:"interval,omitempty"`
+	IdleTimeout               badoption.Duration `json:"idle_timeout,omitempty"`
+	Strategy                  string             `json:"strategy,omitempty"`
+	InterruptExistConnections bool               `json:"interrupt_exist_connections,omitempty"`
+}
+
+func DisplayName(outboundType string) string {
+	switch outboundType {
+	case TypeFallback:
+		return "Fallback"
+	case TypeLoadBalance:
+		return "LoadBalance"
+	case C.TypeBlock:
+		return "Reject"
+	default:
+		return C.ProxyDisplayName(outboundType)
+	}
+}
+
+func validateGroupTags(tags []string) error {
+	if len(tags) == 0 {
+		return errors.New("missing outbound tags")
+	}
+	seen := make(map[string]struct{}, len(tags))
+	for _, tag := range tags {
+		if strings.TrimSpace(tag) == "" {
+			return errors.New("outbound tag must not be empty")
+		}
+		if _, dup := seen[tag]; dup {
+			return fmt.Errorf("duplicate outbound tag: %s", tag)
+		}
+		seen[tag] = struct{}{}
+	}
+	return nil
+}

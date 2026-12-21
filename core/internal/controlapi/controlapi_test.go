@@ -67,6 +67,7 @@ func TestAuthMiddleware(t *testing.T) {
 
 	cases := []struct {
 		name   string
+		method string
 		target string
 		header map[string]string
 		want   int
@@ -95,16 +96,37 @@ func TestAuthMiddleware(t *testing.T) {
 			want:   http.StatusOK,
 		},
 		{
-			name:   "websocket valid query token accepted",
+			name:   "websocket valid query token accepted on stream path",
+			target: "/traffic?token=super-secret-token",
+			header: map[string]string{"Upgrade": "WebSocket", "Connection": "keep-alive, Upgrade"},
+			want:   http.StatusOK,
+		},
+		{
+			name:   "websocket query token rejected without Connection upgrade",
 			target: "/traffic?token=super-secret-token",
 			header: map[string]string{"Upgrade": "websocket"},
-			want:   http.StatusOK,
+			want:   http.StatusUnauthorized,
+		},
+		{
+			name:   "forged websocket header rejected on REST write endpoint",
+			method: http.MethodPatch,
+			target: "/configs?token=super-secret-token",
+			header: map[string]string{"Upgrade": "websocket", "Connection": "Upgrade"},
+			want:   http.StatusUnauthorized,
+		},
+		{
+			name:   "forged websocket header rejected on DELETE connections",
+			method: http.MethodDelete,
+			target: "/connections?token=super-secret-token",
+			header: map[string]string{"Upgrade": "websocket", "Connection": "Upgrade"},
+			want:   http.StatusUnauthorized,
 		},
 		{
 			name:   "websocket bearer header accepted without query token",
 			target: "/traffic",
 			header: map[string]string{
 				"Upgrade":       "websocket",
+				"Connection":    "Upgrade",
 				"Authorization": "Bearer super-secret-token",
 			},
 			want: http.StatusOK,
@@ -112,21 +134,25 @@ func TestAuthMiddleware(t *testing.T) {
 		{
 			name:   "websocket query token rejected on /oro extension path",
 			target: "/oro/tsubasa/telemetry?token=super-secret-token",
-			header: map[string]string{"Upgrade": "websocket"},
+			header: map[string]string{"Upgrade": "websocket", "Connection": "Upgrade"},
 			want:   http.StatusUnauthorized,
 		},
 		{
 			name:   "websocket invalid query token rejected",
 			target: "/traffic?token=wrong",
-			header: map[string]string{"Upgrade": "websocket"},
+			header: map[string]string{"Upgrade": "websocket", "Connection": "Upgrade"},
 			want:   http.StatusUnauthorized,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			method := tc.method
+			if method == "" {
+				method = http.MethodGet
+			}
 			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			req := httptest.NewRequest(method, tc.target, nil)
 			for k, v := range tc.header {
 				req.Header.Set(k, v)
 			}
@@ -134,4 +160,51 @@ func TestAuthMiddleware(t *testing.T) {
 			assert.Equal(t, tc.want, rec.Code)
 		})
 	}
+}
+
+func TestParseControllerAddrSecurityBoundaries(t *testing.T) {
+	valid := []struct {
+		raw      string
+		wantKind controlapi.TransportKind
+	}{
+		{raw: "", wantKind: controlapi.TransportNone},
+		{raw: "127.0.0.1:9090", wantKind: controlapi.TransportTCP},
+		{raw: "127.0.0.1:0", wantKind: controlapi.TransportTCP},
+		{raw: "[::1]:9090", wantKind: controlapi.TransportTCP},
+		{raw: "localhost:9090", wantKind: controlapi.TransportTCP},
+		{raw: "unix:///tmp/oro-core.sock", wantKind: controlapi.TransportUnix},
+		{raw: "/tmp/oro-core.sock", wantKind: controlapi.TransportUnix},
+		{raw: `\\.\pipe\oro-core-control`, wantKind: controlapi.TransportNamedPipe},
+		{raw: `npipe://\\.\pipe\oro-core-control`, wantKind: controlapi.TransportNamedPipe},
+	}
+	for _, tc := range valid {
+		kind, _, err := controlapi.ParseControllerAddr(tc.raw)
+		require.NoError(t, err, "raw=%q", tc.raw)
+		assert.Equal(t, tc.wantKind, kind, "raw=%q", tc.raw)
+	}
+
+	rejected := []string{
+		"0.0.0.0:9090",
+		"[::]:9090",
+		":9090",
+		"192.168.1.10:9090",
+		"example.com:9090",
+		"unix://",
+		`\\.\pipe\`,
+		"npipe://invalid",
+	}
+	for _, raw := range rejected {
+		_, _, err := controlapi.ParseControllerAddr(raw)
+		require.Error(t, err, "must reject non-loopback or malformed address %q", raw)
+	}
+}
+
+func TestGenerateBearerTokenIsRandomAndSufficientEntropy(t *testing.T) {
+	t1, err := controlapi.GenerateBearerToken()
+	require.NoError(t, err)
+	t2, err := controlapi.GenerateBearerToken()
+	require.NoError(t, err)
+	assert.Len(t, t1, 64)
+	assert.Len(t, t2, 64)
+	assert.NotEqual(t, t1, t2)
 }

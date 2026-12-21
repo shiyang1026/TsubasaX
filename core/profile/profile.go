@@ -1,0 +1,1022 @@
+package profile
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+
+	orogroup "github.com/allrealai/oro-proxy/core/internal/group"
+	"github.com/allrealai/oro-proxy/core/ruleset"
+)
+
+type (
+	Platform          string
+	InboundMode       string
+	OutboundMode      string
+	RemoteDNSProtocol string
+	DirectDNSProtocol string
+)
+
+const (
+	PlatformDesktop Platform = "desktop"
+	PlatformIOS     Platform = "ios"
+	PlatformAndroid Platform = "android"
+
+	InboundSystemProxy InboundMode = "system_proxy"
+	InboundTUN         InboundMode = "tun"
+	InboundBoth        InboundMode = "both"
+
+	ModeRule   OutboundMode = "Rule"
+	ModeGlobal OutboundMode = "Global"
+	ModeDirect OutboundMode = "Direct"
+
+	DNSProtocolDoH   RemoteDNSProtocol = "doh"
+	DNSProtocolDoT   RemoteDNSProtocol = "dot"
+	DNSProtocolDoQ   RemoteDNSProtocol = "doq"
+	DirectDNSDoH     DirectDNSProtocol = "doh"
+	DirectDNSDoT     DirectDNSProtocol = "dot"
+	DirectDNSUDP     DirectDNSProtocol = "udp"
+	DirectDNSLocal   DirectDNSProtocol = "local"
+	DefaultURLTest   string            = "https://www.gstatic.com/generate_204"
+	DefaultFakeIPv4  string            = "198.18.0.0/15"
+	DefaultFakeIPv6  string            = "fc00::/18"
+	DefaultTUNIPv4   string            = "172.19.0.1/30"
+	DefaultTUNIPv6   string            = "fdfe:dcba:9876::1/126"
+	DefaultMixedHost string            = "127.0.0.1"
+	DefaultMixedPort uint16            = 7890
+)
+
+const (
+	GroupDefault   = "默认出口"
+	GroupAI        = "AI 专线"
+	GroupDirectCN  = "国内直连"
+	GroupAuto      = "自动选择"
+	GroupFallback  = "故障转移"
+	OutboundDirect = "direct"
+	OutboundBlock  = "block"
+
+	DNSServerBootstrap = "dns-bootstrap"
+	DNSServerDirect    = "dns-direct"
+	DNSServerRemote    = "dns-remote"
+	DNSServerFakeIP    = "dns-fakeip"
+)
+
+type NodeOutbound struct {
+	Tag string
+	Raw json.RawMessage
+}
+
+type CustomGroup struct {
+	Tag                       string
+	Type                      string
+	Outbounds                 []string
+	Default                   string
+	URL                       string
+	Interval                  string
+	Tolerance                 uint16
+	IdleTimeout               string
+	Strategy                  string
+	InterruptExistConnections bool
+}
+
+type UserRule struct {
+	Domain        []string
+	DomainSuffix  []string
+	DomainKeyword []string
+	DomainRegex   []string
+	IPCIDR        []string
+	ProcessName   []string
+	Outbound      string
+	Reject        bool
+}
+
+type MixedConfig struct {
+	Listen         string
+	ListenPort     uint16
+	SetSystemProxy bool
+}
+
+type TUNConfig struct {
+	InterfaceName  string
+	MTU            uint32
+	Stack          string
+	AutoRoute      bool
+	StrictRoute    bool
+	IPv4Address    string
+	IPv6Address    string
+	IncludePackage []string
+	ExcludePackage []string
+}
+
+type DNSConfig struct {
+	DisableFakeIP   bool
+	FakeIPv4Range   string
+	FakeIPv6Range   string
+	RemoteProtocol  RemoteDNSProtocol
+	RemoteServer    string
+	RemotePort      uint16
+	RemotePath      string
+	DirectProtocol  DirectDNSProtocol
+	DirectServer    string
+	DirectPort      uint16
+	DirectPath      string
+	BootstrapServer string
+	EnableIPv6      bool
+}
+
+type ControlAPIConfig struct {
+	Listen         string
+	Secret         string
+	ExternalUI     string
+	AllowedOrigins []string
+}
+
+type Config struct {
+	Platform      Platform
+	InboundMode   InboundMode
+	OutboundMode  OutboundMode
+	Nodes         []NodeOutbound
+	CustomGroups  []CustomGroup
+	UserRules     []UserRule
+	RuleSets      []option.RuleSet
+	Mixed         MixedConfig
+	TUN           TUNConfig
+	DNS           DNSConfig
+	ControlAPI    ControlAPIConfig
+	URLTestURL    string
+	CacheFilePath string
+	LogLevel      string
+	LogDisabled   bool
+}
+
+func Build(cfg Config) ([]byte, error) {
+	platform, err := normalizePlatform(cfg.Platform)
+	if err != nil {
+		return nil, err
+	}
+	inboundMode, err := normalizeInboundMode(cfg.InboundMode)
+	if err != nil {
+		return nil, err
+	}
+	outboundMode, err := normalizeOutboundMode(cfg.OutboundMode)
+	if err != nil {
+		return nil, err
+	}
+
+	inbounds, err := buildInbounds(platform, inboundMode, cfg)
+	if err != nil {
+		return nil, err
+	}
+	outbounds, outboundTags, err := buildOutbounds(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	ruleSetTags := collectRuleSetTags(cfg.RuleSets)
+	dnsSection, err := buildDNS(cfg, ruleSetTags)
+	if err != nil {
+		return nil, err
+	}
+	routeSection, err := buildRoute(platform, cfg, outboundTags, ruleSetTags)
+	if err != nil {
+		return nil, err
+	}
+
+	doc := map[string]any{
+		"log":       buildLog(cfg),
+		"dns":       dnsSection,
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"route":     routeSection,
+	}
+
+	experimental := buildExperimental(cfg, outboundMode)
+	if len(experimental) > 0 {
+		doc["experimental"] = experimental
+	}
+
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("encode profile config: %w", err)
+	}
+	return out, nil
+}
+
+func normalizePlatform(p Platform) (Platform, error) {
+	switch p {
+	case "", PlatformDesktop:
+		return PlatformDesktop, nil
+	case PlatformIOS, PlatformAndroid:
+		return p, nil
+	default:
+		return "", fmt.Errorf("unsupported platform %q", p)
+	}
+}
+
+func normalizeInboundMode(m InboundMode) (InboundMode, error) {
+	switch m {
+	case "", InboundSystemProxy:
+		return InboundSystemProxy, nil
+	case InboundTUN, InboundBoth:
+		return m, nil
+	default:
+		return "", fmt.Errorf("unsupported inbound mode %q", m)
+	}
+}
+
+func normalizeOutboundMode(m OutboundMode) (OutboundMode, error) {
+	switch OutboundMode(strings.TrimSpace(string(m))) {
+	case "", ModeRule:
+		return ModeRule, nil
+	case ModeGlobal:
+		return ModeGlobal, nil
+	case ModeDirect:
+		return ModeDirect, nil
+	default:
+		return "", fmt.Errorf("unsupported outbound mode %q", m)
+	}
+}
+
+func buildLog(cfg Config) map[string]any {
+	if cfg.LogDisabled {
+		return map[string]any{"disabled": true}
+	}
+	level := strings.TrimSpace(cfg.LogLevel)
+	if level == "" {
+		level = "info"
+	}
+	return map[string]any{
+		"level":     level,
+		"timestamp": true,
+	}
+}
+
+func buildInbounds(platform Platform, mode InboundMode, cfg Config) ([]map[string]any, error) {
+	inbounds := make([]map[string]any, 0, 2)
+
+	if mode == InboundSystemProxy || mode == InboundBoth {
+		listen := strings.TrimSpace(cfg.Mixed.Listen)
+		if listen == "" {
+			listen = DefaultMixedHost
+		}
+		port := cfg.Mixed.ListenPort
+		if port == 0 {
+			port = DefaultMixedPort
+		}
+		mixed := map[string]any{
+			"type":        C.TypeMixed,
+			"tag":         "mixed-in",
+			"listen":      listen,
+			"listen_port": port,
+		}
+		if cfg.Mixed.SetSystemProxy {
+			mixed["set_system_proxy"] = true
+		}
+		inbounds = append(inbounds, mixed)
+	}
+
+	if mode == InboundTUN || mode == InboundBoth {
+		ipv4 := strings.TrimSpace(cfg.TUN.IPv4Address)
+		if ipv4 == "" {
+			ipv4 = DefaultTUNIPv4
+		}
+		if _, err := netip.ParsePrefix(ipv4); err != nil {
+			return nil, fmt.Errorf("invalid tun ipv4 address %q: %w", ipv4, err)
+		}
+		addrs := []string{ipv4}
+		if cfg.DNS.EnableIPv6 {
+			ipv6 := strings.TrimSpace(cfg.TUN.IPv6Address)
+			if ipv6 == "" {
+				ipv6 = DefaultTUNIPv6
+			}
+			if _, err := netip.ParsePrefix(ipv6); err != nil {
+				return nil, fmt.Errorf("invalid tun ipv6 address %q: %w", ipv6, err)
+			}
+			addrs = append(addrs, ipv6)
+		}
+
+		stack := strings.TrimSpace(cfg.TUN.Stack)
+		if stack == "" {
+			if platform == PlatformDesktop {
+				stack = "mixed"
+			} else {
+				stack = "gvisor"
+			}
+		}
+		switch stack {
+		case "system", "gvisor", "mixed":
+		default:
+			return nil, fmt.Errorf("unsupported tun stack %q", stack)
+		}
+
+		tunInbound := map[string]any{
+			"type":       C.TypeTun,
+			"tag":        "tun-in",
+			"address":    addrs,
+			"dns_mode":   "hijack",
+			"auto_route": cfg.TUN.AutoRoute,
+			"stack":      stack,
+		}
+		if cfg.TUN.StrictRoute {
+			tunInbound["strict_route"] = true
+		}
+		if cfg.TUN.InterfaceName != "" {
+			tunInbound["interface_name"] = cfg.TUN.InterfaceName
+		}
+		if cfg.TUN.MTU > 0 {
+			tunInbound["mtu"] = cfg.TUN.MTU
+		}
+		if len(cfg.TUN.IncludePackage) > 0 {
+			tunInbound["include_package"] = cfg.TUN.IncludePackage
+		}
+		if len(cfg.TUN.ExcludePackage) > 0 {
+			tunInbound["exclude_package"] = cfg.TUN.ExcludePackage
+		}
+		inbounds = append(inbounds, tunInbound)
+	}
+
+	return inbounds, nil
+}
+
+func buildOutbounds(cfg Config) ([]any, map[string]struct{}, error) {
+	reserved := map[string]struct{}{
+		OutboundDirect: {},
+		OutboundBlock:  {},
+		GroupDefault:   {},
+		GroupAI:        {},
+		GroupDirectCN:  {},
+		GroupAuto:      {},
+		GroupFallback:  {},
+	}
+
+	outbounds := make([]any, 0, len(cfg.Nodes)+len(cfg.CustomGroups)+7)
+	declared := make(map[string]struct{}, len(cfg.Nodes)+len(cfg.CustomGroups)+7)
+	nodeTags := make([]string, 0, len(cfg.Nodes))
+
+	for i, node := range cfg.Nodes {
+		tag := strings.TrimSpace(node.Tag)
+		if tag == "" {
+			return nil, nil, fmt.Errorf("node[%d] tag must not be empty", i)
+		}
+		if _, isReserved := reserved[tag]; isReserved {
+			return nil, nil, fmt.Errorf("node[%d] tag %q conflicts with reserved outbound tag", i, tag)
+		}
+		if _, dup := declared[tag]; dup {
+			return nil, nil, fmt.Errorf("duplicate node tag %q", tag)
+		}
+
+		var obj map[string]any
+		if err := json.Unmarshal(node.Raw, &obj); err != nil {
+			return nil, nil, fmt.Errorf("decode node %q outbound json: %w", tag, err)
+		}
+		if obj == nil {
+			return nil, nil, fmt.Errorf("node %q outbound json must be a JSON object", tag)
+		}
+		if existingTag, hasTag := obj["tag"]; hasTag {
+			if existingStr, ok := existingTag.(string); !ok || existingStr != tag {
+				return nil, nil, fmt.Errorf("node %q outbound json tag mismatch (%v)", tag, existingTag)
+			}
+		} else {
+			obj["tag"] = tag
+		}
+		declared[tag] = struct{}{}
+		nodeTags = append(nodeTags, tag)
+		outbounds = append(outbounds, obj)
+	}
+
+	outbounds = append(outbounds,
+		map[string]any{"type": C.TypeDirect, "tag": OutboundDirect},
+		map[string]any{"type": C.TypeBlock, "tag": OutboundBlock},
+	)
+	declared[OutboundDirect] = struct{}{}
+	declared[OutboundBlock] = struct{}{}
+
+	testURL := strings.TrimSpace(cfg.URLTestURL)
+	if testURL == "" {
+		testURL = DefaultURLTest
+	}
+
+	if len(nodeTags) > 0 {
+		outbounds = append(outbounds,
+			map[string]any{
+				"type":      C.TypeURLTest,
+				"tag":       GroupAuto,
+				"outbounds": slices.Clone(nodeTags),
+				"url":       testURL,
+				"interval":  "3m",
+				"tolerance": 50,
+			},
+			map[string]any{
+				"type":      orogroup.TypeFallback,
+				"tag":       GroupFallback,
+				"outbounds": slices.Clone(nodeTags),
+				"url":       testURL,
+				"interval":  "3m",
+			},
+		)
+		declared[GroupAuto] = struct{}{}
+		declared[GroupFallback] = struct{}{}
+
+		defaultMembers := make([]string, 0, len(nodeTags)+3)
+		defaultMembers = append(defaultMembers, GroupAuto, GroupFallback)
+		defaultMembers = append(defaultMembers, nodeTags...)
+		defaultMembers = append(defaultMembers, OutboundDirect)
+
+		aiMembers := make([]string, 0, len(nodeTags)+3)
+		aiMembers = append(aiMembers, GroupDefault, GroupAuto, GroupFallback)
+		aiMembers = append(aiMembers, nodeTags...)
+
+		outbounds = append(outbounds,
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupDefault,
+				"outbounds": defaultMembers,
+				"default":   GroupAuto,
+			},
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupAI,
+				"outbounds": aiMembers,
+				"default":   GroupDefault,
+			},
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupDirectCN,
+				"outbounds": []string{OutboundDirect, GroupDefault},
+				"default":   OutboundDirect,
+			},
+		)
+	} else {
+		outbounds = append(outbounds,
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupDefault,
+				"outbounds": []string{OutboundDirect},
+				"default":   OutboundDirect,
+			},
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupAI,
+				"outbounds": []string{GroupDefault, OutboundDirect},
+				"default":   GroupDefault,
+			},
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupDirectCN,
+				"outbounds": []string{OutboundDirect, GroupDefault},
+				"default":   OutboundDirect,
+			},
+		)
+	}
+	declared[GroupDefault] = struct{}{}
+	declared[GroupAI] = struct{}{}
+	declared[GroupDirectCN] = struct{}{}
+
+	for i, cg := range cfg.CustomGroups {
+		tag := strings.TrimSpace(cg.Tag)
+		if tag == "" {
+			return nil, nil, fmt.Errorf("custom_groups[%d] tag must not be empty", i)
+		}
+		if _, dup := declared[tag]; dup {
+			return nil, nil, fmt.Errorf("duplicate custom group tag %q", tag)
+		}
+		if len(cg.Outbounds) == 0 {
+			return nil, nil, fmt.Errorf("custom group %q outbounds must not be empty", tag)
+		}
+
+		groupType := strings.ToLower(strings.TrimSpace(cg.Type))
+		entry := map[string]any{
+			"type":      groupType,
+			"tag":       tag,
+			"outbounds": slices.Clone(cg.Outbounds),
+		}
+		if cg.InterruptExistConnections {
+			entry["interrupt_exist_connections"] = true
+		}
+
+		switch groupType {
+		case C.TypeSelector:
+			if cg.Default != "" {
+				entry["default"] = cg.Default
+			}
+		case C.TypeURLTest:
+			if cg.URL != "" {
+				entry["url"] = cg.URL
+			} else {
+				entry["url"] = testURL
+			}
+			if cg.Interval != "" {
+				entry["interval"] = cg.Interval
+			}
+			if cg.Tolerance > 0 {
+				entry["tolerance"] = cg.Tolerance
+			}
+			if cg.IdleTimeout != "" {
+				entry["idle_timeout"] = cg.IdleTimeout
+			}
+		case orogroup.TypeFallback:
+			if cg.URL != "" {
+				entry["url"] = cg.URL
+			} else {
+				entry["url"] = testURL
+			}
+			if cg.Interval != "" {
+				entry["interval"] = cg.Interval
+			}
+			if cg.IdleTimeout != "" {
+				entry["idle_timeout"] = cg.IdleTimeout
+			}
+		case orogroup.TypeLoadBalance:
+			if cg.URL != "" {
+				entry["url"] = cg.URL
+			} else {
+				entry["url"] = testURL
+			}
+			if cg.Interval != "" {
+				entry["interval"] = cg.Interval
+			}
+			if cg.IdleTimeout != "" {
+				entry["idle_timeout"] = cg.IdleTimeout
+			}
+			strategy := strings.ToLower(strings.TrimSpace(cg.Strategy))
+			if strategy != "" {
+				if strategy != orogroup.StrategyRoundRobin && strategy != orogroup.StrategyConsistentHashing {
+					return nil, nil, fmt.Errorf("custom group %q unsupported loadbalance strategy %q", tag, cg.Strategy)
+				}
+				entry["strategy"] = strategy
+			}
+		default:
+			return nil, nil, fmt.Errorf("custom group %q unsupported type %q", tag, cg.Type)
+		}
+
+		declared[tag] = struct{}{}
+		outbounds = append(outbounds, entry)
+	}
+
+	return outbounds, declared, nil
+}
+
+func buildDNS(cfg Config, ruleSetTags map[string]struct{}) (map[string]any, error) {
+	servers := make([]map[string]any, 0, 4)
+
+	bootstrapServer := strings.TrimSpace(cfg.DNS.BootstrapServer)
+	if bootstrapServer == "" {
+		servers = append(servers, map[string]any{
+			"type": C.DNSTypeLocal,
+			"tag":  DNSServerBootstrap,
+		})
+	} else {
+		if _, parseErr := netip.ParseAddr(bootstrapServer); parseErr != nil {
+			return nil, fmt.Errorf("invalid dns bootstrap server %q (must be an IP address): %w", bootstrapServer, parseErr)
+		}
+		servers = append(servers, map[string]any{
+			"type":   C.DNSTypeUDP,
+			"tag":    DNSServerBootstrap,
+			"server": bootstrapServer,
+		})
+	}
+
+	directSrv, err := buildDirectDNSServer(cfg.DNS)
+	if err != nil {
+		return nil, err
+	}
+	servers = append(servers, directSrv)
+
+	remoteSrv, err := buildRemoteDNSServer(cfg.DNS)
+	if err != nil {
+		return nil, err
+	}
+	servers = append(servers, remoteSrv)
+
+	fakeIPEnabled := !cfg.DNS.DisableFakeIP
+	if fakeIPEnabled {
+		v4 := strings.TrimSpace(cfg.DNS.FakeIPv4Range)
+		if v4 == "" {
+			v4 = DefaultFakeIPv4
+		}
+		if _, err := netip.ParsePrefix(v4); err != nil {
+			return nil, fmt.Errorf("invalid fakeip inet4_range %q: %w", v4, err)
+		}
+		fakeIPSrv := map[string]any{
+			"type":        C.DNSTypeFakeIP,
+			"tag":         DNSServerFakeIP,
+			"inet4_range": v4,
+		}
+		if cfg.DNS.EnableIPv6 {
+			v6 := strings.TrimSpace(cfg.DNS.FakeIPv6Range)
+			if v6 == "" {
+				v6 = DefaultFakeIPv6
+			}
+			if _, err := netip.ParsePrefix(v6); err != nil {
+				return nil, fmt.Errorf("invalid fakeip inet6_range %q: %w", v6, err)
+			}
+			fakeIPSrv["inet6_range"] = v6
+		}
+		servers = append(servers, fakeIPSrv)
+	}
+
+	dnsRules := make([]map[string]any, 0, 6+len(cfg.UserRules))
+	dnsRules = append(dnsRules, map[string]any{
+		"clash_mode": string(ModeDirect),
+		"server":     DNSServerDirect,
+	})
+
+	fakeIPQueryTypes := []string{"A"}
+	if cfg.DNS.EnableIPv6 {
+		fakeIPQueryTypes = []string{"A", "AAAA"}
+	}
+
+	if fakeIPEnabled {
+		dnsRules = append(dnsRules,
+			map[string]any{
+				"clash_mode": string(ModeGlobal),
+				"query_type": fakeIPQueryTypes,
+				"server":     DNSServerFakeIP,
+			},
+			// Catch non-A/AAAA records (HTTPS/SVCB/TXT) in Global mode so they never fall through to dns-direct.
+			map[string]any{
+				"clash_mode": string(ModeGlobal),
+				"server":     DNSServerRemote,
+			},
+		)
+	} else {
+		dnsRules = append(dnsRules, map[string]any{
+			"clash_mode": string(ModeGlobal),
+			"server":     DNSServerRemote,
+		})
+	}
+
+	// Preserve user-defined domain routing intent during DNS resolution before community rule-sets.
+	for _, ur := range cfg.UserRules {
+		if len(ur.IPCIDR) > 0 {
+			continue
+		}
+		if len(ur.Domain) == 0 && len(ur.DomainSuffix) == 0 && len(ur.DomainKeyword) == 0 && len(ur.DomainRegex) == 0 {
+			continue
+		}
+		buildMatcher := func() map[string]any {
+			m := map[string]any{}
+			if len(ur.Domain) > 0 {
+				m["domain"] = slices.Clone(ur.Domain)
+			}
+			if len(ur.DomainSuffix) > 0 {
+				m["domain_suffix"] = slices.Clone(ur.DomainSuffix)
+			}
+			if len(ur.DomainKeyword) > 0 {
+				m["domain_keyword"] = slices.Clone(ur.DomainKeyword)
+			}
+			if len(ur.DomainRegex) > 0 {
+				m["domain_regex"] = slices.Clone(ur.DomainRegex)
+			}
+			if len(ur.ProcessName) > 0 {
+				m["process_name"] = slices.Clone(ur.ProcessName)
+			}
+			return m
+		}
+		switch {
+		case ur.Reject:
+			dnsRule := buildMatcher()
+			dnsRule["action"] = C.RuleActionTypeReject
+			dnsRules = append(dnsRules, dnsRule)
+		case ur.Outbound == OutboundDirect || ur.Outbound == GroupDirectCN:
+			dnsRule := buildMatcher()
+			dnsRule["server"] = DNSServerDirect
+			dnsRules = append(dnsRules, dnsRule)
+		case fakeIPEnabled:
+			fakeRule := buildMatcher()
+			fakeRule["query_type"] = fakeIPQueryTypes
+			fakeRule["server"] = DNSServerFakeIP
+			remoteRule := buildMatcher()
+			remoteRule["server"] = DNSServerRemote
+			dnsRules = append(dnsRules, fakeRule, remoteRule)
+		default:
+			dnsRule := buildMatcher()
+			dnsRule["server"] = DNSServerRemote
+			dnsRules = append(dnsRules, dnsRule)
+		}
+	}
+
+	if _, hasCN := ruleSetTags[ruleset.TagGeositeCN]; hasCN {
+		dnsRules = append(dnsRules, map[string]any{
+			"rule_set": []string{ruleset.TagGeositeCN},
+			"server":   DNSServerDirect,
+		})
+	}
+
+	if fakeIPEnabled {
+		dnsRules = append(dnsRules, map[string]any{
+			"query_type": fakeIPQueryTypes,
+			"server":     DNSServerFakeIP,
+		})
+	}
+
+	strategy := "ipv4_only"
+	if cfg.DNS.EnableIPv6 {
+		strategy = "prefer_ipv4"
+	}
+
+	return map[string]any{
+		"servers":         servers,
+		"rules":           dnsRules,
+		"final":           DNSServerRemote,
+		"strategy":        strategy,
+		"reverse_mapping": true,
+	}, nil
+}
+
+func buildDirectDNSServer(cfg DNSConfig) (map[string]any, error) {
+	proto := cfg.DirectProtocol
+	if proto == "" {
+		proto = DirectDNSDoH
+	}
+	server := strings.TrimSpace(cfg.DirectServer)
+	switch proto {
+	case DirectDNSLocal:
+		return map[string]any{
+			"type": C.DNSTypeLocal,
+			"tag":  DNSServerDirect,
+		}, nil
+	case DirectDNSUDP:
+		if server == "" {
+			server = "223.5.5.5"
+		}
+		srv := map[string]any{
+			"type":   C.DNSTypeUDP,
+			"tag":    DNSServerDirect,
+			"server": server,
+		}
+		if cfg.DirectPort > 0 {
+			srv["server_port"] = cfg.DirectPort
+		}
+		attachDomainResolverIfNeeded(srv, server)
+		return srv, nil
+	case DirectDNSDoT:
+		if server == "" {
+			server = "223.5.5.5"
+		}
+		srv := map[string]any{
+			"type":   C.DNSTypeTLS,
+			"tag":    DNSServerDirect,
+			"server": server,
+		}
+		if cfg.DirectPort > 0 {
+			srv["server_port"] = cfg.DirectPort
+		}
+		attachDomainResolverIfNeeded(srv, server)
+		return srv, nil
+	case DirectDNSDoH:
+		if server == "" {
+			server = "223.5.5.5"
+		}
+		path := strings.TrimSpace(cfg.DirectPath)
+		if path == "" {
+			path = "/dns-query"
+		}
+		srv := map[string]any{
+			"type":   C.DNSTypeHTTPS,
+			"tag":    DNSServerDirect,
+			"server": server,
+			"path":   path,
+		}
+		if cfg.DirectPort > 0 {
+			srv["server_port"] = cfg.DirectPort
+		}
+		attachDomainResolverIfNeeded(srv, server)
+		return srv, nil
+	default:
+		return nil, fmt.Errorf("unsupported direct dns protocol %q", proto)
+	}
+}
+
+func buildRemoteDNSServer(cfg DNSConfig) (map[string]any, error) {
+	proto := cfg.RemoteProtocol
+	if proto == "" {
+		proto = DNSProtocolDoH
+	}
+	server := strings.TrimSpace(cfg.RemoteServer)
+	switch proto {
+	case DNSProtocolDoH:
+		if server == "" {
+			server = "1.1.1.1"
+		}
+		path := strings.TrimSpace(cfg.RemotePath)
+		if path == "" {
+			path = "/dns-query"
+		}
+		srv := map[string]any{
+			"type":   C.DNSTypeHTTPS,
+			"tag":    DNSServerRemote,
+			"server": server,
+			"path":   path,
+			"detour": GroupDefault,
+		}
+		if cfg.RemotePort > 0 {
+			srv["server_port"] = cfg.RemotePort
+		}
+		attachDomainResolverIfNeeded(srv, server)
+		return srv, nil
+	case DNSProtocolDoT:
+		if server == "" {
+			server = "1.1.1.1"
+		}
+		srv := map[string]any{
+			"type":   C.DNSTypeTLS,
+			"tag":    DNSServerRemote,
+			"server": server,
+			"detour": GroupDefault,
+		}
+		if cfg.RemotePort > 0 {
+			srv["server_port"] = cfg.RemotePort
+		}
+		attachDomainResolverIfNeeded(srv, server)
+		return srv, nil
+	case DNSProtocolDoQ:
+		if server == "" {
+			server = "dns.adguard-dns.com"
+		}
+		srv := map[string]any{
+			"type":   C.DNSTypeQUIC,
+			"tag":    DNSServerRemote,
+			"server": server,
+			"detour": GroupDefault,
+		}
+		if cfg.RemotePort > 0 {
+			srv["server_port"] = cfg.RemotePort
+		}
+		attachDomainResolverIfNeeded(srv, server)
+		return srv, nil
+	default:
+		return nil, fmt.Errorf("unsupported remote dns protocol %q", proto)
+	}
+}
+
+func attachDomainResolverIfNeeded(srv map[string]any, host string) {
+	if _, err := netip.ParseAddr(host); err != nil {
+		srv["domain_resolver"] = DNSServerBootstrap
+	}
+}
+
+func buildRoute(platform Platform, cfg Config, outboundTags map[string]struct{}, ruleSetTags map[string]struct{}) (map[string]any, error) {
+	rules := make([]map[string]any, 0, 8+len(cfg.UserRules))
+
+	rules = append(rules,
+		map[string]any{
+			"action":  C.RuleActionTypeSniff,
+			"sniffer": []string{"tls", "http", "quic", "dns"},
+		},
+		map[string]any{
+			"protocol": "dns",
+			"action":   C.RuleActionTypeHijackDNS,
+		},
+		map[string]any{
+			"clash_mode": string(ModeDirect),
+			"outbound":   OutboundDirect,
+		},
+		map[string]any{
+			"clash_mode": string(ModeGlobal),
+			"outbound":   GroupDefault,
+		},
+	)
+
+	// User custom rules always precede private-IP and community .srs rule-sets.
+	for i, ur := range cfg.UserRules {
+		if len(ur.ProcessName) > 0 && platform != PlatformDesktop {
+			return nil, fmt.Errorf("user_rules[%d]: %w", i, ErrUnsupportedProcessRule)
+		}
+		hasMatcher := len(ur.Domain) > 0 ||
+			len(ur.DomainSuffix) > 0 ||
+			len(ur.DomainKeyword) > 0 ||
+			len(ur.DomainRegex) > 0 ||
+			len(ur.IPCIDR) > 0 ||
+			len(ur.ProcessName) > 0
+		if !hasMatcher {
+			return nil, fmt.Errorf("user_rules[%d]: at least one matcher must be specified", i)
+		}
+		if !ur.Reject {
+			if strings.TrimSpace(ur.Outbound) == "" {
+				return nil, fmt.Errorf("user_rules[%d]: outbound is required when reject is false", i)
+			}
+			if _, ok := outboundTags[ur.Outbound]; !ok {
+				return nil, fmt.Errorf("user_rules[%d]: unknown outbound %q", i, ur.Outbound)
+			}
+		}
+
+		entry := map[string]any{}
+		if len(ur.Domain) > 0 {
+			entry["domain"] = slices.Clone(ur.Domain)
+		}
+		if len(ur.DomainSuffix) > 0 {
+			entry["domain_suffix"] = slices.Clone(ur.DomainSuffix)
+		}
+		if len(ur.DomainKeyword) > 0 {
+			entry["domain_keyword"] = slices.Clone(ur.DomainKeyword)
+		}
+		if len(ur.DomainRegex) > 0 {
+			entry["domain_regex"] = slices.Clone(ur.DomainRegex)
+		}
+		if len(ur.IPCIDR) > 0 {
+			entry["ip_cidr"] = slices.Clone(ur.IPCIDR)
+		}
+		if len(ur.ProcessName) > 0 {
+			entry["process_name"] = slices.Clone(ur.ProcessName)
+		}
+		if ur.Reject {
+			entry["action"] = C.RuleActionTypeReject
+		} else {
+			entry["outbound"] = ur.Outbound
+		}
+		rules = append(rules, entry)
+	}
+
+	rules = append(rules, map[string]any{
+		"ip_is_private": true,
+		"outbound":      OutboundDirect,
+	})
+
+	if _, hasAI := ruleSetTags[ruleset.TagGeositeAI]; hasAI {
+		rules = append(rules, map[string]any{
+			"rule_set": []string{ruleset.TagGeositeAI},
+			"outbound": GroupAI,
+		})
+	}
+
+	cnSets := make([]string, 0, 2)
+	if _, hasSiteCN := ruleSetTags[ruleset.TagGeositeCN]; hasSiteCN {
+		cnSets = append(cnSets, ruleset.TagGeositeCN)
+	}
+	if _, hasIPCN := ruleSetTags[ruleset.TagGeoIPCN]; hasIPCN {
+		cnSets = append(cnSets, ruleset.TagGeoIPCN)
+	}
+	if len(cnSets) > 0 {
+		rules = append(rules, map[string]any{
+			"rule_set": cnSets,
+			"outbound": GroupDirectCN,
+		})
+	}
+
+	route := map[string]any{
+		"rules":                   rules,
+		"final":                   GroupDefault,
+		"default_domain_resolver": DNSServerBootstrap,
+	}
+	if platform == PlatformDesktop {
+		route["find_process"] = true
+		route["auto_detect_interface"] = true
+	}
+	if len(cfg.RuleSets) > 0 {
+		route["rule_set"] = cfg.RuleSets
+	}
+	return route, nil
+}
+
+func buildExperimental(cfg Config, mode OutboundMode) map[string]any {
+	exp := make(map[string]any)
+
+	cacheFile := map[string]any{
+		"enabled":      true,
+		"store_fakeip": !cfg.DNS.DisableFakeIP,
+	}
+	if strings.TrimSpace(cfg.CacheFilePath) != "" {
+		cacheFile["path"] = strings.TrimSpace(cfg.CacheFilePath)
+	}
+	exp["cache_file"] = cacheFile
+
+	clashAPI := map[string]any{
+		"default_mode": string(mode),
+	}
+	if strings.TrimSpace(cfg.ControlAPI.Listen) != "" {
+		clashAPI["external_controller"] = strings.TrimSpace(cfg.ControlAPI.Listen)
+	}
+	if cfg.ControlAPI.Secret != "" {
+		clashAPI["secret"] = cfg.ControlAPI.Secret
+	}
+	if strings.TrimSpace(cfg.ControlAPI.ExternalUI) != "" {
+		clashAPI["external_ui"] = strings.TrimSpace(cfg.ControlAPI.ExternalUI)
+	}
+	if len(cfg.ControlAPI.AllowedOrigins) > 0 {
+		clashAPI["access_control_allow_origin"] = slices.Clone(cfg.ControlAPI.AllowedOrigins)
+	}
+	exp["clash_api"] = clashAPI
+
+	return exp
+}
+
+func collectRuleSetTags(sets []option.RuleSet) map[string]struct{} {
+	tags := make(map[string]struct{}, len(sets))
+	for _, rs := range sets {
+		for _, tag := range rs.Tag {
+			if tag != "" {
+				tags[tag] = struct{}{}
+			}
+		}
+	}
+	return tags
+}
+
+var ErrUnsupportedProcessRule = errors.New("process_name rules are only supported on desktop platforms")

@@ -25,8 +25,8 @@ func TestCorePackagesRemainIsolatedFromTsubasa(t *testing.T) {
 		args []string
 	}{
 		{
-			name: "engine and internal packages never import tsubasa",
-			args: []string{"list", "-deps", "./", "../internal/..."},
+			name: "engine, profile, ruleset, and internal packages never import tsubasa",
+			args: []string{"list", "-deps", "./", "../profile", "../ruleset", "../internal/..."},
 		},
 		{
 			name: "oro-core without with_tsubasa tag has zero tsubasa dependency",

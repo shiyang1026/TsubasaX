@@ -31,6 +31,7 @@ import (
 	"github.com/sagernet/sing-box/service/oomkiller"
 
 	"github.com/allrealai/oro-proxy/core/internal/controlapi"
+	orogroup "github.com/allrealai/oro-proxy/core/internal/group"
 )
 
 type OutboundPlugin struct {
@@ -41,6 +42,7 @@ type OutboundPlugin struct {
 
 type Options struct {
 	ExtraOutboundPlugins []OutboundPlugin
+	ExtraControlRoutes   []controlapi.RouteProvider
 	LocalDNSTransport    dns.TransportConstructorFunc[option.LocalDNSServerOptions]
 }
 
@@ -132,10 +134,15 @@ func Context(ctx context.Context, opts Options) (context.Context, error) {
 		return nil, err
 	}
 
-	providers := make([]controlapi.RouteProvider, 0, len(plugins))
+	providers := make([]controlapi.RouteProvider, 0, len(plugins)+len(opts.ExtraControlRoutes))
 	for _, plugin := range plugins {
 		if plugin.ControlRoutes != nil {
 			providers = append(providers, plugin.ControlRoutes)
+		}
+	}
+	for _, provider := range opts.ExtraControlRoutes {
+		if provider != nil {
+			providers = append(providers, provider)
 		}
 	}
 	ctx = controlapi.WithRouteProviders(ctx, providers)
@@ -164,6 +171,8 @@ func OutboundRegistry(plugins ...OutboundPlugin) *outbound.Registry {
 	block.RegisterOutbound(r)
 	group.RegisterSelector(r)
 	group.RegisterURLTest(r)
+	orogroup.RegisterFallback(r)
+	orogroup.RegisterLoadBalance(r)
 	for _, plugin := range plugins {
 		if plugin.Register != nil {
 			plugin.Register(r)
@@ -207,7 +216,14 @@ func CertificateProviderRegistry() *certificate.Registry {
 
 func InspectCapabilities(extraPlugins ...OutboundPlugin) Capabilities {
 	inbounds := []string{C.TypeTun, C.TypeMixed}
-	outbounds := []string{C.TypeDirect, C.TypeBlock, C.TypeSelector, C.TypeURLTest}
+	outbounds := []string{
+		C.TypeDirect,
+		C.TypeBlock,
+		C.TypeSelector,
+		C.TypeURLTest,
+		orogroup.TypeFallback,
+		orogroup.TypeLoadBalance,
+	}
 
 	var endpoints []string
 	if wireGuardEnabled {

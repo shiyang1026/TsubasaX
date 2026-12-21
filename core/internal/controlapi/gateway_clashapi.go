@@ -4,8 +4,7 @@ package controlapi
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -13,20 +12,20 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
-	"runtime"
 	"slices"
+	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/sagernet/cors"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/experimental/clashapi"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+
+	orogroup "github.com/allrealai/oro-proxy/core/internal/group"
 )
 
 const (
@@ -37,38 +36,67 @@ const (
 var _ adapter.LifecycleService = (*GatewayServer)(nil)
 
 type GatewayServer struct {
-	ctx        context.Context
-	logFactory log.ObservableFactory
-	logger     log.Logger
-	options    option.ClashAPIOptions
-	extMux     *http.ServeMux
-	runtime    *Runtime
+	ctx             context.Context
+	logFactory      log.ObservableFactory
+	logger          log.Logger
+	options         option.ClashAPIOptions
+	outbounds       adapter.OutboundManager
+	history         *urltest.HistoryStorage
+	transportKind   TransportKind
+	effectiveSecret string
+	extMux          *http.ServeMux
+	runtime         *Runtime
 }
 
 func NewServer(ctx context.Context, logFactory log.ObservableFactory, options option.ClashAPIOptions) (adapter.LifecycleService, error) {
-	// Validate upstream ClashAPIOptions eagerly during New/CheckConfig without opening a socket.
-	dryOpts := options
-	dryOpts.ExternalController = ""
-	if _, err := clashapi.NewServer(ctx, logFactory, dryOpts); err != nil {
+	if err := ValidateControllerAddr(options.ExternalController); err != nil {
+		return nil, err
+	}
+	kind, _, err := ParseControllerAddr(options.ExternalController)
+	if err != nil {
 		return nil, err
 	}
 
+	// Validate upstream ClashAPIOptions eagerly during New/CheckConfig without opening a socket.
+	dryOpts := options
+	dryOpts.ExternalController = ""
+	if _, dryErr := clashapi.NewServer(ctx, logFactory, dryOpts); dryErr != nil {
+		return nil, dryErr
+	}
+
+	effectiveSecret := options.Secret
+	if kind == TransportTCP && effectiveSecret == "" {
+		generated, genErr := GenerateBearerToken()
+		if genErr != nil {
+			return nil, genErr
+		}
+		effectiveSecret = generated
+	}
+
 	outbounds := service.FromContext[adapter.OutboundManager](ctx)
-	extMux, err := BuildExtensionMux(outbounds, RouteProvidersFromContext(ctx))
+	history := service.PtrFromContext[urltest.HistoryStorage](ctx)
+	providers := append([]RouteProvider{CoreGroupsProvider(history)}, RouteProvidersFromContext(ctx)...)
+	extMux, err := BuildExtensionMux(outbounds, providers)
 	if err != nil {
 		return nil, err
 	}
 
 	srv := &GatewayServer{
-		ctx:        ctx,
-		logFactory: logFactory,
-		logger:     logFactory.NewLogger("control-api"),
-		options:    options,
-		extMux:     extMux,
-		runtime:    RuntimeFromContext(ctx),
+		ctx:             ctx,
+		logFactory:      logFactory,
+		logger:          logFactory.NewLogger("control-api"),
+		options:         options,
+		outbounds:       outbounds,
+		history:         history,
+		transportKind:   kind,
+		effectiveSecret: effectiveSecret,
+		extMux:          extMux,
+		runtime:         RuntimeFromContext(ctx),
 	}
 
-	// Expose extension routes in-process even when no TCP external_controller is configured (e.g. mobile).
+	// Expose extension routes in-process even when no external_controller is configured (e.g. mobile).
+	srv.runtime.SetTransport(string(kind))
+	srv.runtime.SetSecret(effectiveSecret)
 	srv.runtime.SetHandler(srv.buildHandler(nil, nil))
 	return srv, nil
 }
@@ -85,9 +113,12 @@ func (s *GatewayServer) Start(stage adapter.StartStage, scope *adapter.Scope) er
 		return nil
 	}
 
-	listener, err := listenController(s.options.ExternalController)
+	listener, kind, cleanup, err := listenController(s.options.ExternalController)
 	if err != nil {
 		return fmt.Errorf("external controller listen error: %w", err)
+	}
+	if cleanup != nil {
+		scope.Add(cleanup)
 	}
 
 	innerAddr, innerSecret, err := s.startInnerClashAPI(scope)
@@ -124,11 +155,13 @@ func (s *GatewayServer) Start(stage adapter.StartStage, scope *adapter.Scope) er
 		ReadHeaderTimeout: headerReadTimeout,
 	}
 
+	s.runtime.SetTransport(string(kind))
 	s.runtime.SetAddr(listener.Addr().String())
+	s.runtime.SetSecret(s.effectiveSecret)
 	s.runtime.SetHandler(handler)
 	scope.Add(httpServer.Close)
 
-	s.logger.Info("control api listening at ", listener.Addr())
+	s.logger.Info("control api listening (", string(kind), ") at ", listener.Addr())
 	go func() {
 		serveErr := httpServer.Serve(listener)
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -163,9 +196,12 @@ func (s *GatewayServer) buildHandler(apiProxy, uiProxy http.Handler) http.Handle
 		MaxAge:              300,
 	})
 
-	authed := AuthMiddleware(s.options.Secret)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	authed := AuthMiddleware(s.effectiveSecret)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, ExtensionPrefix) {
 			s.extMux.ServeHTTP(w, r)
+			return
+		}
+		if s.handleCustomGroupRequest(w, r) {
 			return
 		}
 		if apiProxy == nil {
@@ -173,6 +209,9 @@ func (s *GatewayServer) buildHandler(apiProxy, uiProxy http.Handler) http.Handle
 			return
 		}
 		apiProxy.ServeHTTP(w, r)
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/proxies/") && strings.HasSuffix(r.URL.Path, "/delay") {
+			s.refreshCustomGroups()
+		}
 	}))
 
 	return corsMW.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -184,12 +223,77 @@ func (s *GatewayServer) buildHandler(apiProxy, uiProxy http.Handler) http.Handle
 	}))
 }
 
+func (s *GatewayServer) handleCustomGroupRequest(w http.ResponseWriter, r *http.Request) bool {
+	if s.outbounds == nil || r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/group/") {
+		return false
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/group/")
+	if rest == "" {
+		return false
+	}
+	rawName, suffix, hasSuffix := strings.Cut(rest, "/")
+	if hasSuffix && suffix != "delay" && suffix != "" {
+		return false
+	}
+	name, err := url.PathUnescape(rawName)
+	if err != nil {
+		return false
+	}
+	ob, loaded := s.outbounds.Outbound(name)
+	if !loaded {
+		return false
+	}
+	customGroup, ok := ob.(orogroup.DelayTestable)
+	if !ok {
+		return false
+	}
+
+	if hasSuffix && suffix == "delay" {
+		timeoutMS, parseErr := strconv.ParseInt(r.URL.Query().Get("timeout"), 10, 32)
+		if parseErr != nil || timeoutMS <= 0 {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": "Bad Request"})
+			return true
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMS)*time.Millisecond)
+		defer cancel()
+		delays, testErr := customGroup.URLTest(ctx)
+		if testErr != nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": testErr.Error()})
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(delays)
+		return true
+	}
+
+	if info, ok := BuildGroupInfo(ob, s.outbounds, s.history); ok {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(info)
+		return true
+	}
+	return false
+}
+
+func (s *GatewayServer) refreshCustomGroups() {
+	if s.outbounds == nil {
+		return
+	}
+	for _, ob := range s.outbounds.Outbounds() {
+		if customGroup, ok := ob.(orogroup.DelayTestable); ok {
+			customGroup.PerformUpdateCheck()
+		}
+	}
+}
+
 func (s *GatewayServer) startInnerClashAPI(scope *adapter.Scope) (string, string, error) {
-	secretBytes := make([]byte, 24)
-	if _, err := rand.Read(secretBytes); err != nil {
+	innerSecret, err := GenerateBearerToken()
+	if err != nil {
 		return "", "", fmt.Errorf("generate inner clash api secret: %w", err)
 	}
-	innerSecret := hex.EncodeToString(secretBytes)
 
 	var lastErr error
 	for range innerStartAttempts {
@@ -227,23 +331,6 @@ func reserveLoopbackAddr() (string, error) {
 	return addr, nil
 }
 
-func listenController(addr string) (net.Listener, error) {
-	network := M.NetworkFromNetAddr(N.NetworkTCP, M.ParseSocksaddr(addr).Addr)
-	var (
-		listener net.Listener
-		err      error
-	)
-	for range 3 {
-		listener, err = net.Listen(network, addr)
-		if runtime.GOOS == "android" && errors.Is(err, syscall.EADDRINUSE) {
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		break
-	}
-	return listener, err
-}
-
 func newInnerProxy(innerAddr, innerSecret string, transport http.RoundTripper) (*httputil.ReverseProxy, error) {
 	target, err := url.Parse("http://" + innerAddr)
 	if err != nil {
@@ -262,13 +349,18 @@ func newInnerProxy(innerAddr, innerSecret string, transport http.RoundTripper) (
 				pr.Out.URL.RawQuery = q.Encode()
 				return
 			}
-			if strings.EqualFold(pr.In.Header.Get("Upgrade"), "websocket") {
+			if isWebSocketStreamRequest(pr.In) {
+				// Upstream clashapi compares Upgrade header case-sensitively against lowercase "websocket".
+				pr.Out.Header.Set("Upgrade", "websocket")
 				q := pr.Out.URL.Query()
 				q.Set("token", innerSecret)
 				pr.Out.URL.RawQuery = q.Encode()
 				pr.Out.Header.Del("Authorization")
 				return
 			}
+			q := pr.Out.URL.Query()
+			q.Del("token")
+			pr.Out.URL.RawQuery = q.Encode()
 			pr.Out.Header.Set("Authorization", "Bearer "+innerSecret)
 		},
 		FlushInterval: -1,
