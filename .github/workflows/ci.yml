@@ -45,6 +45,7 @@ jobs:
               - 'pkg/**'
               - 'core/**'
               - 'server/**'
+              - 'deploy/**'
               - '.github/workflows/ci.yml'
             core_mobile:
               - 'go.work'
@@ -170,10 +171,24 @@ jobs:
           go build -tags "$CORE_TAGS_NO_TSUBASA" -ldflags "$CORE_LDFLAGS" ./core/cmd/oro-core ./core/liboro
 
           go build ./pkg/logging/... ./server/...
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./pkg/logging/... ./server/...
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./pkg/logging/... ./server/...
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./pkg/logging/... ./server/...
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./pkg/logging/... ./server/...
 
           short_sha="${GITHUB_SHA:0:7}"
+          bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh
+          fi
+          bash deploy/scripts/build-server-artifacts.sh "${short_sha:-dev}" server/dist
+          test -s "server/dist/oro-node-${short_sha:-dev}-linux-amd64"
+          test -s "server/dist/oro-node-${short_sha:-dev}-linux-arm64"
+          test -s "server/dist/oro-node-tsubasa-noncommercial-${short_sha:-dev}-linux-amd64.tar.gz"
+          test -s "server/dist/oro-node-tsubasa-noncommercial-${short_sha:-dev}-linux-arm64.tar.gz"
+          test -s "server/dist/SHA256SUMS"
+          "./server/dist/oro-node-${short_sha:-dev}-linux-amd64" version --json
+
           for target in linux/amd64 darwin/arm64 windows/amd64; do
             (cd core && go run ./cmd/build-liboro -target desktop -platform "$target" -version "${short_sha:-dev}")
           done
@@ -274,7 +289,9 @@ jobs:
           set -euo pipefail
           has_jdk17=false
           if command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1; then
-            if java -version 2>&1 | grep -q 'version "17\.' && javac -version 2>&1 | grep -q ' 17\.'; then
+            java_ver="$(java -version 2>&1 || true)"
+            javac_ver="$(javac -version 2>&1 || true)"
+            if grep -q 'version "17\.' <<< "$java_ver" && grep -q ' 17\.' <<< "$javac_ver"; then
               has_jdk17=true
             fi
           fi

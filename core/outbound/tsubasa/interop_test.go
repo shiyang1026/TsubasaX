@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -1561,4 +1562,176 @@ func TestInteropViaRelayChain(t *testing.T) {
 	_, err = io.ReadFull(conn, got)
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
+}
+
+func TestInteropTLSPinVerification(t *testing.T) {
+	psk, pskHex := testPSK(0xB1)
+	exitUDP := startGVisorExitBridge(t, "198.51.100.96", 9011)
+
+	certPEM, keyPEM := generateSelfSignedCert(t, "pinned.tsubasa.test")
+	block, _ := pem.Decode(certPEM)
+	require.NotNil(t, block)
+	certPin := sha256.Sum256(block.Bytes)
+	certPinHex := hex.EncodeToString(certPin[:])
+
+	tlsConf, err := streamconn.ServerTLSConfig(certPEM, keyPEM)
+	require.NoError(t, err)
+	tcpLn, err := tls.Listen("tcp", "127.0.0.1:0", tlsConf)
+	require.NoError(t, err)
+
+	streamSrv := relay.NewStreamServer(tcpLn, exitUDP, relay.Config{
+		PSK:     psk,
+		MaxWire: 1452,
+		Policy:  sizing.Auto,
+	})
+	runStreamServer(t, streamSrv, tcpLn)
+
+	t.Run("accepts matching leaf sha256 pin without tls_insecure", func(t *testing.T) {
+		coreCfg := fmt.Sprintf(`{
+			"log": {"disabled": true},
+			"outbounds": [{
+				"type": "tsubasa",
+				"tag": "ts-pin-ok",
+				"server": %q,
+				"transport": "tcp",
+				"sni": "pinned.tsubasa.test",
+				"tls_pin": %q,
+				"psk": %q,
+				"calibrate": false,
+				"window": "none"
+			}],
+			"route": {"final": "ts-pin-ok"}
+		}`, tcpLn.Addr().String(), certPinHex, pskHex)
+
+		inst, nerr := engine.New(context.Background(), engine.Options{
+			ConfigJSON:           []byte(coreCfg),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		})
+		require.NoError(t, nerr)
+		require.NoError(t, inst.Start())
+		defer func() { assert.NoError(t, inst.Close()) }()
+
+		ob, ok := inst.Box().Outbound().Outbound("ts-pin-ok")
+		require.True(t, ok)
+
+		conn, derr := ob.DialContext(context.Background(), "tcp", M.ParseSocksaddr("198.51.100.96:9011"))
+		require.NoError(t, derr)
+		defer conn.Close()
+
+		want := []byte("pinned-tls-verified")
+		_, werr := conn.Write(want)
+		require.NoError(t, werr)
+		got := make([]byte, len(want))
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+		_, rerr := io.ReadFull(conn, got)
+		require.NoError(t, rerr)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("rejects mismatched leaf sha256 pin", func(t *testing.T) {
+		wrongPin := bytes.Repeat([]byte{0xAA}, sha256.Size)
+		coreCfg := fmt.Sprintf(`{
+			"log": {"disabled": true},
+			"outbounds": [{
+				"type": "tsubasa",
+				"tag": "ts-pin-bad",
+				"server": %q,
+				"transport": "tcp",
+				"sni": "pinned.tsubasa.test",
+				"tls_pin": %q,
+				"psk": %q,
+				"calibrate": false,
+				"window": "none"
+			}],
+			"route": {"final": "ts-pin-bad"}
+		}`, tcpLn.Addr().String(), hex.EncodeToString(wrongPin), pskHex)
+
+		inst, nerr := engine.New(context.Background(), engine.Options{
+			ConfigJSON:           []byte(coreCfg),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		})
+		require.NoError(t, nerr)
+		require.NoError(t, inst.Start())
+		defer func() { assert.NoError(t, inst.Close()) }()
+
+		ob, ok := inst.Box().Outbound().Outbound("ts-pin-bad")
+		require.True(t, ok)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err = ob.DialContext(ctx, "tcp", M.ParseSocksaddr("198.51.100.96:9011"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pin mismatch")
+	})
+
+	t.Run("rejects expired pinned certificate", func(t *testing.T) {
+		expKey, kerr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, kerr)
+		expTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(99),
+			Subject:      pkix.Name{CommonName: "expired.tsubasa.test"},
+			NotBefore:    time.Now().Add(-48 * time.Hour),
+			NotAfter:     time.Now().Add(-24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			DNSNames:     []string{"expired.tsubasa.test"},
+		}
+		expDER, cerr := x509.CreateCertificate(rand.Reader, expTmpl, expTmpl, &expKey.PublicKey, expKey)
+		require.NoError(t, cerr)
+		expKeyDER, merr := x509.MarshalECPrivateKey(expKey)
+		require.NoError(t, merr)
+		expCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: expDER})
+		expKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: expKeyDER})
+		expPin := sha256.Sum256(expDER)
+
+		expTLS, terr := streamconn.ServerTLSConfig(expCertPEM, expKeyPEM)
+		require.NoError(t, terr)
+		expLn, lerr := tls.Listen("tcp", "127.0.0.1:0", expTLS)
+		require.NoError(t, lerr)
+		expSrv := relay.NewStreamServer(expLn, exitUDP, relay.Config{
+			PSK:     psk,
+			MaxWire: 1452,
+			Policy:  sizing.Auto,
+		})
+		runStreamServer(t, expSrv, expLn)
+
+		coreCfg := fmt.Sprintf(`{
+			"log": {"disabled": true},
+			"outbounds": [{
+				"type": "tsubasa",
+				"tag": "ts-pin-expired",
+				"server": %q,
+				"transport": "tcp",
+				"sni": "expired.tsubasa.test",
+				"tls_pin": %q,
+				"psk": %q,
+				"calibrate": false,
+				"window": "none"
+			}],
+			"route": {"final": "ts-pin-expired"}
+		}`, expLn.Addr().String(), hex.EncodeToString(expPin[:]), pskHex)
+
+		inst, ierr := engine.New(context.Background(), engine.Options{
+			ConfigJSON:           []byte(coreCfg),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		})
+		require.NoError(t, ierr)
+		require.NoError(t, inst.Start())
+		defer func() { assert.NoError(t, inst.Close()) }()
+
+		ob, ok := inst.Box().Outbound().Outbound("ts-pin-expired")
+		require.True(t, ok)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err = ob.DialContext(ctx, "tcp", M.ParseSocksaddr("198.51.100.96:9011"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not valid at current time")
+	})
 }

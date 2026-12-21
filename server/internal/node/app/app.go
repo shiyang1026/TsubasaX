@@ -1,0 +1,1297 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/allrealai/oro-proxy/pkg/logging"
+	"github.com/allrealai/oro-proxy/server/internal/node/config"
+	"github.com/allrealai/oro-proxy/server/internal/node/link"
+	"github.com/allrealai/oro-proxy/server/internal/node/netops"
+	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+	"github.com/allrealai/oro-proxy/server/internal/node/system"
+	"github.com/allrealai/oro-proxy/server/internal/node/tlsutil"
+)
+
+const (
+	DefaultLicenseDir         = "/usr/share/licenses/oro-node"
+	DefaultReleaseRepo        = "allrealai/oro-proxy"
+	defaultRestartVerifyDelay = 1500 * time.Millisecond
+)
+
+type App struct {
+	Paths              config.Paths
+	SystemdDir         string
+	SysctlPath         string
+	LicenseDir         string
+	OroNodeBin         string
+	Runner             system.Runner
+	HTTPClient         *http.Client
+	Logger             *slog.Logger
+	Now                func() time.Time
+	TotalRAMBytes      func() uint64
+	BBRAvailable       func() bool
+	TunDevicePath      string
+	ACMEHTTPAddr       string
+	ACMETLSAddr        string
+	RestartVerifyDelay time.Duration
+	SkipBinaryVerify   bool
+}
+
+func New(paths config.Paths, logger *slog.Logger) *App {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &App{
+		Paths:              paths.Normalized(),
+		SystemdDir:         system.DefaultSystemdDir,
+		SysctlPath:         netops.DefaultSysctlPath,
+		LicenseDir:         DefaultLicenseDir,
+		OroNodeBin:         config.DefaultOroNodeBin,
+		Runner:             system.OSRunner{},
+		HTTPClient:         &http.Client{Timeout: 60 * time.Second},
+		Logger:             logger,
+		Now:                func() time.Time { return time.Now().UTC() },
+		TotalRAMBytes:      netops.ReadHostTotalMemoryBytes,
+		BBRAvailable:       netops.DetectBBRAvailable,
+		TunDevicePath:      "/dev/net/tun",
+		RestartVerifyDelay: defaultRestartVerifyDelay,
+	}
+}
+
+func (a *App) now() time.Time {
+	if a.Now != nil {
+		return a.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (a *App) logger() *slog.Logger {
+	if a.Logger != nil {
+		return a.Logger
+	}
+	return slog.Default()
+}
+
+func (a *App) paths() config.Paths {
+	return a.Paths.Normalized()
+}
+
+func (a *App) peerStore(cfg config.NodeConfig) *peers.Store {
+	p := a.paths()
+	return &peers.Store{
+		Path:           p.PeersTOMLPath(),
+		LockPath:       p.PeersLockPath(),
+		ServerTunCIDR:  cfg.TunCIDR,
+		ServerTunCIDR6: cfg.TunCIDR6,
+	}
+}
+
+type InstallOptions struct {
+	NodeName          string
+	DeployMode        string
+	PublicHost        string
+	Domain            string
+	SNI               string
+	UDPPort           uint16
+	TCPPort           uint16
+	HopRange          string
+	TunName           string
+	TunCIDR           string
+	TunCIDR6          string
+	TunMTU            int
+	Obfs              bool
+	ObfsPrefix        string
+	FEC               bool
+	HARQ              bool
+	Streams           bool
+	IdleTimeout       string
+	MaxRate           string
+	ACMEEmail         string
+	ACMEChallenge     string
+	ACMEDirectory     string
+	ExternalInterface string
+	TsubasaBin        string
+	InitialPeerName   string
+	InitialPassword   string
+	SkipSysctl        bool
+	SkipNFTables      bool
+	SkipFirewall      bool
+	DryRun            bool
+}
+
+type InstallResult struct {
+	Config    config.NodeConfig `json:"config"`
+	ShareLink link.ShareLink    `json:"share_link"`
+	CertInfo  *tlsutil.CertInfo `json:"cert_info,omitempty"`
+	DryRun    bool              `json:"dry_run"`
+}
+
+func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, error) {
+	cfg, err := a.buildInstallConfig(ctx, opts)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	if err = cfg.Validate(); err != nil {
+		return InstallResult{}, err
+	}
+
+	peerName := strings.TrimSpace(opts.InitialPeerName)
+	if peerName == "" {
+		peerName = config.DefaultPeerName
+	}
+	if err = peers.ValidateName(peerName); err != nil {
+		return InstallResult{}, err
+	}
+
+	if opts.DryRun {
+		pw := opts.InitialPassword
+		if pw == "" {
+			pw = "<generated-on-install>"
+		}
+		if cfg.TLSMode == config.TLSModeSelfSigned && cfg.TLSPin == "" {
+			cfg.TLSPin = strings.Repeat("0", 64)
+		}
+		sh, berr := link.Build(cfg, peers.Peer{Name: peerName, Password: pw}, "")
+		if berr != nil {
+			return InstallResult{}, berr
+		}
+		return InstallResult{Config: cfg, ShareLink: sh, DryRun: true}, nil
+	}
+
+	p := a.paths()
+	tx := system.NewTransaction(a.logger())
+	committed := false
+	defer func() {
+		if !committed {
+			if rbErr := tx.Rollback(); rbErr != nil {
+				a.logger().Error("install rollback completed with errors",
+					logging.KeyEvent, "install_rollback_error",
+					logging.KeyErr, rbErr,
+				)
+			}
+		}
+	}()
+
+	// Step 1: Ensure directories exist with safe permissions.
+	if derr := system.EnsureDir(p.ConfigDir, 0o755); derr != nil {
+		return InstallResult{}, derr
+	}
+	if derr := system.EnsureDir(p.StateDir, 0o700); derr != nil {
+		return InstallResult{}, derr
+	}
+
+	// Step 2: Provision or reuse TLS certificate when TCP/TLS fallback is enabled.
+	var certInfo *tlsutil.CertInfo
+	if cfg.TCPPort > 0 && cfg.TLSMode != config.TLSModeNone {
+		info, terr := a.provisionTLS(ctx, cfg, p, opts.SkipFirewall, tx)
+		if terr != nil {
+			return InstallResult{}, terr
+		}
+		certInfo = &info
+		cfg.TLSPin = info.SHA256Pin
+	}
+
+	// Step 3: Initialize or preserve peers.toml and ensure initial peer exists.
+	store := a.peerStore(cfg)
+	initialPeer, err := a.ensureInitialPeer(store, p, peerName, opts.InitialPassword, tx)
+	if err != nil {
+		return InstallResult{}, err
+	}
+
+	// Step 4: Render and atomically write server.toml, nftables.nft, and node.json.
+	serverTOML, err := config.RenderServerTOML(cfg, p)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	if werr := a.writeManagedFile(p.ServerTOMLPath(), []byte(serverTOML), 0o600, tx); werr != nil {
+		return InstallResult{}, werr
+	}
+
+	nftRules, err := netops.RenderNFTables(cfg)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	if werr := a.writeManagedFile(p.NFTablesPath(), []byte(nftRules), 0o644, tx); werr != nil {
+		return InstallResult{}, werr
+	}
+
+	if werr := a.writeManagedJSON(p.NodeJSONPath(), cfg, tx); werr != nil {
+		return InstallResult{}, werr
+	}
+
+	// Step 5: Host-level tuning, nftables, firewall, and systemd units (systemd mode only).
+	if cfg.DeployMode == config.DeployModeSystemd {
+		if serr := a.applySystemdHostSetup(ctx, cfg, p, opts, tx); serr != nil {
+			return InstallResult{}, serr
+		}
+	}
+
+	tx.Commit()
+	committed = true
+
+	sh, err := link.Build(cfg, initialPeer, "")
+	if err != nil {
+		return InstallResult{}, err
+	}
+	a.logger().Info("oro-node installed successfully",
+		logging.KeyEvent, "install_succeeded",
+		"mode", cfg.DeployMode,
+		"udp_port", cfg.UDPPort,
+		"tcp_port", cfg.TCPPort,
+		"hop_range", cfg.HopRange.String(),
+		"tls_mode", cfg.TLSMode,
+	)
+	return InstallResult{
+		Config:    cfg,
+		ShareLink: sh,
+		CertInfo:  certInfo,
+	}, nil
+}
+
+func (a *App) buildInstallConfig(ctx context.Context, opts InstallOptions) (config.NodeConfig, error) {
+	cfg := config.DefaultNodeConfig()
+	now := a.now()
+	cfg.CreatedAt = now
+	cfg.UpdatedAt = now
+
+	if opts.NodeName != "" {
+		cfg.NodeName = strings.TrimSpace(opts.NodeName)
+	}
+	if opts.DeployMode != "" {
+		cfg.DeployMode = strings.ToLower(strings.TrimSpace(opts.DeployMode))
+	}
+	if opts.Domain != "" {
+		cfg.Domain = strings.TrimSpace(opts.Domain)
+		cfg.TLSMode = config.TLSModeACME
+		if opts.PublicHost == "" {
+			cfg.PublicHost = cfg.Domain
+		}
+		if opts.SNI == "" {
+			cfg.SNI = cfg.Domain
+		}
+	}
+	if opts.PublicHost != "" {
+		cfg.PublicHost = strings.TrimSpace(opts.PublicHost)
+	}
+	if opts.SNI != "" {
+		cfg.SNI = strings.TrimSpace(opts.SNI)
+	} else if cfg.SNI == "" {
+		cfg.SNI = cfg.EffectiveSNI()
+	}
+	if opts.UDPPort > 0 {
+		cfg.UDPPort = opts.UDPPort
+	}
+	cfg.TCPPort = opts.TCPPort
+	if cfg.TCPPort == 0 && cfg.Domain == "" {
+		cfg.TLSMode = config.TLSModeNone
+	}
+	if opts.HopRange != "" {
+		hr, err := config.ParseHopRange(opts.HopRange)
+		if err != nil {
+			return config.NodeConfig{}, err
+		}
+		cfg.HopRange = hr
+	}
+	if opts.TunName != "" {
+		cfg.TunName = strings.TrimSpace(opts.TunName)
+	}
+	if opts.TunCIDR != "" {
+		cfg.TunCIDR = strings.TrimSpace(opts.TunCIDR)
+	}
+	cfg.TunCIDR6 = strings.TrimSpace(opts.TunCIDR6)
+	if opts.TunMTU > 0 {
+		cfg.TunMTU = opts.TunMTU
+	}
+	cfg.Obfs = opts.Obfs
+	if opts.ObfsPrefix != "" {
+		cfg.ObfsPrefix = strings.TrimSpace(opts.ObfsPrefix)
+	}
+	cfg.FEC = opts.FEC
+	cfg.HARQ = opts.HARQ
+	cfg.Streams = opts.Streams
+	if opts.IdleTimeout != "" {
+		cfg.IdleTimeout = strings.TrimSpace(opts.IdleTimeout)
+	}
+	cfg.MaxRate = strings.TrimSpace(opts.MaxRate)
+	cfg.ACMEEmail = strings.TrimSpace(opts.ACMEEmail)
+	if opts.ACMEChallenge != "" {
+		cfg.ACMEChallenge = strings.ToLower(strings.TrimSpace(opts.ACMEChallenge))
+	}
+	cfg.ACMEDirectory = strings.TrimSpace(opts.ACMEDirectory)
+	if opts.TsubasaBin != "" {
+		cfg.TsubasaBin = strings.TrimSpace(opts.TsubasaBin)
+	}
+
+	extIface := strings.TrimSpace(opts.ExternalInterface)
+	if extIface == "" && a.Runner != nil {
+		if detected, err := netops.DetectExternalInterface(ctx, a.Runner); err == nil && detected != "" {
+			extIface = detected
+		}
+	}
+	cfg.ExternalInterface = extIface
+
+	var ramBytes uint64
+	if a.TotalRAMBytes != nil {
+		ramBytes = a.TotalRAMBytes()
+	}
+	bbr := a.BBRAvailable != nil && a.BBRAvailable()
+	profile := netops.ComputeTuningProfile(ramBytes, bbr, cfg.TunCIDR6 != "", cfg.ExternalInterface)
+	cfg.GoMemLimit = profile.GoMemLimit
+
+	if cfg.DeployMode == config.DeployModeSystemd && !opts.SkipFirewall && a.Runner != nil {
+		cfg.FirewallBackend = netops.DetectFirewall(ctx, a.Runner)
+	}
+	return cfg, nil
+}
+
+func (a *App) provisionTLS(ctx context.Context, cfg config.NodeConfig, p config.Paths, skipFirewall bool, tx *system.Transaction) (tlsutil.CertInfo, error) {
+	hadCert := fileExists(p.CertPath())
+	hadKey := fileExists(p.KeyPath())
+	origCert, _ := os.ReadFile(p.CertPath())
+	origKey, _ := os.ReadFile(p.KeyPath())
+
+	registerTLSRollback := func() {
+		tx.AddRollback("tls_certificates", func() error {
+			var errs []error
+			if hadCert {
+				errs = append(errs, system.WriteFileAtomic(p.CertPath(), origCert, 0o644))
+			} else if err := os.Remove(p.CertPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+			if hadKey {
+				errs = append(errs, system.WriteFileAtomic(p.KeyPath(), origKey, 0o600))
+			} else if err := os.Remove(p.KeyPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+			return errors.Join(errs...)
+		})
+	}
+
+	if cfg.TLSMode == config.TLSModeACME {
+		addr, chalPort := a.acmeChallengeEndpoint(cfg)
+		if err := tlsutil.CheckPortAvailable(addr); err != nil {
+			return tlsutil.CertInfo{}, fmt.Errorf("acme preflight failed: %w", err)
+		}
+
+		// Temporarily open the ACME challenge port in UFW/firewalld during validation.
+		closePort := func() {}
+		if !skipFirewall && cfg.FirewallBackend != "" && cfg.FirewallBackend != config.FirewallNone {
+			var fwErr error
+			closePort, fwErr = netops.OpenACMEChallengePort(ctx, a.Runner, cfg.FirewallBackend, chalPort)
+			if fwErr != nil {
+				return tlsutil.CertInfo{}, fmt.Errorf("open firewall for acme challenge: %w", fwErr)
+			}
+		}
+		defer closePort()
+
+		info, err := tlsutil.ObtainACMECert(ctx, tlsutil.ACMEConfig{
+			Domain:         cfg.Domain,
+			Email:          cfg.ACMEEmail,
+			Challenge:      cfg.ACMEChallenge,
+			DirectoryURL:   cfg.ACMEDirectory,
+			AccountKeyPath: p.ACMEAccountKeyPath(),
+			CertPath:       p.CertPath(),
+			KeyPath:        p.KeyPath(),
+			HTTPAddr:       a.ACMEHTTPAddr,
+			TLSALPNAddr:    a.ACMETLSAddr,
+			HTTPClient:     a.HTTPClient,
+		})
+		if err != nil {
+			return tlsutil.CertInfo{}, err
+		}
+		registerTLSRollback()
+		return info, nil
+	}
+
+	// Self-signed mode: reuse existing valid cert if present on idempotent reinstall.
+	if hadCert && hadKey {
+		if existing, err := tlsutil.InspectCertFile(p.CertPath(), p.KeyPath(), a.now()); err == nil && existing.DaysRemaining > 30 {
+			return existing, nil
+		}
+	}
+	certPEM, keyPEM, _, err := tlsutil.GenerateSelfSigned(cfg.EffectiveSNI(), cfg.PublicHost, tlsutil.DefaultSelfSignedValidity)
+	if err != nil {
+		return tlsutil.CertInfo{}, err
+	}
+	info, err := tlsutil.WriteCertPairAtomic(p.CertPath(), p.KeyPath(), certPEM, keyPEM)
+	if err != nil {
+		return tlsutil.CertInfo{}, err
+	}
+	registerTLSRollback()
+	return info, nil
+}
+
+func (a *App) acmeChallengeEndpoint(cfg config.NodeConfig) (addr string, port uint16) {
+	if cfg.ACMEChallenge == config.ACMEChallengeTLSALPN01 {
+		if a.ACMETLSAddr != "" {
+			return a.ACMETLSAddr, 443
+		}
+		return ":443", 443
+	}
+	if a.ACMEHTTPAddr != "" {
+		return a.ACMEHTTPAddr, 80
+	}
+	return ":80", 80
+}
+
+func (a *App) ensureInitialPeer(store *peers.Store, p config.Paths, peerName, password string, tx *system.Transaction) (peers.Peer, error) {
+	if fileExists(p.PeersTOMLPath()) {
+		if existing, err := store.Get(peerName); err == nil {
+			if strings.TrimSpace(password) != "" && existing.Password != strings.TrimSpace(password) {
+				return peers.Peer{}, fmt.Errorf("peer %q already exists with a different password; use `oro-node peers rotate %s` to change it", peerName, peerName)
+			}
+			return existing, nil
+		}
+		// Snapshot under lock so rollback cannot overwrite with stale/empty bytes.
+		unlock, lerr := system.LockFile(p.PeersLockPath())
+		if lerr != nil {
+			return peers.Peer{}, lerr
+		}
+		origBytes, rerr := os.ReadFile(p.PeersTOMLPath())
+		_ = unlock()
+		if rerr != nil {
+			return peers.Peer{}, fmt.Errorf("snapshot peers.toml before update: %w", rerr)
+		}
+
+		created, err := store.Add(peers.AddOptions{Name: peerName, Password: password})
+		if err != nil {
+			return peers.Peer{}, err
+		}
+		tx.AddRollback("restore_peers_toml", func() error {
+			return system.WriteFileAtomic(p.PeersTOMLPath(), origBytes, 0o600)
+		})
+		return created, nil
+	}
+
+	created, err := store.Add(peers.AddOptions{Name: peerName, Password: password})
+	if err != nil {
+		return peers.Peer{}, err
+	}
+	tx.AddRollback("remove_peers_toml", func() error {
+		if err := os.Remove(p.PeersTOMLPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
+	return created, nil
+}
+
+func (a *App) applySystemdHostSetup(ctx context.Context, cfg config.NodeConfig, p config.Paths, opts InstallOptions, tx *system.Transaction) error {
+	if !opts.SkipSysctl {
+		var ramBytes uint64
+		if a.TotalRAMBytes != nil {
+			ramBytes = a.TotalRAMBytes()
+		}
+		bbr := a.BBRAvailable != nil && a.BBRAvailable()
+		profile := netops.ComputeTuningProfile(ramBytes, bbr, cfg.TunCIDR6 != "", cfg.ExternalInterface)
+		sysctlContent := netops.RenderSysctlConf(profile)
+
+		// Register runtime reload BEFORE file write so LIFO rollback restores file first, then reloads sysctl.
+		tx.AddRollback("reload_sysctl", func() error {
+			cleanCtx := context.WithoutCancel(ctx)
+			if fileExists(a.SysctlPath) {
+				return netops.ApplySysctlFile(cleanCtx, a.Runner, a.SysctlPath)
+			}
+			_, _ = a.Runner.Run(cleanCtx, "sysctl", "--system")
+			return nil
+		})
+		if err := a.writeManagedFile(a.SysctlPath, []byte(sysctlContent), 0o644, tx); err != nil {
+			return err
+		}
+		if err := netops.ApplySysctlFile(ctx, a.Runner, a.SysctlPath); err != nil {
+			return err
+		}
+	}
+
+	if !opts.SkipNFTables {
+		if err := netops.ApplyNFTables(ctx, a.Runner, p.NFTablesPath()); err != nil {
+			return err
+		}
+		tx.AddRollback("remove_nftables", func() error {
+			return netops.RemoveNFTables(context.WithoutCancel(ctx), a.Runner)
+		})
+	}
+
+	if !opts.SkipFirewall && cfg.FirewallBackend != "" && cfg.FirewallBackend != config.FirewallNone {
+		if err := netops.ApplyFirewallOpen(ctx, a.Runner, cfg.FirewallBackend, cfg); err != nil {
+			return err
+		}
+		tx.AddRollback("close_firewall_ports", func() error {
+			return netops.ApplyFirewallClose(context.WithoutCancel(ctx), a.Runner, cfg.FirewallBackend, cfg)
+		})
+	}
+
+	nftBin := "/usr/sbin/nft"
+	if found, err := a.Runner.LookPath("nft"); err == nil && found != "" {
+		nftBin = found
+	}
+
+	// Register daemon-reload rollback BEFORE writing unit files so LIFO rollback
+	// removes unit files first and reloads systemd afterwards.
+	tx.AddRollback("systemctl_daemon_reload", func() error {
+		return system.SystemctlDaemonReload(context.WithoutCancel(ctx), a.Runner)
+	})
+
+	nftUnitPath := system.UnitPath(a.SystemdDir, system.UnitNFTService)
+	nftUnitContent := system.RenderNFTService(nftBin, p.NFTablesPath(), netops.NFTTableName)
+	if err := a.writeManagedFile(nftUnitPath, []byte(nftUnitContent), 0o644, tx); err != nil {
+		return err
+	}
+
+	mainUnitPath := system.UnitPath(a.SystemdDir, system.UnitMainService)
+	mainUnitContent := system.RenderMainService(system.MainUnitOptions{
+		TsubasaBin:     cfg.TsubasaBin,
+		ServerTOMLPath: p.ServerTOMLPath(),
+		GoMemLimit:     cfg.GoMemLimit,
+	})
+	if err := a.writeManagedFile(mainUnitPath, []byte(mainUnitContent), 0o644, tx); err != nil {
+		return err
+	}
+
+	if cfg.TLSMode == config.TLSModeACME {
+		renewSvcPath := system.UnitPath(a.SystemdDir, system.UnitRenewService)
+		renewTimerPath := system.UnitPath(a.SystemdDir, system.UnitRenewTimer)
+		if err := a.writeManagedFile(renewSvcPath, []byte(system.RenderRenewService(a.OroNodeBin, p.ConfigDir, p.StateDir)), 0o644, tx); err != nil {
+			return err
+		}
+		if err := a.writeManagedFile(renewTimerPath, []byte(system.RenderRenewTimer()), 0o644, tx); err != nil {
+			return err
+		}
+	}
+
+	if err := system.SystemctlDaemonReload(ctx, a.Runner); err != nil {
+		return fmt.Errorf("systemctl daemon-reload: %w", err)
+	}
+
+	if !opts.SkipNFTables {
+		if err := system.SystemctlEnableNow(ctx, a.Runner, system.UnitNFTService); err != nil {
+			return fmt.Errorf("enable %s: %w", system.UnitNFTService, err)
+		}
+		tx.AddRollback("disable_nft_service", func() error {
+			return system.SystemctlDisableStop(context.WithoutCancel(ctx), a.Runner, system.UnitNFTService)
+		})
+	}
+
+	if err := system.SystemctlEnableNow(ctx, a.Runner, system.UnitMainService); err != nil {
+		return fmt.Errorf("enable %s: %w", system.UnitMainService, err)
+	}
+	tx.AddRollback("disable_main_service", func() error {
+		return system.SystemctlDisableStop(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
+	})
+
+	if cfg.TLSMode == config.TLSModeACME {
+		if err := system.SystemctlEnableNow(ctx, a.Runner, system.UnitRenewTimer); err != nil {
+			return fmt.Errorf("enable %s: %w", system.UnitRenewTimer, err)
+		}
+		tx.AddRollback("disable_renew_timer", func() error {
+			return system.SystemctlDisableStop(context.WithoutCancel(ctx), a.Runner, system.UnitRenewTimer)
+		})
+	}
+	return nil
+}
+
+type UpgradeOptions struct {
+	Version        string
+	ReleaseBaseURL string
+	ChecksumsURL   string
+	Arch           string
+	DryRun         bool
+}
+
+type UpgradeResult struct {
+	Version    string `json:"version"`
+	Arch       string `json:"arch"`
+	Archive    string `json:"archive"`
+	OroNodeBin string `json:"oro_node_bin"`
+	TsubasaBin string `json:"tsubasa_bin"`
+	DryRun     bool   `json:"dry_run"`
+}
+
+func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
+	version := strings.TrimSpace(opts.Version)
+	if version == "" {
+		return UpgradeResult{}, errors.New("upgrade requires --version")
+	}
+	arch := strings.TrimSpace(opts.Arch)
+	if arch == "" {
+		arch = runtime.GOARCH
+	}
+	if arch != "amd64" && arch != "arm64" {
+		return UpgradeResult{}, fmt.Errorf("unsupported target arch %q (want amd64 or arm64)", arch)
+	}
+
+	cfg, err := config.Load(a.paths().NodeJSONPath())
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.ReleaseBaseURL), "/")
+	if baseURL == "" {
+		if version == "latest" {
+			baseURL = fmt.Sprintf("https://github.com/%s/releases/latest/download", DefaultReleaseRepo)
+		} else {
+			baseURL = fmt.Sprintf("https://github.com/%s/releases/download/%s", DefaultReleaseRepo, version)
+		}
+	}
+	checksumsURL := strings.TrimSpace(opts.ChecksumsURL)
+	if checksumsURL == "" {
+		checksumsURL = baseURL + "/SHA256SUMS"
+	}
+
+	archiveName := fmt.Sprintf("oro-node-tsubasa-noncommercial-%s-linux-%s.tar.gz", version, arch)
+
+	if opts.DryRun {
+		return UpgradeResult{
+			Version:    version,
+			Arch:       arch,
+			Archive:    archiveName,
+			OroNodeBin: a.OroNodeBin,
+			TsubasaBin: cfg.TsubasaBin,
+			DryRun:     true,
+		}, nil
+	}
+
+	sumBytes, err := system.FetchBytes(ctx, a.HTTPClient, checksumsURL, system.MaxChecksumBytes)
+	if err != nil {
+		return UpgradeResult{}, fmt.Errorf("fetch checksums: %w", err)
+	}
+	sums, err := system.ParseChecksums(sumBytes)
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	archiveSum, ok := sums[archiveName]
+	if !ok {
+		return UpgradeResult{}, fmt.Errorf("checksum missing for %s", archiveName)
+	}
+
+	stageDir, err := os.MkdirTemp("", "oro-node-upgrade-*")
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	defer func() { _ = os.RemoveAll(stageDir) }()
+
+	stagedArchive := filepath.Join(stageDir, archiveName)
+	if derr := system.DownloadAndVerify(ctx, a.HTTPClient, baseURL+"/"+archiveName, archiveSum, stagedArchive, 0o600); derr != nil {
+		return UpgradeResult{}, derr
+	}
+
+	stagedOro := filepath.Join(stageDir, "oro-node")
+	stagedTS := filepath.Join(stageDir, "tsubasa-tun")
+	stagedLicense := filepath.Join(stageDir, "LICENSE")
+	stagedNotice := filepath.Join(stageDir, "NOTICE")
+	stagedThirdParty := filepath.Join(stageDir, "THIRD-PARTY-LICENSES.txt")
+
+	wanted := map[string]string{
+		"oro-node":                 stagedOro,
+		"tsubasa-tun":              stagedTS,
+		"LICENSE":                  stagedLicense,
+		"NOTICE":                   stagedNotice,
+		"THIRD-PARTY-LICENSES.txt": stagedThirdParty,
+	}
+	perms := map[string]fs.FileMode{
+		"oro-node":                 0o755,
+		"tsubasa-tun":              0o755,
+		"LICENSE":                  0o644,
+		"NOTICE":                   0o644,
+		"THIRD-PARTY-LICENSES.txt": 0o644,
+	}
+	extracted, err := system.ExtractTarGzFiles(stagedArchive, wanted, perms)
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	for _, reqName := range []string{"oro-node", "tsubasa-tun", "LICENSE", "NOTICE"} {
+		if !extracted[reqName] {
+			return UpgradeResult{}, fmt.Errorf("release archive %s missing required file %q", archiveName, reqName)
+		}
+	}
+
+	if !a.SkipBinaryVerify && runtime.GOOS == "linux" && runtime.GOARCH == arch {
+		if _, verr := a.Runner.Run(ctx, stagedOro, "version", "--json"); verr != nil {
+			return UpgradeResult{}, fmt.Errorf("verify staged oro-node binary: %w", verr)
+		}
+		if _, verr := a.Runner.Run(ctx, stagedTS, "-version"); verr != nil {
+			return UpgradeResult{}, fmt.Errorf("verify staged tsubasa-tun binary: %w", verr)
+		}
+	}
+
+	tx := system.NewTransaction(a.logger())
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	rbOro, cleanOro, err := system.ReplaceBinaryWithBackup(stagedOro, a.OroNodeBin, 0o755)
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	tx.AddRollback("restore_oro_node_bin", rbOro)
+
+	rbTS, cleanTS, err := system.ReplaceBinaryWithBackup(stagedTS, cfg.TsubasaBin, 0o755)
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	tx.AddRollback("restore_tsubasa_bin", rbTS)
+
+	// Install bundled PolyForm-Noncommercial-1.0.0 LICENSE, NOTICE, and THIRD-PARTY-LICENSES.txt.
+	if a.LicenseDir != "" {
+		for _, lic := range []struct {
+			name string
+			src  string
+		}{
+			{"LICENSE", stagedLicense},
+			{"NOTICE", stagedNotice},
+			{"THIRD-PARTY-LICENSES.txt", stagedThirdParty},
+		} {
+			if !extracted[lic.name] {
+				continue
+			}
+			data, rerr := os.ReadFile(lic.src)
+			if rerr != nil {
+				return UpgradeResult{}, rerr
+			}
+			if werr := a.writeManagedFile(filepath.Join(a.LicenseDir, lic.name), data, 0o644, tx); werr != nil {
+				return UpgradeResult{}, werr
+			}
+		}
+	}
+
+	if cfg.DeployMode == config.DeployModeSystemd {
+		if rerr := system.SystemctlRestart(ctx, a.Runner, system.UnitMainService); rerr != nil {
+			_ = tx.Rollback()
+			_ = system.SystemctlRestart(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
+			return UpgradeResult{}, fmt.Errorf("restart %s after upgrade: %w", system.UnitMainService, rerr)
+		}
+		if a.RestartVerifyDelay > 0 {
+			timer := time.NewTimer(a.RestartVerifyDelay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				_ = tx.Rollback()
+				_ = system.SystemctlRestart(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
+				return UpgradeResult{}, ctx.Err()
+			}
+		}
+		state, active := system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
+		if !active {
+			_ = tx.Rollback()
+			_ = system.SystemctlRestart(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
+			return UpgradeResult{}, fmt.Errorf("service %s unhealthy after upgrade (state=%s)", system.UnitMainService, state)
+		}
+	}
+
+	tx.Commit()
+	committed = true
+	cleanOro()
+	cleanTS()
+
+	a.logger().Info("oro-node binaries upgraded",
+		logging.KeyEvent, "upgrade_succeeded",
+		"version", version,
+		"arch", arch,
+	)
+	return UpgradeResult{
+		Version:    version,
+		Arch:       arch,
+		Archive:    archiveName,
+		OroNodeBin: a.OroNodeBin,
+		TsubasaBin: cfg.TsubasaBin,
+	}, nil
+}
+
+type StatusReport struct {
+	DeployMode      string            `json:"deploy_mode"`
+	ServiceState    string            `json:"service_state"`
+	NFTServiceState string            `json:"nft_service_state,omitempty"`
+	NFTTableActive  bool              `json:"nft_table_active"`
+	PublicHost      string            `json:"public_host"`
+	UDPPort         uint16            `json:"udp_port"`
+	TCPPort         uint16            `json:"tcp_port,omitempty"`
+	HopRange        string            `json:"hop_range"`
+	TLSMode         string            `json:"tls_mode"`
+	CertInfo        *tlsutil.CertInfo `json:"cert_info,omitempty"`
+	PeerCount       int               `json:"peer_count"`
+	RevokedCount    int               `json:"revoked_count"`
+}
+
+func (a *App) Status(ctx context.Context) (StatusReport, error) {
+	p := a.paths()
+	cfg, err := config.Load(p.NodeJSONPath())
+	if err != nil {
+		return StatusReport{}, err
+	}
+
+	report := StatusReport{
+		DeployMode:   cfg.DeployMode,
+		ServiceState: "not-managed",
+		PublicHost:   cfg.PublicHost,
+		UDPPort:      cfg.UDPPort,
+		TCPPort:      cfg.TCPPort,
+		HopRange:     cfg.HopRange.String(),
+		TLSMode:      cfg.TLSMode,
+	}
+
+	if cfg.DeployMode == config.DeployModeSystemd {
+		report.ServiceState, _ = system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
+		report.NFTServiceState, _ = system.SystemctlIsActive(ctx, a.Runner, system.UnitNFTService)
+	}
+	if active, nerr := netops.HasNFTablesTable(ctx, a.Runner); nerr == nil {
+		report.NFTTableActive = active
+	}
+	if cfg.TCPPort > 0 && cfg.TLSMode != config.TLSModeNone {
+		if info, cerr := tlsutil.InspectCertFile(p.CertPath(), p.KeyPath(), a.now()); cerr == nil {
+			report.CertInfo = &info
+		}
+	}
+	if list, perr := a.peerStore(cfg).List(); perr == nil {
+		report.PeerCount = len(list)
+		for _, peer := range list {
+			if peer.Revoked() {
+				report.RevokedCount++
+			}
+		}
+	}
+	return report, nil
+}
+
+type DoctorCheck struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail"`
+}
+
+type DoctorReport struct {
+	Healthy bool          `json:"healthy"`
+	Checks  []DoctorCheck `json:"checks"`
+}
+
+func (a *App) Doctor(ctx context.Context) DoctorReport {
+	p := a.paths()
+	report := DoctorReport{Healthy: true}
+	add := func(name string, ok bool, detail string) {
+		report.Checks = append(report.Checks, DoctorCheck{Name: name, OK: ok, Detail: detail})
+		if !ok {
+			report.Healthy = false
+		}
+	}
+
+	cfg, err := config.Load(p.NodeJSONPath())
+	if err != nil {
+		add("node_config", false, err.Error())
+		return report
+	}
+	add("node_config", true, p.NodeJSONPath())
+
+	if info, statErr := os.Stat(cfg.TsubasaBin); statErr != nil || info.IsDir() {
+		add("tsubasa_binary", false, fmt.Sprintf("missing binary %s", cfg.TsubasaBin))
+	} else {
+		add("tsubasa_binary", true, cfg.TsubasaBin)
+	}
+
+	if fileExists(p.ServerTOMLPath()) {
+		add("server_toml", true, p.ServerTOMLPath())
+	} else {
+		add("server_toml", false, "missing "+p.ServerTOMLPath())
+	}
+
+	if list, perr := a.peerStore(cfg).List(); perr != nil {
+		add("peers_toml", false, perr.Error())
+	} else {
+		add("peers_toml", true, fmt.Sprintf("%d peer(s) valid", len(list)))
+	}
+
+	if a.TunDevicePath != "" {
+		if _, terr := os.Stat(a.TunDevicePath); terr != nil {
+			add("tun_device", false, fmt.Sprintf("%s unavailable: %v", a.TunDevicePath, terr))
+		} else {
+			add("tun_device", true, a.TunDevicePath)
+		}
+	}
+
+	if fwd, ferr := netops.ReadIPForwardEnabled(); ferr == nil {
+		if fwd {
+			add("ip_forward", true, "net.ipv4.ip_forward = 1")
+		} else {
+			add("ip_forward", false, "net.ipv4.ip_forward is 0")
+		}
+	}
+
+	if active, nerr := netops.HasNFTablesTable(ctx, a.Runner); nerr != nil {
+		add("nftables", false, nerr.Error())
+	} else if !active {
+		add("nftables", false, fmt.Sprintf("table inet %s is not loaded", netops.NFTTableName))
+	} else {
+		add("nftables", true, fmt.Sprintf("table inet %s loaded", netops.NFTTableName))
+	}
+
+	if cfg.TCPPort > 0 && cfg.TLSMode != config.TLSModeNone {
+		info, cerr := tlsutil.InspectCertFile(p.CertPath(), p.KeyPath(), a.now())
+		if cerr != nil {
+			add("tls_certificate", false, cerr.Error())
+		} else if info.DaysRemaining <= 0 {
+			add("tls_certificate", false, "certificate expired")
+		} else if cfg.TLSMode == config.TLSModeACME && info.DaysRemaining < 14 {
+			add("tls_certificate", false, fmt.Sprintf("expires in %.1f days", info.DaysRemaining))
+		} else {
+			add("tls_certificate", true, fmt.Sprintf("%s (%.1f days remaining)", cfg.TLSMode, info.DaysRemaining))
+		}
+	}
+
+	if cfg.DeployMode == config.DeployModeSystemd {
+		state, active := system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
+		add("systemd_service", active, fmt.Sprintf("%s: %s", system.UnitMainService, state))
+	} else if a.Runner != nil {
+		if _, ierr := a.Runner.Run(ctx, "ip", "link", "show", cfg.TunName); ierr != nil {
+			add("tun_interface", false, fmt.Sprintf("interface %s not active", cfg.TunName))
+		} else {
+			add("tun_interface", true, fmt.Sprintf("interface %s up", cfg.TunName))
+		}
+	}
+	return report
+}
+
+func (a *App) PeersList() ([]peers.Peer, error) {
+	cfg, err := config.Load(a.paths().NodeJSONPath())
+	if err != nil {
+		return nil, err
+	}
+	return a.peerStore(cfg).List()
+}
+
+func (a *App) PeersAdd(ctx context.Context, opts peers.AddOptions, noReload bool) (peers.Peer, link.ShareLink, error) {
+	cfg, err := config.Load(a.paths().NodeJSONPath())
+	if err != nil {
+		return peers.Peer{}, link.ShareLink{}, err
+	}
+	created, err := a.peerStore(cfg).Add(opts)
+	if err != nil {
+		return peers.Peer{}, link.ShareLink{}, err
+	}
+	if rerr := a.maybeReloadService(ctx, cfg, noReload); rerr != nil {
+		return created, link.ShareLink{}, rerr
+	}
+	sh, err := link.Build(cfg, created, "")
+	return created, sh, err
+}
+
+func (a *App) PeersRemove(ctx context.Context, name string, noReload bool) error {
+	cfg, err := config.Load(a.paths().NodeJSONPath())
+	if err != nil {
+		return err
+	}
+	if err := a.peerStore(cfg).Remove(name); err != nil {
+		return err
+	}
+	return a.maybeReloadService(ctx, cfg, noReload)
+}
+
+func (a *App) PeersRevoke(ctx context.Context, name, reason string, noReload bool) error {
+	cfg, err := config.Load(a.paths().NodeJSONPath())
+	if err != nil {
+		return err
+	}
+	if err := a.peerStore(cfg).Revoke(name, reason); err != nil {
+		return err
+	}
+	return a.maybeReloadService(ctx, cfg, noReload)
+}
+
+func (a *App) PeersRestore(ctx context.Context, name string, noReload bool) error {
+	cfg, err := config.Load(a.paths().NodeJSONPath())
+	if err != nil {
+		return err
+	}
+	if err := a.peerStore(cfg).Restore(name); err != nil {
+		return err
+	}
+	return a.maybeReloadService(ctx, cfg, noReload)
+}
+
+func (a *App) PeersRotate(ctx context.Context, name, newPassword string, noReload bool) (peers.Peer, link.ShareLink, error) {
+	cfg, err := config.Load(a.paths().NodeJSONPath())
+	if err != nil {
+		return peers.Peer{}, link.ShareLink{}, err
+	}
+	updated, err := a.peerStore(cfg).Rotate(name, newPassword)
+	if err != nil {
+		return peers.Peer{}, link.ShareLink{}, err
+	}
+	if rerr := a.maybeReloadService(ctx, cfg, noReload); rerr != nil {
+		return updated, link.ShareLink{}, rerr
+	}
+	sh, err := link.Build(cfg, updated, "")
+	return updated, sh, err
+}
+
+func (a *App) Link(peerName string, all bool, transport string) ([]link.ShareLink, error) {
+	cfg, err := config.Load(a.paths().NodeJSONPath())
+	if err != nil {
+		return nil, err
+	}
+	store := a.peerStore(cfg)
+	if all {
+		list, lerr := store.List()
+		if lerr != nil {
+			return nil, lerr
+		}
+		out := make([]link.ShareLink, 0, len(list))
+		for _, peer := range list {
+			if peer.Revoked() {
+				continue
+			}
+			sh, berr := link.Build(cfg, peer, transport)
+			if berr != nil {
+				return nil, berr
+			}
+			out = append(out, sh)
+		}
+		return out, nil
+	}
+	if strings.TrimSpace(peerName) == "" {
+		peerName = config.DefaultPeerName
+	}
+	peer, err := store.Get(peerName)
+	if err != nil {
+		return nil, err
+	}
+	if peer.Revoked() {
+		return nil, fmt.Errorf("peer %q is revoked (%s)", peer.Name, peer.Refuse)
+	}
+	sh, err := link.Build(cfg, peer, transport)
+	if err != nil {
+		return nil, err
+	}
+	return []link.ShareLink{sh}, nil
+}
+
+type CertRenewResult struct {
+	Renewed  bool             `json:"renewed"`
+	CertInfo tlsutil.CertInfo `json:"cert_info"`
+}
+
+func (a *App) CertInfo() (tlsutil.CertInfo, error) {
+	p := a.paths()
+	return tlsutil.InspectCertFile(p.CertPath(), p.KeyPath(), a.now())
+}
+
+func (a *App) CertRenew(ctx context.Context, force bool) (CertRenewResult, error) {
+	p := a.paths()
+	unlock, err := system.LockFile(p.ACMELockPath())
+	if err != nil {
+		return CertRenewResult{}, fmt.Errorf("acquire acme renewal lock: %w", err)
+	}
+	defer func() { _ = unlock() }()
+
+	cfg, err := config.Load(p.NodeJSONPath())
+	if err != nil {
+		return CertRenewResult{}, err
+	}
+	if cfg.TLSMode != config.TLSModeACME {
+		return CertRenewResult{}, fmt.Errorf("cert renew requires tls_mode=acme (current mode: %s)", cfg.TLSMode)
+	}
+	needs, info, nerr := tlsutil.NeedsRenewal(p.CertPath(), p.KeyPath(), tlsutil.DefaultRenewBefore, a.now())
+	if nerr == nil && !needs && !force {
+		return CertRenewResult{Renewed: false, CertInfo: info}, nil
+	}
+
+	// For tls-alpn-01 on port 443, stop the service first and guarantee restart with a non-cancelled context.
+	yieldedService := false
+	if cfg.DeployMode == config.DeployModeSystemd && cfg.ACMEChallenge == config.ACMEChallengeTLSALPN01 && cfg.TCPPort == 443 {
+		if serr := system.SystemctlStop(ctx, a.Runner, system.UnitMainService); serr != nil {
+			return CertRenewResult{}, fmt.Errorf("stop %s before tls-alpn-01 renewal: %w", system.UnitMainService, serr)
+		}
+		yieldedService = true
+		defer func() {
+			if yieldedService {
+				restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				defer cancel()
+				_ = system.SystemctlStart(restoreCtx, a.Runner, system.UnitMainService)
+			}
+		}()
+	}
+
+	addr, chalPort := a.acmeChallengeEndpoint(cfg)
+	if perr := tlsutil.CheckPortAvailable(addr); perr != nil {
+		return CertRenewResult{}, fmt.Errorf("acme renewal preflight failed: %w", perr)
+	}
+
+	closePort := func() {}
+	if cfg.FirewallBackend != "" && cfg.FirewallBackend != config.FirewallNone {
+		// Port 443 is already open when tcp_port == 443; only open ephemeral challenge port (e.g. 80/tcp).
+		if cfg.ACMEChallenge == config.ACMEChallengeHTTP01 || cfg.TCPPort != chalPort {
+			var fwErr error
+			closePort, fwErr = netops.OpenACMEChallengePort(ctx, a.Runner, cfg.FirewallBackend, chalPort)
+			if fwErr != nil {
+				return CertRenewResult{}, fmt.Errorf("open firewall for acme renewal: %w", fwErr)
+			}
+		}
+	}
+	defer closePort()
+
+	renewedInfo, err := tlsutil.ObtainACMECert(ctx, tlsutil.ACMEConfig{
+		Domain:         cfg.Domain,
+		Email:          cfg.ACMEEmail,
+		Challenge:      cfg.ACMEChallenge,
+		DirectoryURL:   cfg.ACMEDirectory,
+		AccountKeyPath: p.ACMEAccountKeyPath(),
+		CertPath:       p.CertPath(),
+		KeyPath:        p.KeyPath(),
+		HTTPAddr:       a.ACMEHTTPAddr,
+		TLSALPNAddr:    a.ACMETLSAddr,
+		HTTPClient:     a.HTTPClient,
+	})
+	if err != nil {
+		return CertRenewResult{}, err
+	}
+
+	cfg.TLSPin = renewedInfo.SHA256Pin
+	cfg.UpdatedAt = a.now()
+	if serr := config.Save(p.NodeJSONPath(), cfg); serr != nil {
+		return CertRenewResult{}, serr
+	}
+
+	if cfg.DeployMode == config.DeployModeSystemd {
+		if yieldedService {
+			yieldedService = false
+			if serr := system.SystemctlStart(ctx, a.Runner, system.UnitMainService); serr != nil {
+				return CertRenewResult{}, fmt.Errorf("start %s after renewal: %w", system.UnitMainService, serr)
+			}
+		} else {
+			if rerr := system.SystemctlRestart(ctx, a.Runner, system.UnitMainService); rerr != nil {
+				return CertRenewResult{}, fmt.Errorf("restart %s after renewal: %w", system.UnitMainService, rerr)
+			}
+		}
+	}
+
+	a.logger().Info("ACME certificate renewed",
+		logging.KeyEvent, "cert_renewed",
+		"domain", cfg.Domain,
+		"not_after", renewedInfo.NotAfter.Format(time.RFC3339),
+	)
+	return CertRenewResult{Renewed: true, CertInfo: renewedInfo}, nil
+}
+
+func (a *App) Uninstall(ctx context.Context, purge bool) error {
+	p := a.paths()
+	cfg, cfgErr := config.Load(p.NodeJSONPath())
+
+	var errs []error
+	units := []string{
+		system.UnitRenewTimer,
+		system.UnitRenewService,
+		system.UnitMainService,
+		system.UnitNFTService,
+	}
+	for _, unit := range units {
+		unitPath := system.UnitPath(a.SystemdDir, unit)
+		if fileExists(unitPath) {
+			_ = system.SystemctlDisableStop(ctx, a.Runner, unit)
+			if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if a.Runner != nil {
+		if _, err := a.Runner.LookPath("systemctl"); err == nil {
+			_ = system.SystemctlDaemonReload(ctx, a.Runner)
+		}
+		if _, err := a.Runner.LookPath("nft"); err == nil {
+			if err := netops.RemoveNFTables(ctx, a.Runner); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if cfgErr == nil && cfg.FirewallBackend != "" && cfg.FirewallBackend != config.FirewallNone {
+			if err := netops.ApplyFirewallClose(ctx, a.Runner, cfg.FirewallBackend, cfg); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+
+	if err := os.Remove(a.SysctlPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, err)
+	}
+
+	if purge {
+		if err := os.RemoveAll(p.ConfigDir); err != nil {
+			errs = append(errs, err)
+		}
+		if err := os.RemoveAll(p.StateDir); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	a.logger().Info("oro-node uninstalled",
+		logging.KeyEvent, "uninstall_completed",
+		"purge", purge,
+	)
+	return errors.Join(errs...)
+}
+
+func (a *App) maybeReloadService(ctx context.Context, cfg config.NodeConfig, noReload bool) error {
+	if noReload || cfg.DeployMode != config.DeployModeSystemd {
+		return nil
+	}
+	if err := system.SystemctlRestart(ctx, a.Runner, system.UnitMainService); err != nil {
+		return fmt.Errorf("reload %s: %w", system.UnitMainService, err)
+	}
+	return nil
+}
+
+func (a *App) writeManagedFile(path string, data []byte, perm os.FileMode, tx *system.Transaction) error {
+	existed := fileExists(path)
+	var orig []byte
+	if existed {
+		orig, _ = os.ReadFile(path)
+	}
+	if err := system.WriteFileAtomic(path, data, perm); err != nil {
+		return err
+	}
+	tx.AddRollback("file:"+path, func() error {
+		if existed {
+			return system.WriteFileAtomic(path, orig, perm)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
+	return nil
+}
+
+func (a *App) writeManagedJSON(path string, cfg config.NodeConfig, tx *system.Transaction) error {
+	existed := fileExists(path)
+	var orig []byte
+	if existed {
+		orig, _ = os.ReadFile(path)
+	}
+	if err := config.Save(path, cfg); err != nil {
+		return err
+	}
+	tx.AddRollback("file:"+path, func() error {
+		if existed {
+			return system.WriteFileAtomic(path, orig, 0o600)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
+	return nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}

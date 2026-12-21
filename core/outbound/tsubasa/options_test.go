@@ -136,6 +136,21 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 				"route": {"final": "ts-tcp"}
 			}`,
 		},
+		{
+			name: "tcp transport with sha256 tls_pin",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-pin",
+					"server": "198.51.100.10:443",
+					"psk": "` + pskHex + `",
+					"transport": "auto",
+					"sni": "edge.example.com",
+					"tls_pin": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+				}],
+				"route": {"final": "ts-pin"}
+			}`,
+		},
 	}
 
 	plugin := tsubasa.Plugin()
@@ -229,6 +244,14 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 		{
 			name:   "fec_residual_target out of range",
 			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","fec_residual_target":1.5}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "invalid tls_pin digest",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","psk":"` + pskHex + `","tls_pin":"not-a-sha256"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "tls_pin combined with look",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","psk":"` + pskHex + `","transport":"tcp","look":"tls","sni":"a.com","tls_pin":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}],"route":{"final":"bad"}}`,
 		},
 	}
 

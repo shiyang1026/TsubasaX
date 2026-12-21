@@ -109,6 +109,7 @@ type Options struct {
 	TCPServer         string             `json:"tcp_server,omitempty"`
 	SNI               string             `json:"sni,omitempty"`
 	TLSInsecure       bool               `json:"tls_insecure,omitempty"`
+	TLSPin            string             `json:"tls_pin,omitempty"`
 	FallbackTimeout   badoption.Duration `json:"fallback_timeout,omitempty"`
 	Obfs              *bool              `json:"obfs,omitempty"`
 	ObfsPrefix        string             `json:"obfs_prefix,omitempty"`
@@ -159,6 +160,7 @@ type resolvedConfig struct {
 	rawViaPSK          []byte
 	sni                string
 	tlsInsecure        bool
+	tlsPin             []byte
 	fallbackTimeout    time.Duration
 	obfs               bool
 	obfsPrefix         string
@@ -222,6 +224,28 @@ func parseHostPortStrict(raw string) (string, error) {
 		return "", fmt.Errorf("invalid server port %q in %q", portStr, raw)
 	}
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+func ParseTLSPin(raw string) ([]byte, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, "", nil
+	}
+	lower := strings.ToLower(trimmed)
+	if after, ok := strings.CutPrefix(lower, "sha256:"); ok {
+		lower = after
+	} else if after, ok := strings.CutPrefix(lower, "sha-256:"); ok {
+		lower = after
+	}
+	compact := strings.ReplaceAll(lower, ":", "")
+	if len(compact) != sha256.Size*2 {
+		return nil, "", fmt.Errorf("tls_pin must be a 64-character SHA-256 hex digest")
+	}
+	digest, err := hex.DecodeString(compact)
+	if err != nil || len(digest) != sha256.Size {
+		return nil, "", fmt.Errorf("tls_pin must be a valid SHA-256 hex digest")
+	}
+	return digest, compact, nil
 }
 
 func decodePSKString(raw string) ([]byte, error) {
@@ -344,6 +368,19 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	rc.look = strings.ToLower(strings.TrimSpace(opts.Look))
 	rc.sni = strings.TrimSpace(opts.SNI)
 	rc.tlsInsecure = opts.TLSInsecure
+	if opts.TLSPin != "" {
+		pinBytes, _, pinErr := ParseTLSPin(opts.TLSPin)
+		if pinErr != nil {
+			return rc, nil, pinErr
+		}
+		rc.tlsPin = pinBytes
+	}
+	if len(rc.tlsPin) > 0 && rc.look != "" {
+		return rc, nil, fmt.Errorf("tls_pin cannot be combined with look=%s", rc.look)
+	}
+	if len(rc.tlsPin) > 0 && rc.tlsInsecure {
+		return rc, nil, errors.New("tls_pin cannot be combined with tls_insecure")
+	}
 	switch rc.look {
 	case "":
 	case "quic":

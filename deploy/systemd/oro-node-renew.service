@@ -1,0 +1,10 @@
+[Unit]
+Description=Oro Node ACME Certificate Renewal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/oro-node cert renew --config-dir /etc/oro-node --state-dir /var/lib/oro-node --log-format json
+NoNewPrivileges=yes
+PrivateTmp=yes

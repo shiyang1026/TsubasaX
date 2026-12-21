@@ -1,17 +1,841 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/allrealai/oro-proxy/pkg/logging"
+	"github.com/allrealai/oro-proxy/server/internal/node/app"
+	"github.com/allrealai/oro-proxy/server/internal/node/config"
+	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+	"github.com/allrealai/oro-proxy/server/internal/node/supervisor"
+)
+
+var (
+	buildVersion = "dev"
+	buildCommit  = "unknown"
 )
 
 func main() {
-	if _, err := logging.InitDefault(logging.DefaultConfig("oro-node")); err != nil {
-		fmt.Fprintf(os.Stderr, "init logging: %v\n", err)
-		os.Exit(1)
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func runCLI(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return 2
 	}
-	slog.Info("oro-node bootstrap ready", logging.KeyEvent, "bootstrap")
+
+	switch args[0] {
+	case "install":
+		return cmdInstall(args[1:], stdout, stderr)
+	case "upgrade":
+		return cmdUpgrade(args[1:], stdout, stderr)
+	case "status":
+		return cmdStatus(args[1:], stdout, stderr)
+	case "doctor":
+		return cmdDoctor(args[1:], stdout, stderr)
+	case "peers":
+		return cmdPeers(args[1:], stdout, stderr)
+	case "link":
+		return cmdLink(args[1:], stdout, stderr)
+	case "cert":
+		return cmdCert(args[1:], stdout, stderr)
+	case "serve":
+		return cmdServe(args[1:], stdout, stderr)
+	case "uninstall":
+		return cmdUninstall(args[1:], stdout, stderr)
+	case "version":
+		return cmdVersion(args[1:], stdout, stderr)
+	case "-h", "--help", "help":
+		printUsage(stdout)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
+		printUsage(stderr)
+		return 2
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: oro-node <install|upgrade|status|doctor|peers|link|cert|serve|uninstall|version> [flags]")
+}
+
+type commonFlags struct {
+	configDir string
+	stateDir  string
+	logLevel  string
+	logFormat string
+	asJSON    bool
+}
+
+func registerCommonFlags(fs *flag.FlagSet, cf *commonFlags) {
+	fs.StringVar(&cf.configDir, "config-dir", config.DefaultConfigDir, "directory for node configuration")
+	fs.StringVar(&cf.stateDir, "state-dir", config.DefaultStateDir, "directory for persistent node state")
+	fs.StringVar(&cf.logLevel, "log-level", "info", "log level (debug|info|warn|error)")
+	fs.StringVar(&cf.logFormat, "log-format", "auto", "log format (auto|json|pretty)")
+	fs.BoolVar(&cf.asJSON, "json", false, "output machine-readable JSON")
+}
+
+func initLogger(cf commonFlags, stderr io.Writer) (*slog.Logger, error) {
+	level, err := logging.ParseLevel(cf.logLevel)
+	if err != nil {
+		return nil, err
+	}
+	format, err := logging.ParseFormat(cf.logFormat)
+	if err != nil {
+		return nil, err
+	}
+	cfg := logging.DefaultConfig("oro-node")
+	cfg.Writer = stderr
+	cfg.Level = level
+	cfg.Format = format
+	logger, _, err := logging.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	slog.SetDefault(logger)
+	return logger, nil
+}
+
+func newApp(cf commonFlags, stderr io.Writer) (*app.App, *slog.Logger, error) {
+	logger, err := initLogger(cf, stderr)
+	if err != nil {
+		return nil, nil, err
+	}
+	return app.New(config.Paths{
+		ConfigDir: cf.configDir,
+		StateDir:  cf.stateDir,
+	}, logger), logger, nil
+}
+
+func writeJSON(w io.Writer, v any) int {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func rejectExtraArgs(fs *flag.FlagSet, stderr io.Writer, maxAllowed int) bool {
+	if fs.NArg() > maxAllowed {
+		fmt.Fprintf(stderr, "unexpected extra arguments: %s (place flags before positional arguments)\n", strings.Join(fs.Args()[maxAllowed:], " "))
+		return true
+	}
+	return false
+}
+
+func cmdInstall(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+
+	opts := app.InstallOptions{
+		NodeName:        config.DefaultNodeName,
+		DeployMode:      config.DeployModeSystemd,
+		UDPPort:         config.DefaultUDPPort,
+		TCPPort:         config.DefaultTCPPort,
+		HopRange:        fmt.Sprintf("%d-%d", config.DefaultHopStart, config.DefaultHopEnd),
+		TunName:         config.DefaultTunName,
+		TunCIDR:         config.DefaultTunCIDR,
+		TunMTU:          config.DefaultTunMTU,
+		Obfs:            true,
+		ObfsPrefix:      config.DefaultObfsPrefix,
+		FEC:             true,
+		HARQ:            true,
+		Streams:         true,
+		IdleTimeout:     config.DefaultIdleTimeout,
+		ACMEChallenge:   config.ACMEChallengeHTTP01,
+		TsubasaBin:      config.DefaultTsubasaBin,
+		InitialPeerName: config.DefaultPeerName,
+	}
+
+	var udpPort, tcpPort uint
+	fs.StringVar(&opts.NodeName, "name", opts.NodeName, "node display name for share links")
+	fs.StringVar(&opts.DeployMode, "mode", opts.DeployMode, "deployment mode (systemd|docker)")
+	fs.StringVar(&opts.PublicHost, "host", "", "public IP or hostname clients connect to")
+	fs.StringVar(&opts.Domain, "domain", "", "domain name for automatic Let's Encrypt ACME TLS")
+	fs.StringVar(&opts.SNI, "sni", "", "TLS SNI override")
+	fs.UintVar(&udpPort, "udp-port", config.DefaultUDPPort, "primary UDP listening port")
+	fs.UintVar(&tcpPort, "tcp-port", config.DefaultTCPPort, "TCP/TLS fallback listening port (0 disables)")
+	fs.StringVar(&opts.HopRange, "hop-range", opts.HopRange, "UDP port-hopping range START-END or off")
+	fs.StringVar(&opts.TunName, "tun", opts.TunName, "TUN interface name")
+	fs.StringVar(&opts.TunCIDR, "tun-cidr", opts.TunCIDR, "IPv4 TUN interface CIDR")
+	fs.StringVar(&opts.TunCIDR6, "tun-cidr6", "", "optional IPv6 TUN interface CIDR")
+	fs.IntVar(&opts.TunMTU, "tun-mtu", opts.TunMTU, "TUN interface MTU")
+	fs.BoolVar(&opts.Obfs, "obfs", true, "enable wire obfuscation")
+	fs.StringVar(&opts.ObfsPrefix, "obfs-prefix", opts.ObfsPrefix, "obfs prefix (tls|none)")
+	fs.BoolVar(&opts.FEC, "fec", true, "enable forward error correction")
+	fs.BoolVar(&opts.HARQ, "harq", true, "enable HARQ repairs")
+	fs.BoolVar(&opts.Streams, "streams", true, "enable TCP streams mode")
+	fs.StringVar(&opts.IdleTimeout, "idle", opts.IdleTimeout, "session idle timeout")
+	fs.StringVar(&opts.MaxRate, "max-rate", "", "optional egress rate cap (e.g. 200M)")
+	fs.StringVar(&opts.ACMEEmail, "acme-email", "", "contact email for ACME registration")
+	fs.StringVar(&opts.ACMEChallenge, "acme-challenge", opts.ACMEChallenge, "ACME challenge (http-01|tls-alpn-01)")
+	fs.StringVar(&opts.ACMEDirectory, "acme-directory", "", "optional custom ACME directory URL")
+	fs.StringVar(&opts.ExternalInterface, "iface", "", "external WAN network interface (auto-detected if empty)")
+	fs.StringVar(&opts.TsubasaBin, "tsubasa-bin", opts.TsubasaBin, "path to precompiled tsubasa-tun binary")
+	fs.StringVar(&opts.InitialPeerName, "peer", opts.InitialPeerName, "initial peer name")
+	fs.StringVar(&opts.InitialPassword, "password", "", "optional initial peer password (random if empty)")
+	fs.BoolVar(&opts.SkipSysctl, "skip-sysctl", false, "skip applying sysctl tuning")
+	fs.BoolVar(&opts.SkipNFTables, "skip-nftables", false, "skip applying nftables rules")
+	fs.BoolVar(&opts.SkipFirewall, "skip-firewall", false, "skip configuring host firewall")
+	fs.BoolVar(&opts.DryRun, "dry-run", false, "validate and preview without modifying the host")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+	if udpPort == 0 || udpPort > 65535 || tcpPort > 65535 {
+		fmt.Fprintln(stderr, "invalid port: must be within 0..65535 (udp-port >= 1)")
+		return 2
+	}
+	opts.UDPPort = uint16(udpPort)
+	opts.TCPPort = uint16(tcpPort)
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+
+	res, err := a.Install(context.Background(), opts)
+	if err != nil {
+		logger.Error("install failed", logging.KeyEvent, "install_failed", logging.KeyErr, err)
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, res)
+	}
+	fmt.Fprintf(stdout, "Installed oro-node (%s)\n", res.Config.DeployMode)
+	fmt.Fprintf(stdout, "Endpoint:  %s (UDP %d, TCP %d, Hop %s)\n", res.Config.PublicHost, res.Config.UDPPort, res.Config.TCPPort, res.Config.HopRange)
+	fmt.Fprintf(stdout, "TLS Mode:  %s (SNI %s)\n", res.Config.TLSMode, res.Config.EffectiveSNI())
+	if res.ShareLink.TLSPin != "" {
+		fmt.Fprintf(stdout, "TLS Pin:   %s\n", res.ShareLink.TLSPin)
+	}
+	fmt.Fprintf(stdout, "Share URI: %s\n", res.ShareLink.URI)
+	return 0
+}
+
+func cmdUpgrade(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+
+	var opts app.UpgradeOptions
+	fs.StringVar(&opts.Version, "version", "", "target release version")
+	fs.StringVar(&opts.ReleaseBaseURL, "release-base-url", "", "optional custom base URL containing precompiled release bundles")
+	fs.StringVar(&opts.ChecksumsURL, "checksums-url", "", "optional URL to SHA256SUMS file")
+	fs.StringVar(&opts.Arch, "arch", "", "target architecture override (amd64|arm64)")
+	fs.BoolVar(&opts.DryRun, "dry-run", false, "preview upgrade without modifying binaries")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+	res, err := a.Upgrade(context.Background(), opts)
+	if err != nil {
+		logger.Error("upgrade failed", logging.KeyEvent, "upgrade_failed", logging.KeyErr, err)
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, res)
+	}
+	fmt.Fprintf(stdout, "Upgraded oro-node and tsubasa-tun to %s (%s)\n", res.Version, res.Arch)
+	return 0
+}
+
+func cmdStatus(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+	rep, err := a.Status(context.Background())
+	if err != nil {
+		logger.Error("status failed", logging.KeyEvent, "status_failed", logging.KeyErr, err)
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, rep)
+	}
+	fmt.Fprintf(stdout, "Mode:       %s\n", rep.DeployMode)
+	fmt.Fprintf(stdout, "Service:    %s\n", rep.ServiceState)
+	fmt.Fprintf(stdout, "nftables:   active=%v\n", rep.NFTTableActive)
+	fmt.Fprintf(stdout, "Endpoint:   %s (UDP %d, TCP %d, Hop %s)\n", rep.PublicHost, rep.UDPPort, rep.TCPPort, rep.HopRange)
+	fmt.Fprintf(stdout, "TLS:        %s\n", rep.TLSMode)
+	if rep.CertInfo != nil {
+		fmt.Fprintf(stdout, "Cert Exp:   %s (%.1f days remaining)\n", rep.CertInfo.NotAfter.Format("2006-01-02"), rep.CertInfo.DaysRemaining)
+	}
+	fmt.Fprintf(stdout, "Peers:      %d (revoked: %d)\n", rep.PeerCount, rep.RevokedCount)
+	return 0
+}
+
+func cmdDoctor(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	a, _, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+	rep := a.Doctor(context.Background())
+	if cf.asJSON {
+		_ = writeJSON(stdout, rep)
+	} else {
+		for _, chk := range rep.Checks {
+			status := "OK"
+			if !chk.OK {
+				status = "FAIL"
+			}
+			fmt.Fprintf(stdout, "[%s] %-16s %s\n", status, chk.Name, chk.Detail)
+		}
+	}
+	if !rep.Healthy {
+		return 1
+	}
+	return 0
+}
+
+func splitSubcommand(args []string) (string, []string, bool) {
+	if len(args) > 0 {
+		return args[0], args[1:], true
+	}
+	return "", nil, false
+}
+
+func cmdPeers(args []string, stdout, stderr io.Writer) int {
+	sub, rest, ok := splitSubcommand(args)
+	if !ok {
+		fmt.Fprintln(stderr, "Usage: oro-node peers <list|add|remove|revoke|restore|rotate> [flags]")
+		return 2
+	}
+
+	fs := flag.NewFlagSet("peers "+sub, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+
+	var (
+		noReload bool
+		ipsFlag  string
+		password string
+		reason   string
+	)
+	fs.BoolVar(&noReload, "no-reload", false, "do not restart systemd service after modifying peers.toml")
+	fs.StringVar(&ipsFlag, "ips", "", "comma-separated peer IPs or CIDRs (auto-allocated if empty)")
+	fs.StringVar(&password, "password", "", "explicit peer password (random if empty)")
+	fs.StringVar(&reason, "reason", "revoked", "revocation reason for peers revoke")
+
+	if err := fs.Parse(rest); err != nil {
+		return 2
+	}
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+
+	ctx := context.Background()
+	switch sub {
+	case "list":
+		if rejectExtraArgs(fs, stderr, 0) {
+			return 2
+		}
+		list, lerr := a.PeersList()
+		if lerr != nil {
+			logger.Error("list peers failed", logging.KeyEvent, "peers_list_failed", logging.KeyErr, lerr)
+			return 1
+		}
+		if cf.asJSON {
+			type safePeer struct {
+				Name   string   `json:"name"`
+				IPs    []string `json:"ips"`
+				Refuse string   `json:"refuse,omitempty"`
+			}
+			out := make([]safePeer, 0, len(list))
+			for _, p := range list {
+				out = append(out, safePeer{Name: p.Name, IPs: p.IPs, Refuse: p.Refuse})
+			}
+			return writeJSON(stdout, out)
+		}
+		for _, p := range list {
+			state := "active"
+			if p.Revoked() {
+				state = "revoked:" + p.Refuse
+			}
+			fmt.Fprintf(stdout, "%-16s %-24s %s\n", p.Name, strings.Join(p.IPs, ","), state)
+		}
+		return 0
+
+	case "add":
+		if fs.NArg() != 1 {
+			fmt.Fprintln(stderr, "Usage: oro-node peers add [flags] <name>")
+			return 2
+		}
+		var ips []string
+		for part := range strings.SplitSeq(ipsFlag, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				ips = append(ips, trimmed)
+			}
+		}
+		created, sh, aerr := a.PeersAdd(ctx, peers.AddOptions{
+			Name:     fs.Arg(0),
+			Password: password,
+			IPs:      ips,
+		}, noReload)
+		if aerr != nil {
+			logger.Error("add peer failed", logging.KeyEvent, "peers_add_failed", logging.KeyErr, aerr)
+			return 1
+		}
+		if cf.asJSON {
+			return writeJSON(stdout, map[string]any{"peer": created.Name, "ips": created.IPs, "share_link": sh})
+		}
+		fmt.Fprintf(stdout, "Added peer %s (%s)\n%s\n", created.Name, strings.Join(created.IPs, ","), sh.URI)
+		return 0
+
+	case "remove":
+		if fs.NArg() != 1 {
+			fmt.Fprintln(stderr, "Usage: oro-node peers remove [flags] <name>")
+			return 2
+		}
+		if rerr := a.PeersRemove(ctx, fs.Arg(0), noReload); rerr != nil {
+			logger.Error("remove peer failed", logging.KeyEvent, "peers_remove_failed", logging.KeyErr, rerr)
+			return 1
+		}
+		if cf.asJSON {
+			return writeJSON(stdout, map[string]any{"peer": fs.Arg(0), "removed": true})
+		}
+		fmt.Fprintf(stdout, "Removed peer %s\n", fs.Arg(0))
+		return 0
+
+	case "revoke":
+		if fs.NArg() != 1 {
+			fmt.Fprintln(stderr, "Usage: oro-node peers revoke [flags] <name>")
+			return 2
+		}
+		if rerr := a.PeersRevoke(ctx, fs.Arg(0), reason, noReload); rerr != nil {
+			logger.Error("revoke peer failed", logging.KeyEvent, "peers_revoke_failed", logging.KeyErr, rerr)
+			return 1
+		}
+		if cf.asJSON {
+			return writeJSON(stdout, map[string]any{"peer": fs.Arg(0), "revoked": true, "reason": reason})
+		}
+		fmt.Fprintf(stdout, "Revoked peer %s\n", fs.Arg(0))
+		return 0
+
+	case "restore":
+		if fs.NArg() != 1 {
+			fmt.Fprintln(stderr, "Usage: oro-node peers restore [flags] <name>")
+			return 2
+		}
+		if rerr := a.PeersRestore(ctx, fs.Arg(0), noReload); rerr != nil {
+			logger.Error("restore peer failed", logging.KeyEvent, "peers_restore_failed", logging.KeyErr, rerr)
+			return 1
+		}
+		if cf.asJSON {
+			return writeJSON(stdout, map[string]any{"peer": fs.Arg(0), "restored": true})
+		}
+		fmt.Fprintf(stdout, "Restored peer %s\n", fs.Arg(0))
+		return 0
+
+	case "rotate":
+		if fs.NArg() != 1 {
+			fmt.Fprintln(stderr, "Usage: oro-node peers rotate [flags] <name>")
+			return 2
+		}
+		updated, sh, rerr := a.PeersRotate(ctx, fs.Arg(0), password, noReload)
+		if rerr != nil {
+			logger.Error("rotate peer failed", logging.KeyEvent, "peers_rotate_failed", logging.KeyErr, rerr)
+			return 1
+		}
+		if cf.asJSON {
+			return writeJSON(stdout, map[string]any{"peer": updated.Name, "share_link": sh})
+		}
+		fmt.Fprintf(stdout, "Rotated peer %s\n%s\n", updated.Name, sh.URI)
+		return 0
+
+	default:
+		fmt.Fprintf(stderr, "unknown peers subcommand %q\n", sub)
+		return 2
+	}
+}
+
+func cmdLink(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("link", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+
+	var (
+		all       bool
+		transport string
+	)
+	fs.BoolVar(&all, "all", false, "output share links for all active peers")
+	fs.StringVar(&transport, "transport", "", "transport override (auto|udp|tcp)")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if all {
+		if rejectExtraArgs(fs, stderr, 0) {
+			return 2
+		}
+	} else if rejectExtraArgs(fs, stderr, 1) {
+		return 2
+	}
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+
+	peerName := ""
+	if fs.NArg() > 0 {
+		peerName = fs.Arg(0)
+	}
+	links, err := a.Link(peerName, all, transport)
+	if err != nil {
+		logger.Error("generate share link failed", logging.KeyEvent, "link_failed", logging.KeyErr, err)
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, links)
+	}
+	for _, sh := range links {
+		fmt.Fprintln(stdout, sh.URI)
+	}
+	return 0
+}
+
+func cmdCert(args []string, stdout, stderr io.Writer) int {
+	sub, rest, ok := splitSubcommand(args)
+	if !ok {
+		fmt.Fprintln(stderr, "Usage: oro-node cert <info|renew> [flags]")
+		return 2
+	}
+	fs := flag.NewFlagSet("cert "+sub, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+
+	var force bool
+	fs.BoolVar(&force, "force", false, "force ACME renewal even if certificate is not near expiry")
+	if err := fs.Parse(rest); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+
+	switch sub {
+	case "info":
+		info, ierr := a.CertInfo()
+		if ierr != nil {
+			logger.Error("inspect certificate failed", logging.KeyEvent, "cert_info_failed", logging.KeyErr, ierr)
+			return 1
+		}
+		if cf.asJSON {
+			return writeJSON(stdout, info)
+		}
+		fmt.Fprintf(stdout, "Subject: %s\nIssuer:  %s\nExpires: %s (%.1f days remaining)\nSHA256:  %s\n",
+			info.Subject, info.Issuer, info.NotAfter.Format("2006-01-02T15:04:05Z"), info.DaysRemaining, info.SHA256Pin)
+		return 0
+
+	case "renew":
+		res, rerr := a.CertRenew(context.Background(), force)
+		if rerr != nil {
+			logger.Error("renew certificate failed", logging.KeyEvent, "cert_renew_failed", logging.KeyErr, rerr)
+			return 1
+		}
+		if cf.asJSON {
+			return writeJSON(stdout, res)
+		}
+		if !res.Renewed {
+			fmt.Fprintf(stdout, "Certificate is still valid (%.1f days remaining); no renewal needed.\n", res.CertInfo.DaysRemaining)
+			return 0
+		}
+		fmt.Fprintf(stdout, "Renewed certificate; valid until %s\n", res.CertInfo.NotAfter.Format("2006-01-02T15:04:05Z"))
+		return 0
+
+	default:
+		fmt.Fprintf(stderr, "unknown cert subcommand %q\n", sub)
+		return 2
+	}
+}
+
+func cmdServe(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+
+	var (
+		autoInit     bool
+		skipNFTables bool
+		skipIPFwd    bool
+	)
+	fs.BoolVar(&autoInit, "auto-init", true, "automatically initialize docker node config from env when node.json does not exist")
+	fs.BoolVar(&skipNFTables, "skip-nftables", false, "skip managing table inet oro_node")
+	fs.BoolVar(&skipIPFwd, "skip-ip-forward-check", false, "skip verifying host net.ipv4.ip_forward")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	logger, err := initLogger(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+
+	paths := config.Paths{ConfigDir: cf.configDir, StateDir: cf.stateDir}.Normalized()
+	if autoInit {
+		if _, statErr := os.Stat(paths.NodeJSONPath()); errors.Is(statErr, os.ErrNotExist) {
+			opts, envErr := installOptsFromEnv()
+			if envErr != nil {
+				logger.Error("invalid docker environment configuration", logging.KeyEvent, "docker_env_invalid", logging.KeyErr, envErr)
+				return 1
+			}
+			a := app.New(paths, logger)
+			res, ierr := a.Install(context.Background(), opts)
+			if ierr != nil {
+				logger.Error("docker auto-init failed", logging.KeyEvent, "docker_auto_init_failed", logging.KeyErr, ierr)
+				return 1
+			}
+			logger.Info("initialized docker node configuration",
+				logging.KeyEvent, "docker_auto_init_done",
+				"public_host", res.Config.PublicHost,
+				"tls_mode", res.Config.TLSMode,
+			)
+		}
+	}
+
+	err = supervisor.Run(context.Background(), supervisor.Options{
+		Paths:              paths,
+		Logger:             logger,
+		ChildStdout:        stdout,
+		ChildStderr:        stderr,
+		SkipNFTables:       skipNFTables,
+		SkipIPForwardCheck: skipIPFwd,
+	})
+	if err != nil {
+		logger.Error("supervisor exited with error", logging.KeyEvent, "serve_failed", logging.KeyErr, err)
+		return 1
+	}
+	return 0
+}
+
+func installOptsFromEnv() (app.InstallOptions, error) {
+	udpPort, err := parseEnvPort("ORO_UDP_PORT", config.DefaultUDPPort, false)
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	tcpPort, err := parseEnvPort("ORO_TCP_PORT", config.DefaultTCPPort, true)
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	tunMTU, err := parseEnvInt("ORO_TUN_MTU", config.DefaultTunMTU)
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	obfs, err := parseEnvBoolDefaultTrue("ORO_OBFS")
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	fec, err := parseEnvBoolDefaultTrue("ORO_FEC")
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	harq, err := parseEnvBoolDefaultTrue("ORO_HARQ")
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	streams, err := parseEnvBoolDefaultTrue("ORO_STREAMS")
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+
+	opts := app.InstallOptions{
+		NodeName:          envOr("ORO_NODE_NAME", config.DefaultNodeName),
+		DeployMode:        config.DeployModeDocker,
+		PublicHost:        strings.TrimSpace(os.Getenv("ORO_PUBLIC_HOST")),
+		Domain:            strings.TrimSpace(os.Getenv("ORO_DOMAIN")),
+		SNI:               strings.TrimSpace(os.Getenv("ORO_SNI")),
+		UDPPort:           udpPort,
+		TCPPort:           tcpPort,
+		HopRange:          envOr("ORO_HOP_RANGE", fmt.Sprintf("%d-%d", config.DefaultHopStart, config.DefaultHopEnd)),
+		TunName:           envOr("ORO_TUN_NAME", config.DefaultTunName),
+		TunCIDR:           envOr("ORO_TUN_CIDR", config.DefaultTunCIDR),
+		TunCIDR6:          strings.TrimSpace(os.Getenv("ORO_TUN_CIDR6")),
+		TunMTU:            tunMTU,
+		Obfs:              obfs,
+		ObfsPrefix:        envOr("ORO_OBFS_PREFIX", config.DefaultObfsPrefix),
+		FEC:               fec,
+		HARQ:              harq,
+		Streams:           streams,
+		IdleTimeout:       envOr("ORO_IDLE_TIMEOUT", config.DefaultIdleTimeout),
+		MaxRate:           strings.TrimSpace(os.Getenv("ORO_MAX_RATE")),
+		ACMEEmail:         strings.TrimSpace(os.Getenv("ORO_ACME_EMAIL")),
+		ACMEChallenge:     envOr("ORO_ACME_CHALLENGE", config.ACMEChallengeHTTP01),
+		ACMEDirectory:     strings.TrimSpace(os.Getenv("ORO_ACME_DIRECTORY")),
+		ExternalInterface: strings.TrimSpace(os.Getenv("ORO_IFACE")),
+		TsubasaBin:        envOr("ORO_TSUBASA_BIN", config.DefaultTsubasaBin),
+		InitialPeerName:   envOr("ORO_INITIAL_PEER", config.DefaultPeerName),
+		InitialPassword:   strings.TrimSpace(os.Getenv("ORO_INITIAL_PASSWORD")),
+	}
+	if opts.PublicHost == "" && opts.Domain == "" {
+		return app.InstallOptions{}, errors.New("ORO_PUBLIC_HOST or ORO_DOMAIN must be set for initial Docker node bootstrap")
+	}
+	return opts, nil
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func parseEnvPort(key string, fallback uint16, allowZero bool) (uint16, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 || v > 65535 || (!allowZero && v == 0) {
+		return 0, fmt.Errorf("invalid %s=%q", key, raw)
+	}
+	return uint16(v), nil
+}
+
+func parseEnvInt(key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q", key, raw)
+	}
+	return v, nil
+}
+
+func parseEnvBoolDefaultTrue(key string) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return true, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s=%q", key, raw)
+	}
+	return v, nil
+}
+
+func cmdUninstall(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+
+	var purge bool
+	fs.BoolVar(&purge, "purge", false, "also remove configuration, certificates, and state directories")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+	if err := a.Uninstall(context.Background(), purge); err != nil {
+		logger.Error("uninstall failed", logging.KeyEvent, "uninstall_failed", logging.KeyErr, err)
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, map[string]any{"uninstalled": true, "purge": purge})
+	}
+	fmt.Fprintln(stdout, "Uninstalled oro-node")
+	return 0
+}
+
+func cmdVersion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var asJSON bool
+	fs.BoolVar(&asJSON, "json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+	if asJSON {
+		return writeJSON(stdout, map[string]string{
+			"component": "oro-node",
+			"version":   buildVersion,
+			"commit":    buildCommit,
+		})
+	}
+	fmt.Fprintf(stdout, "oro-node %s (%s)\n", buildVersion, buildCommit)
+	return 0
 }

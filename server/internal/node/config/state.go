@@ -1,0 +1,451 @@
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/allrealai/oro-proxy/server/internal/node/system"
+)
+
+const (
+	SchemaVersion = 1
+
+	DefaultConfigDir     = "/etc/oro-node"
+	DefaultStateDir      = "/var/lib/oro-node"
+	DefaultTsubasaBin    = "/usr/local/bin/tsubasa-tun"
+	DefaultOroNodeBin    = "/usr/local/bin/oro-node"
+	DefaultUDPPort       = 443
+	DefaultTCPPort       = 443
+	DefaultHopStart      = 20000
+	DefaultHopEnd        = 50000
+	DefaultTunName       = "tsub0"
+	DefaultTunCIDR       = "10.9.0.1/24"
+	DefaultTunMTU        = 1380
+	DefaultIdleTimeout   = "2m"
+	DefaultObfsPrefix    = "tls"
+	DefaultSelfSignedSNI = "node.oro.local"
+	DefaultPeerName      = "default"
+	DefaultNodeName      = "oro-node"
+
+	DeployModeSystemd = "systemd"
+	DeployModeDocker  = "docker"
+
+	TLSModeSelfSigned = "self-signed"
+	TLSModeACME       = "acme"
+	TLSModeNone       = "none"
+
+	ACMEChallengeHTTP01    = "http-01"
+	ACMEChallengeTLSALPN01 = "tls-alpn-01"
+
+	FirewallUFW       = "ufw"
+	FirewallFirewalld = "firewalld"
+	FirewallNone      = "none"
+)
+
+type Paths struct {
+	ConfigDir string
+	StateDir  string
+}
+
+func DefaultPaths() Paths {
+	return Paths{
+		ConfigDir: DefaultConfigDir,
+		StateDir:  DefaultStateDir,
+	}
+}
+
+func (p Paths) Normalized() Paths {
+	out := p
+	if strings.TrimSpace(out.ConfigDir) == "" {
+		out.ConfigDir = DefaultConfigDir
+	}
+	if strings.TrimSpace(out.StateDir) == "" {
+		out.StateDir = DefaultStateDir
+	}
+	return out
+}
+
+func (p Paths) NodeJSONPath() string   { return filepath.Join(p.Normalized().ConfigDir, "node.json") }
+func (p Paths) ServerTOMLPath() string { return filepath.Join(p.Normalized().ConfigDir, "server.toml") }
+func (p Paths) PeersTOMLPath() string  { return filepath.Join(p.Normalized().ConfigDir, "peers.toml") }
+func (p Paths) PeersLockPath() string {
+	return filepath.Join(p.Normalized().StateDir, "peers.lock")
+}
+func (p Paths) NFTablesPath() string { return filepath.Join(p.Normalized().ConfigDir, "nftables.nft") }
+func (p Paths) TLSDir() string       { return filepath.Join(p.Normalized().ConfigDir, "tls") }
+func (p Paths) CertPath() string     { return filepath.Join(p.TLSDir(), "fullchain.pem") }
+func (p Paths) KeyPath() string      { return filepath.Join(p.TLSDir(), "privkey.pem") }
+func (p Paths) ACMEDir() string      { return filepath.Join(p.Normalized().StateDir, "acme") }
+func (p Paths) ACMEAccountKeyPath() string {
+	return filepath.Join(p.ACMEDir(), "account.key")
+}
+func (p Paths) ACMELockPath() string {
+	return filepath.Join(p.Normalized().StateDir, "acme.lock")
+}
+
+type HopRange struct {
+	Start uint16 `json:"start,omitempty"`
+	End   uint16 `json:"end,omitempty"`
+}
+
+func (h HopRange) Enabled() bool {
+	return h.Start > 0 && h.End > 0
+}
+
+func (h HopRange) String() string {
+	if !h.Enabled() {
+		return "off"
+	}
+	return fmt.Sprintf("%d-%d", h.Start, h.End)
+}
+
+func (h HopRange) Validate() error {
+	if h.Start == 0 && h.End == 0 {
+		return nil
+	}
+	if h.Start == 0 || h.End == 0 || h.Start >= h.End {
+		return fmt.Errorf("invalid hop range %d-%d: start must be less than end in 1..65535", h.Start, h.End)
+	}
+	return nil
+}
+
+func ParseHopRange(raw string) (HopRange, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" || trimmed == "off" || trimmed == "none" || trimmed == "disabled" {
+		return HopRange{}, nil
+	}
+	startStr, endStr, ok := strings.Cut(trimmed, "-")
+	if !ok {
+		return HopRange{}, fmt.Errorf("invalid hop range %q: expected START-END or off", raw)
+	}
+	start, err := strconv.Atoi(strings.TrimSpace(startStr))
+	if err != nil || start < 1 || start > 65535 {
+		return HopRange{}, fmt.Errorf("invalid hop range start %q", startStr)
+	}
+	end, err := strconv.Atoi(strings.TrimSpace(endStr))
+	if err != nil || end < 1 || end > 65535 {
+		return HopRange{}, fmt.Errorf("invalid hop range end %q", endStr)
+	}
+	hr := HopRange{Start: uint16(start), End: uint16(end)}
+	if err := hr.Validate(); err != nil {
+		return HopRange{}, err
+	}
+	return hr, nil
+}
+
+type NodeConfig struct {
+	Version           int       `json:"version"`
+	NodeName          string    `json:"node_name"`
+	DeployMode        string    `json:"deploy_mode"`
+	PublicHost        string    `json:"public_host"`
+	Domain            string    `json:"domain,omitempty"`
+	SNI               string    `json:"sni,omitempty"`
+	UDPPort           uint16    `json:"udp_port"`
+	TCPPort           uint16    `json:"tcp_port,omitempty"`
+	HopRange          HopRange  `json:"hop_range,omitzero"`
+	TunName           string    `json:"tun_name"`
+	TunCIDR           string    `json:"tun_cidr"`
+	TunCIDR6          string    `json:"tun_cidr6,omitempty"`
+	TunMTU            int       `json:"tun_mtu"`
+	Obfs              bool      `json:"obfs"`
+	ObfsPrefix        string    `json:"obfs_prefix,omitempty"`
+	FEC               bool      `json:"fec"`
+	HARQ              bool      `json:"harq"`
+	Streams           bool      `json:"streams"`
+	IdleTimeout       string    `json:"idle_timeout"`
+	MaxRate           string    `json:"max_rate,omitempty"`
+	TLSMode           string    `json:"tls_mode"`
+	TLSPin            string    `json:"tls_pin,omitempty"`
+	ACMEEmail         string    `json:"acme_email,omitempty"`
+	ACMEChallenge     string    `json:"acme_challenge,omitempty"`
+	ACMEDirectory     string    `json:"acme_directory,omitempty"`
+	ExternalInterface string    `json:"external_interface,omitempty"`
+	GoMemLimit        string    `json:"go_mem_limit,omitempty"`
+	TsubasaBin        string    `json:"tsubasa_bin"`
+	FirewallBackend   string    `json:"firewall_backend,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func DefaultNodeConfig() NodeConfig {
+	return NodeConfig{
+		Version:         SchemaVersion,
+		NodeName:        DefaultNodeName,
+		DeployMode:      DeployModeSystemd,
+		UDPPort:         DefaultUDPPort,
+		TCPPort:         DefaultTCPPort,
+		HopRange:        HopRange{Start: DefaultHopStart, End: DefaultHopEnd},
+		TunName:         DefaultTunName,
+		TunCIDR:         DefaultTunCIDR,
+		TunMTU:          DefaultTunMTU,
+		Obfs:            true,
+		ObfsPrefix:      DefaultObfsPrefix,
+		FEC:             true,
+		HARQ:            true,
+		Streams:         true,
+		IdleTimeout:     DefaultIdleTimeout,
+		TLSMode:         TLSModeSelfSigned,
+		ACMEChallenge:   ACMEChallengeHTTP01,
+		TsubasaBin:      DefaultTsubasaBin,
+		FirewallBackend: FirewallNone,
+	}
+}
+
+func (c NodeConfig) Validate() error {
+	if c.Version <= 0 {
+		return errors.New("config version must be positive")
+	}
+	if strings.TrimSpace(c.NodeName) == "" {
+		return errors.New("node_name must not be empty")
+	}
+	if strings.ContainsAny(c.NodeName, "\r\n\x00") {
+		return errors.New("node_name must not contain control characters")
+	}
+	switch c.DeployMode {
+	case DeployModeSystemd, DeployModeDocker:
+	default:
+		return fmt.Errorf("unsupported deploy_mode %q", c.DeployMode)
+	}
+	if strings.TrimSpace(c.PublicHost) == "" {
+		return errors.New("public_host must not be empty")
+	}
+	if strings.ContainsAny(c.PublicHost, " \t\r\n\x00/[]@?#") {
+		return fmt.Errorf("invalid public_host %q", c.PublicHost)
+	}
+	if strings.ContainsAny(c.SNI, " \t\r\n\x00/") {
+		return fmt.Errorf("invalid sni %q", c.SNI)
+	}
+	if c.UDPPort == 0 {
+		return errors.New("udp_port must be between 1 and 65535")
+	}
+	if err := c.HopRange.Validate(); err != nil {
+		return err
+	}
+	if c.HopRange.Enabled() && c.UDPPort >= c.HopRange.Start && c.UDPPort <= c.HopRange.End {
+		return fmt.Errorf("udp_port %d must not overlap hop_range %s", c.UDPPort, c.HopRange)
+	}
+	if err := ValidateInterfaceName(c.TunName); err != nil {
+		return err
+	}
+	if c.ExternalInterface != "" {
+		if err := ValidateInterfaceName(c.ExternalInterface); err != nil {
+			return fmt.Errorf("external_interface: %w", err)
+		}
+	}
+	if err := validateTunCIDR4(c.TunCIDR); err != nil {
+		return err
+	}
+	if c.TunCIDR6 != "" {
+		if err := validateTunCIDR6(c.TunCIDR6); err != nil {
+			return err
+		}
+	}
+	if c.TunMTU < 576 || c.TunMTU > 65535 {
+		return fmt.Errorf("tun_mtu %d out of range 576..65535", c.TunMTU)
+	}
+	switch c.ObfsPrefix {
+	case "", "none", "tls":
+	default:
+		return fmt.Errorf("unsupported obfs_prefix %q", c.ObfsPrefix)
+	}
+	idleDur, err := time.ParseDuration(strings.TrimSpace(c.IdleTimeout))
+	if err != nil || idleDur <= 0 {
+		return fmt.Errorf("invalid idle_timeout %q", c.IdleTimeout)
+	}
+	if strings.TrimSpace(c.MaxRate) != "" {
+		if err := ValidateMaxRate(c.MaxRate); err != nil {
+			return err
+		}
+	}
+	if err := c.validateTLS(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.TsubasaBin) == "" {
+		return errors.New("tsubasa_bin must not be empty")
+	}
+	return nil
+}
+
+func (c NodeConfig) validateTLS() error {
+	switch c.TLSMode {
+	case TLSModeSelfSigned, TLSModeACME, TLSModeNone:
+	default:
+		return fmt.Errorf("unsupported tls_mode %q", c.TLSMode)
+	}
+	if c.TLSMode == TLSModeACME {
+		if c.TCPPort == 0 {
+			return errors.New("tls_mode=acme requires tcp_port > 0")
+		}
+		if err := ValidateDomain(c.Domain); err != nil {
+			return fmt.Errorf("domain: %w", err)
+		}
+		switch c.ACMEChallenge {
+		case ACMEChallengeHTTP01, ACMEChallengeTLSALPN01:
+		default:
+			return fmt.Errorf("unsupported acme_challenge %q", c.ACMEChallenge)
+		}
+	}
+	if c.TLSPin != "" {
+		if err := ValidateCertPin(c.TLSPin); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c NodeConfig) EffectiveSNI() string {
+	if s := strings.TrimSpace(c.SNI); s != "" {
+		return s
+	}
+	if d := strings.TrimSpace(c.Domain); d != "" {
+		return d
+	}
+	if net.ParseIP(c.PublicHost) == nil && strings.TrimSpace(c.PublicHost) != "" {
+		return strings.TrimSpace(c.PublicHost)
+	}
+	return DefaultSelfSignedSNI
+}
+
+func isInterfaceRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.'
+}
+
+func isDomainLabelRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') || r == '-'
+}
+
+func ValidateInterfaceName(name string) error {
+	if name == "" || len(name) > 15 {
+		return fmt.Errorf("invalid interface name %q: length must be 1..15", name)
+	}
+	for _, r := range name {
+		if !isInterfaceRune(r) {
+			return fmt.Errorf("invalid interface name %q", name)
+		}
+	}
+	return nil
+}
+
+func ValidateDomain(domain string) error {
+	d := strings.TrimSpace(domain)
+	if d == "" || len(d) > 253 {
+		return errors.New("domain must be 1..253 characters")
+	}
+	if net.ParseIP(d) != nil {
+		return fmt.Errorf("domain %q must be a DNS hostname, not an IP address", domain)
+	}
+	labels := strings.Split(d, ".")
+	if len(labels) < 2 {
+		return fmt.Errorf("domain %q must contain at least one dot", domain)
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("invalid domain label %q in %q", label, domain)
+		}
+		for _, r := range label {
+			if !isDomainLabelRune(r) {
+				return fmt.Errorf("invalid character in domain %q", domain)
+			}
+		}
+	}
+	return nil
+}
+
+func ValidateMaxRate(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	last := s[len(s)-1]
+	numPart := s
+	switch last {
+	case 'k', 'K', 'm', 'M', 'g', 'G':
+		numPart = s[:len(s)-1]
+	}
+	v, err := strconv.ParseFloat(numPart, 64)
+	if err != nil || v <= 0 {
+		return fmt.Errorf("invalid max_rate %q (expected positive number with optional k/M/G suffix)", raw)
+	}
+	return nil
+}
+
+func ValidateCertPin(pin string) error {
+	trimmed := strings.TrimSpace(pin)
+	if len(trimmed) != sha256.Size*2 {
+		return fmt.Errorf("tls_pin must be 64 lowercase hex characters")
+	}
+	if trimmed != strings.ToLower(trimmed) {
+		return fmt.Errorf("tls_pin must be lowercase hex")
+	}
+	if _, err := hex.DecodeString(trimmed); err != nil {
+		return fmt.Errorf("invalid tls_pin hex: %w", err)
+	}
+	return nil
+}
+
+func validateTunCIDR4(raw string) error {
+	pfx, err := netip.ParsePrefix(strings.TrimSpace(raw))
+	if err != nil || !pfx.Addr().Is4() {
+		return fmt.Errorf("invalid tun_cidr %q: must be an IPv4 CIDR", raw)
+	}
+	if pfx.Bits() < 8 || pfx.Bits() > 30 {
+		return fmt.Errorf("invalid tun_cidr %q: prefix length must be between /8 and /30", raw)
+	}
+	if pfx.Addr() == pfx.Masked().Addr() {
+		return fmt.Errorf("invalid tun_cidr %q: host address must not be network address", raw)
+	}
+	return nil
+}
+
+func validateTunCIDR6(raw string) error {
+	pfx, err := netip.ParsePrefix(strings.TrimSpace(raw))
+	if err != nil || !pfx.Addr().Is6() {
+		return fmt.Errorf("invalid tun_cidr6 %q: must be an IPv6 CIDR", raw)
+	}
+	if pfx.Bits() < 48 || pfx.Bits() > 120 {
+		return fmt.Errorf("invalid tun_cidr6 %q: prefix length must be between /48 and /120", raw)
+	}
+	if pfx.Addr() == pfx.Masked().Addr() {
+		return fmt.Errorf("invalid tun_cidr6 %q: host address must not be network address", raw)
+	}
+	return nil
+}
+
+func Save(path string, cfg NodeConfig) error {
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("validate node config: %w", err)
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal node config: %w", err)
+	}
+	data = append(data, '\n')
+	return system.WriteFileAtomic(path, data, 0o600)
+}
+
+func Load(path string) (NodeConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return NodeConfig{}, fmt.Errorf("read node config %s: %w", path, err)
+	}
+	var cfg NodeConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return NodeConfig{}, fmt.Errorf("parse node config %s: %w", path, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return NodeConfig{}, fmt.Errorf("invalid node config %s: %w", path, err)
+	}
+	return cfg, nil
+}

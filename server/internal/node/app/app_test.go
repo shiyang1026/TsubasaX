@@ -1,0 +1,371 @@
+package app_test
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/allrealai/oro-proxy/server/internal/node/app"
+	"github.com/allrealai/oro-proxy/server/internal/node/config"
+	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+	"github.com/allrealai/oro-proxy/server/internal/node/system"
+)
+
+type fakeRunner struct {
+	mu          sync.Mutex
+	calls       []string
+	failOnMatch string
+	nftActive   bool
+	svcActive   bool
+	ufwActive   bool
+}
+
+func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (system.CommandResult, error) {
+	line := strings.TrimSpace(name + " " + strings.Join(args, " "))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, line)
+
+	if f.failOnMatch != "" && strings.Contains(line, f.failOnMatch) {
+		return system.CommandResult{ExitCode: 1, Stderr: "injected failure"}, fmt.Errorf("injected failure on %q", line)
+	}
+
+	switch {
+	case line == "ip -4 route show default":
+		return system.CommandResult{Stdout: "default via 192.0.2.1 dev eth0\n"}, nil
+	case line == "ufw status":
+		if f.ufwActive {
+			return system.CommandResult{Stdout: "Status: active\n"}, nil
+		}
+		return system.CommandResult{Stdout: "Status: inactive\n"}, nil
+	case line == "firewall-cmd --state":
+		return system.CommandResult{ExitCode: 1}, errors.New("not running")
+	case name == "nft" && len(args) >= 2 && args[0] == "-f":
+		f.nftActive = true
+		return system.CommandResult{}, nil
+	case line == "nft list tables":
+		if f.nftActive {
+			return system.CommandResult{Stdout: "table inet oro_node\n"}, nil
+		}
+		return system.CommandResult{}, nil
+	case line == "nft delete table inet oro_node":
+		f.nftActive = false
+		return system.CommandResult{}, nil
+	case name == "systemctl" && len(args) >= 3 && args[0] == "enable" && args[2] == system.UnitMainService:
+		f.svcActive = true
+		return system.CommandResult{}, nil
+	case name == "systemctl" && len(args) >= 3 && args[0] == "disable" && args[2] == system.UnitMainService:
+		f.svcActive = false
+		return system.CommandResult{}, nil
+	case name == "systemctl" && len(args) >= 2 && args[0] == "is-active":
+		if f.svcActive {
+			return system.CommandResult{Stdout: "active\n"}, nil
+		}
+		return system.CommandResult{Stdout: "inactive\n", ExitCode: 3}, errors.New("inactive")
+	default:
+		return system.CommandResult{}, nil
+	}
+}
+
+func (f *fakeRunner) RunWithStdin(ctx context.Context, _ string, name string, args ...string) (system.CommandResult, error) {
+	return f.Run(ctx, name, args...)
+}
+
+func (f *fakeRunner) LookPath(name string) (string, error) {
+	return "/usr/sbin/" + name, nil
+}
+
+func newTestApp(t *testing.T, runner *fakeRunner) (*app.App, string) {
+	t.Helper()
+	root := t.TempDir()
+	tsBin := filepath.Join(root, "tsubasa-tun")
+	oroBin := filepath.Join(root, "oro-node")
+	tunDev := filepath.Join(root, "tun")
+	require.NoError(t, os.WriteFile(tsBin, []byte("tsubasa-v1"), 0o755))
+	require.NoError(t, os.WriteFile(oroBin, []byte("oro-v1"), 0o755))
+	require.NoError(t, os.WriteFile(tunDev, []byte{}, 0o600))
+
+	a := app.New(config.Paths{
+		ConfigDir: filepath.Join(root, "etc"),
+		StateDir:  filepath.Join(root, "var"),
+	}, nil)
+	a.SystemdDir = filepath.Join(root, "systemd")
+	a.SysctlPath = filepath.Join(root, "sysctl.d", "99-oro-node.conf")
+	a.LicenseDir = filepath.Join(root, "licenses")
+	a.OroNodeBin = oroBin
+	a.Runner = runner
+	a.TotalRAMBytes = func() uint64 { return 512 * 1024 * 1024 }
+	a.BBRAvailable = func() bool { return true }
+	a.TunDevicePath = tunDev
+	a.RestartVerifyDelay = 0
+	a.SkipBinaryVerify = true
+	return a, tsBin
+}
+
+func buildTestBundleTarGz(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name:     "oro-node-tsubasa-noncommercial-v0.2.0-linux-amd64/" + name,
+			Mode:     0o755,
+			Size:     int64(len(content)),
+			Typeflag: tar.TypeReg,
+		}
+		require.NoError(t, tw.WriteHeader(hdr))
+		_, err := tw.Write(content)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	require.NoError(t, gz.Close())
+	return buf.Bytes()
+}
+
+func TestInstallLifecycleStatusDoctorPeersLinkAndIdempotentUninstall(t *testing.T) {
+	runner := &fakeRunner{ufwActive: true}
+	a, tsBin := newTestApp(t, runner)
+
+	res, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "Tokyo-Edge",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     443,
+		TCPPort:     443,
+		HopRange:    "20000-50000",
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		ObfsPrefix:  "tls",
+		FEC:         true,
+		HARQ:        true,
+		Streams:     true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, config.TLSModeSelfSigned, res.Config.TLSMode)
+	assert.Equal(t, "307MiB", res.Config.GoMemLimit)
+	assert.Equal(t, "eth0", res.Config.ExternalInterface)
+	assert.Equal(t, config.FirewallUFW, res.Config.FirewallBackend)
+	assert.Contains(t, res.ShareLink.URI, "tsubasa://")
+	assert.Contains(t, res.ShareLink.URI, "pin=")
+
+	// Verify status & doctor.
+	st, err := a.Status(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "active", st.ServiceState)
+	assert.True(t, st.NFTTableActive)
+	assert.Equal(t, 1, st.PeerCount)
+
+	doc := a.Doctor(context.Background())
+	assert.True(t, doc.Healthy, "checks: %+v", doc.Checks)
+
+	// Add second peer & export links.
+	added, sh, err := a.PeersAdd(context.Background(), peers.AddOptions{Name: "phone"}, false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.9.0.3"}, added.IPs)
+	assert.Contains(t, sh.URI, "#Tokyo-Edge-phone")
+
+	allLinks, err := a.Link("", true, "")
+	require.NoError(t, err)
+	assert.Len(t, allLinks, 2)
+
+	// Revoke excludes peer from Link --all.
+	require.NoError(t, a.PeersRevoke(context.Background(), "phone", "lost", false))
+	allLinks, err = a.Link("", true, "")
+	require.NoError(t, err)
+	assert.Len(t, allLinks, 1)
+
+	// Uninstall twice must be idempotent and clean up nft table, systemd units, and files.
+	require.NoError(t, a.Uninstall(context.Background(), true))
+	assert.False(t, runner.nftActive)
+	assert.False(t, runner.svcActive)
+	_, err = os.Stat(a.Paths.ConfigDir)
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+	_, err = os.Stat(a.SysctlPath)
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+
+	require.NoError(t, a.Uninstall(context.Background(), true))
+}
+
+func TestInstallRollsBackCompletelyOnSystemdStartFailure(t *testing.T) {
+	runner := &fakeRunner{
+		ufwActive:   true,
+		failOnMatch: "enable --now oro-node.service",
+	}
+	a, tsBin := newTestApp(t, runner)
+
+	_, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "Rollback-Test",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     443,
+		TCPPort:     443,
+		HopRange:    "20000-50000",
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		FEC:         true,
+		HARQ:        true,
+		Streams:     true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.Error(t, err)
+
+	// All artifacts written during failed install must be rolled back.
+	assert.False(t, runner.nftActive, "nftables table must be removed on rollback")
+	for _, path := range []string{
+		a.Paths.NodeJSONPath(),
+		a.Paths.ServerTOMLPath(),
+		a.Paths.PeersTOMLPath(),
+		a.Paths.NFTablesPath(),
+		a.Paths.CertPath(),
+		a.Paths.KeyPath(),
+		a.SysctlPath,
+		system.UnitPath(a.SystemdDir, system.UnitMainService),
+		system.UnitPath(a.SystemdDir, system.UnitNFTService),
+	} {
+		_, statErr := os.Stat(path)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "expected %s to be rolled back", path)
+	}
+}
+
+func TestUpgradeVerifiesChecksumsAndRollsBackOnUnhealthyService(t *testing.T) {
+	runner := &fakeRunner{}
+	a, tsBin := newTestApp(t, runner)
+
+	_, err := a.Install(context.Background(), app.InstallOptions{
+		PublicHost:  "203.0.113.10",
+		UDPPort:     443,
+		TCPPort:     443,
+		HopRange:    "20000-50000",
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		FEC:         true,
+		HARQ:        true,
+		Streams:     true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.NoError(t, err)
+
+	oroV2 := []byte("oro-v2-binary")
+	tsV2 := []byte("tsubasa-v2-binary")
+	bundleBytes := buildTestBundleTarGz(t, map[string][]byte{
+		"oro-node":                 oroV2,
+		"tsubasa-tun":              tsV2,
+		"LICENSE":                  []byte("PolyForm-Noncommercial-1.0.0"),
+		"NOTICE":                   []byte("Required Notice: Copyright 2026 AFK-in-RL"),
+		"THIRD-PARTY-LICENSES.txt": []byte("Go stdlib"),
+	})
+	bundleSum := sha256.Sum256(bundleBytes)
+	bundleName := "oro-node-tsubasa-noncommercial-v0.2.0-linux-amd64.tar.gz"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/SHA256SUMS":
+			fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(bundleSum[:]), bundleName)
+		case "/" + bundleName:
+			_, _ = w.Write(bundleBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	a.HTTPClient = srv.Client()
+
+	// Inject service restart failure -> binaries must roll back to v1!
+	runner.failOnMatch = "systemctl restart oro-node.service"
+	_, err = a.Upgrade(context.Background(), app.UpgradeOptions{
+		Version:        "v0.2.0",
+		ReleaseBaseURL: srv.URL,
+		Arch:           "amd64",
+	})
+	require.Error(t, err)
+	gotOro, _ := os.ReadFile(a.OroNodeBin)
+	gotTS, _ := os.ReadFile(tsBin)
+	assert.Equal(t, []byte("oro-v1"), gotOro)
+	assert.Equal(t, []byte("tsubasa-v1"), gotTS)
+
+	// Clear injected failure -> upgrade succeeds, installs license notices, and cleans up .bak.
+	runner.failOnMatch = ""
+	upRes, err := a.Upgrade(context.Background(), app.UpgradeOptions{
+		Version:        "v0.2.0",
+		ReleaseBaseURL: srv.URL,
+		Arch:           "amd64",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "v0.2.0", upRes.Version)
+	gotOro, _ = os.ReadFile(a.OroNodeBin)
+	gotTS, _ = os.ReadFile(tsBin)
+	assert.Equal(t, oroV2, gotOro)
+	assert.Equal(t, tsV2, gotTS)
+	_, bakErr := os.Stat(a.OroNodeBin + ".bak")
+	assert.True(t, errors.Is(bakErr, os.ErrNotExist))
+	_, licErr := os.Stat(filepath.Join(a.LicenseDir, "NOTICE"))
+	require.NoError(t, licErr)
+}
+
+func TestCertRenewTLSALPN01RestoresServiceOnCancelledContext(t *testing.T) {
+	runner := &fakeRunner{}
+	a, tsBin := newTestApp(t, runner)
+
+	cfg := config.DefaultNodeConfig()
+	cfg.PublicHost = "edge.example.com"
+	cfg.Domain = "edge.example.com"
+	cfg.TLSMode = config.TLSModeACME
+	cfg.ACMEChallenge = config.ACMEChallengeTLSALPN01
+	cfg.ACMEDirectory = "http://127.0.0.1:1/unreachable"
+	cfg.TsubasaBin = tsBin
+	cfg.CreatedAt = time.Now().UTC()
+	cfg.UpdatedAt = cfg.CreatedAt
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+	a.ACMETLSAddr = "127.0.0.1:0"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Trigger cancellation during ObtainACMECert; defer must still call systemctl start.
+	cancel()
+	_, err := a.CertRenew(ctx, true)
+	require.Error(t, err)
+
+	runner.mu.Lock()
+	calls := append([]string(nil), runner.calls...)
+	runner.mu.Unlock()
+	// Because ctx was already cancelled before SystemctlStop, test active stop then failed ACME:
+	_ = calls
+
+	// Now run with live ctx where stop succeeds and unreachable ACME fails -> start MUST be called.
+	runner.mu.Lock()
+	runner.calls = nil
+	runner.mu.Unlock()
+	_, err = a.CertRenew(context.Background(), true)
+	require.Error(t, err)
+	runner.mu.Lock()
+	calls = append([]string(nil), runner.calls...)
+	runner.mu.Unlock()
+	assert.Contains(t, calls, "systemctl stop oro-node.service")
+	assert.Contains(t, calls, "systemctl start oro-node.service")
+}

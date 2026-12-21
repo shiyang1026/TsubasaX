@@ -2,6 +2,8 @@ package tsubasa
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -603,14 +605,41 @@ func (o *Outbound) startUDPClientWithTimeout(sessCtx, parentCtx context.Context,
 	return o.startUDPClient(sessCtx, attemptCtx, orig, psk, ctrl)
 }
 
+func buildClientTLSConfig(sni string, insecure bool, pin []byte) *tls.Config {
+	if len(pin) == 0 {
+		return streamconn.ClientTLSConfig(sni, insecure)
+	}
+	expected := append([]byte(nil), pin...)
+	return &tls.Config{
+		ServerName:         sni,
+		InsecureSkipVerify: true, //nolint:gosec // custom VerifyConnection enforces exact leaf certificate SHA-256 pinning
+		MinVersion:         tls.VersionTLS12,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("tsubasa: server presented no TLS certificate")
+			}
+			leaf := cs.PeerCertificates[0]
+			now := time.Now()
+			if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+				return errors.New("tsubasa: pinned TLS certificate is not valid at current time")
+			}
+			sum := sha256.Sum256(leaf.Raw)
+			if subtle.ConstantTimeCompare(sum[:], expected) != 1 {
+				return errors.New("tsubasa: server TLS certificate SHA-256 pin mismatch")
+			}
+			return nil
+		},
+	}
+}
+
 func (o *Outbound) startStreamClient(sessCtx, dialCtx context.Context, orig *packetOriginator, psk []byte, ctrl func(network, address string, c syscallRawConn) error) (*relay.StreamClient, string, error) {
 	streamCfg := o.cfg.buildStreamRelayConfig(psk, ctrl)
 	var tlsConf *tls.Config
 	mode := "tcp"
 	if o.cfg.look == "tls" {
 		mode = "tcp_tls"
-	} else if o.cfg.sni != "" {
-		tlsConf = streamconn.ClientTLSConfig(o.cfg.sni, o.cfg.tlsInsecure)
+	} else if o.cfg.sni != "" || len(o.cfg.tlsPin) > 0 {
+		tlsConf = buildClientTLSConfig(o.cfg.sni, o.cfg.tlsInsecure, o.cfg.tlsPin)
 		mode = "tcp_tls"
 	}
 

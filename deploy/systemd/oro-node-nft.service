@@ -1,0 +1,17 @@
+[Unit]
+Description=Oro Node Persistent nftables Rules (Port Hopping and TUN NAT)
+After=network-online.target firewalld.service ufw.service docker.service
+Wants=network-online.target
+Before=oro-node.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/oro-node/nftables.nft
+ExecStop=-/usr/sbin/nft delete table inet oro_node
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,30 @@
+services:
+  oro-node:
+    image: ${ORO_NODE_IMAGE:-ghcr.io/allrealai/oro-node-noncommercial:latest}
+    container_name: oro-node
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_BIND_SERVICE
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=32m
+      - /run:noexec,nosuid,size=16m
+    env_file:
+      - .env
+    volumes:
+      - ./data/etc:/etc/oro-node
+      - ./data/var:/var/lib/oro-node
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/oro-node", "doctor", "--config-dir", "/etc/oro-node", "--state-dir", "/var/lib/oro-node", "--json"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

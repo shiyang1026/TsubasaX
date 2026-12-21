@@ -1,0 +1,125 @@
+package system_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/allrealai/oro-proxy/server/internal/node/system"
+)
+
+func TestTransactionRollsBackInReverseOrder(t *testing.T) {
+	tx := system.NewTransaction(nil)
+	var order []string
+	tx.AddRollback("step-1", func() error {
+		order = append(order, "step-1")
+		return nil
+	})
+	tx.AddRollback("step-2", func() error {
+		order = append(order, "step-2")
+		return errors.New("step-2 failed")
+	})
+	tx.AddRollback("step-3", func() error {
+		order = append(order, "step-3")
+		return nil
+	})
+
+	err := tx.Rollback()
+	require.Error(t, err)
+	assert.Equal(t, []string{"step-3", "step-2", "step-1"}, order)
+
+	// Subsequent rollback is a no-op.
+	require.NoError(t, tx.Rollback())
+}
+
+func TestDownloadAndVerifyChecksumAndRollbackBackup(t *testing.T) {
+	payload := []byte("precompiled-binary-v2")
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bin":
+			_, _ = w.Write(payload)
+		case "/sums":
+			_, _ = w.Write([]byte(sumHex + "  oro-node-v2-linux-amd64\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	rawSums, err := system.FetchBytes(context.Background(), srv.Client(), srv.URL+"/sums", system.MaxChecksumBytes)
+	require.NoError(t, err)
+	parsed, err := system.ParseChecksums(rawSums)
+	require.NoError(t, err)
+	assert.Equal(t, sumHex, parsed["oro-node-v2-linux-amd64"])
+
+	dir := t.TempDir()
+	staged := filepath.Join(dir, "staged-bin")
+	require.NoError(t, system.DownloadAndVerify(context.Background(), srv.Client(), srv.URL+"/bin", sumHex, staged, 0o755))
+
+	// Wrong checksum must fail without writing destination.
+	badDest := filepath.Join(dir, "bad-bin")
+	err = system.DownloadAndVerify(context.Background(), srv.Client(), srv.URL+"/bin", hex.EncodeToString(make([]byte, 32)), badDest, 0o755)
+	require.Error(t, err)
+	_, statErr := os.Stat(badDest)
+	assert.True(t, errors.Is(statErr, os.ErrNotExist))
+
+	// Non-loopback plain HTTP URL must be rejected.
+	_, err = system.FetchBytes(context.Background(), srv.Client(), "http://example.com/SHA256SUMS", system.MaxChecksumBytes)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "insecure plain http")
+
+	// Replace with backup and verify rollback restores v1, then cleanup removes .bak.
+	target := filepath.Join(dir, "oro-node")
+	require.NoError(t, os.WriteFile(target, []byte("old-v1"), 0o755))
+
+	rollback, cleanup, err := system.ReplaceBinaryWithBackup(staged, target, 0o755)
+	require.NoError(t, err)
+	gotV2, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, payload, gotV2)
+
+	require.NoError(t, rollback())
+	gotV1, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("old-v1"), gotV1)
+
+	_, cleanup2, err := system.ReplaceBinaryWithBackup(staged, target, 0o755)
+	require.NoError(t, err)
+	cleanup()
+	cleanup2()
+	_, bakErr := os.Stat(target + ".bak")
+	assert.True(t, errors.Is(bakErr, os.ErrNotExist))
+}
+
+func TestRenderSystemdUnitsIncludeHardeningDirectives(t *testing.T) {
+	mainUnit := system.RenderMainService(system.MainUnitOptions{
+		TsubasaBin:     "/usr/local/bin/tsubasa-tun",
+		ServerTOMLPath: "/etc/oro-node/server.toml",
+		GoMemLimit:     "307MiB",
+	})
+	assert.Contains(t, mainUnit, `Environment="GOMEMLIMIT=307MiB"`)
+	assert.Contains(t, mainUnit, "ProtectSystem=strict")
+	assert.Contains(t, mainUnit, "ProtectKernelTunables=yes")
+	assert.Contains(t, mainUnit, "DeviceAllow=/dev/net/tun rw")
+	assert.Contains(t, mainUnit, "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE")
+
+	nftUnit := system.RenderNFTService("/usr/sbin/nft", "/etc/oro-node/nftables.nft", "oro_node")
+	assert.Contains(t, nftUnit, "Type=oneshot")
+	assert.Contains(t, nftUnit, "RemainAfterExit=yes")
+	assert.Contains(t, nftUnit, "ExecStop=-/usr/sbin/nft delete table inet oro_node")
+
+	timer := system.RenderRenewTimer()
+	assert.Contains(t, timer, "RandomizedDelaySec=1h")
+}

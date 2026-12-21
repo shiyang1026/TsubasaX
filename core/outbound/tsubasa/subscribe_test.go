@@ -114,6 +114,20 @@ func TestParseURIValidCasesAndRoundTrip(t *testing.T) {
 				Obfs:      false,
 			},
 		},
+		{
+			name: "auto fallback with self-signed tls pin",
+			raw:  "tsubasa://secret@198.51.100.42:443?transport=auto&obfs=tls&sni=node.oro.local&pin=SHA256:01:23:45:67:89:AB:CD:EF:0123456789abcdef0123456789abcdef0123456789abcdef#Pinned-Node",
+			want: tsubasa.Node{
+				Name:       "Pinned-Node",
+				Server:     "198.51.100.42:443",
+				Password:   "secret",
+				Transport:  "auto",
+				Obfs:       true,
+				ObfsPrefix: "tls",
+				SNI:        "node.oro.local",
+				Pin:        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -129,6 +143,7 @@ func TestParseURIValidCasesAndRoundTrip(t *testing.T) {
 			opts := got.ToOutboundOptions()
 			assert.Equal(t, tc.want.Server, opts.Server)
 			assert.Equal(t, tc.want.Transport, opts.Transport)
+			assert.Equal(t, tc.want.Pin, opts.TLSPin)
 		})
 	}
 }
@@ -155,6 +170,8 @@ func TestParseURIRejectsMalformedInputs(t *testing.T) {
 		{name: "look quic with obfs", raw: "tsubasa://pass@198.51.100.1:15300?look=quic&sni=a.com&obfs=tls"},
 		{name: "look quic with tcp", raw: "tsubasa://pass@198.51.100.1:443?transport=tcp&look=quic&sni=a.com"},
 		{name: "look tls with udp", raw: "tsubasa://pass@198.51.100.1:15300?transport=udp&look=tls&sni=a.com"},
+		{name: "invalid pin length", raw: "tsubasa://pass@198.51.100.1:443?transport=auto&pin=deadbeef"},
+		{name: "pin with look tls", raw: "tsubasa://pass@198.51.100.1:443?transport=tcp&look=tls&sni=a.com&pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 	}
 
 	for _, tc := range cases {

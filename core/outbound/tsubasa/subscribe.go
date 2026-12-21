@@ -28,6 +28,7 @@ type Node struct {
 	Obfs       bool   `json:"obfs"`
 	ObfsPrefix string `json:"obfs_prefix"`
 	SNI        string `json:"sni,omitempty"`
+	Pin        string `json:"pin,omitempty"`
 	Look       string `json:"look,omitempty"`
 	Via        string `json:"via,omitempty"`
 }
@@ -103,6 +104,15 @@ func ParseURI(raw string) (Node, error) {
 		return Node{}, fmt.Errorf("unsupported obfs %q", rawObfs)
 	}
 
+	rawPin := strings.TrimSpace(q.Get("pin"))
+	if rawPin != "" {
+		_, normalizedPin, pinErr := ParseTLSPin(rawPin)
+		if pinErr != nil {
+			return Node{}, pinErr
+		}
+		node.Pin = normalizedPin
+	}
+
 	switch node.Look {
 	case "":
 	case "quic", "tls":
@@ -118,6 +128,9 @@ func ParseURI(raw string) (Node, error) {
 		}
 		if node.Obfs {
 			return Node{}, fmt.Errorf("look=%s cannot be combined with obfs", node.Look)
+		}
+		if node.Pin != "" {
+			return Node{}, fmt.Errorf("look=%s cannot be combined with pin", node.Look)
 		}
 	default:
 		return Node{}, fmt.Errorf("unsupported look %q", node.Look)
@@ -152,6 +165,9 @@ func (n Node) URI() string {
 	if n.SNI != "" {
 		q.Set("sni", n.SNI)
 	}
+	if n.Pin != "" {
+		q.Set("pin", n.Pin)
+	}
 	if n.Look != "" {
 		q.Set("look", n.Look)
 	}
@@ -172,6 +188,7 @@ func (n Node) ToOutboundOptions() Options {
 		Obfs:        &obfs,
 		ObfsPrefix:  n.ObfsPrefix,
 		SNI:         n.SNI,
+		TLSPin:      n.Pin,
 		Look:        n.Look,
 	}
 }
