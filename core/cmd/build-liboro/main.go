@@ -21,6 +21,7 @@ var (
 		"with_quic",
 		"with_wireguard",
 		"with_clash_api",
+		"with_tsubasa",
 		"http2legacy",
 		"badlinkname",
 		"tfogo_checklinkname0",
@@ -34,11 +35,23 @@ type buildConfig struct {
 	output     string
 	version    string
 	debug      bool
+	tsubasa    bool
 	androidAPI int
 	iosVersion string
 	javaPkg    string
 	libName    string
 	gomobile   string
+}
+
+func resolveBuildTags(base []string, withTsubasa bool) []string {
+	tags := make([]string, 0, len(base))
+	for _, t := range base {
+		if t == "with_tsubasa" && !withTsubasa {
+			continue
+		}
+		tags = append(tags, t)
+	}
+	return tags
 }
 
 func main() {
@@ -48,6 +61,7 @@ func main() {
 	flag.StringVar(&cfg.output, "output", "", "output file or directory path")
 	flag.StringVar(&cfg.version, "version", "dev", "version injected into engine.Version")
 	flag.BoolVar(&cfg.debug, "debug", false, "preserve debug symbols")
+	flag.BoolVar(&cfg.tsubasa, "tsubasa", true, "include optional tsubasa outbound plugin (PolyForm-Noncommercial-1.0.0)")
 	flag.IntVar(&cfg.androidAPI, "androidapi", 26, "minimum Android API level")
 	flag.StringVar(&cfg.iosVersion, "iosversion", "17.0", "minimum iOS deployment target")
 	flag.StringVar(&cfg.javaPkg, "javapkg", "ai.allreal.oroproxy", "Android Java package prefix")
@@ -124,7 +138,7 @@ func buildDesktop(cfg buildConfig) error {
 		"build",
 		"-trimpath",
 		"-buildvcs=false",
-		"-tags", strings.Join(desktopBuildTags, ","),
+		"-tags", strings.Join(resolveBuildTags(desktopBuildTags, cfg.tsubasa), ","),
 		"-ldflags", linkerFlags(cfg.version, cfg.debug),
 		"-o", out,
 		"./cmd/oro-core",
@@ -191,7 +205,7 @@ func buildIOS(cfg buildConfig) error {
 		"-trimpath",
 		"-buildvcs=false",
 		"-ldflags", linkerFlags(cfg.version, cfg.debug),
-		"-tags", strings.Join(mobileBuildTags, ","),
+		"-tags", strings.Join(resolveBuildTags(mobileBuildTags, cfg.tsubasa), ","),
 		"./liboro",
 	}
 
@@ -231,7 +245,7 @@ func buildAndroid(cfg buildConfig) error {
 		"-trimpath",
 		"-buildvcs=false",
 		"-ldflags", linkerFlags(cfg.version, cfg.debug),
-		"-tags", strings.Join(mobileBuildTags, ","),
+		"-tags", strings.Join(resolveBuildTags(mobileBuildTags, cfg.tsubasa), ","),
 		"./liboro",
 	}
 

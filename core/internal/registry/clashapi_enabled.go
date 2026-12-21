@@ -2,7 +2,16 @@
 
 package registry
 
-//nolint:revive // registers sing-box Clash API server constructor via init
-import _ "github.com/sagernet/sing-box/experimental/clashapi"
+import (
+	"github.com/sagernet/sing-box/experimental"
+	// Ensure upstream clashapi init runs before overriding with the Oro gateway.
+	_ "github.com/sagernet/sing-box/experimental/clashapi"
+
+	"github.com/allrealai/oro-proxy/core/internal/controlapi"
+)
 
 const clashAPIEnabled = true
+
+func init() {
+	experimental.RegisterClashServerConstructor(controlapi.NewServer)
+}

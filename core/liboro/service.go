@@ -269,13 +269,11 @@ func (p *platformAdapter) NetworkInterfaces() ([]adapter.NetworkInterface, error
 		p.mu.Unlock()
 
 		interfaces = append(interfaces, adapter.NetworkInterface{
-			Interface: control.Interface{
-				Index:     int(item.Index),
-				MTU:       int(item.MTU),
-				Name:      item.Name,
-				Addresses: prefixes,
-				Flags:     flags,
-			},
+			Index:       int(item.Index),
+			MTU:         int(item.MTU),
+			Name:        item.Name,
+			Addresses:   prefixes,
+			Flags:       flags,
 			Type:        toInterfaceType(item.Type),
 			DNSServers:  collectStrings(item.DNSServer),
 			Gateways:    gateways,

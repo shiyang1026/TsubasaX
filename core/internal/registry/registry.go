@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -28,11 +29,14 @@ import (
 	"github.com/sagernet/sing-box/protocol/mixed"
 	"github.com/sagernet/sing-box/protocol/tun"
 	"github.com/sagernet/sing-box/service/oomkiller"
+
+	"github.com/allrealai/oro-proxy/core/internal/controlapi"
 )
 
 type OutboundPlugin struct {
-	Name     string
-	Register func(r *outbound.Registry)
+	Name          string
+	Register      func(r *outbound.Registry)
+	ControlRoutes func(outbounds adapter.OutboundManager) map[string]http.Handler
 }
 
 type Options struct {
@@ -75,8 +79,9 @@ func RegisterPlugin(plugin OutboundPlugin) error {
 		}
 	}
 	registeredPlugins = append(registeredPlugins, OutboundPlugin{
-		Name:     name,
-		Register: plugin.Register,
+		Name:          name,
+		Register:      plugin.Register,
+		ControlRoutes: plugin.ControlRoutes,
 	})
 	return nil
 }
@@ -109,8 +114,9 @@ func mergePlugins(extra []OutboundPlugin) ([]OutboundPlugin, error) {
 		}
 		seen[name] = struct{}{}
 		merged = append(merged, OutboundPlugin{
-			Name:     name,
-			Register: p.Register,
+			Name:          name,
+			Register:      p.Register,
+			ControlRoutes: p.ControlRoutes,
 		})
 	}
 	return merged, nil
@@ -125,6 +131,14 @@ func Context(ctx context.Context, opts Options) (context.Context, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	providers := make([]controlapi.RouteProvider, 0, len(plugins))
+	for _, plugin := range plugins {
+		if plugin.ControlRoutes != nil {
+			providers = append(providers, plugin.ControlRoutes)
+		}
+	}
+	ctx = controlapi.WithRouteProviders(ctx, providers)
 
 	return box.Context(
 		ctx,

@@ -1,0 +1,233 @@
+package tsubasa_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/allrealai/oro-proxy/core/engine"
+	"github.com/allrealai/oro-proxy/core/outbound/tsubasa"
+)
+
+func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
+	pskBytes := make([]byte, 32)
+	for i := range pskBytes {
+		pskBytes[i] = byte(i + 1)
+	}
+	pskHex := hex.EncodeToString(pskBytes)
+	pskB64 := base64.RawURLEncoding.EncodeToString(pskBytes)
+
+	validCases := []struct {
+		name   string
+		config string
+	}{
+		{
+			name: "basic udp with password",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-udp",
+					"server": "198.51.100.10:15300",
+					"password": "test-password",
+					"fec": true,
+					"harq": true,
+					"paths": 4,
+					"hop": "5m"
+				}],
+				"route": {"final": "ts-udp"}
+			}`,
+		},
+		{
+			name: "server and server_port with hex psk",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-psk-hex",
+					"server": "198.51.100.10",
+					"server_port": 15300,
+					"psk": "` + pskHex + `"
+				}],
+				"route": {"final": "ts-psk-hex"}
+			}`,
+		},
+		{
+			name: "auto fallback with base64 psk and tls sni",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-auto",
+					"server": "198.51.100.10:15300",
+					"tcp_server": "198.51.100.10:443",
+					"transport": "auto",
+					"sni": "edge.example.com",
+					"fallback_timeout": "3s",
+					"psk": "` + pskB64 + `",
+					"idle_timeout": "90s"
+				}],
+				"route": {"final": "ts-auto"}
+			}`,
+		},
+		{
+			name: "look quic over udp",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-look-quic",
+					"server": "198.51.100.10:443",
+					"password": "test-password",
+					"look": "quic",
+					"sni": "www.example.com"
+				}],
+				"route": {"final": "ts-look-quic"}
+			}`,
+		},
+		{
+			name: "look tls over tcp",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-look-tls",
+					"server": "198.51.100.10:443",
+					"password": "test-password",
+					"transport": "tcp",
+					"look": "tls",
+					"sni": "www.example.com"
+				}],
+				"route": {"final": "ts-look-tls"}
+			}`,
+		},
+		{
+			name: "via relay chain with ipv6 inner tun addr",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-via",
+					"server": "198.51.100.10:15300",
+					"password": "exit-password",
+					"via_password": "hop-password",
+					"tun_addr": "10.9.0.2/24",
+					"tun_addr6": "fd09::2/64"
+				}],
+				"route": {"final": "ts-via"}
+			}`,
+		},
+		{
+			name: "tcp transport validates against stream config",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-tcp",
+					"server": "198.51.100.10:443",
+					"password": "test-password",
+					"transport": "tcp",
+					"sni": "edge.example.com",
+					"cc_compete": true
+				}],
+				"route": {"final": "ts-tcp"}
+			}`,
+		},
+	}
+
+	plugin := tsubasa.Plugin()
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			err := engine.CheckConfig(context.Background(), engine.Options{
+				ConfigJSON:           []byte(tc.config),
+				ExtraOutboundPlugins: []engine.OutboundPlugin{plugin},
+			})
+			require.NoError(t, err)
+		})
+	}
+
+	invalidCases := []struct {
+		name   string
+		config string
+	}{
+		{
+			name:   "missing server",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","password":"pw"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "missing password and psk",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "invalid psk length",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","psk":"deadbeef"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "invalid transport",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","transport":"ws"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "via with tcp transport",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","password":"pw","via_password":"hop","transport":"tcp"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "look quic with obfs",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","password":"pw","look":"quic","sni":"a.com","obfs":true}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "look quic without sni",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","password":"pw","look":"quic"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "paths out of range",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","paths":99}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "invalid tun_addr",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","tun_addr":"0.0.0.0"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "bad window syntax",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","window":"not-a-window"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "both server host:port and server_port",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","server_port":15300,"password":"pw"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "invalid obfs prefix",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","obfs_prefix":"http"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "cc_compete without cc",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","cc_compete":true}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "negative mtu",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","mtu":-1}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "negative tun_mtu",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","tun_mtu":-10}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "negative stream_send_buffer",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","stream_send_buffer":-1}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "negative fec_max_gen",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","fec_max_gen":-4}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "fec_residual_target out of range",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","fec_residual_target":1.5}],"route":{"final":"bad"}}`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			err := engine.CheckConfig(context.Background(), engine.Options{
+				ConfigJSON:           []byte(strings.TrimSpace(tc.config)),
+				ExtraOutboundPlugins: []engine.OutboundPlugin{plugin},
+			})
+			require.Error(t, err)
+		})
+	}
+}

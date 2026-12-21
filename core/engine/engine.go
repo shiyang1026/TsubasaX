@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -22,6 +23,7 @@ import (
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 
+	"github.com/allrealai/oro-proxy/core/internal/controlapi"
 	"github.com/allrealai/oro-proxy/core/internal/registry"
 	"github.com/allrealai/oro-proxy/pkg/logging"
 )
@@ -58,13 +60,14 @@ const (
 )
 
 type Instance struct {
-	mu        sync.Mutex
-	box       *box.Box
-	cancel    context.CancelFunc
-	state     instanceState
-	startDone chan struct{}
-	closeDone chan struct{}
-	closeErr  error
+	mu         sync.Mutex
+	box        *box.Box
+	cancel     context.CancelFunc
+	controlAPI *controlapi.Runtime
+	state      instanceState
+	startDone  chan struct{}
+	closeDone  chan struct{}
+	closeErr   error
 }
 
 func RegisterPlugin(plugin OutboundPlugin) error {
@@ -204,6 +207,8 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 	}
 
 	runCtx, cancel := context.WithCancel(regCtx)
+	controlRuntime := controlapi.NewRuntime()
+	runCtx = controlapi.WithRuntime(runCtx, controlRuntime)
 	if opts.PlatformInterface != nil {
 		runCtx = service.ContextWith[adapter.PlatformInterface](runCtx, opts.PlatformInterface)
 	}
@@ -220,11 +225,23 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 	if opts.AttachLogWriter != nil {
 		b.LogFactory().AttachPlatformWriter(opts.AttachLogWriter)
 	}
+	if controlRuntime.Handler() == nil {
+		if providers := controlapi.RouteProvidersFromContext(regCtx); len(providers) > 0 {
+			extMux, muxErr := controlapi.BuildExtensionMux(b.Outbound(), providers)
+			if muxErr != nil {
+				cancel()
+				_ = b.Close()
+				return nil, fmt.Errorf("build in-process control api routes: %w", muxErr)
+			}
+			controlRuntime.SetHandler(extMux)
+		}
+	}
 
 	return &Instance{
-		box:    b,
-		cancel: cancel,
-		state:  stateInit,
+		box:        b,
+		cancel:     cancel,
+		controlAPI: controlRuntime,
+		state:      stateInit,
 	}, nil
 }
 
@@ -319,6 +336,28 @@ func (i *Instance) Box() *box.Box {
 		return nil
 	}
 	return i.box
+}
+
+func (i *Instance) ControlAPIAddr() string {
+	i.mu.Lock()
+	rt := i.controlAPI
+	closed := i.state == stateClosing || i.state == stateClosed
+	i.mu.Unlock()
+	if closed || rt == nil {
+		return ""
+	}
+	return rt.Addr()
+}
+
+func (i *Instance) ControlAPIHandler() http.Handler {
+	i.mu.Lock()
+	rt := i.controlAPI
+	closed := i.state == stateClosing || i.state == stateClosed
+	i.mu.Unlock()
+	if closed || rt == nil {
+		return nil
+	}
+	return rt.Handler()
 }
 
 type slogPlatformWriter struct {

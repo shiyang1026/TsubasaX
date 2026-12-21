@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -23,4 +24,13 @@ func TestRunRejectsInvalidTargetAndDesktopPlatform(t *testing.T) {
 	require.Error(t, run(buildConfig{target: "unknown"}))
 	require.Error(t, run(buildConfig{target: "desktop", platform: "invalid-format"}))
 	require.Error(t, run(buildConfig{target: "desktop", platform: "/amd64"}))
+}
+
+func TestResolveBuildTags(t *testing.T) {
+	withPlugin := resolveBuildTags(desktopBuildTags, true)
+	assert.True(t, slices.Contains(withPlugin, "with_tsubasa"))
+
+	withoutPlugin := resolveBuildTags(desktopBuildTags, false)
+	assert.False(t, slices.Contains(withoutPlugin, "with_tsubasa"))
+	assert.Equal(t, len(desktopBuildTags)-1, len(withoutPlugin))
 }

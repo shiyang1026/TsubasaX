@@ -89,7 +89,7 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
     timeout-minutes: 15
     env:
-      CORE_TAGS: with_gvisor,with_quic,with_wireguard,with_clash_api,http2legacy,badlinkname,tfogo_checklinkname0
+      CORE_TAGS: with_gvisor,with_quic,with_wireguard,with_clash_api,with_tsubasa,http2legacy,badlinkname,tfogo_checklinkname0
       CORE_LDFLAGS: -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0
     steps:
       - uses: actions/checkout@v7
@@ -165,6 +165,9 @@ jobs:
           go test -race -count=1 ./pkg/logging/... ./server/...
           go test -race -count=1 -tags "$CORE_TAGS" -ldflags "$CORE_LDFLAGS" ./core/...
           go test -count=1 -tags "${CORE_TAGS},with_low_memory" -ldflags "$CORE_LDFLAGS" ./core/...
+
+          CORE_TAGS_NO_TSUBASA="${CORE_TAGS//,with_tsubasa/}"
+          go build -tags "$CORE_TAGS_NO_TSUBASA" -ldflags "$CORE_LDFLAGS" ./core/cmd/oro-core ./core/liboro
 
           go build ./pkg/logging/... ./server/...
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./pkg/logging/... ./server/...

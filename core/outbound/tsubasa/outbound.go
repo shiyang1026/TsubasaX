@@ -1,0 +1,1192 @@
+package tsubasa
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/tsubasa/streamconn"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	boxlog "github.com/sagernet/sing-box/log"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+
+	"github.com/allrealai/oro-proxy/core/engine"
+	"github.com/allrealai/oro-proxy/pkg/logging"
+)
+
+type syscallRawConn = syscall.RawConn
+
+const (
+	idleCheckInterval       = 5 * time.Second
+	runtimeFallbackPoll     = 500 * time.Millisecond
+	runtimeFallbackRetryMax = 30 * time.Second
+	defaultConnectTimeout   = 15 * time.Second
+	udpDatagramFlowTimeout  = 2 * time.Minute
+)
+
+var (
+	_ adapter.Outbound             = (*Outbound)(nil)
+	_ adapter.Lifecycle            = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper = (*Outbound)(nil)
+)
+
+func Plugin() engine.OutboundPlugin {
+	return engine.OutboundPlugin{
+		Name:     Type,
+		Register: RegisterOutbound,
+		ControlRoutes: func(outbounds adapter.OutboundManager) map[string]http.Handler {
+			return map[string]http.Handler{
+				TelemetryPath: TelemetryHandler(outbounds),
+			}
+		},
+	}
+}
+
+func RegisterOutbound(r *outbound.Registry) {
+	outbound.Register[Options](r, Type, NewOutbound)
+}
+
+type activeSession struct {
+	ctx            context.Context
+	cancel         context.CancelFunc
+	originator     *packetOriginator
+	transport      relay.Transport
+	udpClient      *relay.Client
+	streamClient   *relay.StreamClient
+	activeMode     string
+	fallbackCancel context.CancelFunc
+	archived       bool
+}
+
+type Outbound struct {
+	outbound.Adapter
+	ctx        context.Context
+	boxLogger  boxlog.ContextLogger
+	slogLogger *slog.Logger
+	networkMgr adapter.NetworkManager
+	cfg        resolvedConfig
+
+	mu             sync.Mutex
+	lifecycleCtx   context.Context
+	lifecycleStop  context.CancelFunc
+	session        *activeSession
+	startingCh     chan struct{}
+	startErr       error
+	closed         bool
+	idleLoopStop   context.CancelFunc
+	bgWG           sync.WaitGroup
+	referenced     atomic.Bool
+	lastActivityNs atomic.Int64
+	activeConns    atomic.Int64
+	inFlightDials  atomic.Int64
+
+	statsMu         sync.Mutex
+	archivedBytesUp uint64
+	archivedBytesDn uint64
+
+	quiesceCount  atomic.Uint64
+	fallbackCount atomic.Uint64
+}
+
+func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLogger, tag string, opts Options) (adapter.Outbound, error) {
+	rc, err := resolveOptions(opts)
+	if err != nil {
+		return nil, fmt.Errorf("tsubasa[%s]: %w", tag, err)
+	}
+
+	ob := &Outbound{
+		Adapter:    outbound.NewAdapter(Type, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
+		ctx:        ctx,
+		boxLogger:  logger,
+		slogLogger: slog.Default().With(logging.KeyComponent, "outbound/tsubasa", "tag", tag),
+		networkMgr: service.FromContext[adapter.NetworkManager](ctx),
+		cfg:        rc,
+	}
+	ob.referenced.Store(true)
+	return ob, nil
+}
+
+func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	switch stage {
+	case adapter.StartStateInitialize:
+		o.mu.Lock()
+		o.lifecycleCtx, o.lifecycleStop = context.WithCancel(scope.Context())
+		o.closed = false
+		o.mu.Unlock()
+		scope.Add(o.Close)
+		return nil
+	case adapter.StartStateStart:
+		if !o.cfg.disableIdleQuiesce && o.cfg.idleTimeout > 0 {
+			o.startIdleWatcher()
+		}
+		if o.cfg.eagerStart {
+			_, release, err := o.acquireSession(scope.Context())
+			if err != nil {
+				return err
+			}
+			release()
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (o *Outbound) Close() error {
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return nil
+	}
+	o.closed = true
+	if o.idleLoopStop != nil {
+		o.idleLoopStop()
+		o.idleLoopStop = nil
+	}
+	if o.lifecycleStop != nil {
+		o.lifecycleStop()
+	}
+	sess := o.session
+	o.session = nil
+	o.mu.Unlock()
+
+	o.teardownSession(sess, "closed")
+	o.bgWG.Wait()
+	return nil
+}
+
+func (o *Outbound) SetKeepIdleConnections(keep bool) {
+	o.referenced.Store(keep)
+	if !keep {
+		o.quiesceIfIdle(true)
+	}
+}
+
+func (o *Outbound) CloseIdleConnections() {
+	o.quiesceIfIdle(true)
+}
+
+func (o *Outbound) touchActivity() {
+	o.lastActivityNs.Store(time.Now().UnixNano())
+}
+
+func (o *Outbound) startIdleWatcher() {
+	o.mu.Lock()
+	if o.closed || o.lifecycleCtx == nil || o.idleLoopStop != nil {
+		o.mu.Unlock()
+		return
+	}
+	watchCtx, cancel := context.WithCancel(o.lifecycleCtx)
+	o.idleLoopStop = cancel
+	interval := max(min(o.cfg.idleTimeout/4, idleCheckInterval), 20*time.Millisecond)
+	o.bgWG.Add(1)
+	o.mu.Unlock()
+
+	go func() {
+		defer o.bgWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				o.quiesceIfIdle(false)
+			}
+		}
+	}()
+}
+
+func (o *Outbound) quiesceIfIdle(forceNow bool) {
+	o.mu.Lock()
+	if o.closed || o.session == nil || o.startingCh != nil {
+		o.mu.Unlock()
+		return
+	}
+	if o.activeConns.Load() > 0 || o.inFlightDials.Load() > 0 {
+		o.mu.Unlock()
+		return
+	}
+	if !forceNow {
+		last := o.lastActivityNs.Load()
+		if last == 0 || time.Since(time.Unix(0, last)) < o.cfg.idleTimeout {
+			o.mu.Unlock()
+			return
+		}
+	}
+	sess := o.session
+	o.session = nil
+	o.mu.Unlock()
+
+	o.quiesceCount.Add(1)
+	o.teardownSession(sess, "idle_quiesce")
+}
+
+func (o *Outbound) teardownSession(sess *activeSession, reason string) {
+	if sess == nil {
+		return
+	}
+	if sess.fallbackCancel != nil {
+		sess.fallbackCancel()
+	}
+	sess.cancel()
+	if sess.udpClient != nil {
+		sess.udpClient.Wait()
+	}
+	if sess.originator != nil {
+		_ = sess.originator.Close()
+	}
+	if sess.transport != nil {
+		st := sess.transport.Stats()
+		o.statsMu.Lock()
+		if !sess.archived {
+			o.archivedBytesUp += st.BytesUp
+			o.archivedBytesDn += st.BytesDown
+			sess.archived = true
+		}
+		o.statsMu.Unlock()
+	}
+	o.slogLogger.Info("tsubasa session stopped",
+		logging.KeyEvent, "session_stopped",
+		"reason", reason,
+		"channel_mode", sess.activeMode,
+	)
+}
+
+// acquireSession returns an active session and holds an in-flight dial pin so
+// quiesceIfIdle cannot tear the session down before the caller finishes dialing.
+func (o *Outbound) acquireSession(ctx context.Context) (*activeSession, func(), error) {
+	for {
+		o.mu.Lock()
+		if o.closed {
+			o.mu.Unlock()
+			return nil, nil, net.ErrClosed
+		}
+		if o.session != nil {
+			sess := o.session
+			o.inFlightDials.Add(1)
+			o.touchActivity()
+			o.mu.Unlock()
+			var once sync.Once
+			return sess, func() {
+				once.Do(func() {
+					o.inFlightDials.Add(-1)
+				})
+			}, nil
+		}
+		if o.startingCh != nil {
+			waitCh := o.startingCh
+			o.mu.Unlock()
+			select {
+			case <-waitCh:
+				o.mu.Lock()
+				sess := o.session
+				err := o.startErr
+				if sess != nil && !o.closed {
+					o.inFlightDials.Add(1)
+					o.touchActivity()
+					o.mu.Unlock()
+					var once sync.Once
+					return sess, func() {
+						once.Do(func() {
+							o.inFlightDials.Add(-1)
+						})
+					}, nil
+				}
+				o.mu.Unlock()
+				if err != nil {
+					return nil, nil, err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+
+		//nolint:contextcheck // session lifecycle is bound to outbound lifecycleCtx, not the first dialer's ctx
+		parentCtx := o.lifecycleCtx
+		if parentCtx == nil {
+			parentCtx = context.WithoutCancel(ctx)
+		}
+		waitCh := make(chan struct{})
+		o.startingCh = waitCh
+		o.startErr = nil
+		o.bgWG.Add(1)
+		o.mu.Unlock()
+
+		// Run session establishment independently of any single caller's ctx so a
+		// short-lived dialer cannot abort a shared handshake or TCP/TLS fallback.
+		go func() {
+			defer o.bgWG.Done()
+			sess, err := o.connectSession(parentCtx)
+
+			o.mu.Lock()
+			if err == nil && o.closed {
+				o.startingCh = nil
+				o.startErr = net.ErrClosed
+				close(waitCh)
+				o.mu.Unlock()
+				o.teardownSession(sess, "closed_during_start")
+				return
+			}
+			if err == nil {
+				o.session = sess
+				o.touchActivity()
+			} else {
+				o.startErr = err
+			}
+			o.startingCh = nil
+			close(waitCh)
+			o.mu.Unlock()
+		}()
+
+		select {
+		case <-waitCh:
+			o.mu.Lock()
+			sess := o.session
+			err := o.startErr
+			if sess != nil && !o.closed {
+				o.inFlightDials.Add(1)
+				o.touchActivity()
+				o.mu.Unlock()
+				var once sync.Once
+				return sess, func() {
+					once.Do(func() {
+						o.inFlightDials.Add(-1)
+					})
+				}, nil
+			}
+			o.mu.Unlock()
+			if err != nil {
+				return nil, nil, err
+			}
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+}
+
+func (o *Outbound) socketControl() func(network, address string, c syscallRawConn) error {
+	if o.networkMgr == nil {
+		return nil
+	}
+	protectFn := o.networkMgr.ProtectFunc()
+	var autoDetectFn func(network, address string, conn syscallRawConn) error
+	if o.networkMgr.AutoDetectInterface() {
+		autoDetectFn = o.networkMgr.AutoDetectInterfaceFunc()
+	}
+	if protectFn == nil && autoDetectFn == nil {
+		return nil
+	}
+	return func(network, address string, c syscallRawConn) error {
+		if protectFn != nil {
+			if err := protectFn(network, address, c); err != nil {
+				return err
+			}
+		}
+		if autoDetectFn != nil {
+			if err := autoDetectFn(network, address, c); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+func (o *Outbound) resolveUDPServers(ctx context.Context) ([]*net.UDPAddr, error) {
+	addrs := make([]*net.UDPAddr, 0, len(o.cfg.servers))
+	resolver := net.DefaultResolver
+	for _, raw := range o.cfg.servers {
+		host, portStr, err := net.SplitHostPort(raw)
+		if err != nil {
+			return nil, err
+		}
+		port, err := net.LookupPort("udp", portStr)
+		if err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			addrs = append(addrs, &net.UDPAddr{IP: ip, Port: port})
+			continue
+		}
+		ips, err := resolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve tsubasa server %q: %w", raw, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("resolve tsubasa server %q: no address", raw)
+		}
+		addrs = append(addrs, &net.UDPAddr{
+			IP:   ips[0].IP,
+			Port: port,
+			Zone: ips[0].Zone,
+		})
+	}
+	return addrs, nil
+}
+
+func (o *Outbound) connectSession(parentCtx context.Context) (*activeSession, error) {
+	psk := deriveOrUsePSK(o.cfg.rawPSK, o.cfg.password)
+	ctrl := o.socketControl()
+
+	sessCtx, sessCancel := context.WithCancel(parentCtx)
+	orig, err := newPacketOriginator(o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver)
+	if err != nil {
+		sessCancel()
+		return nil, err
+	}
+	orig.Start(sessCtx)
+
+	cleanup := func() {
+		sessCancel()
+		_ = orig.Close()
+	}
+
+	switch o.cfg.transport {
+	case TransportTCP:
+		dialCtx, dialCancel := context.WithTimeout(parentCtx, defaultConnectTimeout)
+		sc, mode, startErr := o.startStreamClient(sessCtx, dialCtx, orig, psk, ctrl)
+		dialCancel()
+		if startErr != nil {
+			cleanup()
+			return nil, startErr
+		}
+		sess := &activeSession{
+			ctx:          sessCtx,
+			cancel:       sessCancel,
+			originator:   orig,
+			transport:    sc,
+			streamClient: sc,
+			activeMode:   mode,
+		}
+		o.logSessionStarted(sess)
+		return sess, nil
+
+	case TransportAuto:
+		udpCli, udpErr := o.startUDPClientWithTimeout(sessCtx, parentCtx, orig, psk, ctrl, o.cfg.fallbackTimeout)
+		if udpErr == nil {
+			sess := &activeSession{
+				ctx:        sessCtx,
+				cancel:     sessCancel,
+				originator: orig,
+				transport:  udpCli,
+				udpClient:  udpCli,
+				activeMode: o.udpChannelMode(udpCli),
+			}
+			o.logSessionStarted(sess)
+			o.startRuntimeFallbackMonitor(parentCtx, sess)
+			return sess, nil
+		}
+		if parentCtx.Err() != nil {
+			cleanup()
+			return nil, udpErr
+		}
+		o.slogLogger.Warn("udp handshake failed under auto transport, falling back to tcp/tls",
+			logging.KeyEvent, "fallback_to_tcp",
+			logging.KeyErr, udpErr,
+			"tcp_server", o.cfg.tcpServer,
+		)
+		o.fallbackCount.Add(1)
+		dialCtx, dialCancel := context.WithTimeout(parentCtx, defaultConnectTimeout)
+		sc, mode, tcpErr := o.startStreamClient(sessCtx, dialCtx, orig, psk, ctrl)
+		dialCancel()
+		if tcpErr != nil {
+			cleanup()
+			return nil, fmt.Errorf("udp failed (%w) and tcp fallback failed (%w)", udpErr, tcpErr)
+		}
+		sess := &activeSession{
+			ctx:          sessCtx,
+			cancel:       sessCancel,
+			originator:   orig,
+			transport:    sc,
+			streamClient: sc,
+			activeMode:   mode,
+		}
+		o.logSessionStarted(sess)
+		return sess, nil
+
+	default:
+		dialCtx, dialCancel := context.WithTimeout(parentCtx, defaultConnectTimeout)
+		udpCli, udpErr := o.startUDPClient(sessCtx, dialCtx, orig, psk, ctrl)
+		dialCancel()
+		if udpErr != nil {
+			cleanup()
+			return nil, udpErr
+		}
+		sess := &activeSession{
+			ctx:        sessCtx,
+			cancel:     sessCancel,
+			originator: orig,
+			transport:  udpCli,
+			udpClient:  udpCli,
+			activeMode: o.udpChannelMode(udpCli),
+		}
+		o.logSessionStarted(sess)
+		return sess, nil
+	}
+}
+
+func (o *Outbound) buildUDPClient(ctx context.Context, orig *packetOriginator, psk []byte, ctrl func(network, address string, c syscallRawConn) error) (*relay.Client, error) {
+	servers, err := o.resolveUDPServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	relayCfg := o.cfg.buildRelayConfig(psk, o.cfg.relayTransport(), ctrl)
+	if o.cfg.hasVia() {
+		viaPSK := deriveOrUsePSK(o.cfg.rawViaPSK, o.cfg.viaPassword)
+		hopCfg := relayCfg
+		hopCfg.PSK = viaPSK
+		innerCfg := relayCfg
+		innerCfg.MaxWire, _ = relay.CarriedSizes(relayCfg.MaxWire)
+		return relay.NewCarriedClientVia(orig, servers, hopCfg, innerCfg, o.cfg.keepalive), nil
+	}
+	return relay.NewPacketClient(orig, servers, relayCfg, o.cfg.keepalive), nil
+}
+
+func (o *Outbound) startUDPClient(sessCtx, dialCtx context.Context, orig *packetOriginator, psk []byte, ctrl func(network, address string, c syscallRawConn) error) (*relay.Client, error) {
+	cli, err := o.buildUDPClient(dialCtx, orig, psk, ctrl)
+	if err != nil {
+		return nil, err
+	}
+	startCtx, cancelStart := context.WithCancel(sessCtx)
+	stopWatch := context.AfterFunc(dialCtx, cancelStart)
+	err = cli.Start(startCtx)
+	if !stopWatch() {
+		cancelStart()
+		if err == nil {
+			cli.Wait()
+		}
+		return nil, dialCtx.Err()
+	}
+	if err != nil {
+		cancelStart()
+		return nil, err
+	}
+	return cli, nil
+}
+
+func (o *Outbound) startUDPClientWithTimeout(sessCtx, parentCtx context.Context, orig *packetOriginator, psk []byte, ctrl func(network, address string, c syscallRawConn) error, timeout time.Duration) (*relay.Client, error) {
+	attemptCtx, cancelAttempt := context.WithTimeout(parentCtx, timeout)
+	defer cancelAttempt()
+	return o.startUDPClient(sessCtx, attemptCtx, orig, psk, ctrl)
+}
+
+func (o *Outbound) startStreamClient(sessCtx, dialCtx context.Context, orig *packetOriginator, psk []byte, ctrl func(network, address string, c syscallRawConn) error) (*relay.StreamClient, string, error) {
+	streamCfg := o.cfg.buildStreamRelayConfig(psk, ctrl)
+	var tlsConf *tls.Config
+	mode := "tcp"
+	if o.cfg.look == "tls" {
+		mode = "tcp_tls"
+	} else if o.cfg.sni != "" {
+		tlsConf = streamconn.ClientTLSConfig(o.cfg.sni, o.cfg.tlsInsecure)
+		mode = "tcp_tls"
+	}
+
+	sc := relay.NewStreamPacketClient(orig, relay.StreamDialerControl(o.cfg.tcpServer, tlsConf, ctrl), streamCfg)
+
+	startCtx, cancelStart := context.WithCancel(sessCtx)
+	stopWatch := context.AfterFunc(dialCtx, cancelStart)
+	err := sc.Start(startCtx)
+	if !stopWatch() {
+		cancelStart()
+		return nil, "", dialCtx.Err()
+	}
+	if err != nil {
+		cancelStart()
+		return nil, "", err
+	}
+	return sc, mode, nil
+}
+
+func (o *Outbound) startRuntimeFallbackMonitor(parentCtx context.Context, sess *activeSession) {
+	monCtx, monCancel := context.WithCancel(sess.ctx)
+	sess.fallbackCancel = monCancel
+	threshold := max(o.cfg.fallbackTimeout, time.Second)
+	poll := max(min(threshold/4, runtimeFallbackPoll), 100*time.Millisecond)
+
+	o.spawnBackground(func() {
+		ticker := time.NewTicker(poll)
+		defer ticker.Stop()
+		var lastUp, lastDown uint64
+		var stalledSince time.Time
+		retryBackoff := time.Second
+
+		for {
+			select {
+			case <-monCtx.Done():
+				return
+			case <-ticker.C:
+			}
+
+			if sess.udpClient == nil {
+				return
+			}
+			st := sess.udpClient.Stats()
+			active := o.activeConns.Load() > 0 || sess.udpClient.StreamsOpen() > 0
+			if !active {
+				stalledSince = time.Time{}
+				lastUp, lastDown = st.BytesUp, st.BytesDown
+				continue
+			}
+
+			if st.BytesDown > lastDown {
+				stalledSince = time.Time{}
+				retryBackoff = time.Second
+				lastUp, lastDown = st.BytesUp, st.BytesDown
+				continue
+			}
+			if st.BytesUp > lastUp {
+				if stalledSince.IsZero() {
+					stalledSince = time.Now()
+				}
+				lastUp = st.BytesUp
+			}
+			if !stalledSince.IsZero() && time.Since(stalledSince) >= threshold {
+				if o.triggerRuntimeTCPFallback(parentCtx, sess) {
+					return
+				}
+				stalledSince = time.Time{}
+				retryTimer := time.NewTimer(retryBackoff)
+				select {
+				case <-monCtx.Done():
+					retryTimer.Stop()
+					return
+				case <-retryTimer.C:
+				}
+				retryBackoff = min(retryBackoff*2, runtimeFallbackRetryMax)
+			}
+		}
+	})
+}
+
+func (o *Outbound) triggerRuntimeTCPFallback(parentCtx context.Context, oldSess *activeSession) bool {
+	o.mu.Lock()
+	if o.closed || o.session != oldSess {
+		o.mu.Unlock()
+		return true
+	}
+	o.mu.Unlock()
+
+	if parentCtx == nil || parentCtx.Err() != nil {
+		return true
+	}
+
+	psk := deriveOrUsePSK(o.cfg.rawPSK, o.cfg.password)
+	ctrl := o.socketControl()
+	sessCtx, sessCancel := context.WithCancel(parentCtx)
+	orig, err := newPacketOriginator(o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver)
+	if err != nil {
+		sessCancel()
+		return false
+	}
+	orig.Start(sessCtx)
+
+	dialCtx, dialCancel := context.WithTimeout(parentCtx, o.cfg.fallbackTimeout)
+	sc, mode, err := o.startStreamClient(sessCtx, dialCtx, orig, psk, ctrl)
+	dialCancel()
+	if err != nil {
+		sessCancel()
+		_ = orig.Close()
+		o.slogLogger.Warn("runtime tcp fallback dial failed",
+			logging.KeyEvent, "runtime_fallback_failed",
+			logging.KeyErr, err,
+		)
+		return false
+	}
+
+	newSess := &activeSession{
+		ctx:          sessCtx,
+		cancel:       sessCancel,
+		originator:   orig,
+		transport:    sc,
+		streamClient: sc,
+		activeMode:   mode,
+	}
+
+	o.mu.Lock()
+	if o.closed || o.session != oldSess {
+		o.mu.Unlock()
+		o.teardownSession(newSess, "fallback_superseded")
+		return true
+	}
+	o.session = newSess
+	o.touchActivity()
+	o.mu.Unlock()
+
+	o.fallbackCount.Add(1)
+	o.slogLogger.Warn("switched active tsubasa session from udp to tcp/tls",
+		logging.KeyEvent, "fallback_to_tcp",
+		"channel_mode", mode,
+		"tcp_server", o.cfg.tcpServer,
+	)
+	o.teardownSession(oldSess, "runtime_fallback")
+	return true
+}
+
+func (o *Outbound) udpChannelMode(cli *relay.Client) string {
+	if o.cfg.transport == TransportFakeTCP {
+		return "faketcp"
+	}
+	if cli != nil && cli.StreamsAvailable() && o.cfg.streamsTCP {
+		return "udp_streams_bbr"
+	}
+	return "udp_packet"
+}
+
+func (o *Outbound) logSessionStarted(sess *activeSession) {
+	o.slogLogger.Info("tsubasa session established",
+		logging.KeyEvent, "session_started",
+		"channel_mode", sess.activeMode,
+		"server", o.activeServerAddr(sess),
+		"fec", o.cfg.fec.Enabled,
+		"harq", o.cfg.fec.HARQ,
+		"paths", o.cfg.paths,
+	)
+}
+
+func (o *Outbound) activeServerAddr(sess *activeSession) string {
+	if sess == nil {
+		return o.cfg.servers[0]
+	}
+	if sess.streamClient != nil {
+		return o.cfg.tcpServer
+	}
+	if sess.transport != nil {
+		idx := sess.transport.ActiveServer()
+		if idx >= 0 && idx < len(o.cfg.servers) {
+			return o.cfg.servers[idx]
+		}
+	}
+	return o.cfg.servers[0]
+}
+
+func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	sess, releaseDial, err := o.acquireSession(ctx)
+	if err != nil {
+		o.slogLogger.Warn("tsubasa session start failed",
+			logging.KeyEvent, "dial_failed",
+			"network", network,
+			"destination", destination.String(),
+			logging.KeyErr, err,
+		)
+		return nil, err
+	}
+	defer releaseDial()
+
+	netName := N.NetworkName(network)
+
+	switch netName {
+	case N.NetworkTCP:
+		if o.cfg.streamsTCP && sess.udpClient != nil && sess.udpClient.StreamsAvailable() {
+			conn, openErr := sess.udpClient.OpenStream(destination.String())
+			if openErr == nil {
+				return o.wrapConn(conn), nil
+			}
+			if !errors.Is(openErr, relay.ErrNoStreams) {
+				return nil, openErr
+			}
+		}
+		conn, dialErr := sess.originator.DialTCP(ctx, destination)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		return o.wrapConn(conn), nil
+
+	case N.NetworkUDP:
+		if o.cfg.udpOverStream && sess.udpClient != nil && sess.udpClient.DatagramsAvailable() {
+			flow, openErr := sess.udpClient.OpenUDP(destination.String())
+			if openErr == nil {
+				return o.wrapConn(&datagramConn{flow: flow, remote: destination.String()}), nil
+			}
+			if !errors.Is(openErr, relay.ErrNoStreams) {
+				return nil, openErr
+			}
+		}
+		conn, dialErr := sess.originator.DialUDP(ctx, destination)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		return o.wrapConn(conn), nil
+
+	default:
+		return nil, fmt.Errorf("tsubasa: unsupported network %q", network)
+	}
+}
+
+func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	sess, releaseDial, err := o.acquireSession(ctx)
+	if err != nil {
+		o.slogLogger.Warn("tsubasa session start failed for udp",
+			logging.KeyEvent, "dial_failed",
+			"network", N.NetworkUDP,
+			"destination", destination.String(),
+			logging.KeyErr, err,
+		)
+		return nil, err
+	}
+	defer releaseDial()
+
+	if o.cfg.udpOverStream && sess.udpClient != nil && sess.udpClient.DatagramsAvailable() {
+		return o.wrapPacketConn(newDatagramPacketConn(sess.udpClient)), nil
+	}
+
+	pc, err := sess.originator.ListenPacket(destination)
+	if err != nil {
+		return nil, err
+	}
+	return o.wrapPacketConn(pc), nil
+}
+
+func (o *Outbound) spawnBackground(fn func()) {
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return
+	}
+	o.bgWG.Add(1)
+	o.mu.Unlock()
+	go func() {
+		defer o.bgWG.Done()
+		fn()
+	}()
+}
+
+func (o *Outbound) onConnClosed() {
+	remaining := o.activeConns.Add(-1)
+	o.touchActivity()
+	if remaining == 0 && !o.referenced.Load() {
+		o.spawnBackground(func() {
+			o.quiesceIfIdle(true)
+		})
+	}
+}
+
+func (o *Outbound) wrapConn(conn net.Conn) net.Conn {
+	o.activeConns.Add(1)
+	o.touchActivity()
+	base := &trackedConn{
+		Conn:     conn,
+		outbound: o,
+	}
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		return &trackedWriteCloserConn{
+			trackedConn: base,
+			closeWriter: cw,
+		}
+	}
+	return base
+}
+
+func (o *Outbound) wrapPacketConn(pc net.PacketConn) net.PacketConn {
+	o.activeConns.Add(1)
+	o.touchActivity()
+	return &trackedPacketConn{
+		PacketConn: pc,
+		outbound:   o,
+	}
+}
+
+type trackedConn struct {
+	net.Conn
+	outbound *Outbound
+	once     sync.Once
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.outbound.touchActivity()
+	}
+	return n, err
+}
+
+func (c *trackedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.outbound.touchActivity()
+	}
+	return n, err
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(c.outbound.onConnClosed)
+	return c.Conn.Close()
+}
+
+type trackedWriteCloserConn struct {
+	*trackedConn
+	closeWriter interface{ CloseWrite() error }
+}
+
+func (c *trackedWriteCloserConn) CloseWrite() error {
+	return c.closeWriter.CloseWrite()
+}
+
+type trackedPacketConn struct {
+	net.PacketConn
+	outbound *Outbound
+	once     sync.Once
+}
+
+func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if n > 0 {
+		c.outbound.touchActivity()
+	}
+	return n, addr, err
+}
+
+func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if n > 0 {
+		c.outbound.touchActivity()
+	}
+	return n, err
+}
+
+func (c *trackedPacketConn) Close() error {
+	c.once.Do(c.outbound.onConnClosed)
+	return c.PacketConn.Close()
+}
+
+type datagramConn struct {
+	flow   relay.DatagramFlow
+	remote string
+}
+
+func (c *datagramConn) Read(p []byte) (int, error) {
+	data, err := c.flow.ReadDatagram()
+	if err != nil {
+		return 0, err
+	}
+	return copy(p, data), nil
+}
+
+func (c *datagramConn) Write(p []byte) (int, error) {
+	if err := c.flow.SendDatagram(p); err != nil && !errors.Is(err, relay.ErrDatagramTooLarge) {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *datagramConn) Close() error                      { return c.flow.Close() }
+func (c *datagramConn) LocalAddr() net.Addr               { return &net.UDPAddr{IP: net.IPv4zero, Port: 0} }
+func (c *datagramConn) RemoteAddr() net.Addr              { return datagramAddr(c.remote) }
+func (c *datagramConn) SetDeadline(t time.Time) error     { return c.flow.SetReadDeadline(t) }
+func (c *datagramConn) SetReadDeadline(t time.Time) error { return c.flow.SetReadDeadline(t) }
+func (c *datagramConn) SetWriteDeadline(time.Time) error  { return nil }
+
+type datagramAddr string
+
+func (a datagramAddr) Network() string { return N.NetworkUDP }
+func (a datagramAddr) String() string  { return string(a) }
+
+type datagramPacket struct {
+	data []byte
+	from net.Addr
+}
+
+type datagramPacketConn struct {
+	client *relay.Client
+
+	mu       sync.Mutex
+	flows    map[string]relay.DatagramFlow
+	deadline time.Time
+	dlNotify chan struct{}
+	closed   bool
+	closedCh chan struct{}
+	recvCh   chan datagramPacket
+}
+
+func newDatagramPacketConn(client *relay.Client) *datagramPacketConn {
+	return &datagramPacketConn{
+		client:   client,
+		flows:    make(map[string]relay.DatagramFlow),
+		dlNotify: make(chan struct{}, 1),
+		closedCh: make(chan struct{}),
+		recvCh:   make(chan datagramPacket, 256),
+	}
+}
+
+func cloneRemoteAddr(addr net.Addr, dest M.Socksaddr) net.Addr {
+	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
+		cp := *ua
+		cp.IP = append(net.IP(nil), ua.IP...)
+		return &cp
+	}
+	if dest.IsIP() {
+		return &net.UDPAddr{
+			IP:   append(net.IP(nil), dest.Addr.Unmap().AsSlice()...),
+			Port: int(dest.Port),
+		}
+	}
+	return datagramAddr(dest.String())
+}
+
+func (c *datagramPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	dest := M.SocksaddrFromNet(addr)
+	key := dest.String()
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	flow, ok := c.flows[key]
+	c.mu.Unlock()
+
+	if !ok {
+		opened, err := c.client.OpenUDP(key)
+		if err != nil {
+			return 0, err
+		}
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			_ = opened.Close()
+			return 0, net.ErrClosed
+		}
+		if existing, exists := c.flows[key]; exists {
+			c.mu.Unlock()
+			_ = opened.Close()
+			flow = existing
+		} else {
+			c.flows[key] = opened
+			flow = opened
+			c.mu.Unlock()
+			go c.pumpFlow(key, cloneRemoteAddr(addr, dest), opened)
+		}
+	}
+
+	if err := flow.SendDatagram(p); err != nil && !errors.Is(err, relay.ErrDatagramTooLarge) {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *datagramPacketConn) pumpFlow(key string, remote net.Addr, flow relay.DatagramFlow) {
+	defer func() {
+		_ = flow.Close()
+		c.mu.Lock()
+		if c.flows[key] == flow {
+			delete(c.flows, key)
+		}
+		c.mu.Unlock()
+	}()
+
+	for {
+		_ = flow.SetReadDeadline(time.Now().Add(udpDatagramFlowTimeout))
+		data, err := flow.ReadDatagram()
+		if err != nil {
+			return
+		}
+		select {
+		case c.recvCh <- datagramPacket{data: data, from: remote}:
+		case <-c.closedCh:
+			return
+		}
+	}
+}
+
+func (c *datagramPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		select {
+		case pkt := <-c.recvCh:
+			return copy(p, pkt.data), pkt.from, nil
+		case <-c.closedCh:
+			return 0, nil, net.ErrClosed
+		default:
+		}
+
+		c.mu.Lock()
+		deadline := c.deadline
+		c.mu.Unlock()
+
+		var timer *time.Timer
+		var timeoutCh <-chan time.Time
+		if !deadline.IsZero() {
+			wait := time.Until(deadline)
+			if wait <= 0 {
+				return 0, nil, os.ErrDeadlineExceeded
+			}
+			timer = time.NewTimer(wait)
+			timeoutCh = timer.C
+		}
+
+		select {
+		case pkt := <-c.recvCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			return copy(p, pkt.data), pkt.from, nil
+		case <-c.closedCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, nil, net.ErrClosed
+		case <-timeoutCh:
+			return 0, nil, os.ErrDeadlineExceeded
+		case <-c.dlNotify:
+			if timer != nil {
+				timer.Stop()
+			}
+		}
+	}
+}
+
+func (c *datagramPacketConn) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	close(c.closedCh)
+	flows := make([]relay.DatagramFlow, 0, len(c.flows))
+	for k, f := range c.flows {
+		flows = append(flows, f)
+		delete(c.flows, k)
+	}
+	c.mu.Unlock()
+
+	for _, f := range flows {
+		_ = f.Close()
+	}
+	return nil
+}
+
+func (c *datagramPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4zero, Port: 0}
+}
+
+func (c *datagramPacketConn) SetDeadline(t time.Time) error {
+	return c.SetReadDeadline(t)
+}
+
+func (c *datagramPacketConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	select {
+	case c.dlNotify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (c *datagramPacketConn) SetWriteDeadline(time.Time) error {
+	return nil
+}
