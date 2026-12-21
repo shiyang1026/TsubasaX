@@ -8,6 +8,7 @@ Desktop.ini
 *.swo
 
 # Build outputs
+.dev-run/
 dist/
 build/
 out/

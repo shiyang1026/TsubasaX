@@ -1,0 +1,2210 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use oro_ipc::{
+    ClientConfig, CoreState, Endpoint, HelperStatus, InboundMode, IpcClient, OutboundMode,
+};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+use crate::control_api::{
+    ActiveConnection, ControlApiClient, GroupInfo, OutboundTelemetry, RulesetUpdateOutcome,
+    RulesetsSnapshot, SubscriptionFetchOutcome, TrafficTick, fetch_subscription,
+};
+use crate::diagnostics::{
+    LogEntry, LogLevel, LogRingBuffer, enforce_log_retention, export_redacted_bundle,
+};
+use crate::ipc_bridge::{
+    UI_CLIENT_NAME, UI_CLIENT_VERSION, UiConnectionState, format_status_summary,
+};
+use crate::model::{
+    AppConfig, AppSettings, GROUP_DEFAULT, SubscriptionSource, TsubasaNode, UiInboundMode,
+    UiOutboundMode, UserRule,
+};
+use crate::profile_gen::{
+    ProfileRenderPaths, generate_core_profile_json, generate_delay_probe_profile_json,
+};
+use crate::service_probe::{
+    ServiceProbeResult, ServiceProbeStatus, find_service_spec, initial_service_results,
+    probe_all_services, probe_single_service,
+};
+use crate::storage::{
+    AppPaths, dir_size_bytes, enforce_ruleset_cache_budget, load_config, save_config,
+    write_text_atomic,
+};
+
+pub const TRAFFIC_HISTORY_LEN: usize = 60;
+const DEFAULT_STOP_GRACE_MS: u64 = 5_000;
+
+#[derive(Debug, Clone)]
+pub struct TrafficSample {
+    pub label: String,
+    pub up_kbps: f64,
+    pub down_kbps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeSnapshot {
+    pub config: AppConfig,
+    pub helper_state: UiConnectionState,
+    pub helper_service_running: bool,
+    pub proxy_running: bool,
+    pub busy_message: Option<String>,
+    pub last_notice: Option<(bool, String)>,
+    pub notice_seq: u64,
+    pub current_speed: TrafficTick,
+    pub peak_up_bps: u64,
+    pub peak_down_bps: u64,
+    pub connected_since: Option<Instant>,
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub traffic_history: VecDeque<TrafficSample>,
+    pub groups: Vec<GroupInfo>,
+    pub node_delays: BTreeMap<String, Option<u16>>,
+    pub testing_nodes: BTreeSet<String>,
+    pub service_probes: Vec<ServiceProbeResult>,
+    pub probing_services: bool,
+    pub telemetry: Vec<OutboundTelemetry>,
+    pub rulesets: RulesetsSnapshot,
+    pub connections: Vec<ActiveConnection>,
+    pub logs: Vec<LogEntry>,
+    pub log_dir_bytes: u64,
+    pub ruleset_dir_bytes: u64,
+    pub revision: u64,
+}
+
+impl RuntimeSnapshot {
+    #[must_use]
+    pub fn initial(config: AppConfig) -> Self {
+        let history = empty_traffic_history();
+        Self {
+            config,
+            helper_state: UiConnectionState::Disconnected,
+            helper_service_running: false,
+            proxy_running: false,
+            busy_message: None,
+            last_notice: None,
+            notice_seq: 0,
+            current_speed: TrafficTick::default(),
+            peak_up_bps: 0,
+            peak_down_bps: 0,
+            connected_since: None,
+            upload_total: 0,
+            download_total: 0,
+            traffic_history: history,
+            groups: Vec::new(),
+            node_delays: BTreeMap::new(),
+            testing_nodes: BTreeSet::new(),
+            service_probes: initial_service_results(),
+            probing_services: false,
+            telemetry: Vec::new(),
+            rulesets: RulesetsSnapshot::default(),
+            connections: Vec::new(),
+            logs: Vec::new(),
+            log_dir_bytes: 0,
+            ruleset_dir_bytes: 0,
+            revision: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn default_group_now(&self) -> String {
+        if let Some(group) = self.groups.iter().find(|g| g.tag == GROUP_DEFAULT)
+            && !group.now.is_empty()
+        {
+            return group.now.clone();
+        }
+        self.config
+            .selected_members
+            .get(GROUP_DEFAULT)
+            .cloned()
+            .unwrap_or_else(|| "自动选择".to_string())
+    }
+
+    #[must_use]
+    pub fn active_telemetry(&self) -> Option<&OutboundTelemetry> {
+        let selected = self.default_group_now();
+        self.telemetry
+            .iter()
+            .find(|t| t.tag == selected)
+            .or_else(|| self.telemetry.iter().find(|t| !t.quiesced))
+            .or_else(|| self.telemetry.first())
+    }
+}
+
+pub enum UiCommand {
+    StartProxy,
+    StopProxy,
+    ToggleProxy,
+    SetInboundMode(UiInboundMode),
+    SetOutboundMode(UiOutboundMode),
+    SelectGroupMember {
+        group: String,
+        member: String,
+    },
+    AddSubscription {
+        source: SubscriptionSource,
+        refresh_now: bool,
+    },
+    DeleteSubscription(Uuid),
+    RefreshSubscription(Uuid),
+    RefreshAllSubscriptions,
+    AddNode(TsubasaNode),
+    DeleteNode(Uuid),
+    AddRule(UserRule),
+    ToggleRule {
+        id: Uuid,
+        enabled: bool,
+    },
+    DeleteRule(Uuid),
+    UpdateSettings(Box<dyn FnOnce(&mut AppSettings) + Send>),
+    TestAllDelays,
+    TestSingleNodeDelay(String),
+    ProbeAllServices,
+    ProbeSingleService(String),
+    UpdateRulesets(Option<String>),
+    DisconnectConnection(String),
+    DisconnectAllConnections,
+    RepairNetwork,
+    InstallHelperService {
+        switch_to_tun: bool,
+    },
+    UninstallHelperService,
+    ClearLogs,
+    ExportDiagnostics(PathBuf),
+    SetUiVisible(bool),
+    Shutdown,
+}
+
+#[derive(Clone)]
+pub struct AppController {
+    cmd_tx: mpsc::UnboundedSender<UiCommand>,
+    snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    shutdown_done: Arc<(Mutex<bool>, Condvar)>,
+    ui_visible: Arc<AtomicBool>,
+    paths: AppPaths,
+    endpoint: Endpoint,
+}
+
+impl AppController {
+    pub fn spawn(endpoint: Endpoint) -> Result<Self, String> {
+        Self::spawn_with_visibility(endpoint, true)
+    }
+
+    pub fn spawn_with_visibility(
+        endpoint: Endpoint,
+        initial_ui_visible: bool,
+    ) -> Result<Self, String> {
+        let paths = AppPaths::resolve_default().map_err(|err| err.to_string())?;
+        paths.ensure_dirs().map_err(|err| err.to_string())?;
+        let _ = enforce_log_retention(&paths.log_dir);
+        let _ = enforce_ruleset_cache_budget(&paths);
+
+        let loaded = load_config(&paths).map_err(|err| err.to_string())?;
+        let mut initial = RuntimeSnapshot::initial(loaded.config);
+        initial.log_dir_bytes = dir_size_bytes(&paths.log_dir);
+        initial.ruleset_dir_bytes = dir_size_bytes(&paths.ruleset_dir);
+        if let Some(warn) = loaded.warning {
+            initial.last_notice = Some((false, warn));
+            initial.notice_seq = 1;
+        }
+
+        let snapshot = Arc::new(RwLock::new(initial));
+        let shutdown_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let ui_visible = Arc::new(AtomicBool::new(initial_ui_visible));
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+
+        let snap_bg = Arc::clone(&snapshot);
+        let shutdown_bg = Arc::clone(&shutdown_done);
+        let ui_visible_bg = Arc::clone(&ui_visible);
+        let paths_bg = paths.clone();
+        let endpoint_bg = endpoint.clone();
+
+        std::thread::Builder::new()
+            .name("oro-ui-runtime".to_string())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                else {
+                    tracing::error!(
+                        event = "ui_runtime_init_failed",
+                        "failed to create tokio runtime for UI controller"
+                    );
+                    mark_shutdown_done(&shutdown_bg);
+                    return;
+                };
+                rt.block_on(run_controller_loop(
+                    endpoint_bg,
+                    paths_bg,
+                    snap_bg,
+                    ui_visible_bg,
+                    cmd_rx,
+                ));
+                // Drop the Tokio runtime before signaling shutdown complete so any spawned
+                // background tasks finish cleanup before process exit.
+                drop(rt);
+                mark_shutdown_done(&shutdown_bg);
+            })
+            .map_err(|err| format!("启动后台运行时线程失败: {err}"))?;
+
+        Ok(Self {
+            cmd_tx,
+            snapshot,
+            shutdown_done,
+            ui_visible,
+            paths,
+            endpoint,
+        })
+    }
+
+    pub fn send(&self, cmd: UiCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Sends `UiCommand::Shutdown` and blocks until the background controller completes core
+    /// teardown and child helper cleanup, bounded by `timeout`.
+    pub fn shutdown_blocking(&self, timeout: Duration) {
+        let _ = self.cmd_tx.send(UiCommand::Shutdown);
+        let (lock, cvar) = &*self.shutdown_done;
+        if let Ok(guard) = lock.lock()
+            && !*guard
+        {
+            let _ = cvar.wait_timeout_while(guard, timeout, |done| !*done);
+        }
+    }
+
+    pub fn set_ui_visible(&self, visible: bool) {
+        self.ui_visible.store(visible, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(UiCommand::SetUiVisible(visible));
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> RuntimeSnapshot {
+        self.snapshot.read().map_or_else(
+            |_| RuntimeSnapshot::initial(AppConfig::default()),
+            |g| g.clone(),
+        )
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.snapshot.read().map_or(0, |g| g.revision)
+    }
+
+    #[must_use]
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+}
+
+fn mark_shutdown_done(pair: &Arc<(Mutex<bool>, Condvar)>) {
+    let (lock, cvar) = &**pair;
+    if let Ok(mut done) = lock.lock() {
+        *done = true;
+        cvar.notify_all();
+    }
+}
+
+struct StreamHandles {
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl StreamHandles {
+    fn stop(self) {
+        let _ = self.cancel_tx.send(true);
+    }
+}
+
+struct ControllerState {
+    ipc_config: ClientConfig,
+    ipc_session: Option<IpcClient>,
+    paths: AppPaths,
+    snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    ui_visible: Arc<AtomicBool>,
+    log_ring: Arc<Mutex<LogRingBuffer>>,
+    control_client: Option<ControlApiClient>,
+    bound_core_identity: Option<(Option<u32>, Option<String>)>,
+    streams: Option<StreamHandles>,
+    local_helper_child: Option<tokio::process::Child>,
+    last_sub_check: Instant,
+    last_disk_check: Instant,
+    hidden_since: Option<Instant>,
+    probe_epoch: Arc<AtomicU64>,
+    delay_epoch: watch::Sender<u64>,
+    service_running: bool,
+}
+
+impl ControllerState {
+    fn update_snapshot(&self, f: impl FnOnce(&mut RuntimeSnapshot)) {
+        if let Ok(mut guard) = self.snapshot.write() {
+            f(&mut guard);
+            guard.revision = guard.revision.wrapping_add(1);
+        }
+    }
+
+    fn push_log(&self, level: LogLevel, source: &str, msg: impl Into<String>) {
+        let logs = if let Ok(mut ring) = self.log_ring.lock() {
+            ring.push(level, source, msg);
+            ring.snapshot_vec()
+        } else {
+            return;
+        };
+        self.update_snapshot(|s| {
+            s.logs = logs;
+        });
+    }
+
+    fn set_notice(&self, ok: bool, msg: impl Into<String>) {
+        let text = msg.into();
+        self.update_snapshot(|s| {
+            s.last_notice = Some((ok, text));
+            s.notice_seq = s.notice_seq.wrapping_add(1);
+        });
+    }
+
+    fn set_busy(&self, msg: Option<&str>) {
+        let owned = msg.map(ToString::to_string);
+        self.update_snapshot(|s| {
+            s.busy_message = owned;
+        });
+    }
+
+    fn current_config(&self) -> AppConfig {
+        self.snapshot
+            .read()
+            .map_or_else(|_| AppConfig::default(), |g| g.config.clone())
+    }
+
+    /// Maintains a single persistent IPC connection to `oro-helper` so `ui_watchdog` tracks UI
+    /// liveness accurately without triggering false 5-second crash rollbacks or handshake log spam.
+    async fn ensure_ipc_session(&mut self) -> Result<&mut IpcClient, oro_ipc::IpcError> {
+        if self.ipc_session.is_none() {
+            let mut client = IpcClient::connect(&self.ipc_config).await?;
+            let ack = client.handshake(UI_CLIENT_NAME, UI_CLIENT_VERSION).await?;
+            tracing::info!(
+                event = "helper_session_established",
+                helper_version = %ack.helper_version,
+                protocol_version = ack.protocol_version,
+                "established persistent IPC session with oro-helper"
+            );
+            self.ipc_session = Some(client);
+        }
+        self.ipc_session
+            .as_mut()
+            .ok_or_else(|| oro_ipc::IpcError::InvalidPayload("missing ipc session".to_string()))
+    }
+
+    fn drop_ipc_session(&mut self) {
+        self.ipc_session = None;
+    }
+
+    async fn ipc_get_status(&mut self) -> Result<HelperStatus, oro_ipc::IpcError> {
+        let res = match self.ensure_ipc_session().await {
+            Ok(client) => client.get_status().await,
+            Err(err) => Err(err),
+        };
+        if res.is_err() {
+            self.drop_ipc_session();
+        }
+        res
+    }
+
+    async fn ipc_get_control_credentials(
+        &mut self,
+    ) -> Result<oro_ipc::ControlApiCredentials, oro_ipc::IpcError> {
+        let res = match self.ensure_ipc_session().await {
+            Ok(client) => client.get_control_api_credentials().await,
+            Err(err) => Err(err),
+        };
+        if res.is_err() {
+            self.drop_ipc_session();
+        }
+        res
+    }
+
+    fn render_profile_json(&self, cfg: &AppConfig) -> Result<String, String> {
+        let render_paths = ProfileRenderPaths {
+            cache_file_path: Some(
+                self.paths
+                    .core_cache_db_path()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ruleset_dir: Some(self.paths.ruleset_dir.to_string_lossy().into_owned()),
+        };
+        generate_core_profile_json(cfg, &render_paths).map_err(|err| err.to_string())
+    }
+
+    fn persist_and_render_profile(&self, cfg: &AppConfig) -> Result<PathBuf, String> {
+        // Validate & render core profile BEFORE writing config.json / last-good backup.
+        let rendered = self.render_profile_json(cfg)?;
+        save_config(&self.paths, cfg).map_err(|err| err.to_string())?;
+        self.write_rendered_profile(&rendered)
+    }
+
+    fn write_rendered_profile(&self, rendered: &str) -> Result<PathBuf, String> {
+        // Prefer shared service profiles directory when running against installed Windows Service,
+        // falling back to user data_dir if the shared dir is absent or not writable.
+        let preferred_path = self.paths.resolve_core_profile_path(self.service_running);
+        if write_text_atomic(&preferred_path, rendered).is_ok() {
+            return Ok(preferred_path);
+        }
+        let fallback = self.paths.core_profile_path();
+        write_text_atomic(&fallback, rendered).map_err(|err| err.to_string())?;
+        Ok(fallback)
+    }
+
+    fn reap_exited_local_helper(&mut self) {
+        if let Some(child) = self.local_helper_child.as_mut()
+            && matches!(child.try_wait(), Ok(Some(_)) | Err(_))
+        {
+            self.local_helper_child = None;
+        }
+    }
+
+    async fn terminate_local_helper(&mut self) {
+        self.drop_ipc_session();
+        if let Some(mut child) = self.local_helper_child.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        }
+    }
+
+    async fn ensure_helper_available(&mut self) -> Result<HelperStatus, String> {
+        if let Ok(status) = self.ipc_get_status().await {
+            self.apply_helper_status(status.clone()).await;
+            return Ok(status);
+        }
+
+        self.reap_exited_local_helper();
+
+        // Fallback: spawn local unprivileged oro-helper in user mode (System Proxy zero-elevation).
+        if let Some(helper_bin) = discover_sibling_binary("oro-helper")
+            && self.local_helper_child.is_none()
+        {
+            let mut cmd = tokio::process::Command::new(&helper_bin);
+            cmd.arg("--endpoint")
+                .arg(self.ipc_config.endpoint.to_string())
+                .arg("--state-dir")
+                .arg(&self.paths.data_dir)
+                .arg("--allowed-root")
+                .arg(&self.paths.data_dir)
+                .arg("--ui-crash-policy")
+                .arg("rollback:5");
+            if let Some(core_bin) = discover_sibling_binary("oro-core") {
+                cmd.arg("--core-binary").arg(core_bin);
+            }
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Ok(child) = cmd.spawn() {
+                self.local_helper_child = Some(child);
+                self.push_log(
+                    LogLevel::Info,
+                    "helper",
+                    format!("已按用户态启动本地 oro-helper: {}", helper_bin.display()),
+                );
+                for _ in 0..15 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    if let Ok(status) = self.ipc_get_status().await {
+                        self.apply_helper_status(status.clone()).await;
+                        return Ok(status);
+                    }
+                }
+            }
+        }
+
+        Err("无法连接到 oro-helper（请确认服务已启动或便携目录内包含 oro-helper）".to_string())
+    }
+
+    fn invalidate_service_probes(&self) {
+        self.probe_epoch.fetch_add(1, Ordering::AcqRel);
+        let needs_reset = self.snapshot.read().is_ok_and(|s| {
+            s.probing_services
+                || s.service_probes
+                    .iter()
+                    .any(|p| !matches!(p.status, ServiceProbeStatus::Untested))
+        });
+        if needs_reset {
+            self.update_snapshot(|s| {
+                s.probing_services = false;
+                s.service_probes = initial_service_results();
+            });
+        }
+    }
+
+    fn bump_delay_epoch(&self) -> u64 {
+        let next = (*self.delay_epoch.borrow()).wrapping_add(1);
+        let _ = self.delay_epoch.send(next);
+        next
+    }
+
+    fn invalidate_delay_tests(&self) {
+        self.bump_delay_epoch();
+        let has_testing = self
+            .snapshot
+            .read()
+            .is_ok_and(|s| !s.testing_nodes.is_empty());
+        if has_testing {
+            self.update_snapshot(|s| {
+                s.testing_nodes.clear();
+            });
+        }
+    }
+
+    fn invalidate_control_client(&mut self) {
+        self.control_client = None;
+        self.bound_core_identity = None;
+        if let Some(streams) = self.streams.take() {
+            streams.stop();
+        }
+    }
+
+    async fn apply_helper_status(&mut self, status: HelperStatus) {
+        let running = matches!(status.core_state, CoreState::Running | CoreState::Starting);
+        let new_identity = (status.core_pid, status.control_api_addr.clone());
+        let next_state = UiConnectionState::Connected(status);
+
+        let state_changed = self
+            .snapshot
+            .read()
+            .is_ok_and(|s| s.proxy_running != running || s.helper_state != next_state);
+        let was_running = self.snapshot.read().is_ok_and(|s| s.proxy_running);
+        if state_changed {
+            self.update_snapshot(|s| {
+                s.proxy_running = running;
+                s.helper_state = next_state;
+                if running {
+                    s.connected_since.get_or_insert_with(Instant::now);
+                } else {
+                    s.connected_since = None;
+                }
+            });
+        }
+
+        if running {
+            if !was_running {
+                self.invalidate_service_probes();
+                self.invalidate_delay_tests();
+            }
+            let needs_refresh = self.control_client.is_none()
+                || self.bound_core_identity.as_ref() != Some(&new_identity);
+            if needs_refresh {
+                self.invalidate_control_client();
+                if let Ok(creds) = self.ipc_get_control_credentials().await
+                    && let Ok(client) = ControlApiClient::new(&creds)
+                {
+                    self.control_client = Some(client.clone());
+                    self.bound_core_identity = Some(new_identity);
+                    if self.ui_visible.load(Ordering::Relaxed) {
+                        self.start_streams(client);
+                    }
+                }
+            }
+        } else {
+            self.invalidate_control_client();
+            if was_running {
+                self.invalidate_service_probes();
+                self.invalidate_delay_tests();
+            }
+            let needs_clear = was_running
+                || self.snapshot.read().is_ok_and(|s| {
+                    s.current_speed.up != 0
+                        || s.current_speed.down != 0
+                        || s.peak_up_bps != 0
+                        || s.peak_down_bps != 0
+                        || s.upload_total != 0
+                        || s.download_total != 0
+                        || s.connected_since.is_some()
+                        || !s.connections.is_empty()
+                        || !s.telemetry.is_empty()
+                });
+            if needs_clear {
+                self.update_snapshot(clear_live_session_state);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn start_streams(&mut self, client: ControlApiClient) {
+        if let Some(old) = self.streams.take() {
+            old.stop();
+        }
+        let (cancel_tx, mut cancel_rx_traffic) = watch::channel(false);
+        let mut cancel_rx_logs = cancel_tx.subscribe();
+
+        let snap_traffic = Arc::clone(&self.snapshot);
+        let client_traffic = client.clone();
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(1);
+            loop {
+                if *cancel_rx_traffic.borrow() {
+                    break;
+                }
+                let (tx, mut rx) = mpsc::channel::<TrafficTick>(32);
+                let c = client_traffic.clone();
+                let stream_task = tokio::spawn(async move { c.stream_traffic(tx).await });
+                let mut received_any = false;
+                loop {
+                    tokio::select! {
+                        _ = cancel_rx_traffic.changed() => {
+                            stream_task.abort();
+                            return;
+                        }
+                        maybe_tick = rx.recv() => {
+                            let Some(tick) = maybe_tick else { break };
+                            received_any = true;
+                            if let Ok(mut guard) = snap_traffic.write() {
+                                guard.current_speed = tick;
+                                guard.peak_up_bps = guard.peak_up_bps.max(tick.up);
+                                guard.peak_down_bps = guard.peak_down_bps.max(tick.down);
+                                guard.upload_total = guard.upload_total.saturating_add(tick.up);
+                                guard.download_total = guard.download_total.saturating_add(tick.down);
+                                if guard.traffic_history.len() >= TRAFFIC_HISTORY_LEN {
+                                    let _ = guard.traffic_history.pop_front();
+                                }
+                                #[allow(clippy::cast_precision_loss)]
+                                guard.traffic_history.push_back(TrafficSample {
+                                    label: String::new(),
+                                    up_kbps: tick.up as f64 / 1024.0,
+                                    down_kbps: tick.down as f64 / 1024.0,
+                                });
+                                let len = guard.traffic_history.len();
+                                for (idx, sample) in guard.traffic_history.iter_mut().enumerate() {
+                                    let ago = len.saturating_sub(idx + 1);
+                                    sample.label = if ago == 0 {
+                                        "现在".to_string()
+                                    } else {
+                                        format!("-{ago}s")
+                                    };
+                                }
+                                guard.revision = guard.revision.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+                if received_any {
+                    backoff = Duration::from_secs(1);
+                }
+                tokio::select! {
+                    _ = cancel_rx_traffic.changed() => break,
+                    () = tokio::time::sleep(backoff) => {
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                    }
+                }
+            }
+        });
+
+        let snap_logs = Arc::clone(&self.snapshot);
+        let ring_logs = Arc::clone(&self.log_ring);
+        let log_level = self.current_config().settings.log_level;
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(1);
+            loop {
+                if *cancel_rx_logs.borrow() {
+                    break;
+                }
+                let (tx, mut rx) = mpsc::channel(128);
+                let c = client.clone();
+                let lvl = log_level.clone();
+                let stream_task = tokio::spawn(async move { c.stream_logs(&lvl, tx).await });
+                let mut received_any = false;
+                loop {
+                    tokio::select! {
+                        _ = cancel_rx_logs.changed() => {
+                            stream_task.abort();
+                            return;
+                        }
+                        maybe_evt = rx.recv() => {
+                            let Some(evt) = maybe_evt else { break };
+                            received_any = true;
+                            let updated = if let Ok(mut ring) = ring_logs.lock() {
+                                ring.push(
+                                    LogLevel::parse_loose(&evt.level),
+                                    "oro-core",
+                                    evt.payload,
+                                );
+                                Some(ring.snapshot_vec())
+                            } else {
+                                None
+                            };
+                            if let Some(logs) = updated
+                                && let Ok(mut guard) = snap_logs.write()
+                            {
+                                guard.logs = logs;
+                                guard.revision = guard.revision.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+                if received_any {
+                    backoff = Duration::from_secs(1);
+                }
+                tokio::select! {
+                    _ = cancel_rx_logs.changed() => break,
+                    () = tokio::time::sleep(backoff) => {
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                    }
+                }
+            }
+        });
+
+        self.streams = Some(StreamHandles { cancel_tx });
+    }
+
+    async fn poll_live_state(&mut self) {
+        self.reap_exited_local_helper();
+
+        let visible = self.ui_visible.load(Ordering::Relaxed);
+        let disk_interval = if visible {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(60)
+        };
+        if self.last_disk_check.elapsed() >= disk_interval {
+            self.last_disk_check = Instant::now();
+            self.refresh_disk_and_service_state().await;
+        }
+
+        match self.ipc_get_status().await {
+            Ok(status) => self.apply_helper_status(status).await,
+            Err(err) => self.handle_helper_poll_error(&err.to_string()),
+        }
+
+        if !visible {
+            return;
+        }
+
+        let Some(client) = self.control_client.clone() else {
+            return;
+        };
+
+        let (groups_res, telemetry_res, rulesets_res, conns_res) = tokio::join!(
+            client.get_groups(),
+            client.get_tsubasa_telemetry(None),
+            client.get_rulesets(),
+            client.get_connections(),
+        );
+
+        let any_unauthorized = groups_res
+            .as_ref()
+            .is_err_and(crate::control_api::ControlApiError::is_unauthorized)
+            || telemetry_res
+                .as_ref()
+                .is_err_and(crate::control_api::ControlApiError::is_unauthorized)
+            || conns_res
+                .as_ref()
+                .is_err_and(crate::control_api::ControlApiError::is_unauthorized);
+        if any_unauthorized {
+            self.invalidate_control_client();
+            return;
+        }
+
+        self.update_snapshot(|s| {
+            if let Ok(groups) = groups_res {
+                for g in &groups {
+                    for (member, delay) in &g.delays {
+                        if *delay > 0 && !matches!(s.node_delays.get(member), Some(None)) {
+                            s.node_delays.insert(member.clone(), Some(*delay));
+                        }
+                    }
+                }
+                s.groups = groups;
+            }
+            if let Ok(telemetry) = telemetry_res {
+                s.telemetry = telemetry;
+            }
+            if let Ok(rulesets) = rulesets_res {
+                s.rulesets = rulesets;
+            }
+            if let Ok(conns) = conns_res {
+                s.upload_total = conns.upload_total;
+                s.download_total = conns.download_total;
+                s.connections = conns.connections;
+            }
+        });
+    }
+
+    fn handle_helper_poll_error(&mut self, err_msg: &str) {
+        let (was_running, was_error) = self.snapshot.read().map_or((false, false), |s| {
+            (
+                s.proxy_running,
+                matches!(s.helper_state, UiConnectionState::Error(_)),
+            )
+        });
+        let had_client = self.control_client.is_some();
+        self.invalidate_control_client();
+        // Only invalidate probes/delay tests when leaving an active session;
+        // repeated idle polls must not cancel in-flight offline delay probes.
+        if was_running || had_client {
+            self.invalidate_service_probes();
+            self.invalidate_delay_tests();
+        }
+        if was_running {
+            let msg = format!("代理核心或特权服务连接中断: {err_msg}");
+            self.push_log(LogLevel::Error, "helper", msg.clone());
+            self.set_notice(false, msg);
+        }
+        // In portable/user mode before the user clicks Start, no helper is running yet;
+        // preserve any runtime Error state until explicitly recovered or reset.
+        let next_state = if !self.service_running
+            && self.local_helper_child.is_none()
+            && !was_running
+            && !was_error
+        {
+            UiConnectionState::Disconnected
+        } else {
+            UiConnectionState::Error(err_msg.to_string())
+        };
+        let changed = self.snapshot.read().is_ok_and(|s| {
+            s.proxy_running
+                || s.helper_state != next_state
+                || s.connected_since.is_some()
+                || !s.connections.is_empty()
+        });
+        if changed {
+            self.update_snapshot(|s| {
+                s.proxy_running = false;
+                s.helper_state = next_state;
+                clear_live_session_state(s);
+            });
+        }
+    }
+
+    async fn refresh_disk_and_service_state(&mut self) {
+        let log_dir = self.paths.log_dir.clone();
+        let rs_dir = self.paths.ruleset_dir.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let log_b = dir_size_bytes(&log_dir);
+            let rs_b = dir_size_bytes(&rs_dir);
+            #[cfg(target_os = "windows")]
+            let svc_running = crate::platform_win::is_helper_service_running();
+            #[cfg(not(target_os = "windows"))]
+            let svc_running = false;
+            (log_b, rs_b, svc_running)
+        })
+        .await;
+
+        if let Ok((log_b, rs_b, svc_running)) = res {
+            self.service_running = svc_running;
+            self.update_snapshot(|s| {
+                s.log_dir_bytes = log_b;
+                s.ruleset_dir_bytes = rs_b;
+                s.helper_service_running = svc_running;
+            });
+        }
+    }
+
+    async fn handle_command(&mut self, cmd: UiCommand) -> bool {
+        match cmd {
+            UiCommand::StartProxy => self.cmd_start_proxy().await,
+            UiCommand::StopProxy => self.cmd_stop_proxy().await,
+            UiCommand::ToggleProxy => {
+                let running = self.snapshot.read().is_ok_and(|g| g.proxy_running);
+                if running {
+                    self.cmd_stop_proxy().await;
+                } else {
+                    self.cmd_start_proxy().await;
+                }
+            }
+            UiCommand::SetInboundMode(mode) => self.cmd_set_inbound_mode(mode).await,
+            UiCommand::SetOutboundMode(mode) => self.cmd_set_outbound_mode(mode).await,
+            UiCommand::SelectGroupMember { group, member } => {
+                self.cmd_select_group_member(group, member).await;
+            }
+            UiCommand::AddSubscription {
+                source,
+                refresh_now,
+            } => {
+                let sub_id = source.id;
+                self.mutate_config_and_reload(move |cfg| cfg.subscriptions.push(source))
+                    .await;
+                if refresh_now {
+                    self.cmd_refresh_subscription(sub_id).await;
+                }
+            }
+            UiCommand::DeleteSubscription(sub_id) => {
+                self.mutate_config_and_reload(move |cfg| {
+                    cfg.subscriptions.retain(|s| s.id != sub_id);
+                    cfg.nodes.retain(|n| n.subscription_id != Some(sub_id));
+                })
+                .await;
+            }
+            UiCommand::RefreshSubscription(id) => self.cmd_refresh_subscription(id).await,
+            UiCommand::RefreshAllSubscriptions => self.cmd_refresh_all_subscriptions().await,
+            UiCommand::AddNode(node) => {
+                self.mutate_config_and_reload(move |cfg| cfg.nodes.push(node))
+                    .await;
+            }
+            UiCommand::DeleteNode(node_id) => {
+                self.mutate_config_and_reload(move |cfg| cfg.nodes.retain(|n| n.id != node_id))
+                    .await;
+            }
+            UiCommand::AddRule(rule) => {
+                self.mutate_config_and_reload(move |cfg| cfg.user_rules.push(rule))
+                    .await;
+            }
+            UiCommand::ToggleRule { id, enabled } => {
+                self.mutate_config_and_reload(move |cfg| {
+                    if let Some(r) = cfg.user_rules.iter_mut().find(|r| r.id == id) {
+                        r.enabled = enabled;
+                    }
+                })
+                .await;
+            }
+            UiCommand::DeleteRule(id) => {
+                self.mutate_config_and_reload(move |cfg| cfg.user_rules.retain(|r| r.id != id))
+                    .await;
+            }
+            UiCommand::UpdateSettings(f) => {
+                self.mutate_config_and_reload(move |cfg| f(&mut cfg.settings))
+                    .await;
+            }
+            UiCommand::TestAllDelays => self.cmd_test_all_delays(),
+            UiCommand::TestSingleNodeDelay(name) => self.cmd_test_single_node_delay(name),
+            UiCommand::ProbeAllServices => self.cmd_probe_all_services(),
+            UiCommand::ProbeSingleService(id) => self.cmd_probe_single_service(&id),
+            UiCommand::UpdateRulesets(tag) => self.cmd_update_rulesets(tag).await,
+            UiCommand::DisconnectConnection(id) => self.cmd_disconnect_connection(&id).await,
+            UiCommand::DisconnectAllConnections => self.cmd_disconnect_all().await,
+            UiCommand::RepairNetwork => self.cmd_repair_network().await,
+            UiCommand::InstallHelperService { switch_to_tun } => {
+                self.cmd_install_helper_service(switch_to_tun).await;
+            }
+            UiCommand::UninstallHelperService => self.cmd_uninstall_helper_service().await,
+            UiCommand::ClearLogs => {
+                if let Ok(mut ring) = self.log_ring.lock() {
+                    ring.clear();
+                }
+                self.update_snapshot(|s| s.logs.clear());
+            }
+            UiCommand::ExportDiagnostics(output_path) => {
+                self.cmd_export_diagnostics(output_path).await;
+            }
+            UiCommand::SetUiVisible(visible) => self.cmd_set_ui_visible(visible).await,
+            UiCommand::Shutdown => {
+                self.cmd_shutdown().await;
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn cmd_set_ui_visible(&mut self, visible: bool) {
+        if visible {
+            let stale_history = self
+                .hidden_since
+                .take()
+                .is_some_and(|since| since.elapsed() > Duration::from_secs(60));
+            if stale_history {
+                self.update_snapshot(|s| {
+                    s.traffic_history = empty_traffic_history();
+                });
+            }
+            if self.streams.is_none()
+                && let Some(client) = self.control_client.clone()
+            {
+                self.start_streams(client);
+            }
+            self.poll_live_state().await;
+        } else {
+            self.hidden_since.get_or_insert_with(Instant::now);
+            if let Some(streams) = self.streams.take() {
+                streams.stop();
+            }
+            let has_speed = self
+                .snapshot
+                .read()
+                .is_ok_and(|s| s.current_speed.up != 0 || s.current_speed.down != 0);
+            if has_speed {
+                self.update_snapshot(|s| {
+                    s.current_speed = TrafficTick::default();
+                });
+            }
+        }
+    }
+
+    async fn mutate_config_and_reload(&mut self, mutate: impl FnOnce(&mut AppConfig)) {
+        let prev_cfg = self.current_config();
+        let prev_rendered = self.render_profile_json(&prev_cfg).ok();
+
+        let mut cfg = prev_cfg;
+        mutate(&mut cfg);
+        cfg.deduplicate_node_names();
+        let disabled_rules = cfg.disable_orphaned_user_rules();
+
+        let next_rendered = match self.render_profile_json(&cfg) {
+            Ok(json) => json,
+            Err(err) => {
+                self.push_log(LogLevel::Error, "storage", format!("保存配置失败: {err}"));
+                self.set_notice(false, format!("保存配置失败: {err}"));
+                return;
+            }
+        };
+        if let Err(err) = save_config(&self.paths, &cfg) {
+            self.push_log(LogLevel::Error, "storage", format!("保存配置失败: {err}"));
+            self.set_notice(false, format!("保存配置失败: {err}"));
+            return;
+        }
+        self.update_snapshot(|s| s.config = cfg);
+        if disabled_rules > 0 {
+            let msg = format!("已自动禁用 {disabled_rules} 条引用已移除节点的自定义规则");
+            self.push_log(LogLevel::Warning, "rules", msg.clone());
+            self.set_notice(true, msg);
+        }
+
+        // Skip oro-core hot reload when UI/host preferences do not change the core profile JSON.
+        if prev_rendered.as_deref() == Some(next_rendered.as_str()) {
+            return;
+        }
+        // Invalidate any in-flight offline delay probe when core profile/nodes change.
+        self.invalidate_delay_tests();
+        match self.write_rendered_profile(&next_rendered) {
+            Ok(profile_path) => self.reload_rendered_profile(profile_path).await,
+            Err(err) => {
+                self.push_log(
+                    LogLevel::Error,
+                    "storage",
+                    format!("写入核心配置失败: {err}"),
+                );
+                self.set_notice(false, format!("写入核心配置失败: {err}"));
+            }
+        }
+    }
+
+    async fn reload_rendered_profile(&mut self, profile_path: PathBuf) {
+        let running = self.snapshot.read().is_ok_and(|g| g.proxy_running);
+        if !running {
+            return;
+        }
+        let path_str = profile_path.to_string_lossy().into_owned();
+        let res = match self.ensure_ipc_session().await {
+            Ok(client) => match client.reload_config(path_str).await {
+                Ok(_) => client.get_status().await,
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        match res {
+            Ok(status) => {
+                // Force Control API refresh since reload_config restarts core with a new secret/port.
+                self.invalidate_control_client();
+                self.invalidate_service_probes();
+                self.invalidate_delay_tests();
+                self.apply_helper_status(status).await;
+                self.push_log(LogLevel::Info, "core", "已热重载核心配置");
+                self.poll_live_state().await;
+            }
+            Err(err) => {
+                self.drop_ipc_session();
+                self.push_log(
+                    LogLevel::Warning,
+                    "core",
+                    format!("重载核心配置失败: {err}"),
+                );
+                self.set_notice(false, format!("重载配置失败: {err}"));
+            }
+        }
+    }
+
+    async fn cmd_start_proxy(&mut self) {
+        self.invalidate_delay_tests();
+        self.set_busy(Some("正在启动代理核心..."));
+        let cfg = self.current_config();
+        let profile_path = match self.persist_and_render_profile(&cfg) {
+            Ok(p) => p,
+            Err(err) => {
+                self.push_log(LogLevel::Error, "profile", format!("配置渲染失败: {err}"));
+                self.set_notice(false, format!("配置生成失败: {err}"));
+                self.set_busy(None);
+                return;
+            }
+        };
+        if let Err(err) = self.ensure_helper_available().await {
+            self.push_log(LogLevel::Error, "helper", err.clone());
+            self.set_notice(false, err);
+            self.set_busy(None);
+            return;
+        }
+        let inbound = build_ipc_inbound(&cfg);
+        let outbound: OutboundMode = cfg.settings.outbound_mode.into();
+        let path_str = profile_path.to_string_lossy().into_owned();
+        let res = match self.ensure_ipc_session().await {
+            Ok(client) => match client
+                .start_core(path_str, None, None, inbound, outbound)
+                .await
+            {
+                Ok(_) => client.get_status().await,
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        match res {
+            Ok(status) => {
+                self.invalidate_control_client();
+                self.apply_helper_status(status).await;
+                self.push_log(LogLevel::Info, "core", "代理核心已启动");
+                self.set_notice(true, "代理已开启");
+                self.poll_live_state().await;
+            }
+            Err(err) => {
+                self.drop_ipc_session();
+                self.push_log(LogLevel::Error, "core", format!("启动代理失败: {err}"));
+                self.set_notice(false, format!("启动失败: {err}"));
+            }
+        }
+        self.set_busy(None);
+    }
+
+    async fn stop_core_internal(&mut self, emit_notice: bool) {
+        let res = match self.ensure_ipc_session().await {
+            Ok(client) => match client.stop_core(DEFAULT_STOP_GRACE_MS).await {
+                Ok(_) => client.get_status().await,
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        match res {
+            Ok(status) => {
+                self.apply_helper_status(status).await;
+                self.push_log(LogLevel::Info, "core", "代理核心已停止并恢复网络");
+                if emit_notice {
+                    self.set_notice(true, "代理已停止");
+                }
+            }
+            Err(err) => {
+                self.drop_ipc_session();
+                self.push_log(LogLevel::Error, "core", format!("停止代理失败: {err}"));
+                let was_running = self.snapshot.read().is_ok_and(|s| s.proxy_running);
+                if !was_running {
+                    self.update_snapshot(|s| {
+                        s.helper_state = UiConnectionState::Disconnected;
+                    });
+                }
+                if emit_notice {
+                    self.set_notice(false, format!("停止失败: {err}"));
+                }
+            }
+        }
+    }
+
+    async fn cmd_stop_proxy(&mut self) {
+        self.set_busy(Some("正在停止代理核心..."));
+        self.stop_core_internal(true).await;
+        self.set_busy(None);
+    }
+
+    async fn cmd_set_inbound_mode(&mut self, mode: UiInboundMode) {
+        let prev_cfg = self.current_config();
+        let prev_mode = prev_cfg.settings.inbound_mode;
+        let mut next_cfg = prev_cfg.clone();
+        next_cfg.settings.inbound_mode = mode;
+
+        let running = self.snapshot.read().is_ok_and(|g| g.proxy_running);
+        if !running {
+            self.update_snapshot(|s| s.config.settings.inbound_mode = mode);
+            let _ = self.persist_and_render_profile(&next_cfg);
+            self.set_notice(true, format!("已切换默认入站模式为 {mode:?}"));
+            return;
+        }
+
+        self.set_busy(Some("正在切换入站模式..."));
+        let ipc_mode = build_ipc_inbound(&next_cfg);
+        let res = match self.ensure_ipc_session().await {
+            Ok(client) => match client.set_inbound_mode(ipc_mode).await {
+                Ok(_) => client.get_status().await,
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        match res {
+            Ok(status) => {
+                self.update_snapshot(|s| s.config.settings.inbound_mode = mode);
+                let _ = self.persist_and_render_profile(&next_cfg);
+                // Switching inbound restarts core with fresh Control API credentials.
+                self.invalidate_control_client();
+                self.invalidate_service_probes();
+                self.invalidate_delay_tests();
+                self.apply_helper_status(status).await;
+                self.push_log(
+                    LogLevel::Info,
+                    "inbound",
+                    format!("入站模式已切换为 {mode:?}"),
+                );
+                self.set_notice(true, "入站模式已切换");
+            }
+            Err(err) => {
+                self.drop_ipc_session();
+                self.update_snapshot(|s| s.config.settings.inbound_mode = prev_mode);
+                self.push_log(LogLevel::Error, "inbound", format!("入站切换失败: {err}"));
+                self.set_notice(false, format!("入站切换失败，已回滚: {err}"));
+            }
+        }
+        self.set_busy(None);
+    }
+
+    async fn cmd_set_outbound_mode(&mut self, mode: UiOutboundMode) {
+        let prev_cfg = self.current_config();
+        let prev_mode = prev_cfg.settings.outbound_mode;
+        let mut next_cfg = prev_cfg.clone();
+        next_cfg.settings.outbound_mode = mode;
+
+        let running = self.snapshot.read().is_ok_and(|g| g.proxy_running);
+        if !running {
+            self.update_snapshot(|s| s.config.settings.outbound_mode = mode);
+            let _ = save_config(&self.paths, &next_cfg);
+            return;
+        }
+
+        let ipc_mode: OutboundMode = mode.into();
+        let ipc_res = match self.ensure_ipc_session().await {
+            Ok(client) => client.set_outbound_mode(ipc_mode).await.map(|_| ()),
+            Err(err) => Err(err),
+        };
+        let applied = if ipc_res.is_ok() {
+            true
+        } else {
+            self.drop_ipc_session();
+            if let Some(client) = self.control_client.clone() {
+                client.patch_outbound_mode(mode).await.is_ok()
+            } else {
+                false
+            }
+        };
+
+        if applied {
+            self.update_snapshot(|s| s.config.settings.outbound_mode = mode);
+            let _ = save_config(&self.paths, &next_cfg);
+            self.invalidate_service_probes();
+            self.push_log(
+                LogLevel::Info,
+                "outbound",
+                format!("出站模式切换为 {}", mode.as_clash_mode()),
+            );
+        } else {
+            self.update_snapshot(|s| s.config.settings.outbound_mode = prev_mode);
+            let err_msg = ipc_res
+                .err()
+                .map_or_else(|| "未知错误".to_string(), |e| e.to_string());
+            self.push_log(
+                LogLevel::Error,
+                "outbound",
+                format!("出站模式切换失败: {err_msg}"),
+            );
+            self.set_notice(false, format!("模式切换失败: {err_msg}"));
+        }
+    }
+
+    async fn cmd_select_group_member(&mut self, group: String, member: String) {
+        if let Some(client) = self.control_client.clone()
+            && let Err(err) = client.select_group_member(&group, &member).await
+        {
+            if err.is_unauthorized() {
+                self.invalidate_control_client();
+            }
+            self.push_log(LogLevel::Error, "group", format!("策略组切换失败: {err}"));
+            self.set_notice(false, format!("切换失败: {err}"));
+            return;
+        }
+
+        let mut cfg = self.current_config();
+        cfg.selected_members.insert(group.clone(), member.clone());
+        let _ = save_config(&self.paths, &cfg);
+        self.update_snapshot(|s| {
+            s.config
+                .selected_members
+                .insert(group.clone(), member.clone());
+            if let Some(g) = s.groups.iter_mut().find(|g| g.tag == group) {
+                g.now.clone_from(&member);
+            }
+        });
+        self.invalidate_service_probes();
+        self.push_log(
+            LogLevel::Info,
+            "group",
+            format!("策略组 {group} 已切换至 {member}"),
+        );
+    }
+
+    async fn cmd_refresh_subscription(&mut self, sub_id: Uuid) {
+        let cfg = self.current_config();
+        let Some(sub) = cfg.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
+            return;
+        };
+        self.set_busy(Some(&format!("正在拉取订阅 {}...", sub.name)));
+        match fetch_subscription(&sub.url, sub.etag.as_deref()).await {
+            Ok(SubscriptionFetchOutcome::NotModified) => {
+                self.update_sub_status(sub_id, None, None, None);
+                self.push_log(
+                    LogLevel::Info,
+                    "sub",
+                    format!("订阅 {} 无变更 (304)", sub.name),
+                );
+                self.set_notice(true, format!("订阅 {} 已是最新", sub.name));
+            }
+            Ok(SubscriptionFetchOutcome::Updated { nodes, etag }) => {
+                let count = nodes.len();
+                self.invalidate_delay_tests();
+                let updated_cfg = self.update_sub_status(sub_id, Some(nodes), etag, None);
+                self.push_log(
+                    LogLevel::Info,
+                    "sub",
+                    format!("订阅 {} 更新完成，导入 {count} 个节点", sub.name),
+                );
+                self.set_notice(true, format!("订阅 {} 已更新（{count} 节点）", sub.name));
+                if let Ok(profile_path) = self.persist_and_render_profile(&updated_cfg) {
+                    self.reload_rendered_profile(profile_path).await;
+                }
+            }
+            Err(err) => {
+                let err_msg = crate::diagnostics::redact_text(&err.to_string());
+                self.update_sub_status(sub_id, None, None, Some(err_msg.clone()));
+                self.push_log(
+                    LogLevel::Error,
+                    "sub",
+                    format!("订阅 {} 更新失败: {err_msg}", sub.name),
+                );
+                self.set_notice(false, format!("订阅更新失败: {err_msg}"));
+            }
+        }
+        self.set_busy(None);
+    }
+
+    fn update_sub_status(
+        &self,
+        sub_id: Uuid,
+        new_nodes: Option<Vec<TsubasaNode>>,
+        new_etag: Option<String>,
+        error: Option<String>,
+    ) -> AppConfig {
+        let now = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "now".to_string());
+        let mut updated_cfg = self.current_config();
+        if let Some(nodes) = new_nodes {
+            updated_cfg.replace_subscription_nodes(sub_id, nodes);
+            let disabled = updated_cfg.disable_orphaned_user_rules();
+            if disabled > 0 {
+                self.push_log(
+                    LogLevel::Warning,
+                    "rules",
+                    format!("订阅更新后自动禁用 {disabled} 条引用失效节点的自定义规则"),
+                );
+            }
+        }
+        if let Some(sub) = updated_cfg
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == sub_id)
+        {
+            if let Some(tag) = new_etag {
+                sub.etag = Some(tag);
+            }
+            if error.is_none() {
+                sub.last_updated_rfc3339 = Some(now);
+            }
+            sub.last_error = error;
+        }
+        let _ = save_config(&self.paths, &updated_cfg);
+        self.update_snapshot(|s| s.config = updated_cfg.clone());
+        updated_cfg
+    }
+
+    async fn cmd_refresh_all_subscriptions(&mut self) {
+        let ids: Vec<Uuid> = self
+            .current_config()
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id)
+            .collect();
+        for id in ids {
+            self.cmd_refresh_subscription(id).await;
+        }
+    }
+
+    fn cmd_test_all_delays(&self) {
+        let cfg = self.current_config();
+        let names: Vec<String> = cfg
+            .active_nodes()
+            .into_iter()
+            .map(|n| n.name.clone())
+            .collect();
+        if names.is_empty() {
+            self.set_notice(false, "当前无可用节点");
+            return;
+        }
+        let client_opt = self.control_client.clone();
+        let epoch = self.bump_delay_epoch();
+        let epoch_rx = self.delay_epoch.subscribe();
+        let snap = Arc::clone(&self.snapshot);
+        let log_ring = Arc::clone(&self.log_ring);
+        let url = resolve_url_test_url(&cfg);
+
+        self.update_snapshot(|s| {
+            s.testing_nodes.clear();
+            for name in &names {
+                s.testing_nodes.insert(name.clone());
+            }
+        });
+
+        tokio::spawn(async move {
+            let results = if let Some(client) = client_opt {
+                Ok(client.test_nodes_concurrently(&names, &url, 5000).await)
+            } else {
+                run_ephemeral_delay_probe(&cfg, &names, &url, epoch_rx.clone(), epoch).await
+            };
+            if *epoch_rx.borrow() != epoch {
+                return;
+            }
+            match results {
+                Ok(results) => {
+                    let ok_count = results.values().filter(|v| v.is_some()).count();
+                    let summary = format!("测速完成：{ok_count}/{} 节点可达", names.len());
+                    let logs = log_ring.lock().ok().map(|mut ring| {
+                        ring.push(
+                            LogLevel::Info,
+                            "delay",
+                            format!("并发测速完成: {ok_count}/{} 节点可达", names.len()),
+                        );
+                        ring.snapshot_vec()
+                    });
+                    if let Ok(mut guard) = snap.write() {
+                        for name in &names {
+                            guard.testing_nodes.remove(name);
+                        }
+                        for (k, v) in results {
+                            for g in &mut guard.groups {
+                                if let Some(ms) = v {
+                                    if g.all.iter().any(|m| m == &k) {
+                                        g.delays.insert(k.clone(), ms);
+                                    }
+                                } else {
+                                    g.delays.remove(&k);
+                                }
+                            }
+                            guard.node_delays.insert(k, v);
+                        }
+                        if let Some(logs) = logs {
+                            guard.logs = logs;
+                        }
+                        guard.last_notice = Some((true, summary));
+                        guard.notice_seq = guard.notice_seq.wrapping_add(1);
+                        guard.revision = guard.revision.wrapping_add(1);
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = snap.write() {
+                        for name in &names {
+                            guard.testing_nodes.remove(name);
+                        }
+                        guard.last_notice = Some((false, format!("测速失败: {err}")));
+                        guard.notice_seq = guard.notice_seq.wrapping_add(1);
+                        guard.revision = guard.revision.wrapping_add(1);
+                    }
+                }
+            }
+        });
+    }
+
+    fn cmd_test_single_node_delay(&self, name: String) {
+        let already_testing = self
+            .snapshot
+            .read()
+            .is_ok_and(|s| s.testing_nodes.contains(&name));
+        if already_testing {
+            return;
+        }
+        let client_opt = self.control_client.clone();
+        let cfg = self.current_config();
+        let epoch = *self.delay_epoch.borrow();
+        let epoch_rx = self.delay_epoch.subscribe();
+        let url = resolve_url_test_url(&cfg);
+        let snap = Arc::clone(&self.snapshot);
+        self.update_snapshot(|s| {
+            s.testing_nodes.insert(name.clone());
+        });
+        tokio::spawn(async move {
+            let names = [name.clone()];
+            let res = if let Some(client) = client_opt {
+                Ok(client.test_nodes_concurrently(&names, &url, 5000).await)
+            } else {
+                run_ephemeral_delay_probe(&cfg, &names, &url, epoch_rx.clone(), epoch).await
+            };
+            if *epoch_rx.borrow() != epoch {
+                return;
+            }
+            match res {
+                Ok(results) => {
+                    let delay = results.get(&name).copied().flatten();
+                    if let Ok(mut guard) = snap.write() {
+                        guard.testing_nodes.remove(&name);
+                        for g in &mut guard.groups {
+                            if let Some(ms) = delay {
+                                if g.all.iter().any(|m| m == &name) {
+                                    g.delays.insert(name.clone(), ms);
+                                }
+                            } else {
+                                g.delays.remove(&name);
+                            }
+                        }
+                        guard.node_delays.insert(name, delay);
+                        guard.revision = guard.revision.wrapping_add(1);
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = snap.write() {
+                        guard.testing_nodes.remove(&name);
+                        guard.last_notice = Some((false, format!("测速失败: {err}")));
+                        guard.notice_seq = guard.notice_seq.wrapping_add(1);
+                        guard.revision = guard.revision.wrapping_add(1);
+                    }
+                }
+            }
+        });
+    }
+
+    fn cmd_probe_all_services(&self) {
+        let already = self.snapshot.read().is_ok_and(|s| s.probing_services);
+        if already {
+            return;
+        }
+        let epoch = self.probe_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let probe_epoch = Arc::clone(&self.probe_epoch);
+        let (running, mixed_port) = self.snapshot.read().map_or((false, 7890), |s| {
+            (s.proxy_running, s.config.settings.mixed_port)
+        });
+        let proxy_port = running.then_some(mixed_port);
+        let snap = Arc::clone(&self.snapshot);
+        self.update_snapshot(|s| {
+            s.probing_services = true;
+            for item in &mut s.service_probes {
+                item.status = ServiceProbeStatus::Checking;
+            }
+        });
+        tokio::spawn(async move {
+            let results = probe_all_services(proxy_port).await;
+            if probe_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            if let Ok(mut guard) = snap.write() {
+                guard.service_probes = results;
+                guard.probing_services = false;
+                guard.revision = guard.revision.wrapping_add(1);
+            }
+        });
+    }
+
+    fn cmd_probe_single_service(&self, id: &str) {
+        let Some(spec) = find_service_spec(id) else {
+            return;
+        };
+        let busy = self.snapshot.read().is_ok_and(|s| {
+            s.probing_services
+                || s.service_probes
+                    .iter()
+                    .any(|p| p.id == id && matches!(p.status, ServiceProbeStatus::Checking))
+        });
+        if busy {
+            return;
+        }
+        let epoch = self.probe_epoch.load(Ordering::Acquire);
+        let probe_epoch = Arc::clone(&self.probe_epoch);
+        let (running, mixed_port) = self.snapshot.read().map_or((false, 7890), |s| {
+            (s.proxy_running, s.config.settings.mixed_port)
+        });
+        let proxy_port = running.then_some(mixed_port);
+        let snap = Arc::clone(&self.snapshot);
+        self.update_snapshot(|s| {
+            if let Some(item) = s.service_probes.iter_mut().find(|p| p.id == id) {
+                item.status = ServiceProbeStatus::Checking;
+            }
+        });
+        tokio::spawn(async move {
+            let mut result = probe_single_service(spec, proxy_port).await;
+            if probe_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            if let Ok(mut guard) = snap.write() {
+                if let Some(slot) = guard.service_probes.iter_mut().find(|p| p.id == result.id) {
+                    // Preserve same-session exit region/IP when single re-probe succeeded without its own trace.
+                    if result.status.supports_exit_backfill()
+                        && result.id != "bilibili"
+                        && result.region.is_none()
+                    {
+                        result.region.clone_from(&slot.region);
+                        result.exit_ip.clone_from(&slot.exit_ip);
+                    }
+                    *slot = result;
+                }
+                guard.revision = guard.revision.wrapping_add(1);
+            }
+        });
+    }
+
+    async fn cmd_update_rulesets(&mut self, tag: Option<String>) {
+        let Some(client) = self.control_client.clone() else {
+            self.set_notice(false, "请先启动代理核心后再更新规则集");
+            return;
+        };
+        self.set_busy(Some("正在更新 .srs 规则集..."));
+        match client.update_rulesets(tag.as_deref()).await {
+            Ok(RulesetUpdateOutcome::Single(record)) => {
+                let _ = enforce_ruleset_cache_budget(&self.paths);
+                let updated_tag = record.tag.clone();
+                self.update_snapshot(|s| {
+                    if let Some(existing) =
+                        s.rulesets.rulesets.iter_mut().find(|r| r.tag == record.tag)
+                    {
+                        *existing = record;
+                    } else {
+                        s.rulesets.rulesets.push(record);
+                    }
+                });
+                self.push_log(
+                    LogLevel::Info,
+                    "ruleset",
+                    format!("已更新规则集 {updated_tag}"),
+                );
+                self.set_notice(true, format!("规则集 {updated_tag} 更新完成"));
+            }
+            Ok(RulesetUpdateOutcome::All(snap)) => {
+                let _ = enforce_ruleset_cache_budget(&self.paths);
+                let count = snap.rulesets.len();
+                self.update_snapshot(|s| s.rulesets = snap);
+                self.push_log(
+                    LogLevel::Info,
+                    "ruleset",
+                    format!("已刷新 {count} 个 .srs 规则集"),
+                );
+                self.set_notice(true, "规则集更新完成");
+            }
+            Err(err) => {
+                if err.is_unauthorized() {
+                    self.invalidate_control_client();
+                }
+                let hint = if err.is_not_found() {
+                    "当前运行中的 oro-core 未挂载远端规则集管理端点 (/oro/rulesets)".to_string()
+                } else {
+                    format!("规则集更新失败: {err}")
+                };
+                self.push_log(LogLevel::Error, "ruleset", hint.clone());
+                self.set_notice(false, hint);
+            }
+        }
+        self.set_busy(None);
+    }
+
+    async fn cmd_disconnect_connection(&mut self, id: &str) {
+        let Some(client) = self.control_client.clone() else {
+            return;
+        };
+        if let Err(err) = client.close_connection(id).await {
+            self.set_notice(false, format!("断开连接失败: {err}"));
+        } else {
+            self.poll_live_state().await;
+        }
+    }
+
+    async fn cmd_disconnect_all(&mut self) {
+        let Some(client) = self.control_client.clone() else {
+            return;
+        };
+        if let Err(err) = client.close_all_connections().await {
+            self.set_notice(false, format!("断开全部连接失败: {err}"));
+        } else {
+            self.set_notice(true, "已断开全部活动连接");
+            self.poll_live_state().await;
+        }
+    }
+
+    async fn cmd_repair_network(&mut self) {
+        self.set_busy(Some("正在修复系统网络设置..."));
+        let res = match self.ensure_ipc_session().await {
+            Ok(client) => client.recover_network(true).await,
+            Err(err) => Err(err),
+        };
+        match res {
+            Ok(report) => {
+                let msg = format!(
+                    "网络修复完成（恢复状态={}，清理残留={}）",
+                    report.recovered,
+                    report.warnings.len()
+                );
+                self.push_log(LogLevel::Info, "recovery", msg.clone());
+                self.set_notice(true, msg);
+                self.poll_live_state().await;
+            }
+            Err(err) => {
+                self.drop_ipc_session();
+                self.push_log(LogLevel::Error, "recovery", format!("网络修复失败: {err}"));
+                self.set_notice(false, format!("网络修复失败: {err}"));
+            }
+        }
+        self.set_busy(None);
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn cmd_install_helper_service(&mut self, switch_to_tun: bool) {
+        self.set_busy(Some("正在释放本地管道并注册 OroProxyHelper 系统服务..."));
+        // Stop running core and terminate unprivileged local helper so the named pipe is free.
+        let was_running = self.snapshot.read().is_ok_and(|g| g.proxy_running);
+        if was_running {
+            self.stop_core_internal(false).await;
+        }
+        self.terminate_local_helper().await;
+
+        let endpoint = self.ipc_config.endpoint.clone();
+        let paths = self.paths.clone();
+        let install_res = tokio::task::spawn_blocking(move || {
+            crate::platform_win::elevate_install_helper_service(&endpoint, &paths)
+        })
+        .await;
+
+        match install_res {
+            Ok(Ok(())) => {
+                self.refresh_disk_and_service_state().await;
+                self.push_log(
+                    LogLevel::Info,
+                    "helper",
+                    "OroProxyHelper Windows 服务已注册并启动",
+                );
+                self.set_notice(true, "OroProxyHelper 特权服务已启动");
+                self.poll_live_state().await;
+                if switch_to_tun && self.service_running {
+                    self.cmd_set_inbound_mode(UiInboundMode::Tun).await;
+                }
+                if was_running && self.service_running {
+                    self.cmd_start_proxy().await;
+                    return;
+                }
+            }
+            Ok(Err(err)) => {
+                self.push_log(LogLevel::Error, "helper", err.clone());
+                self.set_notice(false, err);
+            }
+            Err(err) => {
+                self.set_notice(false, format!("服务注册任务异常: {err}"));
+            }
+        }
+        self.set_busy(None);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[allow(clippy::unused_async)]
+    async fn cmd_install_helper_service(&mut self, _switch_to_tun: bool) {
+        self.set_notice(false, "仅 Windows 平台支持注册 OroProxyHelper 系统服务");
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn cmd_uninstall_helper_service(&mut self) {
+        self.set_busy(Some("正在停止代理并卸载 OroProxyHelper 服务..."));
+        let was_running = self.snapshot.read().is_ok_and(|g| g.proxy_running);
+        if was_running {
+            self.stop_core_internal(false).await;
+        }
+        self.terminate_local_helper().await;
+
+        let res =
+            tokio::task::spawn_blocking(crate::platform_win::elevate_uninstall_helper_service)
+                .await;
+        match res {
+            Ok(Ok(())) => {
+                self.refresh_disk_and_service_state().await;
+                self.update_snapshot(|s| {
+                    s.helper_state = UiConnectionState::Disconnected;
+                });
+                self.push_log(LogLevel::Info, "helper", "OroProxyHelper 服务已卸载");
+                self.set_notice(true, "OroProxyHelper 服务已卸载");
+            }
+            Ok(Err(err)) => {
+                self.push_log(LogLevel::Error, "helper", err.clone());
+                self.set_notice(false, err);
+            }
+            Err(err) => {
+                self.set_notice(false, format!("服务卸载任务异常: {err}"));
+            }
+        }
+        self.set_busy(None);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[allow(clippy::unused_async)]
+    async fn cmd_uninstall_helper_service(&mut self) {
+        self.set_notice(false, "仅 Windows 平台支持卸载 OroProxyHelper 系统服务");
+    }
+
+    async fn cmd_export_diagnostics(&mut self, output_path: PathBuf) {
+        let Some(snap) = self.snapshot.read().ok().map(|g| g.clone()) else {
+            return;
+        };
+        let summary = format_status_summary(&snap.helper_state);
+        let ring_clone = self
+            .log_ring
+            .lock()
+            .map_or_else(|_| LogRingBuffer::default(), |r| r.clone());
+        let paths = self.paths.clone();
+        self.set_busy(Some("正在打包脱敏诊断信息..."));
+
+        let res = tokio::task::spawn_blocking(move || {
+            export_redacted_bundle(&output_path, &paths, &snap.config, &ring_clone, &summary)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(report)) => {
+                let msg = format!(
+                    "已导出脱敏诊断包: {} ({} 个文件)",
+                    report.output_path.display(),
+                    report.archived_files
+                );
+                self.push_log(LogLevel::Info, "diagnostics", msg.clone());
+                self.set_notice(true, msg);
+            }
+            Ok(Err(err)) => {
+                self.push_log(
+                    LogLevel::Error,
+                    "diagnostics",
+                    format!("导出诊断包失败: {err}"),
+                );
+                self.set_notice(false, format!("导出诊断包失败: {err}"));
+            }
+            Err(err) => {
+                self.set_notice(false, format!("诊断包导出任务异常: {err}"));
+            }
+        }
+        self.set_busy(None);
+    }
+
+    async fn cmd_shutdown(&mut self) {
+        self.invalidate_control_client();
+        self.invalidate_service_probes();
+        self.invalidate_delay_tests();
+        // Wait briefly for any cancelled ephemeral delay probe to terminate oro-core
+        // and remove its temporary config file before process exit.
+        let lock = EPHEMERAL_PROBE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+        let _ = tokio::time::timeout(Duration::from_secs(3), lock.lock()).await;
+        // Only stop core when it was actually running; never blindly wipe a user's pre-existing proxy.
+        let was_running = self.snapshot.read().is_ok_and(|g| g.proxy_running);
+        if was_running && let Ok(client) = self.ensure_ipc_session().await {
+            let _ = client.stop_core(DEFAULT_STOP_GRACE_MS).await;
+        }
+        self.terminate_local_helper().await;
+    }
+
+    async fn check_due_subscriptions(&mut self) {
+        if self.last_sub_check.elapsed() < Duration::from_secs(300) {
+            return;
+        }
+        self.last_sub_check = Instant::now();
+        let now = OffsetDateTime::now_utc();
+        let due_ids: Vec<Uuid> = self
+            .current_config()
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled)
+            .filter(|s| {
+                let Some(interval) = s.cadence.interval_secs() else {
+                    return false;
+                };
+                let Some(last_str) = s.last_updated_rfc3339.as_deref() else {
+                    return true;
+                };
+                let Ok(last_dt) = OffsetDateTime::parse(last_str, &Rfc3339) else {
+                    return true;
+                };
+                let elapsed = (now - last_dt).whole_seconds();
+                elapsed >= 0 && elapsed.unsigned_abs() >= interval
+            })
+            .map(|s| s.id)
+            .collect();
+
+        for id in due_ids {
+            self.cmd_refresh_subscription(id).await;
+        }
+    }
+}
+
+async fn run_controller_loop(
+    endpoint: Endpoint,
+    paths: AppPaths,
+    snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    ui_visible: Arc<AtomicBool>,
+    mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+) {
+    let mut state = ControllerState {
+        ipc_config: ClientConfig::new(endpoint).with_io_timeout(Duration::from_secs(5)),
+        ipc_session: None,
+        paths,
+        snapshot,
+        ui_visible,
+        log_ring: Arc::new(Mutex::new(LogRingBuffer::default())),
+        control_client: None,
+        bound_core_identity: None,
+        streams: None,
+        local_helper_child: None,
+        last_sub_check: Instant::now(),
+        last_disk_check: Instant::now(),
+        hidden_since: None,
+        probe_epoch: Arc::new(AtomicU64::new(0)),
+        delay_epoch: watch::channel(0_u64).0,
+        service_running: false,
+    };
+
+    state.refresh_disk_and_service_state().await;
+    state.poll_live_state().await;
+
+    loop {
+        let poll_delay = if state.ui_visible.load(Ordering::Relaxed) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(12)
+        };
+        tokio::select! {
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    state.cmd_shutdown().await;
+                    break;
+                };
+                if !state.handle_command(cmd).await {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(poll_delay) => {
+                state.poll_live_state().await;
+                state.check_due_subscriptions().await;
+            }
+        }
+    }
+}
+
+fn clear_live_session_state(s: &mut RuntimeSnapshot) {
+    s.current_speed = TrafficTick::default();
+    s.peak_up_bps = 0;
+    s.peak_down_bps = 0;
+    s.upload_total = 0;
+    s.download_total = 0;
+    s.connected_since = None;
+    s.traffic_history = empty_traffic_history();
+    s.connections.clear();
+    s.telemetry.clear();
+}
+
+fn resolve_url_test_url(cfg: &AppConfig) -> String {
+    let trimmed = cfg.settings.url_test_url.trim();
+    if trimmed.is_empty() {
+        crate::model::DEFAULT_URL_TEST.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn wait_epoch_changed(rx: &mut watch::Receiver<u64>, expected: u64) {
+    while *rx.borrow() == expected {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+static EPHEMERAL_PROBE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+#[allow(clippy::too_many_lines)]
+async fn run_ephemeral_delay_probe(
+    cfg: &AppConfig,
+    names: &[String],
+    url: &str,
+    mut epoch_rx: watch::Receiver<u64>,
+    expected_epoch: u64,
+) -> Result<BTreeMap<String, Option<u16>>, String> {
+    use std::io::Write as _;
+    use tokio::io::AsyncReadExt as _;
+
+    // Serialize ephemeral oro-core processes so rapid offline single-node clicks
+    // do not spawn overlapping cores or contend on ports.
+    let lock = EPHEMERAL_PROBE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _probe_guard = tokio::select! {
+        guard = lock.lock() => guard,
+        () = wait_epoch_changed(&mut epoch_rx, expected_epoch) => return Ok(BTreeMap::new()),
+    };
+    if *epoch_rx.borrow() != expected_epoch {
+        return Ok(BTreeMap::new());
+    }
+
+    let core_bin = discover_sibling_binary("oro-core")
+        .ok_or_else(|| "未找到 oro-core，无法执行离线测速".to_string())?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|err| format!("分配临时测速端口失败: {err}"))?;
+    let control_addr = listener
+        .local_addr()
+        .map_err(|err| format!("读取临时端口失败: {err}"))?
+        .to_string();
+    drop(listener);
+
+    let bearer_token = Uuid::new_v4().simple().to_string();
+    let profile_json = generate_delay_probe_profile_json(cfg, names, &control_addr, &bearer_token)
+        .map_err(|err| err.to_string())?;
+
+    let mut temp_cfg =
+        tempfile::NamedTempFile::new().map_err(|err| format!("创建临时测速配置失败: {err}"))?;
+    temp_cfg
+        .write_all(profile_json.as_bytes())
+        .and_then(|()| temp_cfg.flush())
+        .map_err(|err| format!("写入临时测速配置失败: {err}"))?;
+    // Close the write handle before spawning oro-core on Windows while retaining
+    // automatic deletion on drop via TempPath.
+    let temp_path = temp_cfg.into_temp_path();
+
+    let mut cmd = tokio::process::Command::new(&core_bin);
+    cmd.arg("run")
+        .arg("-c")
+        .arg(&temp_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("启动临时测速核心失败: {err}"))?;
+    let mut child_stderr = child.stderr.take();
+
+    let client = ControlApiClient::from_addr_and_token(&control_addr, &bearer_token)
+        .map_err(|err| err.to_string())?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut ready = false;
+    let mut exited_early: Option<Option<i32>> = None;
+    while Instant::now() < deadline {
+        if *epoch_rx.borrow() != expected_epoch {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            exited_early = Some(status.code());
+            break;
+        }
+        let check = tokio::select! {
+            res = client.get_groups() => Some(res),
+            () = wait_epoch_changed(&mut epoch_rx, expected_epoch) => None,
+        };
+        let Some(res) = check else {
+            break;
+        };
+        if res.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(80)) => {}
+            () = wait_epoch_changed(&mut epoch_rx, expected_epoch) => break,
+        }
+    }
+
+    let outcome = if *epoch_rx.borrow() != expected_epoch {
+        Ok(BTreeMap::new())
+    } else if ready {
+        tokio::select! {
+            res = client.test_nodes_concurrently(names, url, 5000) => Ok(res),
+            () = wait_epoch_changed(&mut epoch_rx, expected_epoch) => Ok(BTreeMap::new()),
+        }
+    } else if let Some(code) = exited_early {
+        let mut err_buf = Vec::new();
+        if let Some(stderr) = child_stderr.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                stderr.take(2048).read_to_end(&mut err_buf),
+            )
+            .await;
+        }
+        let detail = String::from_utf8_lossy(&err_buf);
+        let detail_trimmed = detail.trim();
+        tracing::warn!(
+            event = "ephemeral_delay_core_exited",
+            exit_code = ?code,
+            stderr = %crate::diagnostics::redact_text(detail_trimmed),
+            "ephemeral oro-core exited before ready"
+        );
+        Err(format!("临时测速核心提前退出 (exit={code:?})"))
+    } else {
+        tracing::warn!(
+            event = "ephemeral_delay_core_timeout",
+            control_addr = %control_addr,
+            "ephemeral oro-core readiness timed out"
+        );
+        Err("临时测速核心启动超时".to_string())
+    };
+
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    drop(child_stderr);
+    drop(temp_path);
+    outcome
+}
+
+fn empty_traffic_history() -> VecDeque<TrafficSample> {
+    let mut history = VecDeque::with_capacity(TRAFFIC_HISTORY_LEN);
+    for i in 0..TRAFFIC_HISTORY_LEN {
+        let ago = TRAFFIC_HISTORY_LEN.saturating_sub(i + 1);
+        history.push_back(TrafficSample {
+            label: if ago == 0 {
+                "现在".to_string()
+            } else {
+                format!("-{ago}s")
+            },
+            up_kbps: 0.0,
+            down_kbps: 0.0,
+        });
+    }
+    history
+}
+
+fn build_ipc_inbound(cfg: &AppConfig) -> InboundMode {
+    match cfg.settings.inbound_mode {
+        UiInboundMode::SystemProxy => InboundMode::SystemProxy {
+            listen_addr: format!("127.0.0.1:{}", cfg.settings.mixed_port),
+            bypass_list: cfg.settings.system_proxy_bypass.clone(),
+        },
+        UiInboundMode::Tun => InboundMode::Tun {
+            interface_name: cfg.settings.tun.interface_name.clone(),
+            mtu: u16::try_from(cfg.settings.tun.mtu).unwrap_or(1500),
+            strict_route: cfg.settings.tun.strict_route,
+            ipv6: cfg.settings.dns.enable_ipv6,
+        },
+    }
+}
+
+#[must_use]
+pub fn discover_sibling_binary(base_name: &str) -> Option<PathBuf> {
+    let file_name = if cfg!(windows) {
+        format!("{base_name}.exe")
+    } else {
+        base_name.to_string()
+    };
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let direct = dir.join(&file_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    None
+}

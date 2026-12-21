@@ -1,0 +1,812 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt as _;
+use oro_ipc::ControlApiCredentials;
+use reqwest::header::{AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT};
+use reqwest::redirect::Policy;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::json;
+use thiserror::Error;
+use tokio::sync::{Semaphore, mpsc};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use url::Url;
+
+use crate::model::{TsubasaNode, UiOutboundMode};
+use crate::tsubasa_uri::{MAX_SUBSCRIPTION_BODY, TsubasaUriError, parse_subscription_body};
+
+const CONTROL_API_TIMEOUT: Duration = Duration::from_secs(10);
+const RULESET_UPDATE_TIMEOUT: Duration = Duration::from_secs(90);
+const SUBSCRIPTION_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
+const DELAY_TEST_CONCURRENCY: usize = 8;
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Error)]
+pub enum ControlApiError {
+    #[error("HTTP 客户端构建失败: {0}")]
+    ClientInit(String),
+    #[error("Control API 请求失败: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("Control API 返回错误状态 HTTP {status}: {body}")]
+    Status { status: u16, body: String },
+    #[error("Control API 响应解析失败: {0}")]
+    Decode(#[from] serde_json::Error),
+    #[error("订阅地址无效: {0}")]
+    InvalidUrl(String),
+    #[error("订阅内容解析失败: {0}")]
+    SubscriptionParse(#[from] TsubasaUriError),
+    #[error("WebSocket 连接失败: {0}")]
+    WebSocket(String),
+}
+
+impl ControlApiError {
+    #[must_use]
+    pub const fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Status { status: 401, .. })
+    }
+
+    #[must_use]
+    pub const fn is_not_found(&self) -> bool {
+        matches!(self, Self::Status { status: 404, .. })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct GroupInfo {
+    pub tag: String,
+    #[serde(rename = "type")]
+    pub group_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub display_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub now: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub all: Vec<String>,
+    #[serde(default)]
+    pub udp: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub strategy: String,
+    #[serde(default)]
+    pub delay_ms: u16,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delays: BTreeMap<String, u16>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct GroupsEnvelope {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    groups: Vec<GroupInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PathTelemetry {
+    pub id: u8,
+    pub active: bool,
+    pub dead: bool,
+    pub rtt_ms: f64,
+    #[serde(default)]
+    pub loss_rate: f64,
+    pub known: bool,
+    pub sent: u64,
+    pub received: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct OutboundTelemetry {
+    pub tag: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub channel_mode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub transport: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub active_transport: String,
+    #[serde(default)]
+    pub quiesced: bool,
+    #[serde(default)]
+    pub active_connections: i64,
+    #[serde(default)]
+    pub open_streams: i64,
+    #[serde(default)]
+    pub rtt_ms: f64,
+    #[serde(default)]
+    pub min_rtt_ms: f64,
+    #[serde(default)]
+    pub btlbw_mbps: f64,
+    #[serde(default)]
+    pub loss_rate: f64,
+    #[serde(default)]
+    pub fec_enabled: bool,
+    #[serde(default)]
+    pub harq_enabled: bool,
+    #[serde(default)]
+    pub fec_delivered: u64,
+    #[serde(default)]
+    pub fec_recovered: u64,
+    #[serde(default)]
+    pub fec_repair_rate: f64,
+    #[serde(default)]
+    pub bytes_up: u64,
+    #[serde(default)]
+    pub bytes_down: u64,
+    #[serde(default)]
+    pub secured: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub active_server: String,
+    #[serde(default)]
+    pub fallback_count: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub paths: Vec<PathTelemetry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct TelemetryEnvelope {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    outbounds: Vec<OutboundTelemetry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct RulesetRecord {
+    pub tag: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub origin: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sha256: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub etag: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub updated_at: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_attempt_at: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct RulesetsSnapshot {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub cadence: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub rulesets: Vec<RulesetRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RulesetUpdateOutcome {
+    Single(RulesetRecord),
+    All(RulesetsSnapshot),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SingleRulesetEnvelope {
+    ruleset: RulesetRecord,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ConnectionMetadata {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub network: String,
+    #[serde(
+        default,
+        rename = "type",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub conn_type: String,
+    #[serde(
+        default,
+        rename = "sourceIP",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub source_ip: String,
+    #[serde(
+        default,
+        rename = "destinationIP",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub destination_ip: String,
+    #[serde(
+        default,
+        rename = "sourcePort",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub source_port: String,
+    #[serde(
+        default,
+        rename = "destinationPort",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub destination_port: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub host: String,
+    #[serde(
+        default,
+        rename = "processPath",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub process_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub process: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ActiveConnection {
+    pub id: String,
+    #[serde(default)]
+    pub metadata: ConnectionMetadata,
+    #[serde(default)]
+    pub upload: u64,
+    #[serde(default)]
+    pub download: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub chains: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub rule: String,
+    #[serde(
+        default,
+        rename = "rulePayload",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub rule_payload: String,
+}
+
+impl ActiveConnection {
+    #[must_use]
+    pub fn display_target(&self) -> String {
+        let host = if self.metadata.host.is_empty() {
+            &self.metadata.destination_ip
+        } else {
+            &self.metadata.host
+        };
+        if self.metadata.destination_port.is_empty() {
+            host.clone()
+        } else {
+            format!("{host}:{}", self.metadata.destination_port)
+        }
+    }
+
+    #[must_use]
+    pub fn display_process(&self) -> &str {
+        if !self.metadata.process.is_empty() {
+            return &self.metadata.process;
+        }
+        if !self.metadata.process_path.is_empty() {
+            return self
+                .metadata
+                .process_path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&self.metadata.process_path);
+        }
+        "-"
+    }
+
+    #[must_use]
+    pub fn display_rule(&self) -> String {
+        if self.rule_payload.is_empty() {
+            self.rule.clone()
+        } else {
+            format!("{} ({})", self.rule, self.rule_payload)
+        }
+    }
+
+    #[must_use]
+    pub fn display_chain(&self) -> String {
+        if self.chains.is_empty() {
+            "-".to_string()
+        } else {
+            self.chains.join(" -> ")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ConnectionsSnapshot {
+    #[serde(default, rename = "downloadTotal")]
+    pub download_total: u64,
+    #[serde(default, rename = "uploadTotal")]
+    pub upload_total: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub connections: Vec<ActiveConnection>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct TrafficTick {
+    #[serde(default)]
+    pub up: u64,
+    #[serde(default)]
+    pub down: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct StreamLogEvent {
+    #[serde(
+        default,
+        rename = "type",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub level: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub payload: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DelayResponse {
+    delay: u16,
+}
+
+#[derive(Clone)]
+pub struct ControlApiClient {
+    base_url: String,
+    ws_base_url: String,
+    bearer_token: String,
+    http: reqwest::Client,
+}
+
+impl std::fmt::Debug for ControlApiClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlApiClient")
+            .field("base_url", &self.base_url)
+            .field("ws_base_url", &self.ws_base_url)
+            .field("bearer_token", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ControlApiClient {
+    pub fn new(creds: &ControlApiCredentials) -> Result<Self, ControlApiError> {
+        Self::from_addr_and_token(&creds.addr, &creds.bearer_token)
+    }
+
+    pub fn from_addr_and_token(addr: &str, token: &str) -> Result<Self, ControlApiError> {
+        let trimmed = addr.trim().trim_end_matches('/');
+        let base_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else {
+            format!("http://{trimmed}")
+        };
+        let ws_base_url = base_url
+            .replacen("http://", "ws://", 1)
+            .replacen("https://", "wss://", 1);
+
+        // Disable system proxy lookup so loopback Control API calls never loop through mixed-in.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(CONTROL_API_TIMEOUT)
+            .build()
+            .map_err(|err| ControlApiError::ClientInit(err.to_string()))?;
+
+        Ok(Self {
+            base_url,
+            ws_base_url,
+            bearer_token: token.to_string(),
+            http,
+        })
+    }
+
+    fn auth_header(&self) -> String {
+        format!("Bearer {}", self.bearer_token)
+    }
+
+    pub async fn patch_outbound_mode(&self, mode: UiOutboundMode) -> Result<(), ControlApiError> {
+        let url = format!("{}/configs", self.base_url);
+        let resp = self
+            .http
+            .patch(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .json(&json!({ "mode": mode.as_clash_mode() }))
+            .send()
+            .await?;
+        check_empty_status(resp).await
+    }
+
+    pub async fn get_groups(&self) -> Result<Vec<GroupInfo>, ControlApiError> {
+        let url = format!("{}/oro/groups", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let envelope: GroupsEnvelope = decode_json_status(resp).await?;
+        Ok(envelope.groups)
+    }
+
+    pub async fn select_group_member(
+        &self,
+        group_tag: &str,
+        member_tag: &str,
+    ) -> Result<(), ControlApiError> {
+        let encoded_group = encode_path_segment(group_tag);
+        let url = format!("{}/proxies/{encoded_group}", self.base_url);
+        let resp = self
+            .http
+            .put(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .json(&json!({ "name": member_tag }))
+            .send()
+            .await?;
+        check_empty_status(resp).await
+    }
+
+    pub async fn test_proxy_delay(
+        &self,
+        proxy_name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> Result<u16, ControlApiError> {
+        let encoded = encode_path_segment(proxy_name);
+        let mut url = Url::parse(&format!("{}/proxies/{encoded}/delay", self.base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("url", test_url)
+            .append_pair("timeout", &timeout_ms.to_string());
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let body: DelayResponse = decode_json_status(resp).await?;
+        Ok(body.delay)
+    }
+
+    pub async fn test_nodes_concurrently(
+        &self,
+        node_names: &[String],
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> BTreeMap<String, Option<u16>> {
+        let sem = Arc::new(Semaphore::new(DELAY_TEST_CONCURRENCY));
+        let mut handles = Vec::with_capacity(node_names.len());
+        for name in node_names {
+            let client = self.clone();
+            let sem_clone = Arc::clone(&sem);
+            let name_owned = name.clone();
+            let url_owned = test_url.to_string();
+            handles.push(tokio::spawn(async move {
+                let Ok(_permit) = sem_clone.acquire_owned().await else {
+                    return (name_owned, None);
+                };
+                let delay = client
+                    .test_proxy_delay(&name_owned, &url_owned, timeout_ms)
+                    .await
+                    .ok();
+                (name_owned, delay)
+            }));
+        }
+
+        let mut results = BTreeMap::new();
+        for handle in handles {
+            if let Ok((name, delay)) = handle.await {
+                results.insert(name, delay);
+            }
+        }
+        results
+    }
+
+    pub async fn get_tsubasa_telemetry(
+        &self,
+        tag: Option<&str>,
+    ) -> Result<Vec<OutboundTelemetry>, ControlApiError> {
+        let mut url = Url::parse(&format!("{}/oro/tsubasa/telemetry", self.base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        if let Some(tag) = tag.filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("tag", tag);
+        }
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let envelope: TelemetryEnvelope = decode_json_status(resp).await?;
+        Ok(envelope.outbounds)
+    }
+
+    pub async fn get_rulesets(&self) -> Result<RulesetsSnapshot, ControlApiError> {
+        let url = format!("{}/oro/rulesets", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        decode_json_status(resp).await
+    }
+
+    /// Triggers `.srs` ruleset update via `POST /oro/rulesets/update` (up to 90s timeout).
+    /// Handles both single-tag (`{"ruleset": Record}`) and all-tags (`{"rulesets": [...]}`) responses.
+    pub async fn update_rulesets(
+        &self,
+        tag: Option<&str>,
+    ) -> Result<RulesetUpdateOutcome, ControlApiError> {
+        let mut url = Url::parse(&format!("{}/oro/rulesets/update", self.base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        let single_tag = tag.filter(|s| !s.is_empty());
+        if let Some(t) = single_tag {
+            url.query_pairs_mut().append_pair("tag", t);
+        }
+        let resp = self
+            .http
+            .post(url)
+            .timeout(RULESET_UPDATE_TIMEOUT)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(ControlApiError::Status {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        if single_tag.is_some()
+            && let Ok(single) = serde_json::from_str::<SingleRulesetEnvelope>(&text)
+        {
+            return Ok(RulesetUpdateOutcome::Single(single.ruleset));
+        }
+        let snap: RulesetsSnapshot = serde_json::from_str(&text)?;
+        Ok(RulesetUpdateOutcome::All(snap))
+    }
+
+    pub async fn get_connections(&self) -> Result<ConnectionsSnapshot, ControlApiError> {
+        let url = format!("{}/connections", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        decode_json_status(resp).await
+    }
+
+    pub async fn close_connection(&self, id: &str) -> Result<(), ControlApiError> {
+        let encoded = encode_path_segment(id);
+        let url = format!("{}/connections/{encoded}", self.base_url);
+        let resp = self
+            .http
+            .delete(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        check_empty_status(resp).await
+    }
+
+    pub async fn close_all_connections(&self) -> Result<(), ControlApiError> {
+        let url = format!("{}/connections", self.base_url);
+        let resp = self
+            .http
+            .delete(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        check_empty_status(resp).await
+    }
+
+    pub async fn stream_traffic(
+        &self,
+        tx: mpsc::Sender<TrafficTick>,
+    ) -> Result<(), ControlApiError> {
+        let ws_url = self.build_ws_url("/traffic", &[])?;
+        let (mut ws, _) = connect_async(ws_url.as_str())
+            .await
+            .map_err(|err| ControlApiError::WebSocket(err.to_string()))?;
+
+        while let Some(msg) = ws.next().await {
+            let msg = msg.map_err(|err| ControlApiError::WebSocket(err.to_string()))?;
+            match msg {
+                Message::Text(text) => {
+                    if let Ok(tick) = serde_json::from_str::<TrafficTick>(&text)
+                        && tx.send(tick).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn stream_logs(
+        &self,
+        level: &str,
+        tx: mpsc::Sender<StreamLogEvent>,
+    ) -> Result<(), ControlApiError> {
+        let ws_url = self.build_ws_url("/logs", &[("level", level)])?;
+        let (mut ws, _) = connect_async(ws_url.as_str())
+            .await
+            .map_err(|err| ControlApiError::WebSocket(err.to_string()))?;
+
+        while let Some(msg) = ws.next().await {
+            let msg = msg.map_err(|err| ControlApiError::WebSocket(err.to_string()))?;
+            match msg {
+                Message::Text(text) => {
+                    if let Ok(event) = serde_json::from_str::<StreamLogEvent>(&text)
+                        && tx.send(event).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn build_ws_url(
+        &self,
+        path: &str,
+        extra_params: &[(&str, &str)],
+    ) -> Result<Url, ControlApiError> {
+        let mut url = Url::parse(&format!("{}{path}", self.ws_base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("token", &self.bearer_token);
+            for (k, v) in extra_params {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok(url)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubscriptionFetchOutcome {
+    NotModified,
+    Updated {
+        nodes: Vec<TsubasaNode>,
+        etag: Option<String>,
+    },
+}
+
+/// Fetches and parses a remote subscription URL (compatible with `oro-control` `/sub/<token>`),
+/// enforcing strict scheme checks, no HTTPS->HTTP downgrade, max 5 redirects, and 4 MiB body cap.
+pub async fn fetch_subscription(
+    raw_url: &str,
+    etag: Option<&str>,
+) -> Result<SubscriptionFetchOutcome, ControlApiError> {
+    let parsed =
+        Url::parse(raw_url.trim()).map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ControlApiError::InvalidUrl(format!(
+            "不支持的订阅协议: {}",
+            parsed.scheme()
+        )));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(ControlApiError::InvalidUrl(
+            "订阅链接缺少主机名".to_string(),
+        ));
+    };
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+
+    let initial_https = parsed.scheme() == "https";
+    let redirect_policy = Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_SUBSCRIPTION_REDIRECTS {
+            return attempt.error("重定向次数超过限制");
+        }
+        let next_scheme = attempt.url().scheme();
+        if !matches!(next_scheme, "http" | "https") {
+            return attempt.error("重定向到不支持的协议");
+        }
+        if initial_https && next_scheme != "https" {
+            return attempt.error("拒绝 HTTPS 到 HTTP 的降级重定向");
+        }
+        attempt.follow()
+    });
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(SUBSCRIPTION_FETCH_TIMEOUT)
+        .redirect(redirect_policy);
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|err| ControlApiError::ClientInit(err.to_string()))?;
+
+    let mut req = client.get(parsed).header(
+        USER_AGENT,
+        format!("oro-windows-ui/{}", env!("CARGO_PKG_VERSION")),
+    );
+    if let Some(tag) = etag.filter(|s| !s.is_empty()) {
+        req = req.header(IF_NONE_MATCH, tag);
+    }
+
+    let mut resp = req.send().await?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(SubscriptionFetchOutcome::NotModified);
+    }
+    if !status.is_success() {
+        return Err(ControlApiError::Status {
+            status: status.as_u16(),
+            body: format!("HTTP {}", status.as_u16()),
+        });
+    }
+
+    let new_etag = resp
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > MAX_SUBSCRIPTION_BODY {
+            return Err(ControlApiError::SubscriptionParse(
+                TsubasaUriError::SubscriptionTooLarge,
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    let nodes = parse_subscription_body(&body)?;
+    Ok(SubscriptionFetchOutcome::Updated {
+        nodes,
+        etag: new_etag,
+    })
+}
+
+async fn check_empty_status(resp: reqwest::Response) -> Result<(), ControlApiError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(ControlApiError::Status {
+        status: status.as_u16(),
+        body,
+    })
+}
+
+async fn decode_json_status<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, ControlApiError> {
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(ControlApiError::Status {
+            status: status.as_u16(),
+            body: text,
+        });
+    }
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push('%');
+            let _ = std::fmt::Write::write_fmt(&mut encoded, format_args!("{byte:02X}"));
+        }
+    }
+    encoded
+}

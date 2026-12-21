@@ -1,21 +1,38 @@
 [package]
 name = "oro-windows-ui"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.88"
 version.workspace = true
 
 [dependencies]
+base64.workspace = true
+futures-util.workspace = true
+hex.workspace = true
 oro-ipc.workspace = true
 oro-logging.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite.workspace = true
 tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zip.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui-kit.workspace = true
+tray-icon.workspace = true
+winreg.workspace = true
 
 [dev-dependencies]
 oro-helper = { path = "../oro-helper" }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 
 [lints]
 workspace = true

@@ -1,0 +1,326 @@
+param(
+    [string]$Version = "0.1.0",
+    [string]$OutDir = "dist",
+    [switch]$WithoutTsubasa,
+    [switch]$SkipCoreBuild,
+    [switch]$RequireInstaller
+)
+
+$ErrorActionPreference = "Stop"
+if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+    $PSNativeCommandUseErrorActionPreference = $true
+}
+
+if ([string]::IsNullOrWhiteSpace($Version) -or $Version -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$' -or $Version.Contains('..')) {
+    throw "Invalid -Version value '$Version'. Must match ^[0-9A-Za-z][0-9A-Za-z._-]*$ without '..'."
+}
+
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Command failed with exit code ${LASTEXITCODE}: $FilePath $($Arguments -join ' ')"
+    }
+}
+
+function Resolve-NumericVersion {
+    param([string]$SemVer)
+    if ($SemVer -match '^v?(\d+)\.(\d+)\.(\d+)') {
+        $major = [int]$Matches[1]
+        $minor = [int]$Matches[2]
+        $patch = [int]$Matches[3]
+        if ($major -gt 65535 -or $minor -gt 65535 -or $patch -gt 65535) {
+            throw "Numeric version components in '$SemVer' exceed Win32 uint16 limit (65535)."
+        }
+        return "$major.$minor.$patch.0"
+    }
+    return "0.1.0.0"
+}
+
+function Find-Iscc {
+    $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    $candidates = @(
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe"
+    )
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+    }
+    foreach ($candidate in $candidates) {
+        if (Test-Path $candidate) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function Find-SignTool {
+    $cmd = Get-Command "signtool.exe" -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    $kitsRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
+    if (Test-Path $kitsRoot) {
+        $found = Get-ChildItem -Path $kitsRoot -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($found) {
+            return $found.FullName
+        }
+    }
+    return $null
+}
+
+function Invoke-OptionalCodeSign {
+    param([Parameter(Mandatory = $true)][string[]]$Targets)
+    if ([string]::IsNullOrWhiteSpace($env:WIN_SIGN_CERT_PFX)) {
+        return
+    }
+    $signTool = Find-SignTool
+    if (-not $signTool) {
+        throw "WIN_SIGN_CERT_PFX is set, but signtool.exe was not found on this host."
+    }
+    $timestampUrl = if ($env:WIN_SIGN_TIMESTAMP_URL) {
+        $env:WIN_SIGN_TIMESTAMP_URL
+    } else {
+        "http://timestamp.digicert.com"
+    }
+
+    $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+    $tempPfx = Join-Path $tempRoot ("oro-sign-" + [Guid]::NewGuid().ToString("N") + ".pfx")
+    $importedThumbprint = $null
+
+    try {
+        $pfxBytes = [Convert]::FromBase64String($env:WIN_SIGN_CERT_PFX)
+        [System.IO.File]::WriteAllBytes($tempPfx, $pfxBytes)
+        try {
+            $acl = New-Object System.Security.AccessControl.FileSecurity
+            $acl.SetAccessRuleProtection($true, $false)
+            $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                $currentUser,
+                [System.Security.AccessControl.FileSystemRights]::FullControl,
+                [System.Security.AccessControl.AccessControlType]::Allow
+            )
+            $acl.SetAccessRule($rule)
+            Set-Acl -Path $tempPfx -AclObject $acl
+        } catch {
+            Write-Warning "Failed to tighten ACL on temporary PFX file; proceeding with immediate store import and cleanup."
+        }
+
+        $importParams = @{
+            FilePath = $tempPfx
+            CertStoreLocation = "Cert:\CurrentUser\My"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:WIN_SIGN_CERT_PASSWORD)) {
+            $importParams.Password = ConvertTo-SecureString -String $env:WIN_SIGN_CERT_PASSWORD -AsPlainText -Force
+        }
+        $cert = Import-PfxCertificate @importParams
+        Remove-Item -Force $tempPfx -ErrorAction SilentlyContinue
+        $importedThumbprint = $cert.Thumbprint
+
+        foreach ($file in $Targets) {
+            if (-not (Test-Path $file)) {
+                continue
+            }
+            & $signTool sign /fd SHA256 /tr $timestampUrl /td SHA256 /sha1 $importedThumbprint $file
+            if ($LASTEXITCODE -ne 0) {
+                throw "signtool.exe failed with exit code $LASTEXITCODE while signing $(Split-Path -Leaf $file)"
+            }
+        }
+    } finally {
+        if (Test-Path $tempPfx) {
+            Remove-Item -Force $tempPfx -ErrorAction SilentlyContinue
+        }
+        if ($importedThumbprint) {
+            Remove-Item -Path "Cert:\CurrentUser\My\$importedThumbprint" -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$RawOutPath = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $RepoRoot $OutDir }
+$OutPath = [System.IO.Path]::GetFullPath($RawOutPath).TrimEnd('\', '/')
+$StagingDir = Join-Path $OutPath "windows-staging"
+$PortableDir = Join-Path $OutPath "windows-portable"
+$NumericVersion = Resolve-NumericVersion $Version
+
+New-Item -ItemType Directory -Force -Path $OutPath, $StagingDir, $PortableDir | Out-Null
+
+$WithTsubasa = -not $WithoutTsubasa
+$ArtifactPrefix = if ($WithTsubasa) {
+    "oro-proxy-tsubasa-noncommercial-$Version-windows-amd64"
+} else {
+    "oro-proxy-$Version-windows-amd64"
+}
+
+if (-not $SkipCoreBuild) {
+    Write-Host "[1/4] Building oro-core (windows/amd64, tsubasa=$WithTsubasa)..."
+    Push-Location (Join-Path $RepoRoot "core")
+    try {
+        $tsFlag = if ($WithTsubasa) { "-tsubasa=true" } else { "-tsubasa=false" }
+        Invoke-Checked "go" @("run", "./cmd/build-liboro", "-target", "desktop", "-platform", "windows/amd64", "-version", $Version, $tsFlag)
+    } finally {
+        Pop-Location
+    }
+}
+
+Write-Host "[2/4] Building oro-helper and oro-windows-ui (release, version=$Version)..."
+$prevAppVersion = $env:ORO_APP_VERSION
+$env:ORO_APP_VERSION = $Version
+Push-Location (Join-Path $RepoRoot "desktop")
+try {
+    Invoke-Checked "cargo" @("build", "--release", "-p", "oro-helper", "-p", "oro-windows-ui")
+} finally {
+    Pop-Location
+    if ($null -eq $prevAppVersion) {
+        Remove-Item Env:ORO_APP_VERSION -ErrorAction SilentlyContinue
+    } else {
+        $env:ORO_APP_VERSION = $prevAppVersion
+    }
+}
+
+$CoreExe = Join-Path $RepoRoot "core\dist\oro-core-windows-amd64.exe"
+$HelperExe = Join-Path $RepoRoot "desktop\target\release\oro-helper.exe"
+$UiExe = Join-Path $RepoRoot "desktop\target\release\oro-windows-ui.exe"
+
+foreach ($bin in @($CoreExe, $HelperExe, $UiExe)) {
+    if (-not (Test-Path $bin)) {
+        throw "Expected binary not found: $bin"
+    }
+}
+
+$coreVersionMeta = & go version -m $CoreExe
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to inspect Go module metadata of $CoreExe (exit code $LASTEXITCODE)."
+}
+$hasTsubasaDep = [bool]($coreVersionMeta | Where-Object { $_ -match '^\s*dep\s+github\.com/AFK-in-RL/tsubasa\b' })
+if ($WithTsubasa -and -not $hasTsubasaDep) {
+    throw "Noncommercial tsubasa bundle expected github.com/AFK-in-RL/tsubasa in $CoreExe, but it was not found."
+}
+if (-not $WithTsubasa -and $hasTsubasaDep) {
+    throw "Commercial-clean build (-WithoutTsubasa) detected github.com/AFK-in-RL/tsubasa inside $CoreExe; aborting to preserve PolyForm-Noncommercial isolation."
+}
+
+Write-Host "[3/4] Staging Installer and Portable ZIP..."
+Remove-Item -Force -Recurse (Join-Path $StagingDir "*") -ErrorAction SilentlyContinue
+Copy-Item -Force $CoreExe (Join-Path $StagingDir "oro-core.exe")
+Copy-Item -Force $HelperExe (Join-Path $StagingDir "oro-helper.exe")
+Copy-Item -Force $UiExe (Join-Path $StagingDir "oro-windows-ui.exe")
+$BrandIco = Join-Path $RepoRoot "assets\brand\oro-proxy.ico"
+if (Test-Path $BrandIco) {
+    Copy-Item -Force $BrandIco (Join-Path $StagingDir "oro-proxy.ico")
+}
+
+Invoke-OptionalCodeSign @(
+    (Join-Path $StagingDir "oro-core.exe"),
+    (Join-Path $StagingDir "oro-helper.exe"),
+    (Join-Path $StagingDir "oro-windows-ui.exe")
+)
+
+if ($WithTsubasa) {
+    Push-Location (Join-Path $RepoRoot "core")
+    try {
+        $rawTsDir = (& go list -m -f "{{.Dir}}" github.com/AFK-in-RL/tsubasa)
+        if ($LASTEXITCODE -ne 0 -or $null -eq $rawTsDir) {
+            throw "Failed to locate upstream github.com/AFK-in-RL/tsubasa module directory for PolyForm license bundling."
+        }
+        $tsDir = ($rawTsDir | Out-String).Trim()
+        if ([string]::IsNullOrWhiteSpace($tsDir)) {
+            throw "Upstream github.com/AFK-in-RL/tsubasa module directory was empty."
+        }
+        $tsLicense = Join-Path $tsDir "LICENSE"
+        $tsNotice = Join-Path $tsDir "NOTICE"
+        if (-not (Test-Path $tsLicense) -or -not (Test-Path $tsNotice)) {
+            throw "Upstream tsubasa module is missing LICENSE or NOTICE at $tsDir"
+        }
+        Copy-Item -Force $tsLicense (Join-Path $StagingDir "LICENSE-TSUBASA.txt")
+        Copy-Item -Force $tsNotice (Join-Path $StagingDir "NOTICE.txt")
+
+        $deps = $coreVersionMeta | Where-Object { $_ -match "^\s*dep\s+" }
+        $thirdParty = @(
+            "Third-party notices for Oro Proxy Windows Client v$Version (noncommercial tsubasa bundle)",
+            "",
+            "This bundle includes github.com/AFK-in-RL/tsubasa under PolyForm-Noncommercial-1.0.0.",
+            "See LICENSE-TSUBASA.txt and NOTICE.txt in this directory.",
+            "",
+            "==== Go module dependencies in oro-core.exe ===="
+        ) + $deps
+        Set-Content -Path (Join-Path $StagingDir "THIRD-PARTY-LICENSES.txt") -Value $thirdParty -Encoding UTF8
+    } finally {
+        Pop-Location
+    }
+} else {
+    $NoticeContent = @"
+Oro Proxy Windows Client v$Version (Commercial-clean build without tsubasa)
+
+This build excludes github.com/AFK-in-RL/tsubasa.
+"@
+    Set-Content -Path (Join-Path $StagingDir "NOTICE.txt") -Value $NoticeContent -Encoding UTF8
+}
+
+Remove-Item -Force -Recurse (Join-Path $PortableDir "*") -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $StagingDir -Force | ForEach-Object {
+    Copy-Item -Force -LiteralPath $_.FullName -Destination $PortableDir
+}
+New-Item -ItemType File -Force -Path (Join-Path $PortableDir ".portable") | Out-Null
+
+$PortableZip = Join-Path $OutPath "$ArtifactPrefix-portable.zip"
+if (Test-Path $PortableZip) {
+    Remove-Item -Force $PortableZip
+}
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $PortableDir,
+    $PortableZip,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false
+)
+
+$Artifacts = @($PortableZip)
+
+$IsccPath = Find-Iscc
+if ($IsccPath) {
+    Write-Host "[4/4] Compiling Inno Setup self-extracting installer ($IsccPath)..."
+    $IssFile = Join-Path $RepoRoot "deploy\windows\oro-proxy.iss"
+    $SetupBaseName = "$ArtifactPrefix-setup"
+    $WithTsubasaFlag = if ($WithTsubasa) { "1" } else { "0" }
+    Invoke-Checked $IsccPath @(
+        "/DMyAppVersion=$Version",
+        "/DMyNumericVersion=$NumericVersion",
+        "/DMyWithTsubasa=$WithTsubasaFlag",
+        "/DMyOutputName=$SetupBaseName",
+        "/DMyStagingDir=$StagingDir",
+        "/O$OutPath",
+        $IssFile
+    )
+    $InstallerExe = Join-Path $OutPath "$SetupBaseName.exe"
+    if (-not (Test-Path $InstallerExe)) {
+        throw "ISCC completed without producing expected installer: $InstallerExe"
+    }
+    Invoke-OptionalCodeSign @($InstallerExe)
+    $Artifacts += $InstallerExe
+} elseif ($RequireInstaller) {
+    throw "Inno Setup (ISCC.exe) not found and -RequireInstaller was specified."
+} else {
+    Write-Host "[4/4] Inno Setup (ISCC.exe) not found; skipped installer .exe generation."
+}
+
+$SumsPath = Join-Path $OutPath "SHA256SUMS"
+$SumLines = foreach ($item in $Artifacts) {
+    $hash = (Get-FileHash -Path $item -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $(Split-Path -Leaf $item)"
+}
+Set-Content -Path $SumsPath -Value $SumLines -Encoding ASCII
+Write-Host "Build completed. Artifacts:"
+foreach ($item in $Artifacts) {
+    Write-Host "  - $(Split-Path -Leaf $item) ($([math]::Round((Get-Item $item).Length / 1MB, 2)) MiB)"
+}
+Write-Host "Checksums written to $SumsPath"

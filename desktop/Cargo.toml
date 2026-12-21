@@ -13,22 +13,30 @@ rust-version = "1.85"
 version = "0.1.0"
 
 [workspace.dependencies]
+base64 = "0.22"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 getrandom = "0.4"
-gpui-kit = { version = "1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+gpui-kit = { version = "1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+hex = "0.4"
 oro-ipc = { path = "crates/oro-ipc" }
 oro-logging = { path = "crates/oro-logging" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 tokio = { version = "1", default-features = false }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
 tokio-util = { version = "0.7", default-features = false, features = ["codec"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+tray-icon = "0.21"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
 windows-service = "0.8"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
@@ -42,6 +50,8 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
 ] }
+winreg = "0.56"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

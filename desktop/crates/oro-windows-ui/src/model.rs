@@ -1,0 +1,724 @@
+use std::collections::BTreeMap;
+
+use oro_ipc::OutboundMode;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const GROUP_DEFAULT: &str = "默认出口";
+pub const GROUP_AI: &str = "AI 专线";
+pub const GROUP_DIRECT_CN: &str = "国内直连";
+pub const GROUP_AUTO: &str = "自动选择";
+pub const GROUP_FALLBACK: &str = "故障转移";
+pub const OUTBOUND_DIRECT: &str = "direct";
+pub const OUTBOUND_BLOCK: &str = "block";
+
+pub const DEFAULT_MIXED_PORT: u16 = 7890;
+pub const DEFAULT_UI_FONT_SIZE: u8 = 16;
+pub const MIN_UI_FONT_SIZE: u8 = 12;
+pub const MAX_UI_FONT_SIZE: u8 = 22;
+pub const DEFAULT_URL_TEST: &str = "https://www.gstatic.com/generate_204";
+pub const DEFAULT_FAKEIP_V4: &str = "198.18.0.0/15";
+pub const DEFAULT_FAKEIP_V6: &str = "fc00::/18";
+pub const DEFAULT_TUN_IPV4: &str = "172.19.0.1/30";
+pub const DEFAULT_TUN_IPV6: &str = "fdfe:dcba:9876::1/126";
+
+pub const DEFAULT_LOG_RETENTION_BYTES: u64 = 50 * 1024 * 1024;
+pub const DEFAULT_LOG_RETENTION_DAYS: u64 = 7;
+pub const DEFAULT_RULESET_CACHE_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_DIAGNOSTIC_BUNDLE_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Language {
+    #[default]
+    ZhCn,
+    En,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiInboundMode {
+    #[default]
+    SystemProxy,
+    Tun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiOutboundMode {
+    #[default]
+    Rule,
+    Global,
+    Direct,
+}
+
+impl From<UiOutboundMode> for OutboundMode {
+    fn from(value: UiOutboundMode) -> Self {
+        match value {
+            UiOutboundMode::Rule => Self::Rule,
+            UiOutboundMode::Global => Self::Global,
+            UiOutboundMode::Direct => Self::Direct,
+        }
+    }
+}
+
+impl From<OutboundMode> for UiOutboundMode {
+    fn from(value: OutboundMode) -> Self {
+        match value {
+            OutboundMode::Rule => Self::Rule,
+            OutboundMode::Global => Self::Global,
+            OutboundMode::Direct => Self::Direct,
+        }
+    }
+}
+
+impl UiOutboundMode {
+    #[must_use]
+    pub const fn as_clash_mode(self) -> &'static str {
+        match self {
+            Self::Rule => "Rule",
+            Self::Global => "Global",
+            Self::Direct => "Direct",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionCadence {
+    Manual,
+    Every6Hours,
+    #[default]
+    Daily,
+    Weekly,
+}
+
+impl SubscriptionCadence {
+    #[must_use]
+    pub const fn interval_secs(self) -> Option<u64> {
+        match self {
+            Self::Manual => None,
+            Self::Every6Hours => Some(6 * 3600),
+            Self::Daily => Some(24 * 3600),
+            Self::Weekly => Some(7 * 24 * 3600),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RulesetCadence {
+    Manual,
+    Daily,
+    #[default]
+    Weekly,
+}
+
+impl RulesetCadence {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteDnsProtocol {
+    #[default]
+    Doh,
+    Dot,
+    Doq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectDnsProtocol {
+    #[default]
+    Doh,
+    Dot,
+    Udp,
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TsubasaNode {
+    pub id: Uuid,
+    pub name: String,
+    pub server: String,
+    pub password: String,
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub obfs: bool,
+    #[serde(default)]
+    pub obfs_prefix: String,
+    #[serde(default)]
+    pub sni: String,
+    #[serde(default)]
+    pub pin: String,
+    #[serde(default)]
+    pub look: String,
+    #[serde(default)]
+    pub via: String,
+    #[serde(default)]
+    pub subscription_id: Option<Uuid>,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+fn default_transport() -> String {
+    "udp".to_string()
+}
+
+impl TsubasaNode {
+    #[must_use]
+    pub fn new(name: String, server: String, password: String) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name,
+            server,
+            password,
+            transport: default_transport(),
+            obfs: false,
+            obfs_prefix: String::new(),
+            sni: String::new(),
+            pin: String::new(),
+            look: String::new(),
+            via: String::new(),
+            subscription_id: None,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionSource {
+    pub id: Uuid,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub cadence: SubscriptionCadence,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_updated_rfc3339: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub node_count: usize,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl SubscriptionSource {
+    #[must_use]
+    pub fn new(name: String, url: String) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name,
+            url,
+            cadence: SubscriptionCadence::Daily,
+            etag: None,
+            last_updated_rfc3339: None,
+            last_error: None,
+            node_count: 0,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomGroupType {
+    #[default]
+    Selector,
+    Urltest,
+    Fallback,
+    Loadbalance,
+}
+
+impl CustomGroupType {
+    #[must_use]
+    pub const fn as_core_type(self) -> &'static str {
+        match self {
+            Self::Selector => "selector",
+            Self::Urltest => "urltest",
+            Self::Fallback => "fallback",
+            Self::Loadbalance => "loadbalance",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomGroupConfig {
+    pub id: Uuid,
+    pub tag: String,
+    pub group_type: CustomGroupType,
+    pub outbounds: Vec<String>,
+    #[serde(default)]
+    pub default_member: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub interval: Option<String>,
+    #[serde(default)]
+    pub tolerance_ms: Option<u16>,
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default)]
+    pub interrupt_exist_connections: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING-KEBAB-CASE")]
+pub enum RuleMatcherKind {
+    #[default]
+    DomainSuffix,
+    Domain,
+    DomainKeyword,
+    DomainRegex,
+    IpCidr,
+    ProcessName,
+}
+
+impl RuleMatcherKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DomainSuffix => "DOMAIN-SUFFIX",
+            Self::Domain => "DOMAIN",
+            Self::DomainKeyword => "DOMAIN-KEYWORD",
+            Self::DomainRegex => "DOMAIN-REGEX",
+            Self::IpCidr => "IP-CIDR",
+            Self::ProcessName => "PROCESS-NAME",
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> [Self; 6] {
+        [
+            Self::DomainSuffix,
+            Self::Domain,
+            Self::DomainKeyword,
+            Self::DomainRegex,
+            Self::IpCidr,
+            Self::ProcessName,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRule {
+    pub id: Uuid,
+    pub kind: RuleMatcherKind,
+    pub pattern: String,
+    pub outbound: String,
+    #[serde(default)]
+    pub reject: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl UserRule {
+    #[must_use]
+    pub fn new(kind: RuleMatcherKind, pattern: String, outbound: String, reject: bool) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            kind,
+            pattern,
+            outbound,
+            reject,
+            enabled: true,
+            note: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsSettings {
+    #[serde(default)]
+    pub disable_fakeip: bool,
+    #[serde(default = "default_fakeip_v4")]
+    pub fakeip_v4_range: String,
+    #[serde(default = "default_fakeip_v6")]
+    pub fakeip_v6_range: String,
+    #[serde(default)]
+    pub remote_protocol: RemoteDnsProtocol,
+    #[serde(default = "default_remote_dns_server")]
+    pub remote_server: String,
+    #[serde(default)]
+    pub direct_protocol: DirectDnsProtocol,
+    #[serde(default = "default_direct_dns_server")]
+    pub direct_server: String,
+    #[serde(default)]
+    pub bootstrap_server: String,
+    #[serde(default)]
+    pub enable_ipv6: bool,
+}
+
+fn default_fakeip_v4() -> String {
+    DEFAULT_FAKEIP_V4.to_string()
+}
+
+fn default_fakeip_v6() -> String {
+    DEFAULT_FAKEIP_V6.to_string()
+}
+
+fn default_remote_dns_server() -> String {
+    "1.1.1.1".to_string()
+}
+
+fn default_direct_dns_server() -> String {
+    "223.5.5.5".to_string()
+}
+
+impl Default for DnsSettings {
+    fn default() -> Self {
+        Self {
+            disable_fakeip: false,
+            fakeip_v4_range: default_fakeip_v4(),
+            fakeip_v6_range: default_fakeip_v6(),
+            remote_protocol: RemoteDnsProtocol::Doh,
+            remote_server: default_remote_dns_server(),
+            direct_protocol: DirectDnsProtocol::Doh,
+            direct_server: default_direct_dns_server(),
+            bootstrap_server: String::new(),
+            enable_ipv6: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunSettings {
+    #[serde(default = "default_tun_interface")]
+    pub interface_name: String,
+    #[serde(default = "default_tun_mtu")]
+    pub mtu: u32,
+    #[serde(default = "default_tun_stack")]
+    pub stack: String,
+    #[serde(default = "default_true")]
+    pub auto_route: bool,
+    #[serde(default = "default_true")]
+    pub strict_route: bool,
+    #[serde(default = "default_tun_ipv4")]
+    pub ipv4_address: String,
+    #[serde(default = "default_tun_ipv6")]
+    pub ipv6_address: String,
+}
+
+fn default_tun_interface() -> String {
+    "OroProxy".to_string()
+}
+
+const fn default_tun_mtu() -> u32 {
+    1500
+}
+
+fn default_tun_stack() -> String {
+    "mixed".to_string()
+}
+
+fn default_tun_ipv4() -> String {
+    DEFAULT_TUN_IPV4.to_string()
+}
+
+fn default_tun_ipv6() -> String {
+    DEFAULT_TUN_IPV6.to_string()
+}
+
+impl Default for TunSettings {
+    fn default() -> Self {
+        Self {
+            interface_name: default_tun_interface(),
+            mtu: default_tun_mtu(),
+            stack: default_tun_stack(),
+            auto_route: true,
+            strict_route: true,
+            ipv4_address: default_tun_ipv4(),
+            ipv6_address: default_tun_ipv6(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub theme: ThemePreference,
+    #[serde(default)]
+    pub language: Language,
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: u8,
+    #[serde(default)]
+    pub inbound_mode: UiInboundMode,
+    #[serde(default)]
+    pub outbound_mode: UiOutboundMode,
+    #[serde(default = "default_mixed_port")]
+    pub mixed_port: u16,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default)]
+    pub silent_start: bool,
+    #[serde(default)]
+    pub ruleset_cadence: RulesetCadence,
+    #[serde(default = "default_url_test")]
+    pub url_test_url: String,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default)]
+    pub dns: DnsSettings,
+    #[serde(default)]
+    pub tun: TunSettings,
+    #[serde(default = "default_bypass_list")]
+    pub system_proxy_bypass: Vec<String>,
+}
+
+const fn default_mixed_port() -> u16 {
+    DEFAULT_MIXED_PORT
+}
+
+const fn default_ui_font_size() -> u8 {
+    DEFAULT_UI_FONT_SIZE
+}
+
+#[must_use]
+pub const fn clamp_ui_font_size(size: u8) -> u8 {
+    if size < MIN_UI_FONT_SIZE {
+        MIN_UI_FONT_SIZE
+    } else if size > MAX_UI_FONT_SIZE {
+        MAX_UI_FONT_SIZE
+    } else {
+        size
+    }
+}
+
+fn default_url_test() -> String {
+    DEFAULT_URL_TEST.to_string()
+}
+
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+fn default_bypass_list() -> Vec<String> {
+    vec![
+        "localhost".to_string(),
+        "127.*".to_string(),
+        "10.*".to_string(),
+        "172.16.*".to_string(),
+        "192.168.*".to_string(),
+        "<local>".to_string(),
+    ]
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::System,
+            language: Language::ZhCn,
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
+            inbound_mode: UiInboundMode::SystemProxy,
+            outbound_mode: UiOutboundMode::Rule,
+            mixed_port: DEFAULT_MIXED_PORT,
+            close_to_tray: true,
+            launch_at_startup: false,
+            silent_start: false,
+            ruleset_cadence: RulesetCadence::Weekly,
+            url_test_url: default_url_test(),
+            log_level: default_log_level(),
+            dns: DnsSettings::default(),
+            tun: TunSettings::default(),
+            system_proxy_bypass: default_bypass_list(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub nodes: Vec<TsubasaNode>,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionSource>,
+    #[serde(default)]
+    pub custom_groups: Vec<CustomGroupConfig>,
+    #[serde(default)]
+    pub user_rules: Vec<UserRule>,
+    #[serde(default)]
+    pub selected_members: BTreeMap<String, String>,
+    #[serde(default)]
+    pub settings: AppSettings,
+}
+
+const fn default_schema_version() -> u32 {
+    1
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: default_schema_version(),
+            nodes: Vec::new(),
+            subscriptions: Vec::new(),
+            custom_groups: Vec::new(),
+            user_rules: Vec::new(),
+            selected_members: BTreeMap::new(),
+            settings: AppSettings::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    #[must_use]
+    pub fn has_nodes(&self) -> bool {
+        self.nodes.iter().any(|n| n.enabled)
+    }
+
+    #[must_use]
+    pub fn active_nodes(&self) -> Vec<&TsubasaNode> {
+        self.nodes.iter().filter(|n| n.enabled).collect()
+    }
+
+    /// Replaces all nodes belonging to `subscription_id` while preserving manual nodes
+    /// and nodes from other subscriptions.
+    pub fn replace_subscription_nodes(
+        &mut self,
+        subscription_id: Uuid,
+        mut imported: Vec<TsubasaNode>,
+    ) {
+        self.nodes
+            .retain(|node| node.subscription_id != Some(subscription_id));
+        for node in &mut imported {
+            node.subscription_id = Some(subscription_id);
+            node.enabled = true;
+        }
+        let count = imported.len();
+        self.nodes.extend(imported);
+        if let Some(sub) = self
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == subscription_id)
+        {
+            sub.node_count = count;
+        }
+        self.deduplicate_node_names();
+    }
+
+    /// Ensures every enabled node has a unique non-reserved tag so `oro-core` config
+    /// generation never fails on duplicate tags from multi-subscription imports.
+    pub fn deduplicate_node_names(&mut self) {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for node in &mut self.nodes {
+            let trimmed = node.name.trim();
+            let base = if trimmed.is_empty() || is_reserved_tag(trimmed) {
+                format!("node-{}", node.server)
+            } else {
+                trimmed.to_string()
+            };
+            let entry = counts.entry(base.clone()).or_insert(0);
+            *entry += 1;
+            if *entry == 1 {
+                node.name = base;
+            } else {
+                node.name = format!("{base} ({})", *entry);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid_rule_outbound(&self, outbound: &str) -> bool {
+        is_reserved_tag(outbound) || self.active_nodes().iter().any(|node| node.name == outbound)
+    }
+
+    pub fn disable_orphaned_user_rules(&mut self) -> usize {
+        let active_names: std::collections::BTreeSet<String> = self
+            .active_nodes()
+            .into_iter()
+            .map(|n| n.name.clone())
+            .collect();
+        let mut disabled = 0usize;
+        for rule in &mut self.user_rules {
+            if rule.enabled
+                && !rule.reject
+                && !is_reserved_tag(&rule.outbound)
+                && !active_names.contains(&rule.outbound)
+            {
+                rule.enabled = false;
+                disabled += 1;
+            }
+        }
+        disabled
+    }
+}
+
+#[must_use]
+pub fn is_valid_ip_cidr(raw: &str) -> bool {
+    let Some((addr_str, prefix_str)) = raw.trim().split_once('/') else {
+        return false;
+    };
+    let Ok(addr) = addr_str.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.parse::<u8>() else {
+        return false;
+    };
+    match addr {
+        std::net::IpAddr::V4(_) => prefix <= 32,
+        std::net::IpAddr::V6(_) => prefix <= 128,
+    }
+}
+
+#[must_use]
+pub fn is_reserved_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        OUTBOUND_DIRECT
+            | OUTBOUND_BLOCK
+            | GROUP_DEFAULT
+            | GROUP_AI
+            | GROUP_DIRECT_CN
+            | GROUP_AUTO
+            | GROUP_FALLBACK
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatencyTier {
+    Good,
+    Fair,
+    Poor,
+    Timeout,
+}
+
+/// Classifies HTTPS URL-Test round-trip latency into user-facing health tiers.
+#[must_use]
+pub const fn classify_latency(delay_ms: Option<u16>) -> LatencyTier {
+    match delay_ms {
+        None | Some(0) => LatencyTier::Timeout,
+        Some(ms) if ms < 500 => LatencyTier::Good,
+        Some(ms) if ms < 1000 => LatencyTier::Fair,
+        Some(_) => LatencyTier::Poor,
+    }
+}

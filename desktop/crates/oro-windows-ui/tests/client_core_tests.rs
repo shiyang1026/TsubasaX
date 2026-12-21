@@ -1,0 +1,939 @@
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::time::Duration;
+
+use base64::Engine as _;
+use futures_util::{SinkExt as _, StreamExt as _};
+use oro_windows_ui::control_api::{
+    ControlApiClient, RulesetUpdateOutcome, SubscriptionFetchOutcome, fetch_subscription,
+};
+use oro_windows_ui::diagnostics::{
+    LogLevel, LogRingBuffer, export_redacted_bundle, redact_config, redact_text,
+};
+use oro_windows_ui::model::{
+    AppConfig, GROUP_DEFAULT, LatencyTier, MAX_DIAGNOSTIC_BUNDLE_BYTES, OUTBOUND_DIRECT,
+    RuleMatcherKind, SubscriptionSource, TsubasaNode, UiInboundMode, UiOutboundMode, UserRule,
+    classify_latency,
+};
+use oro_windows_ui::profile_gen::{ProfileRenderPaths, build_core_profile_value};
+use oro_windows_ui::storage::{AppPaths, enforce_dir_budget, load_config, save_config};
+use oro_windows_ui::tsubasa_uri::{
+    MAX_SUBSCRIPTION_BODY, MAX_SUBSCRIPTION_NODES, TsubasaUriError, format_tsubasa_uri,
+    normalize_tls_pin, parse_subscription_body, parse_tsubasa_uri,
+};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+const SAMPLE_PIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn tsubasa_uri_parse_format_and_validation_boundaries() {
+    let raw = format!(
+        "tsubasa://my-secret@edge.example.com:8443?transport=auto&obfs=tls&sni=cdn.example.com&pin=SHA256:{SAMPLE_PIN}#Tokyo%2001"
+    );
+    let Ok(node) = parse_tsubasa_uri(&raw) else {
+        panic!("expected valid tsubasa URI to parse");
+    };
+    assert_eq!(node.name, "Tokyo 01");
+    assert_eq!(node.server, "edge.example.com:8443");
+    assert_eq!(node.password, "my-secret");
+    assert_eq!(node.transport, "auto");
+    assert!(node.obfs);
+    assert_eq!(node.obfs_prefix, "tls");
+    assert_eq!(node.sni, "cdn.example.com");
+    assert_eq!(node.pin, SAMPLE_PIN);
+
+    let formatted = format_tsubasa_uri(&node);
+    let Ok(reparsed) = parse_tsubasa_uri(&formatted) else {
+        panic!("expected formatted URI to re-parse: {formatted}");
+    };
+    assert_eq!(reparsed.server, node.server);
+    assert_eq!(reparsed.password, node.password);
+    assert_eq!(reparsed.pin, node.pin);
+    assert_eq!(reparsed.name, node.name);
+
+    // IPv6 host + via relay on datagram transport
+    let ipv6_uri = "tsubasa://pass:word@[2001:db8::1]:443?transport=udp&via=hop-secret#V6";
+    let Ok(v6) = parse_tsubasa_uri(ipv6_uri) else {
+        panic!("expected IPv6 tsubasa URI to parse");
+    };
+    assert_eq!(v6.server, "[2001:db8::1]:443");
+    assert_eq!(v6.password, "pass:word");
+    assert_eq!(v6.via, "hop-secret");
+
+    // Yamabiko share link compatibility (obfs=quic/dtls + hop port range + percent-encoded CJK name)
+    let yamabiko_uri = "tsubasa://secret-key@198.51.100.30:15300?obfs=quic&hop=15000-15999#%E6%97%A5%E6%9C%AC%E4%B8%9C%E4%BA%AC2";
+    let Ok(yb) = parse_tsubasa_uri(yamabiko_uri) else {
+        panic!("expected yamabiko obfs=quic URI to parse");
+    };
+    assert_eq!(yb.name, "日本东京2");
+    assert_eq!(yb.server, "198.51.100.30:15300");
+    assert!(yb.obfs);
+    assert_eq!(yb.obfs_prefix, "tls");
+
+    let Ok(dtls) = parse_tsubasa_uri("tsubasa://secret-key@198.51.100.31:15300?obfs=dtls#DTLS")
+    else {
+        panic!("expected yamabiko obfs=dtls URI to parse");
+    };
+    assert!(dtls.obfs);
+    assert_eq!(dtls.obfs_prefix, "tls");
+
+    // Boundary rejections
+    assert_eq!(parse_tsubasa_uri(""), Err(TsubasaUriError::Empty));
+    assert!(matches!(
+        parse_tsubasa_uri("tsubasa://pass@host:443?sni=a\nb"),
+        Err(TsubasaUriError::ControlChars)
+    ));
+    assert!(matches!(
+        parse_tsubasa_uri("https://pass@host:443"),
+        Err(TsubasaUriError::UnsupportedScheme(_))
+    ));
+    assert!(matches!(
+        parse_tsubasa_uri("tsubasa://host:443"),
+        Err(TsubasaUriError::MissingPassword)
+    ));
+    assert!(matches!(
+        parse_tsubasa_uri("tsubasa://pass@host:443?transport=tcp&via=hop"),
+        Err(TsubasaUriError::IncompatibleVia(_))
+    ));
+    assert!(matches!(
+        parse_tsubasa_uri("tsubasa://pass@host:443?look=quic"),
+        Err(TsubasaUriError::LookRequiresSni(_))
+    ));
+    assert!(matches!(
+        parse_tsubasa_uri("tsubasa://pass@host:443?look=quic&sni=a.com&obfs=tls"),
+        Err(TsubasaUriError::LookIncompatibleObfs(_))
+    ));
+    assert!(matches!(
+        parse_tsubasa_uri(&format!(
+            "tsubasa://pass@host:443?look=quic&sni=a.com&pin={SAMPLE_PIN}"
+        )),
+        Err(TsubasaUriError::LookIncompatiblePin(_))
+    ));
+    assert!(matches!(
+        normalize_tls_pin("not-a-sha256"),
+        Err(TsubasaUriError::InvalidTlsPin)
+    ));
+}
+
+#[test]
+fn subscription_parser_supports_plain_and_base64_and_enforces_limits() {
+    let plain = "# comment\ntsubasa://p1@1.1.1.1:443#NodeA\ntsubasa://p2@2.2.2.2:8443?transport=auto#NodeB\n";
+    let Ok(nodes) = parse_subscription_body(plain.as_bytes()) else {
+        panic!("plain subscription should parse");
+    };
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].name, "NodeA");
+    assert_eq!(nodes[1].transport, "auto");
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode(plain);
+    let Ok(decoded_nodes) = parse_subscription_body(encoded.as_bytes()) else {
+        panic!("base64 subscription should parse");
+    };
+    assert_eq!(decoded_nodes.len(), 2);
+
+    let oversized = vec![b'a'; MAX_SUBSCRIPTION_BODY + 1];
+    assert_eq!(
+        parse_subscription_body(&oversized),
+        Err(TsubasaUriError::SubscriptionTooLarge)
+    );
+
+    let mut too_many = String::new();
+    for i in 0..=MAX_SUBSCRIPTION_NODES {
+        let _ = writeln!(too_many, "tsubasa://p@1.1.1.1:443#N{i}");
+    }
+    assert_eq!(
+        parse_subscription_body(too_many.as_bytes()),
+        Err(TsubasaUriError::TooManyNodes)
+    );
+}
+
+#[test]
+fn profile_generator_orders_user_rules_before_private_and_rulesets() {
+    let Ok(temp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let rs_dir = temp.path().join("rulesets");
+    assert!(fs::create_dir_all(&rs_dir).is_ok());
+    assert!(fs::write(rs_dir.join("geosite-cn.srs"), b"SRS").is_ok());
+    assert!(fs::write(rs_dir.join("geoip-cn.srs"), b"SRS").is_ok());
+    assert!(fs::write(rs_dir.join("geosite-ai.srs"), b"SRS").is_ok());
+
+    let mut cfg = AppConfig::default();
+    cfg.settings.inbound_mode = UiInboundMode::Tun;
+    cfg.settings.outbound_mode = UiOutboundMode::Rule;
+    cfg.settings.dns.enable_ipv6 = true;
+
+    let mut node = TsubasaNode::new(
+        "HK-01".to_string(),
+        "hk.example.com:443".to_string(),
+        "secret-pw".to_string(),
+    );
+    node.pin = SAMPLE_PIN.to_string();
+    node.sni = "hk.example.com".to_string();
+    cfg.nodes.push(node);
+
+    cfg.user_rules.push(UserRule::new(
+        RuleMatcherKind::ProcessName,
+        "chrome.exe".to_string(),
+        GROUP_DEFAULT.to_string(),
+        false,
+    ));
+    cfg.user_rules.push(UserRule::new(
+        RuleMatcherKind::DomainSuffix,
+        "corp.internal".to_string(),
+        OUTBOUND_DIRECT.to_string(),
+        false,
+    ));
+
+    let paths = ProfileRenderPaths {
+        cache_file_path: Some(temp.path().join("cache.db").to_string_lossy().into_owned()),
+        ruleset_dir: Some(rs_dir.to_string_lossy().into_owned()),
+    };
+
+    let Ok(doc) = build_core_profile_value(&cfg, &paths) else {
+        panic!("profile generation should succeed");
+    };
+
+    let inbounds = doc["inbounds"].as_array();
+    assert_eq!(inbounds.map(Vec::len), Some(2));
+    assert_eq!(doc["inbounds"][0]["set_system_proxy"], false);
+    assert_eq!(doc["inbounds"][1]["type"], "tun");
+
+    let rules = doc["route"]["rules"].as_array();
+    let Some(rules) = rules else {
+        panic!("route.rules missing");
+    };
+    let proc_idx = rules.iter().position(|r| r.get("process_name").is_some());
+    let priv_idx = rules.iter().position(|r| r.get("ip_is_private").is_some());
+    let ai_idx = rules.iter().position(|r| r["outbound"] == "AI 专线");
+    assert!(proc_idx.is_some() && priv_idx.is_some() && ai_idx.is_some());
+    assert!(proc_idx < priv_idx);
+    assert!(priv_idx < ai_idx);
+    assert_eq!(doc["dns"]["strategy"], "prefer_ipv4");
+    assert_eq!(doc["outbounds"][0]["tls_pin"], SAMPLE_PIN);
+}
+
+#[test]
+fn storage_atomic_write_and_corruption_fallback_and_budget_pruning() {
+    let Ok(temp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let paths = AppPaths::from_root_dir(temp.path(), true);
+
+    let mut cfg = AppConfig::default();
+    cfg.nodes.push(TsubasaNode::new(
+        "SG-01".to_string(),
+        "sg.example.com:443".to_string(),
+        "pw".to_string(),
+    ));
+    assert!(save_config(&paths, &cfg).is_ok());
+
+    let Ok(loaded) = load_config(&paths) else {
+        panic!("load_config failed");
+    };
+    assert!(!loaded.recovered_from_backup);
+    assert_eq!(loaded.config.nodes.len(), 1);
+
+    // Corrupt primary config.json -> must fall back to config.last-good.json
+    assert!(fs::write(paths.config_path(), "{corrupted-json").is_ok());
+    let Ok(recovered) = load_config(&paths) else {
+        panic!("fallback load_config failed");
+    };
+    assert!(recovered.recovered_from_backup);
+    assert!(recovered.warning.is_some());
+    assert_eq!(recovered.config.nodes.len(), 1);
+
+    // Budget pruning removes oldest non-protected files while preserving protected ones
+    let cache_dir = temp.path().join("prune-test");
+    assert!(fs::create_dir_all(&cache_dir).is_ok());
+    assert!(fs::write(cache_dir.join("old.log"), vec![b'x'; 200]).is_ok());
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(fs::write(cache_dir.join("new.log"), vec![b'y'; 200]).is_ok());
+    assert!(fs::write(cache_dir.join("protected.srs"), vec![b'z'; 200]).is_ok());
+
+    let Ok(removed) = enforce_dir_budget(&cache_dir, 250, None, &["protected.srs"]) else {
+        panic!("enforce_dir_budget failed");
+    };
+    assert_eq!(removed, 1);
+    assert!(!cache_dir.join("old.log").exists());
+    assert!(cache_dir.join("new.log").exists());
+    assert!(cache_dir.join("protected.srs").exists());
+}
+
+#[test]
+fn diagnostics_redacts_all_secrets_and_caps_zip_bundle() {
+    let sample = "GET https://ctrl.example.com/sub/super-secret-sub-token?token=ws_tok_123 \
+                  https://basicuser:basicpass@sub.example.com/list \
+                  Authorization: Bearer bearer_xyz_999 \
+                  password=\"quoted-pw-1\" psk='quoted-psk-2' \
+                  tsubasa://node-pass-999@1.2.3.4:443?via=relay-key-777#N1 \
+                  {\"password\": \"json-pw-1\", \"psk\": \"hex-psk-2\", \"secret\": \"api-sec-3\", \"token\": \"tok-4\"} \
+                  {\\\"password\\\": \\\"escaped-pw-5\\\"}";
+    let cleaned = redact_text(sample);
+    for forbidden in [
+        "super-secret-sub-token",
+        "basicpass",
+        "ws_tok_123",
+        "bearer_xyz_999",
+        "quoted-pw-1",
+        "quoted-psk-2",
+        "node-pass-999",
+        "relay-key-777",
+        "json-pw-1",
+        "hex-psk-2",
+        "api-sec-3",
+        "tok-4",
+        "escaped-pw-5",
+    ] {
+        assert!(
+            !cleaned.contains(forbidden),
+            "secret leaked in redacted text: {forbidden} -> {cleaned}"
+        );
+    }
+
+    let Ok(temp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let paths = AppPaths::from_root_dir(temp.path(), true);
+    assert!(paths.ensure_dirs().is_ok());
+    assert!(
+        fs::write(
+            paths.log_dir.join("core.log"),
+            "Authorization: Bearer topsecret123 tsubasa://hiddenpw@8.8.8.8:443"
+        )
+        .is_ok()
+    );
+
+    let mut cfg = AppConfig::default();
+    let mut node = TsubasaNode::new(
+        "JP-01".to_string(),
+        "jp.example.com:443".to_string(),
+        "node-secret-pw".to_string(),
+    );
+    node.via = "via-secret-pw".to_string();
+    cfg.nodes.push(node);
+    cfg.subscriptions.push(SubscriptionSource::new(
+        "Main".to_string(),
+        "https://control.example.com/sub/my-live-sub-token".to_string(),
+    ));
+
+    let redacted_cfg = redact_config(&cfg);
+    assert_eq!(redacted_cfg.nodes[0].password, "<redacted>");
+    assert_eq!(redacted_cfg.nodes[0].via, "<redacted>");
+    assert!(
+        !redacted_cfg.subscriptions[0]
+            .url
+            .contains("my-live-sub-token")
+    );
+
+    let mut logs = LogRingBuffer::default();
+    logs.push(
+        LogLevel::Info,
+        "ui",
+        "connecting with Bearer live-bearer-999",
+    );
+
+    // Writing diag.zip inside log_dir must never recursively include itself or other .zip files.
+    let zip_path = paths.log_dir.join("diag.zip");
+    let Ok(report) = export_redacted_bundle(&zip_path, &paths, &cfg, &logs, "Helper OK") else {
+        panic!("export_redacted_bundle failed");
+    };
+    assert!(report.total_uncompressed_bytes <= MAX_DIAGNOSTIC_BUNDLE_BYTES);
+    assert_eq!(report.archived_files, 4);
+
+    let Ok(file) = File::open(&zip_path) else {
+        panic!("open zip failed");
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        panic!("parse zip failed");
+    };
+    for i in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(i) else {
+            panic!("read zip entry failed");
+        };
+        let mut content = String::new();
+        assert!(entry.read_to_string(&mut content).is_ok());
+        for secret in [
+            "topsecret123",
+            "hiddenpw",
+            "node-secret-pw",
+            "via-secret-pw",
+            "my-live-sub-token",
+            "live-bearer-999",
+        ] {
+            assert!(
+                !content.contains(secret),
+                "secret {secret} leaked in zip entry {}",
+                entry.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn latency_tier_classification_matches_spec() {
+    assert_eq!(classify_latency(Some(45)), LatencyTier::Good);
+    assert_eq!(classify_latency(Some(308)), LatencyTier::Good);
+    assert_eq!(classify_latency(Some(499)), LatencyTier::Good);
+    assert_eq!(classify_latency(Some(500)), LatencyTier::Fair);
+    assert_eq!(classify_latency(Some(999)), LatencyTier::Fair);
+    assert_eq!(classify_latency(Some(1000)), LatencyTier::Poor);
+    assert_eq!(classify_latency(Some(0)), LatencyTier::Timeout);
+    assert_eq!(classify_latency(None), LatencyTier::Timeout);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn control_api_http_ws_and_subscription_fetch_work_end_to_end() {
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+        panic!("bind mock server failed");
+    };
+    let Ok(addr) = listener.local_addr() else {
+        panic!("local_addr failed");
+    };
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..14 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let Ok(n) = stream.peek(&mut buf).await else {
+                    return;
+                };
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first_line = req_text.lines().next().unwrap_or_default().to_string();
+
+                if first_line.starts_with("GET /traffic?") {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        let _ = ws
+                            .send(Message::Text(r#"{"up":1234,"down":5678}"#.into()))
+                            .await;
+                        let _ = ws.close(None).await;
+                        while ws.next().await.is_some() {}
+                    }
+                    return;
+                }
+
+                let _ = stream.read(&mut buf).await;
+                let (status, extra_headers, body) = if first_line.starts_with("GET /sub/valid") {
+                    if req_text.contains("if-none-match: \"v1\"")
+                        || req_text.contains("If-None-Match: \"v1\"")
+                    {
+                        ("304 Not Modified", "", "")
+                    } else {
+                        (
+                            "200 OK",
+                            "ETag: \"v1\"\r\n",
+                            "tsubasa://subpw@1.2.3.4:443#SubNode1\n",
+                        )
+                    }
+                } else if !req_text.contains("Bearer test-secret") {
+                    ("401 Unauthorized", "", r#"{"message":"unauthorized"}"#)
+                } else if first_line.starts_with("GET /oro/groups") {
+                    (
+                        "200 OK",
+                        "",
+                        r#"{"groups":[{"tag":"默认出口","type":"selector","display_type":"手动选择","now":"HK-01","all":["自动选择","HK-01"],"udp":true,"delays":{"HK-01":42}}]}"#,
+                    )
+                } else if first_line.starts_with("GET /oro/tsubasa/telemetry") {
+                    (
+                        "200 OK",
+                        "",
+                        r#"{"outbounds":[{"tag":"HK-01","active_transport":"udp","rtt_ms":35.5,"loss_rate":0.01,"fec_enabled":true,"fec_repair_rate":0.005,"secured":true}]}"#,
+                    )
+                } else if first_line.starts_with("GET /connections") {
+                    // Go sing-box returns null for empty slices; ensure client decodes cleanly.
+                    (
+                        "200 OK",
+                        "",
+                        r#"{"downloadTotal":100,"uploadTotal":50,"connections":null}"#,
+                    )
+                } else if first_line.starts_with("POST /oro/rulesets/update?tag=geosite-cn") {
+                    (
+                        "200 OK",
+                        "",
+                        r#"{"ruleset":{"tag":"geosite-cn","origin":"remote","size":1024}}"#,
+                    )
+                } else if first_line.starts_with("GET /proxies/") && first_line.contains("/delay") {
+                    ("200 OK", "", r#"{"delay":88}"#)
+                } else if first_line.starts_with("PATCH /configs")
+                    || first_line.starts_with("PUT /proxies/")
+                {
+                    ("204 No Content", "", "")
+                } else {
+                    ("404 Not Found", "", "")
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let Ok(client) = ControlApiClient::from_addr_and_token(&addr.to_string(), "test-secret") else {
+        panic!("create client failed");
+    };
+
+    let Ok(groups) = client.get_groups().await else {
+        panic!("get_groups failed");
+    };
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].now, "HK-01");
+
+    let Ok(conns) = client.get_connections().await else {
+        panic!("get_connections with null array should succeed");
+    };
+    assert!(conns.connections.is_empty());
+    assert_eq!(conns.download_total, 100);
+
+    let Ok(rs_out) = client.update_rulesets(Some("geosite-cn")).await else {
+        panic!("single-tag update_rulesets should succeed");
+    };
+    assert!(matches!(
+        rs_out,
+        RulesetUpdateOutcome::Single(ref rec) if rec.tag == "geosite-cn" && rec.origin == "remote"
+    ));
+
+    let Ok(tele) = client.get_tsubasa_telemetry(None).await else {
+        panic!("get_tsubasa_telemetry failed");
+    };
+    assert_eq!(tele.len(), 1);
+    assert_eq!(tele[0].active_transport, "udp");
+
+    assert!(
+        client
+            .patch_outbound_mode(UiOutboundMode::Global)
+            .await
+            .is_ok()
+    );
+    assert!(
+        client
+            .select_group_member(GROUP_DEFAULT, "HK-01")
+            .await
+            .is_ok()
+    );
+
+    let delays = client
+        .test_nodes_concurrently(&["HK-01".to_string()], "https://example.com", 2000)
+        .await;
+    assert_eq!(delays.get("HK-01"), Some(&Some(88)));
+
+    let (tx, mut rx) = mpsc::channel(4);
+    assert!(client.stream_traffic(tx).await.is_ok());
+    let tick = rx.recv().await;
+    assert_eq!(tick.map(|t| (t.up, t.down)), Some((1234, 5678)));
+
+    // Subscription fetch: 200 -> Updated, then 304 -> NotModified
+    let sub_url = format!("http://{addr}/sub/valid");
+    let Ok(outcome) = fetch_subscription(&sub_url, None).await else {
+        panic!("fetch_subscription 200 failed");
+    };
+    let SubscriptionFetchOutcome::Updated { nodes, etag } = outcome else {
+        panic!("expected Updated outcome");
+    };
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(etag.as_deref(), Some("\"v1\""));
+
+    let Ok(not_mod) = fetch_subscription(&sub_url, etag.as_deref()).await else {
+        panic!("fetch_subscription 304 failed");
+    };
+    assert_eq!(not_mod, SubscriptionFetchOutcome::NotModified);
+
+    // Reject unsupported scheme
+    assert!(
+        fetch_subscription("file:///etc/passwd", None)
+            .await
+            .is_err()
+    );
+
+    server_task.abort();
+}
+
+#[test]
+fn rule_validation_orphaned_disable_and_debug_redaction() {
+    use oro_windows_ui::model::{
+        GROUP_DEFAULT, OUTBOUND_DIRECT, RuleMatcherKind, UserRule, is_valid_ip_cidr,
+    };
+
+    assert!(is_valid_ip_cidr("10.0.0.0/8"));
+    assert!(is_valid_ip_cidr("2001:db8::/32"));
+    assert!(!is_valid_ip_cidr("10.0.0.0/33"));
+    assert!(!is_valid_ip_cidr("2001:db8::/129"));
+    assert!(!is_valid_ip_cidr("not-an-ip/24"));
+    assert!(!is_valid_ip_cidr("10.0.0.1"));
+
+    let mut cfg = AppConfig::default();
+    let mut node = TsubasaNode::new(
+        "Tokyo-01".to_string(),
+        "1.2.3.4:15300".to_string(),
+        "pw".to_string(),
+    );
+    node.enabled = true;
+    cfg.nodes.push(node);
+
+    assert!(cfg.is_valid_rule_outbound(GROUP_DEFAULT));
+    assert!(cfg.is_valid_rule_outbound(OUTBOUND_DIRECT));
+    assert!(cfg.is_valid_rule_outbound("Tokyo-01"));
+    assert!(!cfg.is_valid_rule_outbound("Missing-Node"));
+
+    cfg.user_rules.push(UserRule::new(
+        RuleMatcherKind::DomainSuffix,
+        "example.com".to_string(),
+        "Tokyo-01".to_string(),
+        false,
+    ));
+    cfg.user_rules.push(UserRule::new(
+        RuleMatcherKind::DomainSuffix,
+        "safe.com".to_string(),
+        GROUP_DEFAULT.to_string(),
+        false,
+    ));
+    cfg.user_rules.push(UserRule::new(
+        RuleMatcherKind::DomainSuffix,
+        "ads.example".to_string(),
+        "REJECT".to_string(),
+        true,
+    ));
+
+    // Removing the referenced node automatically disables only the orphaned rule.
+    cfg.nodes.clear();
+    let disabled = cfg.disable_orphaned_user_rules();
+    assert_eq!(disabled, 1);
+    assert!(!cfg.user_rules[0].enabled);
+    assert!(cfg.user_rules[1].enabled);
+    assert!(cfg.user_rules[2].enabled);
+
+    // ControlApiClient Debug implementation must redact bearer_token.
+    let Ok(client) = ControlApiClient::from_addr_and_token("127.0.0.1:9090", "super-secret-token")
+    else {
+        panic!("construct ControlApiClient failed");
+    };
+    let debug_str = format!("{client:?}");
+    assert!(debug_str.contains("[REDACTED]"));
+    assert!(!debug_str.contains("super-secret-token"));
+}
+
+#[test]
+fn font_size_clamping_speed_split_and_uptime_boundaries() {
+    use std::time::Duration;
+
+    use oro_windows_ui::i18n::{format_uptime, split_speed};
+    use oro_windows_ui::model::{MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, clamp_ui_font_size};
+
+    assert_eq!(clamp_ui_font_size(0), MIN_UI_FONT_SIZE);
+    assert_eq!(clamp_ui_font_size(11), MIN_UI_FONT_SIZE);
+    assert_eq!(clamp_ui_font_size(12), 12);
+    assert_eq!(clamp_ui_font_size(16), 16);
+    assert_eq!(clamp_ui_font_size(22), 22);
+    assert_eq!(clamp_ui_font_size(255), MAX_UI_FONT_SIZE);
+
+    assert_eq!(split_speed(0), ("0".to_string(), "B/s"));
+    assert_eq!(split_speed(512), ("512".to_string(), "B/s"));
+    assert_eq!(split_speed(1536), ("1.5".to_string(), "KiB/s"));
+    assert_eq!(split_speed(2 * 1024 * 1024), ("2.0".to_string(), "MiB/s"));
+    assert_eq!(
+        split_speed(3 * 1024 * 1024 * 1024),
+        ("3.00".to_string(), "GiB/s")
+    );
+
+    assert_eq!(format_uptime(Duration::from_secs(0)), "00:00:00");
+    assert_eq!(format_uptime(Duration::from_secs(59)), "00:00:59");
+    assert_eq!(format_uptime(Duration::from_secs(3661)), "01:01:01");
+    assert_eq!(format_uptime(Duration::from_secs(100 * 3600)), "100:00:00");
+}
+
+#[test]
+fn service_probe_trace_parsing_and_response_classification() {
+    use oro_windows_ui::service_probe::{
+        ServiceCheckKind, ServiceProbeStatus, classify_probe_response, parse_cloudflare_trace,
+    };
+
+    let (ip, loc) = parse_cloudflare_trace("fl=123f\nip=103.169.216.139\nloc=HK\ntls=TLSv1.3\n");
+    assert_eq!(ip.as_deref(), Some("103.169.216.139"));
+    assert_eq!(loc.as_deref(), Some("HK"));
+
+    let (status, region, _) = classify_probe_response(
+        ServiceCheckKind::CloudflareTraceAi,
+        200,
+        "https://chatgpt.com/cdn-cgi/trace",
+        "ip=103.169.216.139\nloc=HK\n",
+        180,
+    );
+    assert_eq!(status, ServiceProbeStatus::RegionUnsupported);
+    assert_eq!(region.as_deref(), Some("HK"));
+
+    let (status_jp, region_jp, _) = classify_probe_response(
+        ServiceCheckKind::CloudflareTraceAi,
+        200,
+        "https://chatgpt.com/cdn-cgi/trace",
+        "ip=45.89.232.137\nloc=JP\n",
+        210,
+    );
+    assert_eq!(status_jp, ServiceProbeStatus::Available { latency_ms: 210 });
+    assert_eq!(region_jp.as_deref(), Some("JP"));
+
+    let (nf_orig, _, _) = classify_probe_response(
+        ServiceCheckKind::NetflixTitle,
+        404,
+        "https://www.netflix.com/title/81280792",
+        "",
+        420,
+    );
+    assert_eq!(
+        nf_orig,
+        ServiceProbeStatus::OriginalsOnly { latency_ms: 420 }
+    );
+
+    let (disney_blocked, _, _) = classify_probe_response(
+        ServiceCheckKind::DisneyWeb,
+        403,
+        "https://www.disneyplus.com/",
+        "",
+        300,
+    );
+    assert_eq!(disney_blocked, ServiceProbeStatus::Blocked);
+
+    let (bad_trace, _, _) = classify_probe_response(
+        ServiceCheckKind::CloudflareTraceAi,
+        200,
+        "https://chatgpt.com/cdn-cgi/trace",
+        "<html>captive portal</html>",
+        100,
+    );
+    assert_eq!(bad_trace, ServiceProbeStatus::Failed);
+}
+
+#[test]
+fn region_flag_inference_and_ephemeral_delay_probe_profile() {
+    use oro_windows_ui::profile_gen::generate_delay_probe_profile_json;
+    use oro_windows_ui::region_flag::{flag_asset_path, infer_country_code};
+
+    assert_eq!(infer_country_code("日本东京"), Some("jp"));
+    assert_eq!(infer_country_code("HK-156Relay-443"), Some("hk"));
+    assert_eq!(infer_country_code("US-LV-HY2-443"), Some("us"));
+    assert_eq!(infer_country_code("🇸🇬 Singapore 01"), Some("sg"));
+    assert_eq!(infer_country_code("UK"), Some("gb"));
+    assert_eq!(infer_country_code("direct"), Some("cn"));
+    assert_eq!(infer_country_code("自动选择"), None);
+    assert_eq!(flag_asset_path("JP").as_deref(), Some("flags/jp.svg"));
+
+    let mut cfg = AppConfig::default();
+    let mut node = TsubasaNode::new(
+        "日本东京".to_string(),
+        "45.89.232.137:15300".to_string(),
+        "pw".to_string(),
+    );
+    node.enabled = true;
+    cfg.nodes.push(node);
+
+    // Regression assertions for P2-1 region flag edge cases
+    assert_eq!(infer_country_code("US-Direct-01"), Some("us"));
+    assert_eq!(infer_country_code("HK-Direct-443"), Some("hk"));
+    assert_eq!(infer_country_code("direct"), Some("cn"));
+    assert_eq!(infer_country_code("50GB-Node"), None);
+    assert_eq!(infer_country_code("My Node"), None);
+    assert_eq!(infer_country_code("Server in Pool"), None);
+    assert_eq!(infer_country_code("上海港"), Some("cn"));
+    assert_eq!(infer_country_code("Indiana-01"), None);
+
+    let targets = vec!["日本东京".to_string()];
+    let Ok(raw) =
+        generate_delay_probe_profile_json(&cfg, &targets, "127.0.0.1:19999", "ephemeral-secret")
+    else {
+        panic!("generate_delay_probe_profile_json failed");
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        panic!("invalid JSON");
+    };
+    assert_eq!(parsed["inbounds"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        parsed["experimental"]["clash_api"]["external_controller"].as_str(),
+        Some("127.0.0.1:19999")
+    );
+    assert_eq!(
+        parsed["experimental"]["clash_api"]["secret"].as_str(),
+        Some("ephemeral-secret")
+    );
+    let Some(outbounds) = parsed["outbounds"].as_array() else {
+        panic!("outbounds array missing");
+    };
+    assert!(
+        !outbounds
+            .iter()
+            .any(|o| matches!(o["type"].as_str(), Some("urltest" | "fallback"))),
+        "ephemeral delay probe config must not emit auto-probing urltest/fallback groups"
+    );
+}
+
+#[test]
+fn setup_engine_validates_paths_and_safety_guards() {
+    use oro_windows_ui::setup_engine::{
+        APP_CORE_EXE, APP_HELPER_EXE, APP_UI_EXE, InstallOptions, preflight_install_dir,
+        run_transactional_install, validate_install_path,
+    };
+
+    assert!(validate_install_path("").is_err());
+    if cfg!(windows) {
+        assert!(validate_install_path(r"C:\").is_err());
+        assert!(validate_install_path(r"C:\\Windows").is_err());
+        assert!(validate_install_path(r"C:\Users\demo\.").is_err());
+        assert!(validate_install_path(r"C:\Users\demo\CON").is_err());
+        assert!(validate_install_path(r"C:\Users\demo\CON .txt").is_err());
+        assert!(validate_install_path(r"C:\Users\demo\COM1.txt").is_err());
+        assert!(validate_install_path(r"C:\Users\demo\bad*dir").is_err());
+        assert!(validate_install_path(r"C:\Users\demo\trailing.").is_err());
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            assert!(validate_install_path(&profile).is_err());
+            assert!(validate_install_path(&format!(r"{profile}\.")).is_err());
+        }
+    }
+
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let payload = tmp.path().join("payload");
+    let foreign = tmp.path().join("foreign");
+    let portable_dir = tmp.path().join("portable");
+
+    assert!(std::fs::create_dir_all(&payload).is_ok());
+    assert!(std::fs::create_dir_all(&foreign).is_ok());
+    assert!(std::fs::create_dir_all(&portable_dir).is_ok());
+    assert!(std::fs::write(payload.join(APP_UI_EXE), b"ui-v1").is_ok());
+    assert!(std::fs::write(payload.join(APP_HELPER_EXE), b"helper-v1").is_ok());
+    assert!(std::fs::write(payload.join(APP_CORE_EXE), b"core-v1").is_ok());
+    assert!(std::fs::write(foreign.join("unrelated.txt"), b"keep").is_ok());
+    assert!(std::fs::write(portable_dir.join(APP_UI_EXE), b"ui").is_ok());
+    assert!(std::fs::write(portable_dir.join(APP_HELPER_EXE), b"helper").is_ok());
+    assert!(std::fs::write(portable_dir.join(".portable"), b"").is_ok());
+
+    assert!(preflight_install_dir(&foreign.to_string_lossy(), None, 1024, false).is_err());
+    assert!(preflight_install_dir(&portable_dir.to_string_lossy(), None, 1024, false).is_err());
+
+    let nested_err = run_transactional_install(
+        &InstallOptions {
+            payload_dir: payload.clone(),
+            target_dir: payload.join("OroProxy"),
+            create_desktop_shortcut: false,
+            install_helper_service: false,
+            sandbox_mode: true,
+        },
+        |_| {},
+    );
+    assert!(nested_err.is_err());
+}
+
+#[test]
+fn setup_engine_runs_transactional_install_upgrade_and_uninstall() {
+    use oro_windows_ui::setup_engine::{
+        APP_CORE_EXE, APP_HELPER_EXE, APP_UI_EXE, InstallOptions, UninstallOptions,
+        run_safe_uninstall, run_transactional_install,
+    };
+
+    let Ok(tmp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let payload = tmp.path().join("payload");
+    let empty_target = tmp.path().join("OroProxyEmptyFresh");
+    let target = tmp.path().join("OroProxyInstall");
+    let fake_user_data = tmp.path().join("FakeAppData");
+
+    assert!(std::fs::create_dir_all(&payload).is_ok());
+    assert!(std::fs::create_dir_all(&empty_target).is_ok());
+    assert!(std::fs::create_dir_all(&fake_user_data).is_ok());
+    assert!(std::fs::write(payload.join(APP_UI_EXE), b"ui-v1").is_ok());
+    assert!(std::fs::write(payload.join(APP_HELPER_EXE), b"helper-v1").is_ok());
+    assert!(std::fs::write(payload.join(APP_CORE_EXE), b"core-v1").is_ok());
+    assert!(std::fs::write(fake_user_data.join("config.json"), b"{}").is_ok());
+
+    let Ok(empty_receipt) = run_transactional_install(
+        &InstallOptions {
+            payload_dir: payload.clone(),
+            target_dir: empty_target.clone(),
+            create_desktop_shortcut: false,
+            install_helper_service: false,
+            sandbox_mode: true,
+        },
+        |_| {},
+    ) else {
+        panic!("empty dir fresh install failed");
+    };
+    assert!(!empty_receipt.upgraded);
+
+    let sandbox_skip = run_safe_uninstall(
+        &UninstallOptions {
+            install_dir: empty_target,
+            remove_user_data: true,
+            sandbox_mode: true,
+            user_data_dirs_override: None,
+        },
+        |_| {},
+    );
+    assert!(sandbox_skip.completed);
+    assert!(
+        sandbox_skip
+            .warnings
+            .iter()
+            .any(|w| w.contains("沙箱自测模式"))
+    );
+
+    let install_opts = InstallOptions {
+        payload_dir: payload.clone(),
+        target_dir: target.clone(),
+        create_desktop_shortcut: false,
+        install_helper_service: false,
+        sandbox_mode: true,
+    };
+    let Ok(receipt) = run_transactional_install(&install_opts, |_| {}) else {
+        panic!("fresh transactional install failed");
+    };
+    assert!(!receipt.upgraded);
+    assert_eq!(receipt.files_installed, 3);
+    assert!(target.join(APP_UI_EXE).is_file());
+
+    assert!(std::fs::write(payload.join(APP_UI_EXE), b"ui-v2").is_ok());
+    let Ok(upgrade_receipt) = run_transactional_install(&install_opts, |_| {}) else {
+        panic!("in-place upgrade failed");
+    };
+    assert!(upgrade_receipt.upgraded);
+    let Ok(updated_bytes) = std::fs::read(target.join(APP_UI_EXE)) else {
+        panic!("read upgraded ui failed");
+    };
+    assert_eq!(updated_bytes, b"ui-v2");
+
+    let keep_report = run_safe_uninstall(
+        &UninstallOptions {
+            install_dir: target.clone(),
+            remove_user_data: false,
+            sandbox_mode: true,
+            user_data_dirs_override: Some(vec![fake_user_data.clone()]),
+        },
+        |_| {},
+    );
+    assert!(keep_report.completed);
+    assert!(!target.exists());
+    assert!(fake_user_data.join("config.json").is_file());
+
+    assert!(run_transactional_install(&install_opts, |_| {}).is_ok());
+    let clean_report = run_safe_uninstall(
+        &UninstallOptions {
+            install_dir: target.clone(),
+            remove_user_data: true,
+            sandbox_mode: true,
+            user_data_dirs_override: Some(vec![fake_user_data.clone()]),
+        },
+        |_| {},
+    );
+    assert!(clean_report.completed);
+    assert!(!target.exists());
+    assert!(!fake_user_data.exists());
+    assert!(clean_report.format_report().contains("已完成"));
+}

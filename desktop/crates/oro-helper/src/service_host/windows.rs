@@ -223,10 +223,32 @@ pub fn install_service(executable_path: &Path, extra_args: &[OsString]) -> Resul
         account_password: None,
     };
 
-    // Win32 ChangeServiceConfig2W requires SERVICE_START when configuring SC_ACTION_RESTART.
-    let service = manager
-        .create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
-        .map_err(|err| HelperError::ServiceHost(format!("create_service failed: {err}")))?;
+    let access = ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::START
+        | ServiceAccess::STOP
+        | ServiceAccess::QUERY_STATUS;
+
+    // Idempotent install: update existing service config on upgrade, otherwise create fresh.
+    let service = if let Ok(existing) = manager.open_service(SERVICE_NAME, access) {
+        if let Ok(status) = existing.query_status() {
+            if status.current_state != ServiceState::Stopped {
+                let _ = existing.stop();
+                let _ = wait_for_service_state(
+                    &existing,
+                    ServiceState::Stopped,
+                    Duration::from_secs(15),
+                );
+            }
+        }
+        existing
+            .change_config(&info)
+            .map_err(|err| HelperError::ServiceHost(format!("change_config failed: {err}")))?;
+        existing
+    } else {
+        manager
+            .create_service(&info, access)
+            .map_err(|err| HelperError::ServiceHost(format!("create_service failed: {err}")))?
+    };
 
     if let Err(err) = service.set_description(SERVICE_DESCRIPTION) {
         tracing::warn!(
@@ -257,11 +279,21 @@ pub fn install_service(executable_path: &Path, extra_args: &[OsString]) -> Resul
         })
         .map_err(|err| HelperError::ServiceHost(format!("update_failure_actions failed: {err}")))?;
 
+    let needs_start = service
+        .query_status()
+        .map_or(true, |st| st.current_state != ServiceState::Running);
+    if needs_start {
+        service
+            .start(&[] as &[&str])
+            .map_err(|err| HelperError::ServiceHost(format!("start service failed: {err}")))?;
+        wait_for_service_state(&service, ServiceState::Running, Duration::from_secs(15))?;
+    }
+
     tracing::info!(
         event = "windows_service_installed",
         service = SERVICE_NAME,
         executable = %executable_path.display(),
-        "installed oro-helper Windows service"
+        "installed and started oro-helper Windows service"
     );
     Ok(())
 }
@@ -276,7 +308,15 @@ pub fn uninstall_service() -> Result<(), HelperError> {
         )
         .map_err(|err| HelperError::ServiceHost(format!("open_service failed: {err}")))?;
 
-    let _ = service.stop();
+    if let Ok(status) = service.query_status() {
+        if status.current_state != ServiceState::Stopped {
+            let _ = service.stop();
+            // Wait for the service to finish stopping core and rolling back network before deletion.
+            let _ =
+                wait_for_service_state(&service, ServiceState::Stopped, Duration::from_secs(15));
+        }
+    }
+
     service
         .delete()
         .map_err(|err| HelperError::ServiceHost(format!("delete service failed: {err}")))?;
@@ -287,4 +327,27 @@ pub fn uninstall_service() -> Result<(), HelperError> {
         "uninstalled oro-helper Windows service"
     );
     Ok(())
+}
+
+fn wait_for_service_state(
+    service: &windows_service::service::Service,
+    target: ServiceState,
+    timeout: Duration,
+) -> Result<(), HelperError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let status = service
+            .query_status()
+            .map_err(|err| HelperError::ServiceHost(format!("query_status failed: {err}")))?;
+        if status.current_state == target {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(HelperError::ServiceHost(format!(
+                "timed out waiting for service {SERVICE_NAME} to reach {target:?} (current: {:?})",
+                status.current_state
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
