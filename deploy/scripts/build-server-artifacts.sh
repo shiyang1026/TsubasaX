@@ -28,6 +28,7 @@ if [ -z "$TSUBASA_VERSION" ]; then
 fi
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 rm -f "${OUT_DIR}/SHA256SUMS"
 
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/oro-server-build.XXXXXX")"
