@@ -2,8 +2,4 @@
 
 package tsubasa
 
-const (
-	defaultStreamWindow     uint64 = 1 << 20
-	defaultConnWindow       uint64 = 4 << 20
-	defaultStreamSendBuffer int    = 1 << 20
-)
+const lowMemoryBuild = true

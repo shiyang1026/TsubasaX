@@ -35,6 +35,13 @@ type (
 	OutboundPlugin       = registry.OutboundPlugin
 	Capabilities         = registry.Capabilities
 	ControlRouteProvider = controlapi.RouteProvider
+	MemoryPressureLevel  = registry.MemoryPressureLevel
+)
+
+const (
+	MemoryPressureNormal   = registry.MemoryPressureNormal
+	MemoryPressureWarning  = registry.MemoryPressureWarning
+	MemoryPressureCritical = registry.MemoryPressureCritical
 )
 
 type Options struct {
@@ -63,14 +70,17 @@ const (
 )
 
 type Instance struct {
-	mu         sync.Mutex
-	box        *box.Box
-	cancel     context.CancelFunc
-	controlAPI *controlapi.Runtime
-	state      instanceState
-	startDone  chan struct{}
-	closeDone  chan struct{}
-	closeErr   error
+	mu           sync.Mutex
+	pressureWG   sync.WaitGroup
+	box          *box.Box
+	runCtx       context.Context
+	cancel       context.CancelFunc
+	controlAPI   *controlapi.Runtime
+	extraPlugins []OutboundPlugin
+	state        instanceState
+	startDone    chan struct{}
+	closeDone    chan struct{}
+	closeErr     error
 }
 
 func RegisterPlugin(plugin OutboundPlugin) error {
@@ -79,6 +89,25 @@ func RegisterPlugin(plugin OutboundPlugin) error {
 
 func BuildCapabilities(extraPlugins ...OutboundPlugin) Capabilities {
 	return registry.InspectCapabilities(extraPlugins...)
+}
+
+func IsLowMemory() bool {
+	return registry.IsLowMemory()
+}
+
+func NotifyPluginMemoryPressure(level MemoryPressureLevel, extraPlugins ...OutboundPlugin) {
+	registry.NotifyMemoryPressure(level, extraPlugins...)
+}
+
+func RunProcessMemoryReclaim(level MemoryPressureLevel, extraPlugins ...OutboundPlugin) {
+	if level < MemoryPressureWarning {
+		return
+	}
+	NotifyPluginMemoryPressure(level, extraPlugins...)
+	if level >= MemoryPressureCritical {
+		runtime.GC()
+	}
+	debug.FreeOSMemory()
 }
 
 func SingBoxVersion() string {
@@ -113,6 +142,11 @@ func FullVersion() string {
 }
 
 func ApplyMemoryPolicy(limitBytes int64, gcPercent int) (prevLimit int64, prevGC int) {
+	prevLimit, prevGC, _ = ApplyRuntimeMemoryPolicy(limitBytes, gcPercent, 0)
+	return prevLimit, prevGC
+}
+
+func ApplyRuntimeMemoryPolicy(limitBytes int64, gcPercent int, maxProcs int) (prevLimit int64, prevGC int, prevProcs int) {
 	prevLimit = debug.SetMemoryLimit(-1)
 	if limitBytes > 0 {
 		prevLimit = debug.SetMemoryLimit(limitBytes)
@@ -121,7 +155,11 @@ func ApplyMemoryPolicy(limitBytes int64, gcPercent int) (prevLimit int64, prevGC
 	if gcPercent > 0 {
 		prevGC = debug.SetGCPercent(gcPercent)
 	}
-	return prevLimit, prevGC
+	prevProcs = runtime.GOMAXPROCS(0)
+	if maxProcs > 0 {
+		prevProcs = runtime.GOMAXPROCS(maxProcs)
+	}
+	return prevLimit, prevGC, prevProcs
 }
 
 func buildContext(ctx context.Context, opts Options) (context.Context, error) {
@@ -244,10 +282,12 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 	}
 
 	return &Instance{
-		box:        b,
-		cancel:     cancel,
-		controlAPI: controlRuntime,
-		state:      stateInit,
+		box:          b,
+		runCtx:       runCtx,
+		cancel:       cancel,
+		controlAPI:   controlRuntime,
+		extraPlugins: append([]OutboundPlugin(nil), opts.ExtraOutboundPlugins...),
+		state:        stateInit,
 	}, nil
 }
 
@@ -321,6 +361,7 @@ func (i *Instance) Close() error {
 	if prevState == stateStarting && startDone != nil {
 		<-startDone
 	}
+	i.pressureWG.Wait()
 
 	var closeErr error
 	if err := b.Close(); err != nil {
@@ -342,6 +383,54 @@ func (i *Instance) Box() *box.Box {
 		return nil
 	}
 	return i.box
+}
+
+func (i *Instance) ReclaimMemory(level MemoryPressureLevel) []OutboundPlugin {
+	i.mu.Lock()
+	extra := i.extraPlugins
+	if i.state != stateStarted || i.box == nil {
+		i.mu.Unlock()
+		return extra
+	}
+	b := i.box
+	runCtx := i.runCtx
+	i.pressureWG.Add(1)
+	i.mu.Unlock()
+	defer i.pressureWG.Done()
+
+	b.CloseIdleConnections()
+	if level == MemoryPressureNormal {
+		return extra
+	}
+
+	if runCtx != nil {
+		if dnsRouter := service.FromContext[adapter.DNSRouter](runCtx); dnsRouter != nil {
+			dnsRouter.ClearCache()
+		}
+	}
+
+	if level >= MemoryPressureCritical && (runCtx == nil || runCtx.Err() == nil) {
+		// Close active connections and purge TUN/router caches directly without
+		// invoking outbound-group InterfaceUpdated probes during an OOM emergency.
+		if runCtx != nil {
+			if connMgr := service.FromContext[adapter.ConnectionManager](runCtx); connMgr != nil {
+				connMgr.CloseAll()
+			}
+		}
+		for _, inb := range b.Inbound().Inbounds() {
+			if listener, ok := inb.(adapter.InterfaceUpdateListener); ok {
+				listener.InterfaceUpdated(runCtx)
+			}
+		}
+		b.Router().ResetNetwork()
+		b.CloseIdleConnections()
+	}
+	return extra
+}
+
+func (i *Instance) HandleMemoryPressure(level MemoryPressureLevel) {
+	extra := i.ReclaimMemory(level)
+	RunProcessMemoryReclaim(level, extra...)
 }
 
 func (i *Instance) ControlAPIAddr() string {

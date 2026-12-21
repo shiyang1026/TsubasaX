@@ -229,3 +229,53 @@ func TestProfileRejectsProcessRuleOnMobileAndPreservesRuleOrder(t *testing.T) {
 	assert.True(t, hasUserRemoteFallback, "user proxy domain rule must route non-A/AAAA DNS queries to dns-remote")
 	assert.True(t, hasPrivateDirect, "ip_is_private must route directly to direct outbound")
 }
+
+func TestProfileIOSLowMemoryDefaults(t *testing.T) {
+	raw, err := profile.Build(profile.Config{
+		Platform:     profile.PlatformIOS,
+		InboundMode:  profile.InboundTUN,
+		OutboundMode: profile.ModeRule,
+		Nodes:        []profile.NodeOutbound{testDirectNode("hk-01"), testDirectNode("jp-01")},
+		LogDisabled:  true,
+	})
+	require.NoError(t, err)
+
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc))
+
+	inbounds := doc["inbounds"].([]any)
+	require.Len(t, inbounds, 1)
+	tunIn := inbounds[0].(map[string]any)
+	assert.Equal(t, "gvisor", tunIn["stack"])
+	assert.Equal(t, float64(profile.DefaultIOSTUNMTU), tunIn["mtu"])
+
+	dnsDoc := doc["dns"].(map[string]any)
+	assert.Equal(t, float64(profile.DefaultIOSDNSCacheCapacity), dnsDoc["cache_capacity"])
+
+	services := doc["services"].([]any)
+	require.Len(t, services, 1)
+	oomSvc := services[0].(map[string]any)
+	assert.Equal(t, "oom-killer", oomSvc["type"])
+	assert.Equal(t, profile.ServiceOOMKiller, oomSvc["tag"])
+	assert.Equal(t, "50MB", oomSvc["memory_limit"])
+	assert.Equal(t, "8MB", oomSvc["safety_margin"])
+
+	outbounds := doc["outbounds"].([]any)
+	findGroup := func(tag string) map[string]any {
+		for _, item := range outbounds {
+			m := item.(map[string]any)
+			if m["tag"] == tag {
+				return m
+			}
+		}
+		return nil
+	}
+	assert.Equal(t, "5m", findGroup(profile.GroupAuto)["interval"])
+	assert.Equal(t, "5m", findGroup(profile.GroupFallback)["interval"])
+
+	require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+		ConfigJSON: raw,
+		WorkingDir: t.TempDir(),
+		TempDir:    t.TempDir(),
+	}))
+}

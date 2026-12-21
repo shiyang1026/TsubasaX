@@ -113,6 +113,7 @@ func (l *LoadBalance) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 			l.idleTimeout,
 			l.interruptExt,
 			l.performUpdateCheck,
+			l.isSelectedTag,
 		)
 		if err != nil {
 			return err
@@ -134,6 +135,22 @@ func (l *LoadBalance) Strategy() string {
 
 func (l *LoadBalance) All() []string {
 	return slices.Clone(l.tags)
+}
+
+func (l *LoadBalance) isSelectedTag(tag string) bool {
+	l.poolMu.RLock()
+	defer l.poolMu.RUnlock()
+	for _, ob := range l.tcpPool {
+		if ob.Tag() == tag {
+			return true
+		}
+	}
+	for _, ob := range l.udpPool {
+		if ob.Tag() == tag {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *LoadBalance) Now(network string) string {

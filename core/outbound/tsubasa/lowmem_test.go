@@ -1,0 +1,467 @@
+package tsubasa
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"io"
+	"net"
+	"net/netip"
+	"runtime"
+	"runtime/debug"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/tsubasa/sizing"
+	"github.com/sagernet/sing-box/adapter"
+	boxlog "github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/json/badoption"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func withLowMemoryOverride(t *testing.T, enabled bool) {
+	t.Helper()
+	var val int32 = -1
+	if enabled {
+		val = 1
+	}
+	prev := lowMemoryTestOverride.Swap(val)
+	t.Cleanup(func() {
+		lowMemoryTestOverride.Store(prev)
+	})
+}
+
+func makeTestPSK(seed byte) ([]byte, string) {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = seed + byte(i)
+	}
+	return raw, hex.EncodeToString(raw)
+}
+
+func TestLowMemoryRejectsPlaintextPasswordsAndAcceptsPreDerivedPSK(t *testing.T) {
+	withLowMemoryOverride(t, true)
+
+	_, pskHex := makeTestPSK(0x11)
+	rawVia, _ := makeTestPSK(0x22)
+	viaB64 := base64.RawURLEncoding.EncodeToString(rawVia)
+
+	rejectCases := []struct {
+		name string
+		opts Options
+	}{
+		{
+			name: "plaintext password only",
+			opts: Options{Server: "198.51.100.10:15300", Password: "secret"},
+		},
+		{
+			name: "plaintext password alongside psk",
+			opts: Options{Server: "198.51.100.10:15300", Password: "secret", PSK: pskHex},
+		},
+		{
+			name: "plaintext via_password with valid psk",
+			opts: Options{Server: "198.51.100.10:15300", PSK: pskHex, ViaPassword: "hop-secret"},
+		},
+		{
+			name: "plaintext via_password alongside via_psk",
+			opts: Options{Server: "198.51.100.10:15300", PSK: pskHex, ViaPSK: viaB64, ViaPassword: "hop-secret"},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := resolveOptions(tc.opts)
+			require.ErrorIs(t, err, ErrPlaintextPasswordDisallowed)
+		})
+	}
+
+	// Runtime fallback guard must also refuse plaintext derivation in low-memory mode.
+	_, err := deriveOrUsePSK(nil, "secret")
+	require.ErrorIs(t, err, ErrPlaintextPasswordDisallowed)
+
+	rc, warnings, err := resolveOptions(Options{
+		Server: "198.51.100.10:15300",
+		PSK:    pskHex,
+		ViaPSK: viaB64,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
+	assert.Len(t, rc.rawPSK, 32)
+	assert.Len(t, rc.rawViaPSK, 32)
+
+	resolvedPSK, err := deriveOrUsePSK(rc.rawPSK, "")
+	require.NoError(t, err)
+	assert.Equal(t, rc.rawPSK, resolvedPSK)
+}
+
+func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
+	withLowMemoryOverride(t, true)
+	_, pskHex := makeTestPSK(0x33)
+
+	t.Run("defaults", func(t *testing.T) {
+		rc, warnings, err := resolveOptions(Options{
+			Server: "198.51.100.10:15300",
+			PSK:    pskHex,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, warnings)
+		assert.True(t, rc.lowMemory)
+		assert.Equal(t, lowMemMaxPaths, rc.paths)
+		assert.False(t, rc.fec.HARQ)
+		assert.Equal(t, lowMemDefaultFECMaxGen, rc.fec.MaxGen)
+		assert.Equal(t, lowMemReorderDepth, rc.reorderDepth)
+		assert.Equal(t, lowMemDefaultIdleTimeout, rc.idleTimeout)
+		assert.Equal(t, lowMemDefaultStreamWindow, rc.streamWindow)
+		assert.Equal(t, lowMemDefaultConnWindow, rc.connWindow)
+		assert.Equal(t, lowMemDefaultStreamSendBuffer, rc.streamSendBuffer)
+	})
+
+	t.Run("clamps excessive options with structured warnings", func(t *testing.T) {
+		harqTrue := true
+		rc, warnings, err := resolveOptions(Options{
+			Server:           "198.51.100.10:15300",
+			PSK:              pskHex,
+			Paths:            4,
+			HARQ:             &harqTrue,
+			FECMaxGen:        64,
+			FECMinRedundancy: 20,
+			FECMaxRedundancy: 32,
+			IdleTimeout:      badoption.Duration(5 * time.Minute),
+			StreamWindow:     8 << 20,
+			ConnWindow:       32 << 20,
+			StreamSendBuffer: 8 << 20,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, lowMemMaxPaths, rc.paths)
+		assert.False(t, rc.fec.HARQ)
+		assert.Equal(t, lowMemMaxFECMaxGen, rc.fec.MaxGen)
+		assert.Equal(t, lowMemMaxFECMaxGen, rc.fec.MinRedundancy)
+		assert.Equal(t, lowMemMaxFECMaxGen, rc.fec.MaxRedundancy)
+		assert.Equal(t, lowMemMaxIdleTimeout, rc.idleTimeout)
+		assert.Equal(t, lowMemMaxStreamWindow, rc.streamWindow)
+		assert.Equal(t, lowMemMaxConnWindow, rc.connWindow)
+		assert.Equal(t, lowMemMaxStreamSendBuffer, rc.streamSendBuffer)
+
+		clampedFields := make(map[string]bool, len(warnings))
+		for _, w := range warnings {
+			clampedFields[w.Field] = true
+		}
+		for _, expected := range []string{
+			"paths", "harq", "fec_max_gen", "fec_min_redundancy", "fec_max_redundancy",
+			"idle_timeout", "stream_window", "conn_window", "stream_send_buffer",
+		} {
+			assert.True(t, clampedFields[expected], "expected clamp warning for %s", expected)
+		}
+	})
+}
+
+func TestDerivePSKHexContract(t *testing.T) {
+	_, err := DerivePSKHex("")
+	require.Error(t, err)
+
+	derivedA, err := DerivePSKHex("oro-lowmem-kdf-test")
+	require.NoError(t, err)
+	assert.Len(t, derivedA, 64)
+
+	derivedB, err := DerivePSKHex("oro-lowmem-kdf-test")
+	require.NoError(t, err)
+	assert.Equal(t, derivedA, derivedB)
+
+	raw, err := decodePSKString(derivedA)
+	require.NoError(t, err)
+	assert.Len(t, raw, 32)
+}
+
+func startLocalRelayAndEcho(tb testing.TB, psk []byte) (relayAddr string, echoAddr string, stop func()) {
+	tb.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(tb, err)
+
+	var (
+		echoWG sync.WaitGroup
+		mu     sync.Mutex
+		conns  = make(map[net.Conn]struct{})
+	)
+	echoWG.Go(func() {
+		for {
+			conn, accErr := ln.Accept()
+			if accErr != nil {
+				return
+			}
+			mu.Lock()
+			conns[conn] = struct{}{}
+			mu.Unlock()
+			echoWG.Go(func() {
+				defer func() {
+					mu.Lock()
+					delete(conns, conn)
+					mu.Unlock()
+					_ = conn.Close()
+				}()
+				_, _ = io.Copy(conn, conn)
+			})
+		}
+	})
+
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(tb, err)
+
+	dummyUpstreamConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(tb, err)
+	dummyUpstream := dummyUpstreamConn.LocalAddr().(*net.UDPAddr)
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	srv := relay.NewServer(udpConn, dummyUpstream, relay.Config{
+		PSK:     psk,
+		Win:     sizing.Window{Lo: 0, Hi: 0},
+		MaxWire: 1452,
+		Policy:  sizing.Auto,
+		Streams: true,
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	})
+	var srvWG sync.WaitGroup
+	srvWG.Go(func() {
+		_ = srv.Run(srvCtx)
+	})
+
+	cleanup := func() {
+		srvCancel()
+		_ = udpConn.Close()
+		srvWG.Wait()
+		_ = dummyUpstreamConn.Close()
+		_ = ln.Close()
+		mu.Lock()
+		for c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		echoWG.Wait()
+	}
+	return udpConn.LocalAddr().String(), ln.Addr().String(), cleanup
+}
+
+func TestLazyOriginatorAndHighConcurrencyStreamReclaim(t *testing.T) {
+	withLowMemoryOverride(t, true)
+
+	pskBytes, pskHex := makeTestPSK(0x55)
+	relayAddr, echoAddr, stop := startLocalRelayAndEcho(t, pskBytes)
+	defer stop()
+
+	fecOff := false
+	calibOff := false
+	pmtuOff := false
+	rawOb, err := NewOutbound(context.Background(), nil, boxlog.NewNOPFactory().NewLogger("ts-test"), "ts-lowmem", Options{
+		Server:      relayAddr,
+		PSK:         pskHex,
+		FEC:         &fecOff,
+		Calibrate:   &calibOff,
+		PMTU:        &pmtuOff,
+		IdleTimeout: badoption.Duration(20 * time.Second),
+	})
+	require.NoError(t, err)
+	ob := rawOb.(*Outbound)
+
+	scope := adapter.NewScope(context.Background(), boxlog.NewNOPFactory().NewLogger("scope"))
+	require.NoError(t, ob.Start(adapter.StartStateInitialize, scope))
+	require.NoError(t, ob.Start(adapter.StartStateStart, scope))
+	defer func() { _ = ob.Close() }()
+
+	dst := M.ParseSocksaddr(echoAddr)
+	const parallelStreams = 24
+	payload := bytes.Repeat([]byte("oro-lowmem-stream-"), 128)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, parallelStreams)
+	for range parallelStreams {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			conn, dialErr := ob.DialContext(ctx, N.NetworkTCP, dst)
+			if dialErr != nil {
+				errCh <- dialErr
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			if _, wErr := conn.Write(payload); wErr != nil {
+				errCh <- wErr
+				return
+			}
+			got := make([]byte, len(payload))
+			if _, rErr := io.ReadFull(conn, got); rErr != nil {
+				errCh <- rErr
+				return
+			}
+			if !bytes.Equal(payload, got) {
+				errCh <- io.ErrUnexpectedEOF
+			}
+		})
+	}
+	wg.Wait()
+	close(errCh)
+	for streamErr := range errCh {
+		require.NoError(t, streamErr)
+	}
+
+	// Verify Streams BBR path never initialized the fallback gVisor packet originator.
+	ob.mu.Lock()
+	sess := ob.session
+	ob.mu.Unlock()
+	require.NotNil(t, sess)
+	assert.False(t, sess.originator.Initialized(), "streams-only session must keep packetOriginator lazy")
+
+	// Closing idle connections must tear down the idle session immediately.
+	ob.CloseIdleConnections()
+	snap := ob.Telemetry()
+	assert.True(t, snap.Quiesced)
+	assert.Equal(t, int64(0), snap.ActiveConnections)
+	assert.GreaterOrEqual(t, snap.QuiesceCount, uint64(1))
+}
+
+func TestLazyOriginatorActivatesOnDemandWithLowMemBounds(t *testing.T) {
+	orig, err := newPacketOriginator(1380, netip.MustParseAddr("10.9.0.2"), netip.Addr{}, netip.MustParseAddr("1.1.1.1"), true)
+	require.NoError(t, err)
+	defer func() { _ = orig.Close() }()
+
+	assert.False(t, orig.Initialized())
+	require.NoError(t, orig.WritePacket([]byte{0x45, 0x00, 0x00, 0x14}))
+	assert.False(t, orig.Initialized(), "inbound write before packet-path activation must not spin up gVisor")
+
+	pc, err := orig.ListenPacket(M.ParseSocksaddr("198.51.100.1:53"))
+	require.NoError(t, err)
+	assert.True(t, orig.Initialized())
+	require.NoError(t, pc.Close())
+}
+
+func BenchmarkTsubasaStreamsThroughputLowMem(b *testing.B) {
+	profiles := []struct {
+		name      string
+		lowMem    bool
+		memLimit  int64
+		gcPercent int
+		maxProcs  int
+	}{
+		{name: "lowmem_32MiB_gc30_p2", lowMem: true, memLimit: 32 << 20, gcPercent: 30, maxProcs: 2},
+		{name: "lowmem_40MiB_gc50_p2", lowMem: true, memLimit: 40 << 20, gcPercent: 50, maxProcs: 2},
+		{name: "default_unbounded", lowMem: false, memLimit: -1, gcPercent: 100, maxProcs: 0},
+	}
+
+	for _, prof := range profiles {
+		b.Run(prof.name, func(b *testing.B) {
+			var mode int32 = -1
+			if prof.lowMem {
+				mode = 1
+			}
+			prevOverride := lowMemoryTestOverride.Swap(mode)
+			prevLimit := debug.SetMemoryLimit(-1)
+			if prof.memLimit > 0 {
+				debug.SetMemoryLimit(prof.memLimit)
+			}
+			prevGC := debug.SetGCPercent(prof.gcPercent)
+			prevProcs := runtime.GOMAXPROCS(0)
+			if prof.maxProcs > 0 {
+				runtime.GOMAXPROCS(prof.maxProcs)
+			}
+			b.Cleanup(func() {
+				lowMemoryTestOverride.Store(prevOverride)
+				debug.SetMemoryLimit(prevLimit)
+				debug.SetGCPercent(prevGC)
+				runtime.GOMAXPROCS(prevProcs)
+			})
+
+			pskBytes, pskHex := makeTestPSK(0x77)
+			relayAddr, echoAddr, stop := startLocalRelayAndEcho(b, pskBytes)
+			defer stop()
+
+			fecOff := false
+			calibOff := false
+			pmtuOff := false
+			rawOb, err := NewOutbound(context.Background(), nil, boxlog.NewNOPFactory().NewLogger("ts-bench"), "ts-bench", Options{
+				Server:      relayAddr,
+				PSK:         pskHex,
+				FEC:         &fecOff,
+				Calibrate:   &calibOff,
+				PMTU:        &pmtuOff,
+				IdleTimeout: badoption.Duration(30 * time.Second),
+			})
+			require.NoError(b, err)
+			ob := rawOb.(*Outbound)
+
+			scope := adapter.NewScope(context.Background(), boxlog.NewNOPFactory().NewLogger("bench-scope"))
+			require.NoError(b, ob.Start(adapter.StartStateInitialize, scope))
+			require.NoError(b, ob.Start(adapter.StartStateStart, scope))
+			defer func() { _ = ob.Close() }()
+
+			dst := M.ParseSocksaddr(echoAddr)
+			conn, err := ob.DialContext(context.Background(), N.NetworkTCP, dst)
+			require.NoError(b, err)
+			defer func() { _ = conn.Close() }()
+
+			const chunkSize = 256 << 10 // 256 KiB per iteration
+			txBuf := bytes.Repeat([]byte{0xA5}, chunkSize)
+			rxBuf := make([]byte, chunkSize)
+
+			doneWarm := make(chan error, 1)
+			go func() {
+				_, rErr := io.ReadFull(conn, rxBuf)
+				doneWarm <- rErr
+			}()
+			_, err = conn.Write(txBuf)
+			require.NoError(b, err)
+			require.NoError(b, <-doneWarm)
+
+			var beforeMS, afterMS runtime.MemStats
+			runtime.ReadMemStats(&beforeMS)
+
+			var peakInuse, peakLive uint64
+			b.SetBytes(int64(chunkSize * 2))
+			b.ResetTimer()
+			start := time.Now()
+			for b.Loop() {
+				errCh := make(chan error, 1)
+				go func() {
+					_, rErr := io.ReadFull(conn, rxBuf)
+					errCh <- rErr
+				}()
+				if _, wErr := conn.Write(txBuf); wErr != nil {
+					b.Fatal(wErr)
+				}
+				if rErr := <-errCh; rErr != nil {
+					b.Fatal(rErr)
+				}
+				var ms runtime.MemStats
+				runtime.ReadMemStats(&ms)
+				if ms.HeapInuse > peakInuse {
+					peakInuse = ms.HeapInuse
+				}
+				if ms.HeapSys >= ms.HeapReleased {
+					live := ms.HeapSys - ms.HeapReleased
+					if live > peakLive {
+						peakLive = live
+					}
+				}
+			}
+			elapsed := time.Since(start)
+			b.StopTimer()
+			runtime.ReadMemStats(&afterMS)
+
+			totalBytes := float64(b.N) * float64(chunkSize*2)
+			mbps := (totalBytes * 8) / (elapsed.Seconds() * 1e6)
+			gcCycles := afterMS.NumGC - beforeMS.NumGC
+			b.ReportMetric(mbps, "Mbps")
+			b.ReportMetric(float64(peakInuse)/(1024*1024), "peak_heap_inuse_MiB")
+			b.ReportMetric(float64(peakLive)/(1024*1024), "peak_heap_live_MiB")
+			b.ReportMetric(float64(gcCycles), "gc_cycles")
+			b.ReportMetric(afterMS.GCCPUFraction*100, "gc_cpu_pct")
+		})
+	}
+}

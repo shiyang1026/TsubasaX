@@ -90,6 +90,7 @@ func (f *Fallback) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			f.idleTimeout,
 			f.interruptExt,
 			f.performUpdateCheck,
+			f.isSelectedTag,
 		)
 		if err != nil {
 			return err
@@ -107,6 +108,16 @@ func (f *Fallback) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 func (f *Fallback) All() []string {
 	return slices.Clone(f.tags)
+}
+
+func (f *Fallback) isSelectedTag(tag string) bool {
+	if tcpOut := f.selectedTCP.Load(); tcpOut != nil && tcpOut.Tag() == tag {
+		return true
+	}
+	if udpOut := f.selectedUDP.Load(); udpOut != nil && udpOut.Tag() == tag {
+		return true
+	}
+	return false
 }
 
 func (f *Fallback) Selected(network string) adapter.Outbound {

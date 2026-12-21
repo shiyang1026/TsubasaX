@@ -34,10 +34,19 @@ import (
 	orogroup "github.com/allrealai/oro-proxy/core/internal/group"
 )
 
+type MemoryPressureLevel uint8
+
+const (
+	MemoryPressureNormal MemoryPressureLevel = iota
+	MemoryPressureWarning
+	MemoryPressureCritical
+)
+
 type OutboundPlugin struct {
-	Name          string
-	Register      func(r *outbound.Registry)
-	ControlRoutes func(outbounds adapter.OutboundManager) map[string]http.Handler
+	Name             string
+	Register         func(r *outbound.Registry)
+	ControlRoutes    func(outbounds adapter.OutboundManager) map[string]http.Handler
+	OnMemoryPressure func(level MemoryPressureLevel)
 }
 
 type Options struct {
@@ -81,11 +90,35 @@ func RegisterPlugin(plugin OutboundPlugin) error {
 		}
 	}
 	registeredPlugins = append(registeredPlugins, OutboundPlugin{
-		Name:          name,
-		Register:      plugin.Register,
-		ControlRoutes: plugin.ControlRoutes,
+		Name:             name,
+		Register:         plugin.Register,
+		ControlRoutes:    plugin.ControlRoutes,
+		OnMemoryPressure: plugin.OnMemoryPressure,
 	})
 	return nil
+}
+
+func IsLowMemory() bool {
+	return lowMemoryEnabled || C.IsIos
+}
+
+func NotifyMemoryPressure(level MemoryPressureLevel, extra ...OutboundPlugin) {
+	seen := make(map[string]struct{}, len(extra)+4)
+	for _, p := range RegisteredPlugins() {
+		seen[p.Name] = struct{}{}
+		if p.OnMemoryPressure != nil {
+			p.OnMemoryPressure(level)
+		}
+	}
+	for _, p := range extra {
+		if _, done := seen[p.Name]; done {
+			continue
+		}
+		seen[p.Name] = struct{}{}
+		if p.OnMemoryPressure != nil {
+			p.OnMemoryPressure(level)
+		}
+	}
 }
 
 func RegisteredPlugins() []OutboundPlugin {
@@ -116,9 +149,10 @@ func mergePlugins(extra []OutboundPlugin) ([]OutboundPlugin, error) {
 		}
 		seen[name] = struct{}{}
 		merged = append(merged, OutboundPlugin{
-			Name:          name,
-			Register:      p.Register,
-			ControlRoutes: p.ControlRoutes,
+			Name:             name,
+			Register:         p.Register,
+			ControlRoutes:    p.ControlRoutes,
+			OnMemoryPressure: p.OnMemoryPressure,
 		})
 	}
 	return merged, nil
@@ -170,7 +204,7 @@ func OutboundRegistry(plugins ...OutboundPlugin) *outbound.Registry {
 	direct.RegisterOutbound(r)
 	block.RegisterOutbound(r)
 	group.RegisterSelector(r)
-	group.RegisterURLTest(r)
+	orogroup.RegisterURLTest(r)
 	orogroup.RegisterFallback(r)
 	orogroup.RegisterLoadBalance(r)
 	for _, plugin := range plugins {
@@ -285,7 +319,7 @@ func InspectCapabilities(extraPlugins ...OutboundPlugin) Capabilities {
 		BuildTags:     tags,
 		Plugins:       pluginNames,
 		ClashAPI:      clashAPIEnabled,
-		LowMemory:     lowMemoryEnabled,
+		LowMemory:     IsLowMemory(),
 	}
 }
 

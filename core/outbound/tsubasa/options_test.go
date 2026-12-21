@@ -22,11 +22,13 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 	pskB64 := base64.RawURLEncoding.EncodeToString(pskBytes)
 
 	validCases := []struct {
-		name   string
-		config string
+		name              string
+		plaintextPassword bool
+		config            string
 	}{
 		{
-			name: "basic udp with password",
+			name:              "basic udp with password",
+			plaintextPassword: true,
 			config: `{
 				"outbounds": [{
 					"type": "tsubasa",
@@ -72,7 +74,8 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 			}`,
 		},
 		{
-			name: "look quic over udp",
+			name:              "look quic over udp",
+			plaintextPassword: true,
 			config: `{
 				"outbounds": [{
 					"type": "tsubasa",
@@ -86,7 +89,8 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 			}`,
 		},
 		{
-			name: "look tls over tcp",
+			name:              "look tls over tcp",
+			plaintextPassword: true,
 			config: `{
 				"outbounds": [{
 					"type": "tsubasa",
@@ -101,7 +105,8 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 			}`,
 		},
 		{
-			name: "via relay chain with ipv6 inner tun addr",
+			name:              "via relay chain with ipv6 inner tun addr",
+			plaintextPassword: true,
 			config: `{
 				"outbounds": [{
 					"type": "tsubasa",
@@ -116,7 +121,8 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 			}`,
 		},
 		{
-			name: "tcp transport validates against stream config",
+			name:              "tcp transport validates against stream config",
+			plaintextPassword: true,
 			config: `{
 				"outbounds": [{
 					"type": "tsubasa",
@@ -133,12 +139,17 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 	}
 
 	plugin := tsubasa.Plugin()
+	lowMem := engine.IsLowMemory()
 	for _, tc := range validCases {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
 			err := engine.CheckConfig(context.Background(), engine.Options{
 				ConfigJSON:           []byte(tc.config),
 				ExtraOutboundPlugins: []engine.OutboundPlugin{plugin},
 			})
+			if lowMem && tc.plaintextPassword {
+				require.ErrorIs(t, err, tsubasa.ErrPlaintextPasswordDisallowed)
+				return
+			}
 			require.NoError(t, err)
 		})
 	}

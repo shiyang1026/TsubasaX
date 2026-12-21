@@ -726,7 +726,11 @@ func TestInteropTCPStreamsBBRThroughMixedInboundAndTelemetry(t *testing.T) {
 		assert.True(t, ob.StreamsAvailable)
 		assert.True(t, ob.Secured)
 		assert.True(t, ob.FECEnabled)
-		assert.True(t, ob.HARQEnabled)
+		if engine.IsLowMemory() {
+			assert.False(t, ob.HARQEnabled)
+		} else {
+			assert.True(t, ob.HARQEnabled)
+		}
 		assert.Greater(t, ob.BytesUp, uint64(0))
 		assert.Greater(t, ob.BytesDown, uint64(0))
 
@@ -828,7 +832,11 @@ func TestInteropUDPMultipathFECHARQUnderPacketLoss(t *testing.T) {
 	assert.Greater(t, snap.FECDelivered, uint64(0))
 	assert.Greater(t, snap.FECRecovered, uint64(0), "FEC must report recovered datagrams under 15% loss")
 	assert.Greater(t, snap.FECRepairRate, 0.0)
-	assert.GreaterOrEqual(t, len(snap.Paths), 2)
+	if engine.IsLowMemory() {
+		assert.Len(t, snap.Paths, 1)
+	} else {
+		assert.GreaterOrEqual(t, len(snap.Paths), 2)
+	}
 }
 
 func TestInteropPortRangeHopAndAutoFallbackToTCPTLS(t *testing.T) {

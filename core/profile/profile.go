@@ -36,20 +36,23 @@ const (
 	ModeGlobal OutboundMode = "Global"
 	ModeDirect OutboundMode = "Direct"
 
-	DNSProtocolDoH   RemoteDNSProtocol = "doh"
-	DNSProtocolDoT   RemoteDNSProtocol = "dot"
-	DNSProtocolDoQ   RemoteDNSProtocol = "doq"
-	DirectDNSDoH     DirectDNSProtocol = "doh"
-	DirectDNSDoT     DirectDNSProtocol = "dot"
-	DirectDNSUDP     DirectDNSProtocol = "udp"
-	DirectDNSLocal   DirectDNSProtocol = "local"
-	DefaultURLTest   string            = "https://www.gstatic.com/generate_204"
-	DefaultFakeIPv4  string            = "198.18.0.0/15"
-	DefaultFakeIPv6  string            = "fc00::/18"
-	DefaultTUNIPv4   string            = "172.19.0.1/30"
-	DefaultTUNIPv6   string            = "fdfe:dcba:9876::1/126"
-	DefaultMixedHost string            = "127.0.0.1"
-	DefaultMixedPort uint16            = 7890
+	DNSProtocolDoH             RemoteDNSProtocol = "doh"
+	DNSProtocolDoT             RemoteDNSProtocol = "dot"
+	DNSProtocolDoQ             RemoteDNSProtocol = "doq"
+	DirectDNSDoH               DirectDNSProtocol = "doh"
+	DirectDNSDoT               DirectDNSProtocol = "dot"
+	DirectDNSUDP               DirectDNSProtocol = "udp"
+	DirectDNSLocal             DirectDNSProtocol = "local"
+	DefaultURLTest             string            = "https://www.gstatic.com/generate_204"
+	DefaultFakeIPv4            string            = "198.18.0.0/15"
+	DefaultFakeIPv6            string            = "fc00::/18"
+	DefaultTUNIPv4             string            = "172.19.0.1/30"
+	DefaultTUNIPv6             string            = "fdfe:dcba:9876::1/126"
+	DefaultMixedHost           string            = "127.0.0.1"
+	DefaultMixedPort           uint16            = 7890
+	DefaultIOSTUNMTU           uint32            = 4064
+	DefaultIOSDNSCacheCapacity uint32            = 1024
+	ServiceOOMKiller           string            = "oom-killer"
 )
 
 const (
@@ -173,13 +176,13 @@ func Build(cfg Config) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	outbounds, outboundTags, err := buildOutbounds(cfg)
+	outbounds, outboundTags, err := buildOutbounds(platform, cfg)
 	if err != nil {
 		return nil, err
 	}
 
 	ruleSetTags := collectRuleSetTags(cfg.RuleSets)
-	dnsSection, err := buildDNS(cfg, ruleSetTags)
+	dnsSection, err := buildDNS(platform, cfg, ruleSetTags)
 	if err != nil {
 		return nil, err
 	}
@@ -194,6 +197,9 @@ func Build(cfg Config) ([]byte, error) {
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"route":     routeSection,
+	}
+	if services := buildServices(platform); len(services) > 0 {
+		doc["services"] = services
 	}
 
 	experimental := buildExperimental(cfg, outboundMode)
@@ -331,6 +337,8 @@ func buildInbounds(platform Platform, mode InboundMode, cfg Config) ([]map[strin
 		}
 		if cfg.TUN.MTU > 0 {
 			tunInbound["mtu"] = cfg.TUN.MTU
+		} else if platform == PlatformIOS {
+			tunInbound["mtu"] = DefaultIOSTUNMTU
 		}
 		if len(cfg.TUN.IncludePackage) > 0 {
 			tunInbound["include_package"] = cfg.TUN.IncludePackage
@@ -344,7 +352,7 @@ func buildInbounds(platform Platform, mode InboundMode, cfg Config) ([]map[strin
 	return inbounds, nil
 }
 
-func buildOutbounds(cfg Config) ([]any, map[string]struct{}, error) {
+func buildOutbounds(platform Platform, cfg Config) ([]any, map[string]struct{}, error) {
 	reserved := map[string]struct{}{
 		OutboundDirect: {},
 		OutboundBlock:  {},
@@ -402,6 +410,11 @@ func buildOutbounds(cfg Config) ([]any, map[string]struct{}, error) {
 		testURL = DefaultURLTest
 	}
 
+	probeInterval := "3m"
+	if platform == PlatformIOS {
+		probeInterval = "5m"
+	}
+
 	if len(nodeTags) > 0 {
 		outbounds = append(outbounds,
 			map[string]any{
@@ -409,7 +422,7 @@ func buildOutbounds(cfg Config) ([]any, map[string]struct{}, error) {
 				"tag":       GroupAuto,
 				"outbounds": slices.Clone(nodeTags),
 				"url":       testURL,
-				"interval":  "3m",
+				"interval":  probeInterval,
 				"tolerance": 50,
 			},
 			map[string]any{
@@ -417,7 +430,7 @@ func buildOutbounds(cfg Config) ([]any, map[string]struct{}, error) {
 				"tag":       GroupFallback,
 				"outbounds": slices.Clone(nodeTags),
 				"url":       testURL,
-				"interval":  "3m",
+				"interval":  probeInterval,
 			},
 		)
 		declared[GroupAuto] = struct{}{}
@@ -562,7 +575,7 @@ func buildOutbounds(cfg Config) ([]any, map[string]struct{}, error) {
 	return outbounds, declared, nil
 }
 
-func buildDNS(cfg Config, ruleSetTags map[string]struct{}) (map[string]any, error) {
+func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (map[string]any, error) {
 	servers := make([]map[string]any, 0, 4)
 
 	bootstrapServer := strings.TrimSpace(cfg.DNS.BootstrapServer)
@@ -721,13 +734,31 @@ func buildDNS(cfg Config, ruleSetTags map[string]struct{}) (map[string]any, erro
 		strategy = "prefer_ipv4"
 	}
 
-	return map[string]any{
+	dnsDoc := map[string]any{
 		"servers":         servers,
 		"rules":           dnsRules,
 		"final":           DNSServerRemote,
 		"strategy":        strategy,
 		"reverse_mapping": true,
-	}, nil
+	}
+	if platform == PlatformIOS {
+		dnsDoc["cache_capacity"] = DefaultIOSDNSCacheCapacity
+	}
+	return dnsDoc, nil
+}
+
+func buildServices(platform Platform) []map[string]any {
+	if platform != PlatformIOS {
+		return nil
+	}
+	return []map[string]any{
+		{
+			"type":          C.TypeOOMKiller,
+			"tag":           ServiceOOMKiller,
+			"memory_limit":  "50MB",
+			"safety_margin": "8MB",
+		},
+	}
 }
 
 func buildDirectDNSServer(cfg DNSConfig) (map[string]any, error) {

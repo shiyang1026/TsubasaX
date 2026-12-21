@@ -13,11 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/sizing"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common/json/badoption"
 )
 
@@ -43,7 +45,57 @@ const (
 	TransportAuto        = "auto"
 	TransportFakeTCP     = "faketcp"
 	TransportFakeTCPAuto = "faketcp-auto"
+
+	lowMemDefaultStreamWindow     uint64        = 512 << 10
+	lowMemMaxStreamWindow         uint64        = 1 << 20
+	lowMemDefaultConnWindow       uint64        = 2 << 20
+	lowMemMaxConnWindow           uint64        = 3 << 20
+	lowMemDefaultStreamSendBuffer int           = 256 << 10
+	lowMemMaxStreamSendBuffer     int           = 512 << 10
+	lowMemMaxPaths                int           = 1
+	lowMemDefaultFECMaxGen        int           = 8
+	lowMemMaxFECMaxGen            int           = 16
+	lowMemReorderDepth            int           = 64
+	lowMemDefaultIdleTimeout      time.Duration = 30 * time.Second
+	lowMemMaxIdleTimeout          time.Duration = 60 * time.Second
 )
+
+var (
+	ErrPlaintextPasswordDisallowed = errors.New("plaintext password/via_password is not allowed in low-memory mode; pre-derive a 32-byte psk/via_psk in the host app")
+
+	// lowMemoryTestOverride supports tri-state test overrides: 0=auto, 1=force on, -1=force off.
+	lowMemoryTestOverride atomic.Int32
+	derivePSKMu           sync.Mutex
+)
+
+func isLowMemoryMode() bool {
+	switch lowMemoryTestOverride.Load() {
+	case 1:
+		return true
+	case -1:
+		return false
+	default:
+		return lowMemoryBuild || C.IsIos
+	}
+}
+
+type clampWarning struct {
+	Field     string
+	Requested any
+	Applied   any
+	Reason    string
+}
+
+func DerivePSKHex(password string) (string, error) {
+	if password == "" {
+		return "", errors.New("password must not be empty")
+	}
+	// Serialize 64 MiB Argon2id derivations so concurrent host-app imports never multiply peak RAM.
+	derivePSKMu.Lock()
+	psk := crypto.DerivePSK(password)
+	derivePSKMu.Unlock()
+	return hex.EncodeToString(psk), nil
+}
 
 type Options struct {
 	Server            string             `json:"server,omitempty"`
@@ -120,6 +172,7 @@ type resolvedConfig struct {
 	paths              int
 	hop                time.Duration
 	reorder            bool
+	reorderDepth       int
 	reorderHold        time.Duration
 	cc                 bool
 	ccCompete          bool
@@ -135,6 +188,7 @@ type resolvedConfig struct {
 	idleTimeout        time.Duration
 	disableIdleQuiesce bool
 	eagerStart         bool
+	lowMemory          bool
 	streamWindow       uint64
 	connWindow         uint64
 	streamSendBuffer   int
@@ -193,60 +247,70 @@ func decodePSKString(raw string) ([]byte, error) {
 	return nil, fmt.Errorf("psk must decode to %d bytes (hex or base64)", crypto.PSKSize)
 }
 
-func resolveOptions(opts Options) (resolvedConfig, error) {
+func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	var rc resolvedConfig
+	var warnings []clampWarning
+	lowMem := isLowMemoryMode()
+	rc.lowMemory = lowMem
 
 	if opts.Server != "" {
 		addr := strings.TrimSpace(opts.Server)
 		if opts.ServerPort > 0 {
 			if _, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
-				return rc, errors.New("specify either server as host:port or server with server_port, not both")
+				return rc, nil, errors.New("specify either server as host:port or server with server_port, not both")
 			}
 			addr = net.JoinHostPort(addr, strconv.Itoa(int(opts.ServerPort)))
 		}
 		normalized, err := parseHostPortStrict(addr)
 		if err != nil {
-			return rc, err
+			return rc, nil, err
 		}
 		rc.servers = append(rc.servers, normalized)
 	}
 	for _, extra := range opts.Servers {
 		normalized, err := parseHostPortStrict(extra)
 		if err != nil {
-			return rc, err
+			return rc, nil, err
 		}
 		rc.servers = append(rc.servers, normalized)
 	}
 	if len(rc.servers) == 0 {
-		return rc, errors.New("at least one server address is required")
+		return rc, nil, errors.New("at least one server address is required")
 	}
 
 	if opts.TCPServer != "" {
 		normalized, err := parseHostPortStrict(opts.TCPServer)
 		if err != nil {
-			return rc, fmt.Errorf("tcp_server: %w", err)
+			return rc, nil, fmt.Errorf("tcp_server: %w", err)
 		}
 		rc.tcpServer = normalized
 	} else {
 		rc.tcpServer = rc.servers[0]
 	}
 
+	if lowMem && (opts.Password != "" || opts.ViaPassword != "") {
+		return rc, nil, ErrPlaintextPasswordDisallowed
+	}
+
 	if opts.PSK != "" {
 		decoded, err := decodePSKString(opts.PSK)
 		if err != nil {
-			return rc, err
+			return rc, nil, err
 		}
 		rc.rawPSK = decoded
 	}
 	rc.password = opts.Password
 	if len(rc.rawPSK) == 0 && rc.password == "" {
-		return rc, errors.New("password or psk is required")
+		if lowMem {
+			return rc, nil, errors.New("psk is required in low-memory mode")
+		}
+		return rc, nil, errors.New("password or psk is required")
 	}
 
 	if opts.ViaPSK != "" {
 		decoded, err := decodePSKString(opts.ViaPSK)
 		if err != nil {
-			return rc, fmt.Errorf("via_psk: %w", err)
+			return rc, nil, fmt.Errorf("via_psk: %w", err)
 		}
 		rc.rawViaPSK = decoded
 	}
@@ -259,17 +323,17 @@ func resolveOptions(opts Options) (resolvedConfig, error) {
 	switch rc.transport {
 	case TransportUDP, TransportTCP, TransportAuto, TransportFakeTCP, TransportFakeTCPAuto:
 	default:
-		return rc, fmt.Errorf("invalid transport %q", opts.Transport)
+		return rc, nil, fmt.Errorf("invalid transport %q", opts.Transport)
 	}
 	if (rc.viaPassword != "" || len(rc.rawViaPSK) > 0) && (rc.transport == TransportTCP || rc.transport == TransportAuto) {
-		return rc, fmt.Errorf("via relay chain requires datagram transport, not %q", rc.transport)
+		return rc, nil, fmt.Errorf("via relay chain requires datagram transport, not %q", rc.transport)
 	}
 
 	rc.obfsPrefix = strings.ToLower(strings.TrimSpace(opts.ObfsPrefix))
 	switch rc.obfsPrefix {
 	case "", "none", "tls":
 	default:
-		return rc, fmt.Errorf("invalid obfs_prefix %q", opts.ObfsPrefix)
+		return rc, nil, fmt.Errorf("invalid obfs_prefix %q", opts.ObfsPrefix)
 	}
 	if opts.Obfs != nil {
 		rc.obfs = *opts.Obfs
@@ -284,26 +348,26 @@ func resolveOptions(opts Options) (resolvedConfig, error) {
 	case "":
 	case "quic":
 		if rc.sni == "" {
-			return rc, errors.New("look=quic requires sni")
+			return rc, nil, errors.New("look=quic requires sni")
 		}
 		if rc.obfs {
-			return rc, errors.New("look=quic cannot be combined with obfs")
+			return rc, nil, errors.New("look=quic cannot be combined with obfs")
 		}
 		if rc.transport != TransportUDP && rc.transport != TransportAuto && rc.transport != TransportFakeTCPAuto {
-			return rc, fmt.Errorf("look=quic is incompatible with transport %q", rc.transport)
+			return rc, nil, fmt.Errorf("look=quic is incompatible with transport %q", rc.transport)
 		}
 	case "tls":
 		if rc.sni == "" {
-			return rc, errors.New("look=tls requires sni")
+			return rc, nil, errors.New("look=tls requires sni")
 		}
 		if rc.obfs {
-			return rc, errors.New("look=tls cannot be combined with obfs")
+			return rc, nil, errors.New("look=tls cannot be combined with obfs")
 		}
 		if rc.transport != TransportTCP && rc.transport != TransportFakeTCP {
-			return rc, fmt.Errorf("look=tls is incompatible with transport %q", rc.transport)
+			return rc, nil, fmt.Errorf("look=tls is incompatible with transport %q", rc.transport)
 		}
 	default:
-		return rc, fmt.Errorf("invalid look %q", opts.Look)
+		return rc, nil, fmt.Errorf("invalid look %q", opts.Look)
 	}
 
 	winSpec := strings.TrimSpace(opts.Window)
@@ -312,7 +376,7 @@ func resolveOptions(opts Options) (resolvedConfig, error) {
 	}
 	win, err := relay.ParseWindowIPTotal(winSpec)
 	if err != nil {
-		return rc, fmt.Errorf("window: %w", err)
+		return rc, nil, fmt.Errorf("window: %w", err)
 	}
 	rc.window = win
 
@@ -322,12 +386,12 @@ func resolveOptions(opts Options) (resolvedConfig, error) {
 	}
 	pol, err := relay.ParsePolicy(polSpec)
 	if err != nil {
-		return rc, fmt.Errorf("policy: %w", err)
+		return rc, nil, fmt.Errorf("policy: %w", err)
 	}
 	rc.policy = pol
 
 	if opts.MTU < 0 {
-		return rc, fmt.Errorf("mtu %d must not be negative", opts.MTU)
+		return rc, nil, fmt.Errorf("mtu %d must not be negative", opts.MTU)
 	}
 	rc.mtu = opts.MTU
 	if rc.mtu == 0 {
@@ -335,16 +399,25 @@ func resolveOptions(opts Options) (resolvedConfig, error) {
 	}
 
 	if opts.Paths < 0 || opts.Paths > crypto.MaxPaths {
-		return rc, fmt.Errorf("paths %d out of range 1..%d", opts.Paths, crypto.MaxPaths)
+		return rc, nil, fmt.Errorf("paths %d out of range 1..%d", opts.Paths, crypto.MaxPaths)
 	}
 	rc.paths = opts.Paths
 	if rc.paths == 0 {
 		rc.paths = defaultPaths
 	}
+	if lowMem && rc.paths > lowMemMaxPaths {
+		warnings = append(warnings, clampWarning{
+			Field:     "paths",
+			Requested: rc.paths,
+			Applied:   lowMemMaxPaths,
+			Reason:    "multiWire read queue allocates up to 16 MiB under paths > 1",
+		})
+		rc.paths = lowMemMaxPaths
+	}
 
 	if opts.Hop < 0 || opts.FallbackTimeout < 0 || opts.Keepalive < 0 || opts.Failover < 0 ||
 		opts.ReorderHold < 0 || opts.IdleTimeout < 0 || opts.FECFlushInterval < 0 || opts.FECAdaptInterval < 0 {
-		return rc, errors.New("durations must not be negative")
+		return rc, nil, errors.New("durations must not be negative")
 	}
 	rc.hop = time.Duration(opts.Hop)
 	rc.fallbackTimeout = durationOrDefault(opts.FallbackTimeout, defaultFallbackTimeout)
@@ -352,32 +425,86 @@ func resolveOptions(opts Options) (resolvedConfig, error) {
 	rc.failover = durationOrDefault(opts.Failover, defaultFailover)
 	rc.reorder = boolOrTrue(opts.Reorder)
 	rc.reorderHold = time.Duration(opts.ReorderHold)
+	if lowMem {
+		rc.reorderDepth = lowMemReorderDepth
+	}
 
 	if opts.FECMaxGen < 0 || opts.FECMinRedundancy < 0 || opts.FECMaxRedundancy < 0 {
-		return rc, errors.New("fec parameters must not be negative")
+		return rc, nil, errors.New("fec parameters must not be negative")
 	}
 	if math.IsNaN(opts.FECResidualTarget) || opts.FECResidualTarget < 0 || opts.FECResidualTarget >= 1 {
-		return rc, fmt.Errorf("fec_residual_target %v out of range [0, 1)", opts.FECResidualTarget)
+		return rc, nil, fmt.Errorf("fec_residual_target %v out of range [0, 1)", opts.FECResidualTarget)
 	}
 
 	fecEnabled := boolOrTrue(opts.FEC)
 	fecMaxGen := opts.FECMaxGen
 	if fecMaxGen == 0 {
-		fecMaxGen = defaultFECMaxGen
+		if lowMem {
+			fecMaxGen = lowMemDefaultFECMaxGen
+		} else {
+			fecMaxGen = defaultFECMaxGen
+		}
+	}
+	fecMinRedundancy := opts.FECMinRedundancy
+	fecMaxRedundancy := opts.FECMaxRedundancy
+	if lowMem && fecMaxGen > lowMemMaxFECMaxGen {
+		if fecEnabled {
+			warnings = append(warnings, clampWarning{
+				Field:     "fec_max_gen",
+				Requested: fecMaxGen,
+				Applied:   lowMemMaxFECMaxGen,
+				Reason:    "bound per-generation FEC symbol buffer in low-memory mode",
+			})
+		}
+		fecMaxGen = lowMemMaxFECMaxGen
+	}
+	if lowMem && fecMinRedundancy > fecMaxGen {
+		if fecEnabled {
+			warnings = append(warnings, clampWarning{
+				Field:     "fec_min_redundancy",
+				Requested: fecMinRedundancy,
+				Applied:   fecMaxGen,
+				Reason:    "redundancy cannot exceed clamped fec_max_gen",
+			})
+		}
+		fecMinRedundancy = fecMaxGen
+	}
+	if lowMem && fecMaxRedundancy > fecMaxGen {
+		if fecEnabled {
+			warnings = append(warnings, clampWarning{
+				Field:     "fec_max_redundancy",
+				Requested: fecMaxRedundancy,
+				Applied:   fecMaxGen,
+				Reason:    "redundancy cannot exceed clamped fec_max_gen",
+			})
+		}
+		fecMaxRedundancy = fecMaxGen
 	}
 	fecResidual := opts.FECResidualTarget
 	if fecResidual == 0 {
 		fecResidual = defaultFECResidual
 	}
+	harqEnabled := boolOrTrue(opts.HARQ)
+	if lowMem {
+		if fecEnabled && opts.HARQ != nil && *opts.HARQ {
+			warnings = append(warnings, clampWarning{
+				Field:     "harq",
+				Requested: true,
+				Applied:   false,
+				Reason:    "HARQ retains up to 8 MiB and 4096 generations in upstream relay",
+			})
+		}
+		harqEnabled = false
+	}
 	rc.fec = relay.FECConfig{
 		Enabled:        fecEnabled,
 		MaxGen:         fecMaxGen,
-		MinRedundancy:  opts.FECMinRedundancy,
-		MaxRedundancy:  opts.FECMaxRedundancy,
+		MinRedundancy:  fecMinRedundancy,
+		MaxRedundancy:  fecMaxRedundancy,
 		FlushInterval:  time.Duration(opts.FECFlushInterval),
 		AdaptInterval:  time.Duration(opts.FECAdaptInterval),
 		ResidualTarget: fecResidual,
-		HARQ:           boolOrTrue(opts.HARQ),
+		HARQ:           harqEnabled,
 	}
 
 	rc.calibrate = boolOrTrue(opts.Calibrate)
@@ -394,20 +521,20 @@ func resolveOptions(opts Options) (resolvedConfig, error) {
 	}
 	tunAddr, err := parseIPOrPrefixAddr(tunAddrRaw)
 	if err != nil || !tunAddr.Is4() || tunAddr.IsUnspecified() || tunAddr.IsMulticast() {
-		return rc, fmt.Errorf("invalid tun_addr %q: must be a usable IPv4 address", tunAddrRaw)
+		return rc, nil, fmt.Errorf("invalid tun_addr %q: must be a usable IPv4 address", tunAddrRaw)
 	}
 	rc.tunAddr = tunAddr
 
 	if raw6 := strings.TrimSpace(opts.TunAddr6); raw6 != "" {
 		addr6, parseErr := parseIPOrPrefixAddr(raw6)
 		if parseErr != nil || !addr6.Is6() || addr6.IsUnspecified() || addr6.IsMulticast() {
-			return rc, fmt.Errorf("invalid tun_addr6 %q: must be a usable IPv6 address", raw6)
+			return rc, nil, fmt.Errorf("invalid tun_addr6 %q: must be a usable IPv6 address", raw6)
 		}
 		rc.tunAddr6 = addr6
 	}
 
 	if opts.TunMTU < 0 {
-		return rc, fmt.Errorf("tun_mtu %d must not be negative", opts.TunMTU)
+		return rc, nil, fmt.Errorf("tun_mtu %d must not be negative", opts.TunMTU)
 	}
 	rc.tunMTU = opts.TunMTU
 	if rc.tunMTU == 0 {
@@ -418,7 +545,7 @@ func resolveOptions(opts Options) (resolvedConfig, error) {
 		}
 	}
 	if rc.tunMTU < 576 || rc.tunMTU > 65535 {
-		return rc, fmt.Errorf("tun_mtu %d out of range 576..65535", rc.tunMTU)
+		return rc, nil, fmt.Errorf("tun_mtu %d out of range 576..65535", rc.tunMTU)
 	}
 
 	dnsRaw := strings.TrimSpace(opts.DNSResolver)
@@ -427,28 +554,67 @@ func resolveOptions(opts Options) (resolvedConfig, error) {
 	}
 	dnsAddr, err := netip.ParseAddr(dnsRaw)
 	if err != nil || !dnsAddr.Is4() {
-		return rc, fmt.Errorf("invalid dns_resolver %q: must be an IPv4 address", dnsRaw)
+		return rc, nil, fmt.Errorf("invalid dns_resolver %q: must be an IPv4 address", dnsRaw)
 	}
 	rc.dnsResolver = dnsAddr
 
 	rc.disableIdleQuiesce = opts.DisableIdleQuiesc
-	rc.idleTimeout = durationOrDefault(opts.IdleTimeout, defaultIdleTimeout)
+	if lowMem {
+		rc.idleTimeout = durationOrDefault(opts.IdleTimeout, lowMemDefaultIdleTimeout)
+		if rc.idleTimeout > lowMemMaxIdleTimeout {
+			warnings = append(warnings, clampWarning{
+				Field:     "idle_timeout",
+				Requested: rc.idleTimeout.String(),
+				Applied:   lowMemMaxIdleTimeout.String(),
+				Reason:    "reclaim idle sessions promptly in low-memory mode",
+			})
+			rc.idleTimeout = lowMemMaxIdleTimeout
+		}
+	} else {
+		rc.idleTimeout = durationOrDefault(opts.IdleTimeout, defaultIdleTimeout)
+	}
 	rc.eagerStart = opts.EagerStart
 
 	if opts.StreamSendBuffer < 0 {
-		return rc, fmt.Errorf("stream_send_buffer %d must not be negative", opts.StreamSendBuffer)
+		return rc, nil, fmt.Errorf("stream_send_buffer %d must not be negative", opts.StreamSendBuffer)
 	}
 	rc.streamWindow = opts.StreamWindow
-	if rc.streamWindow == 0 {
-		rc.streamWindow = defaultStreamWindow
-	}
 	rc.connWindow = opts.ConnWindow
-	if rc.connWindow == 0 {
-		rc.connWindow = defaultConnWindow
-	}
 	rc.streamSendBuffer = opts.StreamSendBuffer
-	if rc.streamSendBuffer == 0 {
-		rc.streamSendBuffer = defaultStreamSendBuffer
+	if lowMem {
+		if rc.streamWindow == 0 {
+			rc.streamWindow = lowMemDefaultStreamWindow
+		} else if rc.streamWindow > lowMemMaxStreamWindow {
+			warnings = append(warnings, clampWarning{
+				Field:     "stream_window",
+				Requested: rc.streamWindow,
+				Applied:   lowMemMaxStreamWindow,
+				Reason:    "bound per-stream receive buffer in low-memory mode",
+			})
+			rc.streamWindow = lowMemMaxStreamWindow
+		}
+		if rc.connWindow == 0 {
+			rc.connWindow = lowMemDefaultConnWindow
+		} else if rc.connWindow > lowMemMaxConnWindow {
+			warnings = append(warnings, clampWarning{
+				Field:     "conn_window",
+				Requested: rc.connWindow,
+				Applied:   lowMemMaxConnWindow,
+				Reason:    "bound stripe receiver cap (2*conn_window + 4 MiB) in low-memory mode",
+			})
+			rc.connWindow = lowMemMaxConnWindow
+		}
+		if rc.streamSendBuffer == 0 {
+			rc.streamSendBuffer = lowMemDefaultStreamSendBuffer
+		} else if rc.streamSendBuffer > lowMemMaxStreamSendBuffer {
+			warnings = append(warnings, clampWarning{
+				Field:     "stream_send_buffer",
+				Requested: rc.streamSendBuffer,
+				Applied:   lowMemMaxStreamSendBuffer,
+				Reason:    "bound concurrent stream send buffers in low-memory mode",
+			})
+			rc.streamSendBuffer = lowMemMaxStreamSendBuffer
+		}
 	}
 
 	// Validate effective wire sizing/FEC/transport budget against upstream relay.Config without running Argon2id.
@@ -456,21 +622,21 @@ func resolveOptions(opts Options) (resolvedConfig, error) {
 	switch rc.transport {
 	case TransportTCP:
 		if err := rc.buildStreamRelayConfig(dummyPSK, nil).Validate(); err != nil {
-			return rc, err
+			return rc, nil, err
 		}
 	case TransportAuto:
 		if err := rc.buildRelayConfig(dummyPSK, rc.relayTransport(), nil).Validate(); err != nil {
-			return rc, err
+			return rc, nil, err
 		}
 		if err := rc.buildStreamRelayConfig(dummyPSK, nil).Validate(); err != nil {
-			return rc, err
+			return rc, nil, err
 		}
 	default:
 		if err := rc.buildRelayConfig(dummyPSK, rc.relayTransport(), nil).Validate(); err != nil {
-			return rc, err
+			return rc, nil, err
 		}
 	}
-	return rc, nil
+	return rc, warnings, nil
 }
 
 func parseIPOrPrefixAddr(raw string) (netip.Addr, error) {
@@ -518,6 +684,7 @@ func (rc resolvedConfig) buildRelayConfig(psk []byte, transport string, control 
 		Transport:        transport,
 		Control:          control,
 		Reorder:          rc.reorder,
+		ReorderDepth:     rc.reorderDepth,
 		ReorderHold:      rc.reorderHold,
 		Paths:            rc.paths,
 		Hop:              rc.hop,
@@ -565,20 +732,32 @@ var pskCache = struct {
 	keys: make(map[[sha256.Size]byte][]byte),
 }
 
-func deriveOrUsePSK(rawPSK []byte, password string) []byte {
+func ClearPSKCache() {
+	pskCache.mu.Lock()
+	clear(pskCache.keys)
+	pskCache.mu.Unlock()
+}
+
+func deriveOrUsePSK(rawPSK []byte, password string) ([]byte, error) {
 	if len(rawPSK) == crypto.PSKSize {
-		return bytes.Clone(rawPSK)
+		return bytes.Clone(rawPSK), nil
+	}
+	if isLowMemoryMode() {
+		return nil, ErrPlaintextPasswordDisallowed
+	}
+	if password == "" {
+		return nil, errors.New("password or psk is required")
 	}
 	digest := sha256.Sum256([]byte(password))
 	pskCache.mu.Lock()
 	defer pskCache.mu.Unlock()
 	if cached, ok := pskCache.keys[digest]; ok {
-		return bytes.Clone(cached)
+		return bytes.Clone(cached), nil
 	}
 	derived := crypto.DerivePSK(password)
 	if len(pskCache.keys) >= maxPSKCacheEntries {
 		clear(pskCache.keys)
 	}
 	pskCache.keys[digest] = bytes.Clone(derived)
-	return derived
+	return derived, nil
 }

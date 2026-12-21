@@ -52,6 +52,11 @@ func Plugin() engine.OutboundPlugin {
 				TelemetryPath: TelemetryHandler(outbounds),
 			}
 		},
+		OnMemoryPressure: func(level engine.MemoryPressureLevel) {
+			if level >= engine.MemoryPressureWarning {
+				ClearPSKCache()
+			}
+		},
 	}
 }
 
@@ -102,7 +107,7 @@ type Outbound struct {
 }
 
 func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLogger, tag string, opts Options) (adapter.Outbound, error) {
-	rc, err := resolveOptions(opts)
+	rc, warnings, err := resolveOptions(opts)
 	if err != nil {
 		return nil, fmt.Errorf("tsubasa[%s]: %w", tag, err)
 	}
@@ -114,6 +119,15 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLog
 		slogLogger: slog.Default().With(logging.KeyComponent, "outbound/tsubasa", "tag", tag),
 		networkMgr: service.FromContext[adapter.NetworkManager](ctx),
 		cfg:        rc,
+	}
+	for _, w := range warnings {
+		ob.slogLogger.Warn("clamped tsubasa option for low-memory mode",
+			logging.KeyEvent, "low_memory_option_clamped",
+			"field", w.Field,
+			"requested", w.Requested,
+			"applied", w.Applied,
+			"reason", w.Reason,
+		)
 	}
 	ob.referenced.Store(true)
 	return ob, nil
@@ -439,16 +453,18 @@ func (o *Outbound) resolveUDPServers(ctx context.Context) ([]*net.UDPAddr, error
 }
 
 func (o *Outbound) connectSession(parentCtx context.Context) (*activeSession, error) {
-	psk := deriveOrUsePSK(o.cfg.rawPSK, o.cfg.password)
+	psk, err := deriveOrUsePSK(o.cfg.rawPSK, o.cfg.password)
+	if err != nil {
+		return nil, err
+	}
 	ctrl := o.socketControl()
 
 	sessCtx, sessCancel := context.WithCancel(parentCtx)
-	orig, err := newPacketOriginator(o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver)
+	orig, err := newPacketOriginator(o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver, o.cfg.lowMemory)
 	if err != nil {
 		sessCancel()
 		return nil, err
 	}
-	orig.Start(sessCtx)
 
 	cleanup := func() {
 		sessCancel()
@@ -546,7 +562,10 @@ func (o *Outbound) buildUDPClient(ctx context.Context, orig *packetOriginator, p
 	}
 	relayCfg := o.cfg.buildRelayConfig(psk, o.cfg.relayTransport(), ctrl)
 	if o.cfg.hasVia() {
-		viaPSK := deriveOrUsePSK(o.cfg.rawViaPSK, o.cfg.viaPassword)
+		viaPSK, pskErr := deriveOrUsePSK(o.cfg.rawViaPSK, o.cfg.viaPassword)
+		if pskErr != nil {
+			return nil, pskErr
+		}
 		hopCfg := relayCfg
 		hopCfg.PSK = viaPSK
 		innerCfg := relayCfg
@@ -684,15 +703,17 @@ func (o *Outbound) triggerRuntimeTCPFallback(parentCtx context.Context, oldSess 
 		return true
 	}
 
-	psk := deriveOrUsePSK(o.cfg.rawPSK, o.cfg.password)
+	psk, err := deriveOrUsePSK(o.cfg.rawPSK, o.cfg.password)
+	if err != nil {
+		return true
+	}
 	ctrl := o.socketControl()
 	sessCtx, sessCancel := context.WithCancel(parentCtx)
-	orig, err := newPacketOriginator(o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver)
+	orig, err := newPacketOriginator(o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver, o.cfg.lowMemory)
 	if err != nil {
 		sessCancel()
 		return false
 	}
-	orig.Start(sessCtx)
 
 	dialCtx, dialCancel := context.WithTimeout(parentCtx, o.cfg.fallbackTimeout)
 	sc, mode, err := o.startStreamClient(sessCtx, dialCtx, orig, psk, ctrl)

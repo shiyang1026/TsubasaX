@@ -9,13 +9,23 @@ import (
 	"runtime/debug"
 	"sync"
 
-	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/service/oomkiller"
+	"github.com/sagernet/sing/common/memory"
 
 	"github.com/allrealai/oro-proxy/core/engine"
 )
 
-const defaultGCPercent = 100
+const (
+	defaultGCPercent          = 100
+	defaultLowMemLimitBytes   = int64(oomkiller.DefaultAppleNetworkExtensionMemoryLimit)
+	defaultLowMemReserveBytes = 18 << 20
+	defaultLowMemGCPercent    = 30
+	defaultLowMemMaxProcs     = 2
+
+	MemoryPressureNormal   int32 = 0
+	MemoryPressureWarning  int32 = 1
+	MemoryPressureCritical int32 = 2
+)
 
 type SetupOptions struct {
 	BasePath         string
@@ -24,6 +34,19 @@ type SetupOptions struct {
 	FixAndroidStack  bool
 	MemoryLimitBytes int64
 	GCPercent        int32
+	MaxProcs         int32
+}
+
+type MemoryStats struct {
+	HeapAlloc        int64
+	HeapInuse        int64
+	HeapIdle         int64
+	HeapReleased     int64
+	HeapSys          int64
+	ProcessFootprint int64
+	AvailableMemory  int64
+	NumGoroutine     int32
+	GoMaxProcs       int32
 }
 
 type runtimeSetup struct {
@@ -38,11 +61,31 @@ type runtimeSetup struct {
 var (
 	setupMu    sync.RWMutex
 	setupState runtimeSetup
+
+	activeServicesMu sync.Mutex
+	activeServices   = make(map[*BoxService]struct{})
 )
 
 func init() {
 	debug.SetPanicOnFault(true)
 	debug.SetTraceback("all")
+}
+
+func computeSoftMemoryLimit(limitBytes int64, lowMem bool) int64 {
+	if limitBytes <= 0 {
+		return 0
+	}
+	softLimit := (limitBytes / 5) * 4
+	if lowMem {
+		reserved := max(limitBytes-defaultLowMemReserveBytes, limitBytes/2)
+		if reserved < softLimit {
+			softLimit = reserved
+		}
+	}
+	if softLimit == 0 {
+		softLimit = limitBytes
+	}
+	return softLimit
 }
 
 func Setup(options *SetupOptions) error {
@@ -72,29 +115,35 @@ func Setup(options *SetupOptions) error {
 	}
 	setupMu.Unlock()
 
+	lowMem := engine.IsLowMemory()
 	limitBytes := options.MemoryLimitBytes
 	gcPercent := int(options.GCPercent)
-	if limitBytes == 0 && C.IsIos {
-		limitBytes = oomkiller.DefaultAppleNetworkExtensionMemoryLimit
+	maxProcs := int(options.MaxProcs)
+
+	if lowMem {
+		if limitBytes == 0 {
+			limitBytes = defaultLowMemLimitBytes
+		}
 		if gcPercent == 0 {
-			gcPercent = oomkiller.DefaultAppleNetworkExtensionGCPercent
+			gcPercent = defaultLowMemGCPercent
+		}
+		if maxProcs == 0 {
+			maxProcs = defaultLowMemMaxProcs
 		}
 	}
+
 	if limitBytes > 0 {
-		softLimit := (limitBytes / 5) * 4
-		if softLimit == 0 {
-			softLimit = limitBytes
-		}
+		softLimit := computeSoftMemoryLimit(limitBytes, lowMem)
 		if gcPercent <= 0 {
 			gcPercent = defaultGCPercent
 		}
-		engine.ApplyMemoryPolicy(softLimit, gcPercent)
+		engine.ApplyRuntimeMemoryPolicy(softLimit, gcPercent, maxProcs)
 	} else {
 		debug.SetMemoryLimit(math.MaxInt64)
 		if gcPercent <= 0 {
 			gcPercent = defaultGCPercent
 		}
-		engine.ApplyMemoryPolicy(0, gcPercent)
+		engine.ApplyRuntimeMemoryPolicy(0, gcPercent, maxProcs)
 	}
 	return nil
 }
@@ -103,6 +152,78 @@ func currentSetup() runtimeSetup {
 	setupMu.RLock()
 	defer setupMu.RUnlock()
 	return setupState
+}
+
+func registerService(s *BoxService) {
+	if s == nil {
+		return
+	}
+	activeServicesMu.Lock()
+	activeServices[s] = struct{}{}
+	activeServicesMu.Unlock()
+}
+
+func unregisterService(s *BoxService) {
+	if s == nil {
+		return
+	}
+	activeServicesMu.Lock()
+	delete(activeServices, s)
+	activeServicesMu.Unlock()
+}
+
+func toEnginePressureLevel(level int32) engine.MemoryPressureLevel {
+	switch {
+	case level >= MemoryPressureCritical:
+		return engine.MemoryPressureCritical
+	case level >= MemoryPressureWarning:
+		return engine.MemoryPressureWarning
+	default:
+		return engine.MemoryPressureNormal
+	}
+}
+
+func FreeOSMemory() {
+	debug.FreeOSMemory()
+}
+
+func HandleMemoryPressure(level int32) {
+	activeServicesMu.Lock()
+	services := make([]*BoxService, 0, len(activeServices))
+	for s := range activeServices {
+		services = append(services, s)
+	}
+	activeServicesMu.Unlock()
+
+	engineLevel := toEnginePressureLevel(level)
+	extraPlugins := make([]engine.OutboundPlugin, 0, len(services))
+	for _, s := range services {
+		extraPlugins = append(extraPlugins, s.reclaimMemory(engineLevel)...)
+	}
+	engine.RunProcessMemoryReclaim(engineLevel, extraPlugins...)
+}
+
+func ReadMemoryStats() *MemoryStats {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return &MemoryStats{
+		HeapAlloc:        clampUint64ToInt64(ms.HeapAlloc),
+		HeapInuse:        clampUint64ToInt64(ms.HeapInuse),
+		HeapIdle:         clampUint64ToInt64(ms.HeapIdle),
+		HeapReleased:     clampUint64ToInt64(ms.HeapReleased),
+		HeapSys:          clampUint64ToInt64(ms.HeapSys),
+		ProcessFootprint: clampUint64ToInt64(memory.Total()),
+		AvailableMemory:  clampUint64ToInt64(memory.Available()),
+		NumGoroutine:     clampInt32(runtime.NumGoroutine()),
+		GoMaxProcs:       clampInt32(runtime.GOMAXPROCS(0)),
+	}
+}
+
+func clampUint64ToInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
 }
 
 func Version() string {

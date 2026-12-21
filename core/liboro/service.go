@@ -54,7 +54,9 @@ func NewService(configContent string, platformInterface PlatformInterface) (*Box
 	if err != nil {
 		return nil, err
 	}
-	return &BoxService{instance: instance}, nil
+	svc := &BoxService{instance: instance}
+	registerService(svc)
+	return svc, nil
 }
 
 func (s *BoxService) Start() error {
@@ -68,6 +70,7 @@ func (s *BoxService) Start() error {
 }
 
 func (s *BoxService) Close() error {
+	unregisterService(s)
 	s.mu.Lock()
 	instance := s.instance
 	s.mu.Unlock()
@@ -87,6 +90,22 @@ func (s *BoxService) CloseIdleConnections() {
 	if b := instance.Box(); b != nil {
 		b.CloseIdleConnections()
 	}
+}
+
+func (s *BoxService) reclaimMemory(level engine.MemoryPressureLevel) []engine.OutboundPlugin {
+	s.mu.Lock()
+	instance := s.instance
+	s.mu.Unlock()
+	if instance == nil {
+		return nil
+	}
+	return instance.ReclaimMemory(level)
+}
+
+func (s *BoxService) HandleMemoryPressure(level int32) {
+	engineLevel := toEnginePressureLevel(level)
+	extra := s.reclaimMemory(engineLevel)
+	engine.RunProcessMemoryReclaim(engineLevel, extra...)
 }
 
 type platformLogWriter struct {
