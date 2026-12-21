@@ -9,7 +9,7 @@ import (
 	"net/http"
 )
 
-//go:embed assets/index.html assets/app.css assets/app.js
+//go:embed assets/index.html assets/app.css assets/app.js assets/logo.svg
 var embeddedAssets embed.FS
 
 type PageData struct {
