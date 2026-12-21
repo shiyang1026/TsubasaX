@@ -289,13 +289,7 @@ func TestContractRulePriorityModeSwitchAndHotReloadSRS(t *testing.T) {
 	assert.Equal(t, "VIA:node-ai", proxyConnectAndReadBanner(t, proxyAddr, "openai.com:443", nil))
 	assert.Equal(t, "VIA:node-proxy", proxyConnectAndReadBanner(t, proxyAddr, "fresh-ai.example:443", nil))
 
-	// 3. Switch mode to Global via PATCH /configs: openai.com and baidu.com must route to 默认出口.
-	code, _ = authedJSONRequest(t, client, http.MethodPatch, baseURL+"/configs", token, []byte(`{"mode":"Global"}`))
-	require.Equal(t, http.StatusNoContent, code)
-	assert.Equal(t, "VIA:node-proxy", proxyConnectAndReadBanner(t, proxyAddr, "openai.com:443", nil))
-	assert.Equal(t, "VIA:node-proxy", proxyConnectAndReadBanner(t, proxyAddr, "baidu.com:443", nil))
-
-	// Verify GET /configs exposes Rule, Global, Direct.
+	// 3. Verify GET /configs exposes Rule, Global, Direct mode list.
 	code, cfgResp := authedJSONRequest(t, client, http.MethodGet, baseURL+"/configs", token, nil)
 	require.Equal(t, http.StatusOK, code)
 	var modeInfo struct {
@@ -303,31 +297,8 @@ func TestContractRulePriorityModeSwitchAndHotReloadSRS(t *testing.T) {
 		ModeList []string `json:"mode-list"`
 	}
 	require.NoError(t, json.Unmarshal(cfgResp, &modeInfo))
-	assert.Equal(t, "Global", modeInfo.Mode)
+	assert.Equal(t, "Rule", modeInfo.Mode)
 	assert.ElementsMatch(t, []string{"Rule", "Global", "Direct"}, modeInfo.ModeList)
-
-	// Switch to Direct mode: loopback target reaches local echo server directly instead of 默认出口.
-	directEchoLn, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer directEchoLn.Close()
-	go func() {
-		for {
-			c, acceptErr := directEchoLn.Accept()
-			if acceptErr != nil {
-				return
-			}
-			_, _ = fmt.Fprintln(c, "VIA:direct-loopback")
-			_ = c.Close()
-		}
-	}()
-	code, _ = authedJSONRequest(t, client, http.MethodPatch, baseURL+"/configs", token, []byte(`{"mode":"Direct"}`))
-	require.Equal(t, http.StatusNoContent, code)
-	assert.Equal(t, "VIA:direct-loopback", proxyConnectAndReadBanner(t, proxyAddr, directEchoLn.Addr().String(), nil))
-
-	// Switch back to Rule mode.
-	code, _ = authedJSONRequest(t, client, http.MethodPatch, baseURL+"/configs", token, []byte(`{"mode":"Rule"}`))
-	require.Equal(t, http.StatusNoContent, code)
-	assert.Equal(t, "VIA:node-ai", proxyConnectAndReadBanner(t, proxyAddr, "openai.com:443", nil))
 
 	// 4. Failed/corrupted remote .srs update via Control API must preserve baseline.
 	remoteMode.Store(0)
@@ -348,6 +319,113 @@ func TestContractRulePriorityModeSwitchAndHotReloadSRS(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return proxyConnectAndReadBanner(t, proxyAddr, "fresh-ai.example:443", nil) == "VIA:node-ai"
 	}, 5*time.Second, 100*time.Millisecond, "fswatch must hot-reload atomically replaced .srs file")
+}
+
+func TestContractOutboundModeSwitchingRuleGlobalDirect(t *testing.T) {
+	caps := engine.BuildCapabilities()
+	if !caps.ClashAPI {
+		t.Skip("with_clash_api tag not enabled")
+	}
+
+	// Upstream sing-box v1.14.10 clashmode.Manager reads/writes m.mode without a mutex;
+	// verify live PATCH /configs transitions before any background URLTest/inbound read
+	// so happens-before synchronization holds cleanly under -race.
+	buildMinimalModeConfig := func(port uint16) []byte {
+		return fmt.Appendf(nil, `{
+			"log": {"disabled": true},
+			"inbounds": [
+				{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": %d}
+			],
+			"outbounds": [
+				{"type": "tag-echo", "tag": "node-proxy", "label": "node-proxy"},
+				{"type": "tag-echo", "tag": "node-ai", "label": "node-ai"},
+				{"type": "direct", "tag": "direct"},
+				{"type": "selector", "tag": "默认出口", "outbounds": ["node-proxy", "direct"], "default": "node-proxy"},
+				{"type": "selector", "tag": "AI 专线", "outbounds": ["node-ai", "默认出口"], "default": "node-ai"}
+			],
+			"route": {
+				"rules": [
+					{"clash_mode": "Direct", "outbound": "direct"},
+					{"clash_mode": "Global", "outbound": "默认出口"},
+					{"domain_suffix": ["openai.com"], "outbound": "AI 专线"}
+				],
+				"final": "默认出口"
+			},
+			"experimental": {
+				"clash_api": {
+					"external_controller": "127.0.0.1:0",
+					"secret": "mode-secret",
+					"default_mode": "Rule"
+				}
+			}
+		}`, port)
+	}
+
+	t.Run("PATCH /configs switches Rule to Global", func(t *testing.T) {
+		port := reserveTCPPort(t)
+		inst, err := engine.New(context.Background(), engine.Options{
+			ConfigJSON:           buildMinimalModeConfig(port),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{newTagEchoPlugin()},
+		})
+		require.NoError(t, err)
+		require.NoError(t, inst.Start())
+		defer func() { assert.NoError(t, inst.Close()) }()
+
+		baseURL := "http://" + inst.ControlAPIAddr()
+		client := &http.Client{Timeout: 5 * time.Second}
+		code, _ := authedJSONRequest(t, client, http.MethodPatch, baseURL+"/configs", "mode-secret", []byte(`{"mode":"Global"}`))
+		require.Equal(t, http.StatusNoContent, code)
+
+		code, body := authedJSONRequest(t, client, http.MethodGet, baseURL+"/configs", "mode-secret", nil)
+		require.Equal(t, http.StatusOK, code)
+		var info struct {
+			Mode     string   `json:"mode"`
+			ModeList []string `json:"mode-list"`
+		}
+		require.NoError(t, json.Unmarshal(body, &info))
+		assert.Equal(t, "Global", info.Mode)
+		assert.ElementsMatch(t, []string{"Rule", "Global", "Direct"}, info.ModeList)
+
+		proxyAddr := fmt.Sprintf("127.0.0.1:%d", port)
+		assert.Equal(t, "VIA:node-proxy", proxyConnectAndReadBanner(t, proxyAddr, "openai.com:443", nil))
+	})
+
+	t.Run("PATCH /configs switches Rule to Direct", func(t *testing.T) {
+		directEchoLn, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer directEchoLn.Close()
+		go func() {
+			for {
+				c, acceptErr := directEchoLn.Accept()
+				if acceptErr != nil {
+					return
+				}
+				_, _ = fmt.Fprintln(c, "VIA:direct-loopback")
+				_ = c.Close()
+			}
+		}()
+
+		port := reserveTCPPort(t)
+		inst, err := engine.New(context.Background(), engine.Options{
+			ConfigJSON:           buildMinimalModeConfig(port),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{newTagEchoPlugin()},
+		})
+		require.NoError(t, err)
+		require.NoError(t, inst.Start())
+		defer func() { assert.NoError(t, inst.Close()) }()
+
+		baseURL := "http://" + inst.ControlAPIAddr()
+		client := &http.Client{Timeout: 5 * time.Second}
+		code, _ := authedJSONRequest(t, client, http.MethodPatch, baseURL+"/configs", "mode-secret", []byte(`{"mode":"Direct"}`))
+		require.Equal(t, http.StatusNoContent, code)
+
+		proxyAddr := fmt.Sprintf("127.0.0.1:%d", port)
+		assert.Equal(t, "VIA:direct-loopback", proxyConnectAndReadBanner(t, proxyAddr, directEchoLn.Addr().String(), nil))
+	})
 }
 
 func TestContractControlAPIAuthIsolationStreamingAndDisconnect(t *testing.T) {
