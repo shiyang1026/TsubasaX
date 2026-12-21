@@ -1,22 +1,59 @@
+pub mod config_render;
+pub mod core_supervisor;
+pub mod error;
+pub mod platform;
+pub mod port_allocator;
+pub mod security;
+pub mod service_host;
+pub mod snapshot;
+pub mod state_machine;
+pub mod ui_watchdog;
+
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use oro_ipc::transport::DEFAULT_IO_TIMEOUT;
-use oro_ipc::{
-    CoreLifecycleAck, CoreState, Endpoint, ErrorCode, FrameConfig, HandlerFuture, HandshakeAck,
-    HelperStatus, InboundMode, IpcError, IpcServer, ModeState, NetworkSnapshotInfo, OutboundMode,
-    PROTOCOL_VERSION, PeerIdentity, ProtocolError, RecoveryItem, RecoveryReport, Request,
-    RequestHandler, Response, ServerConfig,
-};
-use tokio::sync::{Mutex, watch};
+#[cfg(unix)]
+use oro_ipc::transport::UnixPeerPolicy;
+#[cfg(windows)]
+use oro_ipc::transport::WindowsAclPolicy;
+use oro_ipc::{Endpoint, FrameConfig, IpcError, IpcServer, ServerConfig};
+use tokio::sync::{mpsc, oneshot, watch};
 
-pub const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use core_supervisor::{
+    BackoffPolicy, CoreExitStatus, CoreLaunchSpec, CoreSupervisorBackend, ManagedCoreProcess,
+    ProcessCoreBackend, SpawnedCore,
+};
+pub use error::HelperError;
+pub use platform::{
+    PlatformBackends, ProcessInspector, SystemProxyBackend, SystemProxySnapshot, TunNetworkBackend,
+    TunNetworkSnapshot, TunPrepareSpec, TunRollbackReport, UserContext,
+};
+pub use port_allocator::{
+    EmptyExclusionProvider, PortAllocation, PortAllocator, PortExclusionProvider, PortProbe,
+    PortRange, SystemPortProbe, parse_netsh_excluded_port_ranges,
+};
+pub use security::{BinaryVerifier, DefaultBinaryVerifier, PathPolicy};
+pub use service_host::HostEvent;
+pub use snapshot::{PersistedNetworkSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotStore};
+pub use state_machine::{
+    HELPER_VERSION, HelperRuntime, RuntimeConfig, RuntimeIpcAdapter, default_core_binary_path,
+    default_state_dir,
+};
+pub use ui_watchdog::{DEFAULT_UI_CRASH_GRACE, UiCrashPolicy, UiWatchdog};
 
 #[derive(Debug, Clone)]
 pub struct HelperConfig {
     pub endpoint: Endpoint,
     pub frame: FrameConfig,
     pub io_timeout: Duration,
+    pub service_mode: bool,
+    #[cfg(windows)]
+    pub additional_user_sids: Vec<String>,
+    #[cfg(unix)]
+    pub additional_allowed_uids: Vec<u32>,
+    #[cfg(unix)]
+    pub socket_mode: u32,
 }
 
 impl Default for HelperConfig {
@@ -25,353 +62,63 @@ impl Default for HelperConfig {
             endpoint: Endpoint::default_local(),
             frame: FrameConfig::default(),
             io_timeout: DEFAULT_IO_TIMEOUT,
+            service_mode: false,
+            #[cfg(windows)]
+            additional_user_sids: Vec::new(),
+            #[cfg(unix)]
+            additional_allowed_uids: Vec::new(),
+            #[cfg(unix)]
+            socket_mode: 0o600,
         }
-    }
-}
-
-struct HelperState {
-    core_state: CoreState,
-    core_pid: Option<u32>,
-    core_started_at_ms: Option<u64>,
-    active_config_path: Option<String>,
-    inbound_mode: InboundMode,
-    outbound_mode: OutboundMode,
-    network_snapshot: Option<NetworkSnapshotInfo>,
-    snapshot_seq: u64,
-    last_error: Option<String>,
-}
-
-impl Default for HelperState {
-    fn default() -> Self {
-        Self {
-            core_state: CoreState::Stopped,
-            core_pid: None,
-            core_started_at_ms: None,
-            active_config_path: None,
-            inbound_mode: InboundMode::Off,
-            outbound_mode: OutboundMode::Rule,
-            network_snapshot: None,
-            snapshot_seq: 0,
-            last_error: None,
-        }
-    }
-}
-
-pub struct HelperRuntime {
-    started_at: Instant,
-    state: Mutex<HelperState>,
-}
-
-impl Default for HelperRuntime {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HelperRuntime {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            started_at: Instant::now(),
-            state: Mutex::new(HelperState::default()),
-        }
-    }
-
-    async fn handle_request(
-        &self,
-        peer: &PeerIdentity,
-        request: Request,
-    ) -> Result<Response, ProtocolError> {
-        match request {
-            Request::Handshake {
-                client_name,
-                client_version,
-            } => {
-                tracing::info!(
-                    event = "client_handshake",
-                    client_name = %client_name,
-                    client_version = %client_version,
-                    peer_pid = ?peer.pid,
-                    "completed ipc client handshake"
-                );
-                Ok(Response::HandshakeAck(HandshakeAck {
-                    helper_version: HELPER_VERSION.to_string(),
-                    protocol_version: PROTOCOL_VERSION,
-                    platform: std::env::consts::OS.to_string(),
-                    capabilities: vec![
-                        "lifecycle".to_string(),
-                        "mode_switch".to_string(),
-                        "status".to_string(),
-                        "network_recovery".to_string(),
-                    ],
-                }))
-            }
-            Request::Ping => Ok(Response::Pong {
-                server_time_ms: unix_timestamp_ms(),
-            }),
-            Request::GetStatus => Ok(self.get_status().await),
-            Request::StartCore {
-                config_path,
-                inbound_mode,
-                outbound_mode,
-                ..
-            } => {
-                self.start_core(config_path, inbound_mode, outbound_mode)
-                    .await
-            }
-            Request::StopCore { .. } => self.stop_core().await,
-            Request::RestartCore { config_path, .. } => self.restart_core(config_path).await,
-            Request::ReloadConfig { config_path } => self.reload_config(config_path).await,
-            Request::SetInboundMode { mode } => Ok(self.set_inbound_mode(mode).await),
-            Request::SetOutboundMode { mode } => Ok(self.set_outbound_mode(mode).await),
-            Request::CaptureNetworkSnapshot => Ok(self.capture_snapshot().await),
-            Request::RecoverNetwork { force } => Ok(self.recover_network(force).await),
-        }
-    }
-
-    async fn get_status(&self) -> Response {
-        let state = self.state.lock().await;
-        Response::Status(HelperStatus {
-            helper_version: HELPER_VERSION.to_string(),
-            helper_pid: std::process::id(),
-            uptime_secs: self.started_at.elapsed().as_secs(),
-            core_state: state.core_state,
-            core_pid: state.core_pid,
-            active_config_path: state.active_config_path.clone(),
-            inbound_mode: state.inbound_mode.clone(),
-            outbound_mode: state.outbound_mode,
-            network_snapshot_present: state.network_snapshot.is_some(),
-            last_error: state.last_error.clone(),
-        })
-    }
-
-    async fn start_core(
-        &self,
-        config_path: String,
-        inbound_mode: InboundMode,
-        outbound_mode: OutboundMode,
-    ) -> Result<Response, ProtocolError> {
-        let mut state = self.state.lock().await;
-        if matches!(state.core_state, CoreState::Running | CoreState::Starting) {
-            return Err(ProtocolError::new(
-                ErrorCode::InvalidState,
-                "core is already running",
-                false,
-            ));
-        }
-
-        if inbound_mode != InboundMode::Off && state.network_snapshot.is_none() {
-            let snapshot = next_snapshot(&mut state);
-            state.network_snapshot = Some(snapshot);
-        }
-
-        let started_at_ms = unix_timestamp_ms();
-        state.core_state = CoreState::Running;
-        state.core_pid = None;
-        state.core_started_at_ms = Some(started_at_ms);
-        state.active_config_path = Some(config_path.clone());
-        state.inbound_mode = inbound_mode;
-        state.outbound_mode = outbound_mode;
-        state.last_error = None;
-
-        tracing::info!(
-            event = "core_started",
-            config_path = %config_path,
-            mode = ?state.outbound_mode,
-            "transitioned core runtime state to running"
-        );
-
-        Ok(Response::CoreLifecycle(CoreLifecycleAck {
-            state: state.core_state,
-            core_pid: state.core_pid,
-            started_at_ms: state.core_started_at_ms,
-        }))
-    }
-
-    async fn stop_core(&self) -> Result<Response, ProtocolError> {
-        let mut state = self.state.lock().await;
-        if state.core_state == CoreState::Stopped {
-            return Err(ProtocolError::new(
-                ErrorCode::InvalidState,
-                "core is already stopped",
-                false,
-            ));
-        }
-
-        state.core_state = CoreState::Stopped;
-        state.core_pid = None;
-        state.core_started_at_ms = None;
-
-        tracing::info!(
-            event = "core_stopped",
-            "transitioned core runtime state to stopped"
-        );
-
-        Ok(Response::CoreLifecycle(CoreLifecycleAck {
-            state: state.core_state,
-            core_pid: None,
-            started_at_ms: None,
-        }))
-    }
-
-    async fn restart_core(&self, config_path: String) -> Result<Response, ProtocolError> {
-        let mut state = self.state.lock().await;
-        if state.core_state == CoreState::Stopped {
-            return Err(ProtocolError::new(
-                ErrorCode::InvalidState,
-                "cannot restart core while stopped; call start_core instead",
-                false,
-            ));
-        }
-
-        let started_at_ms = unix_timestamp_ms();
-        state.core_state = CoreState::Running;
-        state.core_pid = None;
-        state.core_started_at_ms = Some(started_at_ms);
-        state.active_config_path = Some(config_path.clone());
-        state.last_error = None;
-
-        tracing::info!(
-            event = "core_restarted",
-            config_path = %config_path,
-            "restarted core runtime state"
-        );
-
-        Ok(Response::CoreLifecycle(CoreLifecycleAck {
-            state: state.core_state,
-            core_pid: state.core_pid,
-            started_at_ms: state.core_started_at_ms,
-        }))
-    }
-
-    async fn reload_config(&self, config_path: String) -> Result<Response, ProtocolError> {
-        let mut state = self.state.lock().await;
-        if state.core_state != CoreState::Running {
-            return Err(ProtocolError::new(
-                ErrorCode::InvalidState,
-                "cannot reload config while core is not running",
-                false,
-            ));
-        }
-
-        state.active_config_path = Some(config_path.clone());
-        tracing::info!(
-            event = "core_config_reloaded",
-            config_path = %config_path,
-            "reloaded core configuration"
-        );
-
-        Ok(Response::CoreLifecycle(CoreLifecycleAck {
-            state: state.core_state,
-            core_pid: state.core_pid,
-            started_at_ms: state.core_started_at_ms,
-        }))
-    }
-
-    async fn set_inbound_mode(&self, mode: InboundMode) -> Response {
-        let mut state = self.state.lock().await;
-        if mode != InboundMode::Off && state.network_snapshot.is_none() {
-            let snapshot = next_snapshot(&mut state);
-            state.network_snapshot = Some(snapshot);
-        }
-        state.inbound_mode = mode;
-
-        tracing::info!(
-            event = "inbound_mode_updated",
-            inbound = ?state.inbound_mode,
-            "updated helper inbound takeover mode"
-        );
-
-        Response::ModeState(ModeState {
-            inbound_mode: state.inbound_mode.clone(),
-            outbound_mode: state.outbound_mode,
-        })
-    }
-
-    async fn set_outbound_mode(&self, mode: OutboundMode) -> Response {
-        let mut state = self.state.lock().await;
-        state.outbound_mode = mode;
-
-        tracing::info!(
-            event = "outbound_mode_updated",
-            mode = ?state.outbound_mode,
-            "updated helper outbound routing mode"
-        );
-
-        Response::ModeState(ModeState {
-            inbound_mode: state.inbound_mode.clone(),
-            outbound_mode: state.outbound_mode,
-        })
-    }
-
-    async fn capture_snapshot(&self) -> Response {
-        let mut state = self.state.lock().await;
-        let snapshot = next_snapshot(&mut state);
-        state.network_snapshot = Some(snapshot.clone());
-
-        tracing::info!(
-            event = "network_snapshot_captured",
-            snapshot_id = %snapshot.snapshot_id,
-            "captured host network state snapshot"
-        );
-        Response::NetworkSnapshot(snapshot)
-    }
-
-    async fn recover_network(&self, force: bool) -> Response {
-        let mut state = self.state.lock().await;
-        let snapshot = state.network_snapshot.take();
-
-        if snapshot.is_none() && !force {
-            tracing::warn!(
-                event = "network_recovery_skipped",
-                "skipped network recovery because no snapshot was present and force=false"
-            );
-            return Response::Recovery(RecoveryReport {
-                recovered: false,
-                restored_items: Vec::new(),
-                warnings: vec![
-                    "no network snapshot captured; pass force=true to execute blind cleanup"
-                        .to_string(),
-                ],
-            });
-        }
-
-        let mut restored_items = vec![
-            RecoveryItem::SystemProxy,
-            RecoveryItem::Dns,
-            RecoveryItem::Routes,
-        ];
-        if force || matches!(state.inbound_mode, InboundMode::Tun { .. }) {
-            restored_items.push(RecoveryItem::Firewall);
-            restored_items.push(RecoveryItem::TunInterface);
-        }
-        state.inbound_mode = InboundMode::Off;
-
-        tracing::info!(
-            event = "network_recovered",
-            force = force,
-            restored_count = restored_items.len(),
-            "restored host network settings"
-        );
-
-        Response::Recovery(RecoveryReport {
-            recovered: true,
-            restored_items,
-            warnings: Vec::new(),
-        })
-    }
-}
-
-impl RequestHandler for HelperRuntime {
-    fn handle<'a>(&'a self, peer: &'a PeerIdentity, request: Request) -> HandlerFuture<'a> {
-        Box::pin(async move { self.handle_request(peer, request).await })
     }
 }
 
 pub fn bind_server(config: HelperConfig) -> Result<IpcServer, IpcError> {
-    let server_config = ServerConfig::new(config.endpoint)
+    let mut server_config = ServerConfig::new(config.endpoint)
         .with_frame_config(config.frame)
         .with_io_timeout(config.io_timeout);
+
+    #[cfg(windows)]
+    {
+        let mut acl = if config.service_mode {
+            WindowsAclPolicy::service_with_active_console_user()
+        } else {
+            WindowsAclPolicy::current_user_and_system()
+        };
+        for sid in config.additional_user_sids {
+            acl = acl.with_additional_user_sid(sid);
+        }
+        server_config = server_config.with_acl(acl);
+    }
+
+    #[cfg(unix)]
+    {
+        let mut policy = UnixPeerPolicy::current_user_and_root();
+        if config.service_mode && config.additional_allowed_uids.is_empty() {
+            policy = policy.with_local_authenticated_users();
+        }
+        for uid in config.additional_allowed_uids {
+            policy = policy.with_uid(uid);
+        }
+        let socket_mode = if config.service_mode && config.socket_mode == 0o600 {
+            #[cfg(target_os = "macos")]
+            {
+                0o666
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                0o660
+            }
+        } else {
+            config.socket_mode
+        };
+        let parent_dir_mode = if config.service_mode { 0o755 } else { 0o700 };
+        server_config = server_config
+            .with_authorizer(Arc::new(policy))
+            .with_socket_mode(socket_mode)
+            .with_parent_dir_mode(parent_dir_mode);
+    }
+
     IpcServer::bind(server_config)
 }
 
@@ -381,23 +128,52 @@ pub async fn run_server(
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), IpcError> {
     let server = bind_server(config)?;
-    server.serve(runtime, shutdown).await
+    let result = server
+        .serve(Arc::new(RuntimeIpcAdapter(Arc::clone(&runtime))), shutdown)
+        .await;
+    runtime.shutdown().await;
+    result
 }
 
-fn next_snapshot(state: &mut HelperState) -> NetworkSnapshotInfo {
-    state.snapshot_seq = state.snapshot_seq.saturating_add(1);
-    NetworkSnapshotInfo {
-        snapshot_id: format!("snap-{}", state.snapshot_seq),
-        captured_at_ms: unix_timestamp_ms(),
-        has_system_proxy: true,
-        has_dns: true,
-        has_routes: true,
+pub async fn run_server_with_host_events(
+    config: HelperConfig,
+    runtime: Arc<HelperRuntime>,
+    mut host_events: mpsc::UnboundedReceiver<HostEvent>,
+    ready_signal: Option<oneshot::Sender<()>>,
+) -> Result<(), IpcError> {
+    if let Err(err) = runtime.initialize().await {
+        tracing::error!(
+            event = "helper_init_failed",
+            err = %err,
+            "failed to initialize oro-helper state directory or startup recovery"
+        );
     }
-}
 
-fn unix_timestamp_ms() -> u64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
+    let server = bind_server(config)?;
+    if let Some(ready_tx) = ready_signal {
+        let _ = ready_tx.send(());
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let runtime_for_events = Arc::clone(&runtime);
+    let event_task = tokio::spawn(async move {
+        while let Some(event) = host_events.recv().await {
+            let is_stop = matches!(event, HostEvent::Stop | HostEvent::Preshutdown);
+            runtime_for_events.handle_host_event(event).await;
+            if is_stop {
+                let _ = shutdown_tx.send(true);
+                break;
+            }
+        }
+    });
+
+    let serve_result = server
+        .serve(
+            Arc::new(RuntimeIpcAdapter(Arc::clone(&runtime))),
+            shutdown_rx,
+        )
+        .await;
+    runtime.shutdown().await;
+    event_task.abort();
+    serve_result
 }

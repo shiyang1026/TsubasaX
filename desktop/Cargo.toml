@@ -15,6 +15,7 @@ version = "0.1.0"
 [workspace.dependencies]
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+getrandom = "0.4"
 gpui-kit = { version = "1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 oro-ipc = { path = "crates/oro-ipc" }
 oro-logging = { path = "crates/oro-logging" }
@@ -28,12 +29,17 @@ tokio-util = { version = "0.7", default-features = false, features = ["codec"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+windows-service = "0.8"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinInet",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
 ] }
 

@@ -3,9 +3,9 @@ use std::time::Duration;
 use crate::codec::FramedTransport;
 use crate::error::IpcError;
 use crate::protocol::{
-    CoreLifecycleAck, HandshakeAck, HelperStatus, InboundMode, ModeState, NetworkSnapshotInfo,
-    OutboundMode, RecoveryReport, Request, RequestEnvelope, Response, ResponseEnvelope,
-    ResponseResult,
+    ControlApiCredentials, CoreLifecycleAck, HandshakeAck, HelperStatus, InboundMode, ModeState,
+    NetworkSnapshotInfo, OutboundMode, RecoveryReport, Request, RequestEnvelope, Response,
+    ResponseEnvelope, ResponseResult,
 };
 use crate::transport::{ClientConfig, ClientStream, connect_client};
 
@@ -216,6 +216,13 @@ impl IpcClient {
         match self.request(Request::RecoverNetwork { force }).await? {
             Response::Recovery(report) => Ok(report),
             other => Err(unexpected_response("recovery", &other)),
+        }
+    }
+
+    pub async fn get_control_api_credentials(&mut self) -> Result<ControlApiCredentials, IpcError> {
+        match self.request(Request::GetControlApiCredentials).await? {
+            Response::ControlApiCredentials(creds) => Ok(creds),
+            other => Err(unexpected_response("control_api_credentials", &other)),
         }
     }
 

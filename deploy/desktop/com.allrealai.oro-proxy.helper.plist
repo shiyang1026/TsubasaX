@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.allrealai.oro-proxy.helper</string>
+    <key>BundleProgram</key>
+    <string>Contents/Library/HelperTools/oro-helper</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>Contents/Library/HelperTools/oro-helper</string>
+        <string>--service</string>
+        <string>--endpoint</string>
+        <string>/var/run/oro-proxy/oro-helper.sock</string>
+        <string>--state-dir</string>
+        <string>/Library/Application Support/OroProxy/state</string>
+        <string>--allowed-root</string>
+        <string>/Library/Application Support/OroProxy</string>
+        <string>--log-format</string>
+        <string>json</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>com.allrealai.oro-proxy</string>
+    </array>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/OroProxy/oro-helper.log</string>
+</dict>
+</plist>

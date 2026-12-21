@@ -19,7 +19,9 @@ pub use self::unix::{UnixIpcListener, UnixPeerPolicy};
 #[cfg(windows)]
 pub use self::windows::WindowsIpcListener;
 #[cfg(windows)]
-pub use self::windows_acl::{SYSTEM_SID, WindowsAclPolicy};
+pub use self::windows_acl::{
+    SYSTEM_SID, WindowsAclPolicy, active_console_user_sid, current_process_user_sid,
+};
 
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
@@ -111,13 +113,18 @@ impl fmt::Display for Endpoint {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerIdentity {
+    pub connection_id: u64,
     pub pid: Option<u32>,
     #[cfg(unix)]
     pub uid: u32,
     #[cfg(unix)]
     pub gid: u32,
+    #[cfg(target_os = "macos")]
+    pub audit_token: Option<[u32; 8]>,
     #[cfg(windows)]
     pub verified_by_dacl: bool,
+    #[cfg(windows)]
+    pub user_sid: Option<String>,
 }
 
 pub trait PeerAuthorizer: Send + Sync {
@@ -140,6 +147,9 @@ impl PeerAuthorizer for DefaultPeerAuthorizer {
             }
             if peer.pid.is_none() {
                 return Err("peer process id could not be determined".to_string());
+            }
+            if peer.user_sid.is_none() {
+                return Err("peer user SID could not be determined".to_string());
             }
             Ok(())
         }
@@ -166,6 +176,8 @@ pub struct ServerConfig {
     pub authorizer: Arc<dyn PeerAuthorizer>,
     #[cfg(unix)]
     pub socket_mode: u32,
+    #[cfg(unix)]
+    pub parent_dir_mode: u32,
     #[cfg(windows)]
     pub acl: WindowsAclPolicy,
 }
@@ -181,6 +193,8 @@ impl ServerConfig {
             authorizer: Arc::new(DefaultPeerAuthorizer),
             #[cfg(unix)]
             socket_mode: 0o600,
+            #[cfg(unix)]
+            parent_dir_mode: 0o700,
             #[cfg(windows)]
             acl: WindowsAclPolicy::current_user_and_system(),
         }
@@ -214,6 +228,13 @@ impl ServerConfig {
     #[must_use]
     pub const fn with_socket_mode(mut self, socket_mode: u32) -> Self {
         self.socket_mode = socket_mode;
+        self
+    }
+
+    #[cfg(unix)]
+    #[must_use]
+    pub const fn with_parent_dir_mode(mut self, parent_dir_mode: u32) -> Self {
+        self.parent_dir_mode = parent_dir_mode;
         self
     }
 

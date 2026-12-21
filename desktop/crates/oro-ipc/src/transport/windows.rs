@@ -6,7 +6,10 @@ use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 
 use crate::error::IpcError;
-use crate::transport::windows_acl::{build_sddl, client_process_id, create_secure_pipe_server};
+use crate::transport::windows_acl::{
+    active_console_user_sid, build_sddl_and_allowed_sids, client_process_id,
+    create_secure_pipe_server, process_user_sid,
+};
 use crate::transport::{ClientConfig, Endpoint, PeerAuthorizer, PeerIdentity, ServerConfig};
 
 const PIPE_PREFIX: &str = r"\\.\pipe\";
@@ -44,6 +47,8 @@ pub fn validate_pipe_name(name: &str) -> Result<(), IpcError> {
 pub struct WindowsIpcListener {
     pipe_name: String,
     sddl: String,
+    allowed_sids: Vec<String>,
+    allow_dynamic_console_user: bool,
     pending_server: Option<NamedPipeServer>,
     authorizer: Arc<dyn PeerAuthorizer>,
 }
@@ -52,18 +57,22 @@ impl WindowsIpcListener {
     pub fn bind(config: &ServerConfig) -> Result<Self, IpcError> {
         let Endpoint::WindowsNamedPipe(pipe_name) = &config.endpoint;
         validate_pipe_name(pipe_name)?;
-        let sddl = build_sddl(&config.acl)?;
+        let (sddl, allowed_sids) = build_sddl_and_allowed_sids(&config.acl)?;
         let pending_server = create_secure_pipe_server(pipe_name, &sddl, true)?;
 
         tracing::info!(
             event = "windows_pipe_bound",
             endpoint = %pipe_name,
+            allowed_sid_count = allowed_sids.len(),
+            dynamic_console_user = config.acl.allow_interactive_console,
             "bound windows named pipe listener with protected DACL"
         );
 
         Ok(Self {
             pipe_name: pipe_name.clone(),
             sddl,
+            allowed_sids,
+            allow_dynamic_console_user: config.acl.allow_interactive_console,
             pending_server: Some(pending_server),
             authorizer: Arc::clone(&config.authorizer),
         })
@@ -101,9 +110,41 @@ impl WindowsIpcListener {
         }
 
         let pid = client_process_id(&connected)?;
+        // Query peer user SID via process token at accept() time (ImpersonateNamedPipeClient
+        // fails with ERROR_CANNOT_IMPERSONATE before the first ReadFile on Windows), then re-check
+        // GetNamedPipeClientProcessId to mitigate PID-reuse TOCTOU.
+        let user_sid = process_user_sid(pid)?;
+        if client_process_id(&connected)? != pid {
+            drop(connected);
+            return Err(IpcError::Unauthorized {
+                reason: "named pipe client pid changed during token verification".to_string(),
+            });
+        }
+        let allowed_static = self
+            .allowed_sids
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&user_sid));
+        let allowed_dynamic = self.allow_dynamic_console_user
+            && active_console_user_sid()
+                .is_ok_and(|console_sid| console_sid.eq_ignore_ascii_case(&user_sid));
+        if !allowed_static && !allowed_dynamic {
+            tracing::warn!(
+                event = "ipc_peer_sid_rejected",
+                peer_pid = pid,
+                peer_sid = %user_sid,
+                "rejected windows named pipe peer whose SID is outside ACL policy"
+            );
+            drop(connected);
+            return Err(IpcError::Unauthorized {
+                reason: format!("peer SID {user_sid} is not in allowed ACL set"),
+            });
+        }
+
         let peer = PeerIdentity {
+            connection_id: 0,
             pid: Some(pid),
             verified_by_dacl: true,
+            user_sid: Some(user_sid),
         };
 
         if let Err(reason) = self.authorizer.authorize(&peer) {

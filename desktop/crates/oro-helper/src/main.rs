@@ -1,49 +1,114 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::time::Duration;
 
-use oro_helper::{HelperConfig, HelperRuntime, run_server};
+use oro_helper::{
+    HelperConfig, HelperRuntime, HostEvent, PathPolicy, RuntimeConfig, UiCrashPolicy,
+    default_core_binary_path, default_state_dir, run_server_with_host_events,
+};
 use oro_ipc::Endpoint;
 use oro_logging::LogFormat;
-use tokio::sync::watch;
+use tokio::sync::mpsc;
 
-struct CliOptions {
-    endpoint: Endpoint,
-    log_format: LogFormat,
-    log_filter: String,
-    show_help: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Foreground,
+    Service,
+    #[cfg(windows)]
+    InstallService,
+    #[cfg(windows)]
+    UninstallService,
+    Help,
 }
 
+#[derive(Debug)]
+struct CliOptions {
+    endpoint: Endpoint,
+    core_binary: PathBuf,
+    state_dir: PathBuf,
+    allowed_roots: Vec<PathBuf>,
+    ui_crash_policy: UiCrashPolicy,
+    mode: RunMode,
+    #[cfg(windows)]
+    additional_user_sids: Vec<String>,
+    #[cfg(unix)]
+    additional_allowed_uids: Vec<u32>,
+    log_format: LogFormat,
+    log_filter: String,
+}
+
+#[allow(clippy::too_many_lines)]
 fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> {
     let mut endpoint = Endpoint::default_local();
+    let mut core_binary = default_core_binary_path();
+    let mut state_dir = default_state_dir();
+    let mut allowed_roots = Vec::new();
+    let mut ui_crash_policy = UiCrashPolicy::default();
+    let mut mode = RunMode::Foreground;
+    #[cfg(windows)]
+    let mut additional_user_sids = Vec::new();
+    #[cfg(unix)]
+    let mut additional_allowed_uids = Vec::new();
     let mut log_format = LogFormat::Auto;
     let mut log_filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
-    let mut show_help = false;
 
     let mut iter = args;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                show_help = true;
+                mode = RunMode::Help;
                 break;
             }
             "--endpoint" => {
-                let Some(raw) = iter.next() else {
-                    return Err("--endpoint requires a value".to_string());
-                };
+                let raw = next_value(&mut iter, "--endpoint")?;
                 endpoint = Endpoint::from_raw(&raw).map_err(|err| err.to_string())?;
             }
+            "--core-binary" => {
+                let raw = next_value(&mut iter, "--core-binary")?;
+                core_binary = PathBuf::from(raw);
+            }
+            "--state-dir" => {
+                let raw = next_value(&mut iter, "--state-dir")?;
+                state_dir = PathBuf::from(raw);
+            }
+            "--allowed-root" => {
+                let raw = next_value(&mut iter, "--allowed-root")?;
+                allowed_roots.push(PathBuf::from(raw));
+            }
+            "--ui-crash-policy" => {
+                let raw = next_value(&mut iter, "--ui-crash-policy")?;
+                ui_crash_policy = parse_ui_crash_policy(&raw)?;
+            }
+            "--service" => {
+                mode = RunMode::Service;
+            }
+            #[cfg(windows)]
+            "--install-service" => {
+                mode = RunMode::InstallService;
+            }
+            #[cfg(windows)]
+            "--uninstall-service" => {
+                mode = RunMode::UninstallService;
+            }
+            #[cfg(windows)]
+            "--allow-user-sid" => {
+                additional_user_sids.push(next_value(&mut iter, "--allow-user-sid")?);
+            }
+            #[cfg(unix)]
+            "--allow-uid" => {
+                let raw = next_value(&mut iter, "--allow-uid")?;
+                let uid = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --allow-uid value: {raw}"))?;
+                additional_allowed_uids.push(uid);
+            }
             "--log-format" => {
-                let Some(raw) = iter.next() else {
-                    return Err("--log-format requires a value".to_string());
-                };
+                let raw = next_value(&mut iter, "--log-format")?;
                 log_format = LogFormat::from_str(&raw).map_err(|err| err.to_string())?;
             }
             "--log-level" => {
-                let Some(raw) = iter.next() else {
-                    return Err("--log-level requires a value".to_string());
-                };
-                log_filter = raw;
+                log_filter = next_value(&mut iter, "--log-level")?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -51,30 +116,155 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
 
     Ok(CliOptions {
         endpoint,
+        core_binary,
+        state_dir,
+        allowed_roots,
+        ui_crash_policy,
+        mode,
+        #[cfg(windows)]
+        additional_user_sids,
+        #[cfg(unix)]
+        additional_allowed_uids,
         log_format,
         log_filter,
-        show_help,
     })
 }
 
-async fn wait_for_termination_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm.recv() => {}
-            }
-            return;
-        }
-    }
-    let _ = tokio::signal::ctrl_c().await;
+fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    iter.next()
+        .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn parse_ui_crash_policy(raw: &str) -> Result<UiCrashPolicy, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "keep" || trimmed == "keep-alive" {
+        return Ok(UiCrashPolicy::KeepCoreAlive);
+    }
+    if let Some(secs_raw) = trimmed.strip_prefix("rollback:") {
+        let secs = secs_raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --ui-crash-policy duration: {raw}"))?;
+        return Ok(UiCrashPolicy::RollbackAfterGrace(Duration::from_secs(secs)));
+    }
+    if trimmed == "rollback" {
+        return Ok(UiCrashPolicy::default());
+    }
+    Err(format!(
+        "unsupported --ui-crash-policy '{raw}'; expected 'rollback', 'rollback:<secs>', or 'keep'"
+    ))
+}
+
+#[cfg(windows)]
+fn format_ui_crash_policy(policy: UiCrashPolicy) -> String {
+    match policy {
+        UiCrashPolicy::KeepCoreAlive => "keep".to_string(),
+        UiCrashPolicy::RollbackAfterGrace(dur) => format!("rollback:{}", dur.as_secs()),
+    }
+}
+
+fn build_configs(cli: &CliOptions) -> (HelperConfig, RuntimeConfig) {
+    let is_service = cli.mode == RunMode::Service;
+    let helper_cfg = HelperConfig {
+        endpoint: cli.endpoint.clone(),
+        service_mode: is_service,
+        #[cfg(windows)]
+        additional_user_sids: cli.additional_user_sids.clone(),
+        #[cfg(unix)]
+        additional_allowed_uids: cli.additional_allowed_uids.clone(),
+        ..HelperConfig::default()
+    };
+
+    let mut allowed_roots = cli.allowed_roots.clone();
+    if is_service && allowed_roots.is_empty() {
+        // Privileged service mode must never leave path roots unconstrained.
+        allowed_roots.push(cli.state_dir.clone());
+    }
+    let path_policy = if is_service {
+        PathPolicy::strict_with_allowed_roots(allowed_roots)
+    } else {
+        PathPolicy::with_allowed_roots(allowed_roots)
+    };
+
+    let runtime_cfg = RuntimeConfig {
+        core_binary_path: cli.core_binary.clone(),
+        state_dir: cli.state_dir.clone(),
+        path_policy,
+        ui_crash_policy: cli.ui_crash_policy,
+        ..RuntimeConfig::default()
+    };
+    (helper_cfg, runtime_cfg)
+}
+
+fn run_foreground(helper_cfg: HelperConfig, runtime_cfg: RuntimeConfig) -> ExitCode {
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("failed to build tokio runtime");
+        return ExitCode::FAILURE;
+    };
+
+    rt.block_on(async move {
+        let (events_tx, events_rx) = mpsc::unbounded_channel::<HostEvent>();
+        #[cfg(unix)]
+        oro_helper::service_host::unix::spawn_unix_signal_bridge(events_tx);
+        #[cfg(windows)]
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = events_tx.send(HostEvent::Stop);
+        });
+
+        let runtime = HelperRuntime::new(runtime_cfg);
+        match run_server_with_host_events(helper_cfg, runtime, events_rx, None).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                tracing::error!(
+                    event = "helper_fatal_error",
+                    err = %err,
+                    "oro-helper terminated with error"
+                );
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+#[cfg(windows)]
+fn run_windows_install_service(cli: &CliOptions) -> ExitCode {
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("failed to resolve current oro-helper executable path");
+        return ExitCode::FAILURE;
+    };
+    let mut args = vec![
+        std::ffi::OsString::from("--endpoint"),
+        std::ffi::OsString::from(cli.endpoint.to_string()),
+        std::ffi::OsString::from("--state-dir"),
+        cli.state_dir.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--core-binary"),
+        cli.core_binary.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--ui-crash-policy"),
+        std::ffi::OsString::from(format_ui_crash_policy(cli.ui_crash_policy)),
+        std::ffi::OsString::from("--log-level"),
+        std::ffi::OsString::from(&cli.log_filter),
+    ];
+    for root in &cli.allowed_roots {
+        args.push(std::ffi::OsString::from("--allowed-root"));
+        args.push(root.as_os_str().to_os_string());
+    }
+    for sid in &cli.additional_user_sids {
+        args.push(std::ffi::OsString::from("--allow-user-sid"));
+        args.push(std::ffi::OsString::from(sid));
+    }
+    match oro_helper::service_host::windows::install_service(&exe, &args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("install service failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode {
     let cli = match parse_args(std::env::args().skip(1)) {
         Ok(cli) => cli,
         Err(err) => {
@@ -83,17 +273,21 @@ async fn main() -> ExitCode {
         }
     };
 
-    if cli.show_help {
+    if cli.mode == RunMode::Help {
         println!(
-            "Usage: oro-helper [--endpoint <path|pipe>] [--log-format auto|json|pretty] [--log-level <filter>]"
+            "Usage: oro-helper [--endpoint <path|pipe>] [--core-binary <path>] [--state-dir <dir>] [--allowed-root <dir>] [--ui-crash-policy rollback[:secs]|keep] [--service] [--log-format auto|json|pretty] [--log-level <filter>]"
         );
         return ExitCode::SUCCESS;
     }
 
     let log_cfg = oro_logging::Config {
         component: "oro-helper".to_string(),
-        format: cli.log_format,
-        filter: cli.log_filter,
+        format: if cli.mode == RunMode::Service {
+            LogFormat::Json
+        } else {
+            cli.log_format
+        },
+        filter: cli.log_filter.clone(),
         ..oro_logging::Config::default()
     };
     let _log_guard = match oro_logging::init(&log_cfg) {
@@ -104,27 +298,56 @@ async fn main() -> ExitCode {
         }
     };
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        wait_for_termination_signal().await;
-        let _ = shutdown_tx.send(true);
-    });
-
-    let config = HelperConfig {
-        endpoint: cli.endpoint,
-        ..HelperConfig::default()
-    };
-    let runtime = Arc::new(HelperRuntime::new());
-
-    match run_server(config, runtime, shutdown_rx).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            tracing::error!(
-                event = "helper_fatal_error",
-                err = %err,
-                "oro-helper terminated with error"
-            );
-            ExitCode::FAILURE
-        }
+    #[cfg(windows)]
+    if cli.mode == RunMode::InstallService {
+        return run_windows_install_service(&cli);
     }
+
+    #[cfg(windows)]
+    if cli.mode == RunMode::UninstallService {
+        return match oro_helper::service_host::windows::uninstall_service() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("uninstall service failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let (helper_cfg, runtime_cfg) = build_configs(&cli);
+
+    #[cfg(windows)]
+    if cli.mode == RunMode::Service {
+        let result = oro_helper::service_host::windows::run_as_windows_service(
+            move |events_rx, ready_tx| {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| {
+                        oro_helper::HelperError::ServiceHost(format!(
+                            "failed to build service tokio runtime: {err}"
+                        ))
+                    })?;
+                rt.block_on(async move {
+                    let runtime = HelperRuntime::new(runtime_cfg);
+                    run_server_with_host_events(helper_cfg, runtime, events_rx, Some(ready_tx))
+                        .await
+                        .map_err(|err| oro_helper::HelperError::ServiceHost(err.to_string()))
+                })
+            },
+        );
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                tracing::error!(
+                    event = "windows_service_dispatch_failed",
+                    err = %err,
+                    "failed to run oro-helper as Windows service"
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    run_foreground(helper_cfg, runtime_cfg)
 }

@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::net::{UnixListener, UnixStream};
@@ -18,6 +18,7 @@ const ROOT_UID: u32 = 0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnixPeerPolicy {
     allowed_uids: Vec<u32>,
+    allow_all_local_users_with_audit: bool,
 }
 
 impl UnixPeerPolicy {
@@ -28,12 +29,32 @@ impl UnixPeerPolicy {
         if current != ROOT_UID {
             allowed_uids.push(ROOT_UID);
         }
-        Self { allowed_uids }
+        Self {
+            allowed_uids,
+            allow_all_local_users_with_audit: false,
+        }
     }
 
     #[must_use]
     pub const fn only_uids(allowed_uids: Vec<u32>) -> Self {
-        Self { allowed_uids }
+        Self {
+            allowed_uids,
+            allow_all_local_users_with_audit: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_uid(mut self, uid: u32) -> Self {
+        if !self.allowed_uids.contains(&uid) {
+            self.allowed_uids.push(uid);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_local_authenticated_users(mut self) -> Self {
+        self.allow_all_local_users_with_audit = true;
+        self
     }
 
     #[must_use]
@@ -46,6 +67,18 @@ impl PeerAuthorizer for UnixPeerPolicy {
     fn authorize(&self, peer: &PeerIdentity) -> Result<(), String> {
         if self.allowed_uids.contains(&peer.uid) {
             return Ok(());
+        }
+        if self.allow_all_local_users_with_audit && peer.pid.is_some() {
+            #[cfg(target_os = "macos")]
+            {
+                if peer.audit_token.is_some() {
+                    return Ok(());
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return Ok(());
+            }
         }
         Err(format!(
             "peer uid {} is not in allowed uid set {:?}",
@@ -76,12 +109,21 @@ pub fn validate_socket_path(path: &Path) -> Result<(), IpcError> {
             "unix socket path exceeds {MAX_UNIX_SOCKET_PATH_BYTES} bytes"
         )));
     }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(IpcError::InvalidEndpoint(
+            "unix socket path must not contain parent directory traversal segments".to_string(),
+        ));
+    }
     Ok(())
 }
 
 pub struct UnixIpcListener {
     listener: UnixListener,
     path: PathBuf,
+    bound_identity: (u64, u64),
     authorizer: Arc<dyn PeerAuthorizer>,
 }
 
@@ -89,7 +131,7 @@ impl UnixIpcListener {
     pub fn bind(config: &ServerConfig) -> Result<Self, IpcError> {
         let Endpoint::UnixSocket(path) = &config.endpoint;
         validate_socket_path(path)?;
-        ensure_private_parent_dir(path)?;
+        ensure_private_parent_dir(path, config.parent_dir_mode)?;
         ensure_safe_socket_slot(path)?;
 
         let listener = UnixListener::bind(path)?;
@@ -97,6 +139,13 @@ impl UnixIpcListener {
             let _ = remove_if_socket(path);
             return Err(IpcError::Io(err));
         }
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = remove_if_socket(path);
+                return Err(IpcError::Io(err));
+            }
+        };
 
         tracing::info!(
             event = "unix_listener_bound",
@@ -108,6 +157,7 @@ impl UnixIpcListener {
         Ok(Self {
             listener,
             path: path.clone(),
+            bound_identity: (meta.dev(), meta.ino()),
             authorizer: Arc::clone(&config.authorizer),
         })
     }
@@ -116,10 +166,15 @@ impl UnixIpcListener {
         let (stream, _) = self.listener.accept().await?;
         let cred = stream.peer_cred()?;
         let pid = cred.pid().and_then(|raw| u32::try_from(raw).ok());
+        #[cfg(target_os = "macos")]
+        let audit_token = read_macos_peer_audit_token(&stream);
         let peer = PeerIdentity {
+            connection_id: 0,
             pid,
             uid: cred.uid(),
             gid: cred.gid(),
+            #[cfg(target_os = "macos")]
+            audit_token,
         };
 
         if let Err(reason) = self.authorizer.authorize(&peer) {
@@ -153,7 +208,7 @@ impl UnixIpcListener {
 
 impl Drop for UnixIpcListener {
     fn drop(&mut self) {
-        if let Err(err) = remove_if_socket(&self.path) {
+        if let Err(err) = remove_if_same_socket(&self.path, self.bound_identity) {
             tracing::warn!(
                 event = "unix_socket_cleanup_failed",
                 endpoint = %self.path.display(),
@@ -161,6 +216,46 @@ impl Drop for UnixIpcListener {
                 "failed to remove unix socket during listener drop"
             );
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_peer_audit_token(stream: &UnixStream) -> Option<[u32; 8]> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::fd::AsRawFd;
+
+    const SOL_LOCAL: i32 = 0;
+    const LOCAL_PEERTOKEN: i32 = 0x0006;
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn getsockopt(
+            socket: i32,
+            level: i32,
+            option_name: i32,
+            option_value: *mut c_void,
+            option_len: *mut u32,
+        ) -> i32;
+    }
+
+    let mut token = [0u32; 8];
+    let mut len = u32::try_from(size_of::<[u32; 8]>()).ok()?;
+    // SAFETY: `stream.as_raw_fd()` is an open Unix domain socket fd and `token` is a writable 32-byte buffer.
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_LOCAL,
+            LOCAL_PEERTOKEN,
+            token.as_mut_ptr().cast::<c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 && usize::try_from(len).ok() == Some(size_of::<[u32; 8]>()) {
+        Some(token)
+    } else {
+        None
     }
 }
 
@@ -173,7 +268,7 @@ pub async fn connect_unix(config: &ClientConfig) -> Result<UnixStream, IpcError>
         .map_err(IpcError::Io)
 }
 
-fn ensure_private_parent_dir(path: &Path) -> Result<(), IpcError> {
+fn ensure_private_parent_dir(path: &Path, create_mode: u32) -> Result<(), IpcError> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
@@ -206,7 +301,7 @@ fn ensure_private_parent_dir(path: &Path) -> Result<(), IpcError> {
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => DirBuilder::new()
             .recursive(true)
-            .mode(0o700)
+            .mode(create_mode)
             .create(parent)
             .map_err(IpcError::Io),
         Err(err) => Err(IpcError::Io(err)),
@@ -243,6 +338,19 @@ fn ensure_safe_socket_slot(path: &Path) -> Result<(), IpcError> {
 fn remove_if_socket(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_if_same_socket(path: &Path, expected_identity: (u64, u64)) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.file_type().is_socket() && (meta.dev(), meta.ino()) == expected_identity =>
+        {
+            fs::remove_file(path)
+        }
         Ok(_) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),

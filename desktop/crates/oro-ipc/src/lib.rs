@@ -9,9 +9,10 @@ pub use client::IpcClient;
 pub use codec::{DEFAULT_MAX_FRAME_LEN, FRAME_HEADER_LEN, FrameConfig, FramedTransport};
 pub use error::IpcError;
 pub use protocol::{
-    CoreLifecycleAck, CoreState, ErrorCode, HandshakeAck, HelperStatus, InboundMode, ModeState,
-    NetworkSnapshotInfo, OutboundMode, PROTOCOL_VERSION, ProtocolError, RecoveryItem,
-    RecoveryReport, Request, RequestEnvelope, Response, ResponseEnvelope, ResponseResult,
+    ControlApiCredentials, CoreLifecycleAck, CoreState, ErrorCode, HandshakeAck, HelperStatus,
+    InboundMode, ModeState, NetworkSnapshotInfo, OutboundMode, PROTOCOL_VERSION, ProtocolError,
+    RecoveryItem, RecoveryReport, Request, RequestEnvelope, Response, ResponseEnvelope,
+    ResponseResult,
 };
 pub use server::{HandlerFuture, IpcServer, RequestHandler};
 pub use transport::{

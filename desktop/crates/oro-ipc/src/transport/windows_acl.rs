@@ -20,12 +20,16 @@ use windows_sys::Win32::Security::{
     TokenUser,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::core::PWSTR;
 
 use crate::error::IpcError;
 
 pub const SYSTEM_SID: &str = "S-1-5-18";
+const NO_ACTIVE_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
 
 // Reject broad well-known SIDs (Everyone, Anonymous, Authenticated Users, Builtin Users).
 const DISALLOWED_CLIENT_SIDS: &[&str] = &["S-1-1-0", "S-1-5-7", "S-1-5-11", "S-1-5-32-545"];
@@ -34,6 +38,7 @@ const DISALLOWED_CLIENT_SIDS: &[&str] = &["S-1-1-0", "S-1-5-7", "S-1-5-11", "S-1
 pub struct WindowsAclPolicy {
     pub allow_system: bool,
     pub allow_current_user: bool,
+    pub allow_interactive_console: bool,
     pub additional_user_sids: Vec<String>,
 }
 
@@ -43,6 +48,7 @@ impl WindowsAclPolicy {
         Self {
             allow_system: true,
             allow_current_user: true,
+            allow_interactive_console: false,
             additional_user_sids: Vec::new(),
         }
     }
@@ -51,6 +57,23 @@ impl WindowsAclPolicy {
     pub fn with_additional_user_sid(mut self, sid: impl Into<String>) -> Self {
         self.additional_user_sids.push(sid.into());
         self
+    }
+
+    // In Windows Service mode (Session 0 LocalSystem), boot-time startup may occur before any user
+    // logs in; grant INTERACTIVE (IU, S-1-5-4) least-privilege GRGW in the kernel DACL and enforce
+    // dynamic active console user SID verification at accept() time.
+    #[must_use]
+    pub fn service_with_active_console_user() -> Self {
+        let mut policy = Self {
+            allow_system: true,
+            allow_current_user: true,
+            allow_interactive_console: true,
+            additional_user_sids: Vec::new(),
+        };
+        if let Ok(console_sid) = active_console_user_sid() {
+            policy = policy.with_additional_user_sid(console_sid);
+        }
+        policy
     }
 }
 
@@ -92,12 +115,56 @@ pub fn current_process_user_sid() -> Result<String, IpcError> {
         return Err(IpcError::Io(io::Error::last_os_error()));
     }
     let token = OwnedHandle(raw_token);
+    token_user_sid(token.0)
+}
 
+pub fn active_console_user_sid() -> Result<String, IpcError> {
+    // SAFETY: WTSGetActiveConsoleSessionId has no preconditions and returns 0xFFFFFFFF when none exists.
+    #[allow(unsafe_code)]
+    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+    if session_id == NO_ACTIVE_CONSOLE_SESSION {
+        return Err(IpcError::InvalidAcl(
+            "no active interactive console session available".to_string(),
+        ));
+    }
+
+    let mut raw_token: HANDLE = ptr::null_mut();
+    // SAFETY: WTSQueryUserToken writes an owned primary token handle on success.
+    #[allow(unsafe_code)]
+    let ok = unsafe { WTSQueryUserToken(session_id, &raw mut raw_token) };
+    if ok == FALSE {
+        return Err(IpcError::Io(io::Error::last_os_error()));
+    }
+    let token = OwnedHandle(raw_token);
+    token_user_sid(token.0)
+}
+
+pub fn process_user_sid(pid: u32) -> Result<String, IpcError> {
+    // SAFETY: OpenProcess returns null on error or an exclusively owned process handle on success.
+    #[allow(unsafe_code)]
+    let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    if raw_proc.is_null() {
+        return Err(IpcError::Io(io::Error::last_os_error()));
+    }
+    let proc_handle = OwnedHandle(raw_proc);
+
+    let mut raw_token: HANDLE = ptr::null_mut();
+    // SAFETY: `proc_handle.0` is a valid process handle opened with PROCESS_QUERY_LIMITED_INFORMATION.
+    #[allow(unsafe_code)]
+    let opened = unsafe { OpenProcessToken(proc_handle.0, TOKEN_QUERY, &raw mut raw_token) };
+    if opened == FALSE {
+        return Err(IpcError::Io(io::Error::last_os_error()));
+    }
+    let token = OwnedHandle(raw_token);
+    token_user_sid(token.0)
+}
+
+fn token_user_sid(token: HANDLE) -> Result<String, IpcError> {
     let mut needed: u32 = 0;
     // SAFETY: Querying required buffer length with null buffer and zero length is documented Win32 usage.
     #[allow(unsafe_code)]
     let probe =
-        unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &raw mut needed) };
+        unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &raw mut needed) };
     if probe == FALSE {
         // SAFETY: Reading thread-local Win32 error code immediately after failed Win32 call.
         #[allow(unsafe_code)]
@@ -126,7 +193,7 @@ pub fn current_process_user_sid() -> Result<String, IpcError> {
     #[allow(unsafe_code)]
     let ok = unsafe {
         GetTokenInformation(
-            token.0,
+            token,
             TokenUser,
             aligned_buf.as_mut_ptr().cast::<c_void>(),
             byte_len,
@@ -147,7 +214,7 @@ pub fn current_process_user_sid() -> Result<String, IpcError> {
     let sid: PSID = unsafe { (*aligned_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     if sid.is_null() {
         return Err(IpcError::InvalidAcl(
-            "current process token has null user SID".to_string(),
+            "process token has null user SID".to_string(),
         ));
     }
 
@@ -195,6 +262,13 @@ pub fn validate_sid_string(sid: &str) -> Result<(), IpcError> {
 }
 
 pub fn build_sddl(policy: &WindowsAclPolicy) -> Result<String, IpcError> {
+    let (sddl, _) = build_sddl_and_allowed_sids(policy)?;
+    Ok(sddl)
+}
+
+pub fn build_sddl_and_allowed_sids(
+    policy: &WindowsAclPolicy,
+) -> Result<(String, Vec<String>), IpcError> {
     let mut aces: Vec<(&'static str, String)> = Vec::new();
     let mut seen_sids: Vec<String> = Vec::new();
 
@@ -208,6 +282,11 @@ pub fn build_sddl(policy: &WindowsAclPolicy) -> Result<String, IpcError> {
             aces.push(("GA", current.clone()));
             seen_sids.push(current);
         }
+    }
+    if policy.allow_interactive_console {
+        // IU (Interactive Users) excludes network, anonymous, and batch logons while allowing
+        // newly logged-in desktop users after Session 0 boot; accept() still checks exact active user SID.
+        aces.push(("GRGW", "IU".to_string()));
     }
     for extra in &policy.additional_user_sids {
         validate_sid_string(extra)?;
@@ -229,7 +308,7 @@ pub fn build_sddl(policy: &WindowsAclPolicy) -> Result<String, IpcError> {
     for (rights, trustee) in &aces {
         let _ = write!(sddl, "(A;;{rights};;;{trustee})");
     }
-    Ok(sddl)
+    Ok((sddl, seen_sids))
 }
 
 pub fn create_secure_pipe_server(
@@ -438,6 +517,7 @@ mod tests {
         let empty = WindowsAclPolicy {
             allow_system: false,
             allow_current_user: false,
+            allow_interactive_console: false,
             additional_user_sids: Vec::new(),
         };
         assert!(matches!(build_sddl(&empty), Err(IpcError::InvalidAcl(_))));

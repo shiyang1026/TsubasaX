@@ -1,11 +1,12 @@
 use std::time::Duration;
 
 use oro_ipc::{
-    ClientConfig, CoreState, Endpoint, HelperStatus, InboundMode, IpcClient, IpcError,
-    OutboundMode, RecoveryReport,
+    ClientConfig, ControlApiCredentials, CoreState, Endpoint, HelperStatus, InboundMode, IpcClient,
+    IpcError, OutboundMode, RecoveryReport,
 };
 
 pub const UI_CLIENT_NAME: &str = "oro-windows-ui";
+pub const UI_PROBE_CLIENT_NAME: &str = "oro-windows-ui-probe";
 pub const UI_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +42,9 @@ impl HelperBridge {
 
     pub async fn probe_status(&self) -> Result<HelperStatus, IpcError> {
         let mut client = IpcClient::connect(&self.config).await?;
-        let ack = client.handshake(UI_CLIENT_NAME, UI_CLIENT_VERSION).await?;
+        let ack = client
+            .handshake(UI_PROBE_CLIENT_NAME, UI_CLIENT_VERSION)
+            .await?;
         tracing::info!(
             event = "helper_handshake_ok",
             helper_version = %ack.helper_version,
@@ -54,6 +57,11 @@ impl HelperBridge {
     pub async fn recover_network(&self, force: bool) -> Result<RecoveryReport, IpcError> {
         let mut client = IpcClient::connect(&self.config).await?;
         client.recover_network(force).await
+    }
+
+    pub async fn get_control_api_credentials(&self) -> Result<ControlApiCredentials, IpcError> {
+        let mut client = IpcClient::connect(&self.config).await?;
+        client.get_control_api_credentials().await
     }
 }
 

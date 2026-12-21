@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -21,6 +22,8 @@ pub type HandlerFuture<'a> =
 
 pub trait RequestHandler: Send + Sync {
     fn handle<'a>(&'a self, peer: &'a PeerIdentity, request: Request) -> HandlerFuture<'a>;
+
+    fn on_peer_disconnected(&self, _peer: &PeerIdentity) {}
 }
 
 pub struct IpcServer {
@@ -48,6 +51,7 @@ impl IpcServer {
         H: RequestHandler + 'static,
     {
         let permits = Arc::new(Semaphore::new(self.config.max_connections));
+        let next_conn_id = AtomicU64::new(1);
         let mut tasks = JoinSet::new();
 
         tracing::info!(
@@ -68,7 +72,8 @@ impl IpcServer {
                 }
                 accepted = self.listener.accept() => {
                     match accepted {
-                        Ok((stream, peer)) => {
+                        Ok((stream, mut peer)) => {
+                            peer.connection_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                             let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                                 tracing::warn!(
                                     event = "ipc_max_connections_reached",
@@ -227,6 +232,8 @@ async fn serve_connection<H>(
             }
         }
     }
+
+    handler.on_peer_disconnected(&peer);
 }
 
 async fn dispatch_envelope<H: RequestHandler>(

@@ -5,11 +5,11 @@ use std::time::Duration;
 use oro_ipc::codec::{decode_payload, encode_frame};
 use oro_ipc::transport::connect_client;
 use oro_ipc::{
-    ClientConfig, CoreLifecycleAck, CoreState, Endpoint, ErrorCode, FnAuthorizer, FrameConfig,
-    FramedTransport, HandlerFuture, HandshakeAck, HelperStatus, InboundMode, IpcClient, IpcError,
-    IpcServer, ModeState, NetworkSnapshotInfo, OutboundMode, PROTOCOL_VERSION, PeerIdentity,
-    ProtocolError, RecoveryItem, RecoveryReport, Request, RequestEnvelope, RequestHandler,
-    Response, ResponseEnvelope, ResponseResult, ServerConfig,
+    ClientConfig, ControlApiCredentials, CoreLifecycleAck, CoreState, Endpoint, ErrorCode,
+    FnAuthorizer, FrameConfig, FramedTransport, HandlerFuture, HandshakeAck, HelperStatus,
+    InboundMode, IpcClient, IpcError, IpcServer, ModeState, NetworkSnapshotInfo, OutboundMode,
+    PROTOCOL_VERSION, PeerIdentity, ProtocolError, RecoveryItem, RecoveryReport, Request,
+    RequestEnvelope, RequestHandler, Response, ResponseEnvelope, ResponseResult, ServerConfig,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
@@ -86,6 +86,9 @@ impl RequestHandler for EchoHandler {
                     outbound_mode: OutboundMode::Rule,
                     network_snapshot_present: true,
                     last_error: None,
+                    resolved_mixed_addr: Some("127.0.0.1:7890".to_string()),
+                    control_api_addr: Some("127.0.0.1:9090".to_string()),
+                    last_recovery_summary: None,
                 })),
                 Request::StartCore { .. }
                 | Request::RestartCore { .. }
@@ -121,6 +124,12 @@ impl RequestHandler for EchoHandler {
                     restored_items: vec![RecoveryItem::SystemProxy, RecoveryItem::Routes],
                     warnings: Vec::new(),
                 })),
+                Request::GetControlApiCredentials => {
+                    Ok(Response::ControlApiCredentials(ControlApiCredentials {
+                        addr: "127.0.0.1:9090".to_string(),
+                        bearer_token: "secret-token-value".to_string(),
+                    }))
+                }
             }
         })
     }
@@ -208,6 +217,22 @@ fn invalid_envelope_cases() -> Vec<RequestEnvelope> {
                     listen_addr: "127.0.0.1:7890 extra".to_string(),
                     bypass_list: Vec::new(),
                 },
+            },
+        ),
+        RequestEnvelope::new(
+            9,
+            Request::StartCore {
+                config_path: "/etc/oro/../shadow".to_string(),
+                working_dir: None,
+                temp_dir: None,
+                inbound_mode: InboundMode::Off,
+                outbound_mode: OutboundMode::Rule,
+            },
+        ),
+        RequestEnvelope::new(
+            10,
+            Request::ReloadConfig {
+                config_path: r"C:\ProgramData\OroProxy\..\Windows\win.ini".to_string(),
             },
         ),
     ]
@@ -425,6 +450,15 @@ async fn live_ipc_roundtrip_version_error_and_corrupt_frame_isolation() {
         panic!("recover_network failed");
     };
     assert!(recovery.recovered);
+
+    let Ok(creds) = client.get_control_api_credentials().await else {
+        panic!("get_control_api_credentials failed");
+    };
+    assert_eq!(creds.addr, "127.0.0.1:9090");
+    assert_eq!(creds.bearer_token, "secret-token-value");
+    let debug_str = format!("{creds:?}");
+    assert!(debug_str.contains("[REDACTED]"));
+    assert!(!debug_str.contains("secret-token-value"));
 
     let bad_ver = RequestEnvelope {
         version: 99,

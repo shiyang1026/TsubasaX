@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -243,6 +244,7 @@ pub enum Request {
     RecoverNetwork {
         force: bool,
     },
+    GetControlApiCredentials,
 }
 
 impl Request {
@@ -260,6 +262,7 @@ impl Request {
             Self::SetOutboundMode { .. } => "set_outbound_mode",
             Self::CaptureNetworkSnapshot => "capture_network_snapshot",
             Self::RecoverNetwork { .. } => "recover_network",
+            Self::GetControlApiCredentials => "get_control_api_credentials",
         }
     }
 
@@ -277,7 +280,8 @@ impl Request {
             | Self::GetStatus
             | Self::SetOutboundMode { .. }
             | Self::CaptureNetworkSnapshot
-            | Self::RecoverNetwork { .. } => Ok(()),
+            | Self::RecoverNetwork { .. }
+            | Self::GetControlApiCredentials => Ok(()),
             Self::StartCore {
                 config_path,
                 working_dir,
@@ -325,6 +329,23 @@ pub enum Response {
     ModeState(ModeState),
     NetworkSnapshot(NetworkSnapshotInfo),
     Recovery(RecoveryReport),
+    ControlApiCredentials(ControlApiCredentials),
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlApiCredentials {
+    pub addr: String,
+    pub bearer_token: String,
+}
+
+impl fmt::Debug for ControlApiCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlApiCredentials")
+            .field("addr", &self.addr)
+            .field("bearer_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +370,12 @@ pub struct HelperStatus {
     pub outbound_mode: OutboundMode,
     pub network_snapshot_present: bool,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub resolved_mixed_addr: Option<String>,
+    #[serde(default)]
+    pub control_api_addr: Option<String>,
+    #[serde(default)]
+    pub last_recovery_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,6 +467,15 @@ fn validate_path_string(field: &str, path: &str) -> Result<(), IpcError> {
     if path.contains('\0') || path.chars().any(char::is_control) {
         return Err(IpcError::InvalidPayload(format!(
             "{field} must not contain NUL or control characters"
+        )));
+    }
+    if path.split(['/', '\\']).any(|segment| segment == "..")
+        || Path::new(path)
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(IpcError::InvalidPayload(format!(
+            "{field} must not contain parent directory traversal segments"
         )));
     }
     Ok(())
