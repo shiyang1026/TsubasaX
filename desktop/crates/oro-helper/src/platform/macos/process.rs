@@ -48,8 +48,7 @@ impl ProcessInspector for MacosProcessInspector {
             return Ok(());
         };
         match kill_process(pid_obj, Signal::TERM) {
-            Ok(()) => Ok(()),
-            Err(rustix::io::Errno::SRCH) => Ok(()),
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
             Err(err) => Err(HelperError::Core(format!(
                 "failed to terminate pid {pid}: {err}"
             ))),

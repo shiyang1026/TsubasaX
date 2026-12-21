@@ -33,8 +33,7 @@ impl ProcessInspector for LinuxProcessInspector {
         }
         let comm_path = format!("/proc/{pid}/comm");
         fs::read_to_string(comm_path)
-            .ok()
-            .is_some_and(|comm| Path::new(comm.trim()) == Path::new(expected_name))
+            .is_ok_and(|comm| Path::new(comm.trim()) == Path::new(expected_name))
     }
 
     fn terminate_process(&self, pid: u32) -> Result<(), HelperError> {
@@ -45,8 +44,7 @@ impl ProcessInspector for LinuxProcessInspector {
             return Ok(());
         };
         match kill_process(pid_obj, Signal::TERM) {
-            Ok(()) => Ok(()),
-            Err(rustix::io::Errno::SRCH) => Ok(()),
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
             Err(err) => Err(HelperError::Core(format!(
                 "failed to terminate pid {pid}: {err}"
             ))),
