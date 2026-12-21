@@ -94,7 +94,9 @@ func ParseURI(raw string) (Node, error) {
 	case "", "none", "false", "0":
 		node.Obfs = false
 		node.ObfsPrefix = ""
-	case "tls":
+	case "tls", "quic", "dtls":
+		// tsubasa/internal/obfs unwrap strips the 5-byte prefix mode-agnostically, so
+		// yamabiko's quic/dtls egress prefixes interoperate over the wire with tls.
 		node.Obfs = true
 		node.ObfsPrefix = "tls"
 	case "random", "plain", "true", "1":

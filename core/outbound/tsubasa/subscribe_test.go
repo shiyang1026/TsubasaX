@@ -81,6 +81,30 @@ func TestParseURIValidCasesAndRoundTrip(t *testing.T) {
 			},
 		},
 		{
+			name: "yamabiko quic obfs and hop range compatibility",
+			raw:  "tsubasa://yamabiko-pass@198.51.100.30:15300?obfs=quic&hop=15000-15999#Tokyo-2",
+			want: tsubasa.Node{
+				Name:       "Tokyo-2",
+				Server:     "198.51.100.30:15300",
+				Password:   "yamabiko-pass",
+				Transport:  "udp",
+				Obfs:       true,
+				ObfsPrefix: "tls",
+			},
+		},
+		{
+			name: "yamabiko dtls obfs compatibility",
+			raw:  "tsubasa://yamabiko-pass@198.51.100.31:15300?obfs=dtls#Osaka-1",
+			want: tsubasa.Node{
+				Name:       "Osaka-1",
+				Server:     "198.51.100.31:15300",
+				Password:   "yamabiko-pass",
+				Transport:  "udp",
+				Obfs:       true,
+				ObfsPrefix: "tls",
+			},
+		},
+		{
 			name: "auto fallback transport with sni",
 			raw:  "tsubasa://secret@198.51.100.30:443?transport=auto&sni=auto.example.com#Auto-Edge",
 			want: tsubasa.Node{
