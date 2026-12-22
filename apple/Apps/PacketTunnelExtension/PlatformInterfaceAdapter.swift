@@ -50,11 +50,11 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
         self.logBuffer = logBuffer
     }
 
-    func usePlatformAutoDetectInterfaceControl() -> Bool {
+    func usePlatformAutoDetectControl() -> Bool {
         false
     }
 
-    func autoDetectInterfaceControl(_: Int32) throws {}
+    func autoDetectControl(_: Int32) throws {}
 
     func underNetworkExtension() -> Bool {
         true
