@@ -94,9 +94,17 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          function Find-IsccExe {
+          function Get-IsccCandidates {
+            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $list = [System.Collections.Generic.List[string]]::new()
+            $add = {
+              param([string]$p)
+              if ($p -and (Test-Path $p) -and $seen.Add($p)) {
+                $list.Add($p)
+              }
+            }
             $cmd = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
-            if ($cmd) { return $cmd.Source }
+            if ($cmd) { & $add $cmd.Source }
             $dirs = @(
               'C:\Program Files (x86)\Inno Setup 6',
               'C:\Program Files\Inno Setup 6'
@@ -105,27 +113,48 @@ jobs:
               $dirs += (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6')
             }
             foreach ($dir in $dirs) {
-              $candidate = Join-Path $dir 'ISCC.exe'
-              if (Test-Path $candidate) { return $candidate }
+              & $add (Join-Path $dir 'ISCC.exe')
             }
-            return $null
+            return ,$list
           }
 
           function Get-IsccVersion([string]$ExePath) {
-            $raw = (Get-Item $ExePath).VersionInfo.ProductVersion
-            if ($raw -match '^(\d+\.\d+\.\d+)') {
+            $dir = Split-Path -Parent $ExePath
+            foreach ($probe in @($ExePath, (Join-Path $dir 'ISCmplr.dll'), (Join-Path $dir 'Compil32.exe'))) {
+              if (-not (Test-Path $probe)) { continue }
+              $vi = (Get-Item $probe).VersionInfo
+              foreach ($raw in @($vi.ProductVersion, $vi.FileVersion)) {
+                if ($raw -and $raw -match '(\d+\.\d+\.\d+)') {
+                  $v = [Version]$Matches[1]
+                  if ($v -gt [Version]'0.0.0') { return $v }
+                }
+              }
+            }
+            $banner = (& $ExePath '/?' 2>&1 | Out-String)
+            $global:LASTEXITCODE = 0
+            if ($banner -match '(?i)Inno Setup\s+(\d+\.\d+\.\d+)' -or $banner -match '(?i)version\s+(\d+\.\d+\.\d+)') {
               return [Version]$Matches[1]
             }
             return [Version]'0.0.0'
           }
 
+          function Find-ValidIscc([Version]$MinVer) {
+            $best = $null
+            $bestVer = [Version]'0.0.0'
+            foreach ($exe in (Get-IsccCandidates)) {
+              $ver = Get-IsccVersion $exe
+              Write-Host "Detected ISCC.exe candidate: $exe (version $ver)"
+              if ($ver -ge $MinVer -and $ver -ge $bestVer) {
+                $best = $exe
+                $bestVer = $ver
+              }
+            }
+            return $best
+          }
+
           $minVer = [Version]$env:INNO_SETUP_MIN_VERSION
           $pinnedVer = $env:INNO_SETUP_PINNED_VERSION
-          $isccExe = Find-IsccExe
-          if ($isccExe -and (Get-IsccVersion $isccExe) -lt $minVer) {
-            Write-Host "Found older ISCC.exe at $isccExe ($(Get-IsccVersion $isccExe) < $minVer); upgrading..."
-            $isccExe = $null
-          }
+          $isccExe = Find-ValidIscc $minVer
 
           if (-not $isccExe) {
             $installed = $false
@@ -162,16 +191,13 @@ jobs:
                 throw "Direct Inno Setup installer exited with code $($proc.ExitCode)"
               }
             }
-            $isccExe = Find-IsccExe
+            $isccExe = Find-ValidIscc $minVer
           }
 
           if (-not $isccExe) {
-            throw 'Failed to locate ISCC.exe after Inno Setup installation.'
+            throw "Failed to locate ISCC.exe >= $minVer after Inno Setup installation."
           }
           $actualVer = Get-IsccVersion $isccExe
-          if ($actualVer -lt $minVer) {
-            throw "ISCC.exe at $isccExe has version $actualVer, which is lower than required $minVer."
-          }
           $isccDir = Split-Path -Parent $isccExe
           $isccDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           Write-Host "Using Inno Setup compiler $actualVer from: $isccDir"
