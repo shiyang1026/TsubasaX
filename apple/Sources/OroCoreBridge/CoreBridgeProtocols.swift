@@ -104,11 +104,7 @@ public enum AppMessageRouter {
         encoder.outputFormatting = [.sortedKeys]
         let decoder = AtomicFileStore.makeDefaultDecoder()
 
-        let request: AppMessageRequest = if requestData.isEmpty {
-            .status
-        } else if let decoded = try? decoder.decode(AppMessageRequest.self, from: requestData) {
-            decoded
-        } else {
+        guard let request = decodeRequest(requestData, decoder: decoder) else {
             return (try? encoder.encode(AppMessageResponse.failure("无效的 IPC 请求载荷"))) ?? Data()
         }
 
@@ -128,6 +124,13 @@ public enum AppMessageRouter {
     private struct MessageCallbacks {
         let onModeChanged: ((OutboundMode) -> Void)?
         let onSelectionChanged: ((String, String) -> Void)?
+    }
+
+    private static func decodeRequest(_ data: Data, decoder: JSONDecoder) -> AppMessageRequest? {
+        if data.isEmpty {
+            return .status
+        }
+        return try? decoder.decode(AppMessageRequest.self, from: data)
     }
 
     private static func execute(

@@ -294,7 +294,7 @@ extension DiagnosticBundleBuilder {
         if let newlineIdx = utf8[start...].firstIndex(of: 0x0A), newlineIdx + 1 < utf8.count {
             start = newlineIdx + 1
         }
-        return String(decoding: utf8[start...], as: UTF8.self)
+        return String(bytes: utf8[start...], encoding: .utf8) ?? ""
     }
 
     private static func truncateUTF8DataSafely(_ data: Data, maxBytes: Int) -> Data {

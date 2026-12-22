@@ -100,7 +100,7 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
         )
     }
 
-    func openTun(_ options: (any LiboroTunOptionsProtocol)?, ret0_: UnsafeMutablePointer<Int32>?) throws {
+    func openTun(_ options: (any LiboroTunOptionsProtocol)?, ret0_ ret0: UnsafeMutablePointer<Int32>?) throws {
         guard let provider else {
             throw makeAdapterError(code: 2001, message: "PacketTunnelProvider 不可用")
         }
@@ -137,7 +137,7 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
             throw makeAdapterError(code: 2004, message: "无法获取 utun 文件描述符")
         }
 
-        ret0_?.pointee = tunFD
+        ret0?.pointee = tunFD
         logBuffer.append(
             level: "info",
             component: "packet-tunnel",

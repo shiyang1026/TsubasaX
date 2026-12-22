@@ -70,7 +70,7 @@ public final class OroRollingLogStore: @unchecked Sendable {
         while start < data.endIndex, (data[start] & 0xC0) == 0x80 {
             data.formIndex(after: &start)
         }
-        return String(decoding: data[start..<data.endIndex], as: UTF8.self)
+        return String(bytes: data[start..<data.endIndex], encoding: .utf8) ?? ""
     }
 
     public func removeAll() {
