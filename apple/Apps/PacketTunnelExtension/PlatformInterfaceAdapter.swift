@@ -34,7 +34,6 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
 
     private let stateLock = NSLock()
     private var nwMonitor: NWPathMonitor?
-    private var defaultPathObservation: NSKeyValueObservation?
     private var activeListener: (any LiboroInterfaceUpdateListenerProtocol)?
     private var debounceWorkItem: DispatchWorkItem?
     private var lastPathSignature = ""
@@ -167,24 +166,6 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
         nwMonitor?.cancel()
         nwMonitor = monitor
         stateLock.unlock()
-
-        if let provider {
-            let obs = provider.observe(\.defaultPath, options: [.new]) { [weak self] _, _ in
-                self?.monitorQueue.async {
-                    guard let self else { return }
-                    stateLock.lock()
-                    let current = nwMonitor?.currentPath
-                    stateLock.unlock()
-                    if let current {
-                        schedulePathEvaluation(path: current)
-                    }
-                }
-            }
-            stateLock.lock()
-            defaultPathObservation?.invalidate()
-            defaultPathObservation = obs
-            stateLock.unlock()
-        }
     }
 
     func closeDefaultInterfaceMonitor(_: (any LiboroInterfaceUpdateListenerProtocol)?) throws {
@@ -199,8 +180,6 @@ extension PlatformInterfaceAdapter {
         debounceWorkItem = nil
         nwMonitor?.cancel()
         nwMonitor = nil
-        defaultPathObservation?.invalidate()
-        defaultPathObservation = nil
         activeListener = nil
         lastPathSignature = ""
         stateLock.unlock()
@@ -237,8 +216,7 @@ extension PlatformInterfaceAdapter {
 
     @discardableResult
     private func dispatchPathUpdate(path: NWPath) -> Bool {
-        let providerStatus = provider?.defaultPath?.status
-        let linkSatisfied = path.status == .satisfied && providerStatus != .unsatisfied
+        let linkSatisfied = path.status == .satisfied
         let physical = path.availableInterfaces.first { iface in
             iface.type != .loopback && iface.type != .other && !iface.name.hasPrefix("utun")
         }

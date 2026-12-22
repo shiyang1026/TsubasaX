@@ -36,30 +36,16 @@ struct UserRulesView: View {
                     )
                 } else {
                     ForEach(items) { rule in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(rule.pattern)
-                                    .font(.subheadline.monospaced())
-                                    .foregroundStyle(rule.enabled ? .primary : .secondary)
-                                Text("\(rule.kind.rawValue) -> \(rule.reject ? "拒绝" : rule.outbound)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Toggle("", isOn: ruleEnabledBinding(for: rule))
-                                .labelsHidden()
-                        }
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            editingRule = rule
-                        }
+                        ruleRow(rule)
                     }
                     .onDelete { offsets in
                         let ids = Set(offsets.map { items[$0].id })
                         appState.config.userRules.removeAll { ids.contains($0.id) }
                         appState.saveConfig(requiresReconnect: true)
                     }
-                    .onMove(perform: isFiltering ? nil : moveRules)
+                    .onMove(perform: isFiltering ? nil : { from, to in
+                        moveRules(from: from, to: to)
+                    })
                 }
             }
         }
@@ -83,6 +69,26 @@ struct UserRulesView: View {
         }
         .sheet(item: $editingRule) { rule in
             UserRuleEditorSheet(existing: rule).environment(appState)
+        }
+    }
+
+    private func ruleRow(_ rule: UserRule) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(rule.pattern)
+                    .font(.subheadline.monospaced())
+                    .foregroundStyle(rule.enabled ? Color.primary : Color.secondary)
+                Text("\(rule.kind.rawValue) -> \(rule.reject ? "拒绝" : rule.outbound)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle("", isOn: ruleEnabledBinding(for: rule))
+                .labelsHidden()
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            editingRule = rule
         }
     }
 

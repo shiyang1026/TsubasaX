@@ -89,6 +89,7 @@ targets:
         product: OroShared
       - package: OroApple
         product: OroCoreBridge
+      - sdk: UIKit.framework
       - framework: ../core/dist/liboro.xcframework
         embed: false
 

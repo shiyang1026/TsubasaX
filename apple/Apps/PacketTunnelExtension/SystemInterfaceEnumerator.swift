@@ -118,7 +118,7 @@ enum SystemInterfaceEnumerator {
             guard inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
                 return nil
             }
-            let ip = String(cString: buf)
+            let ip = decodeCStringBuffer(buf)
             let prefix = ipv4PrefixLength(mask: mask)
             return "\(ip)/\(prefix)"
         }
@@ -128,11 +128,17 @@ enum SystemInterfaceEnumerator {
             guard inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
                 return nil
             }
-            let ip = String(cString: buf)
+            let ip = decodeCStringBuffer(buf)
             let prefix = ipv6PrefixLength(mask: mask)
             return "\(ip)/\(prefix)"
         }
         return nil
+    }
+
+    private static func decodeCStringBuffer(_ buf: [CChar]) -> String {
+        let len = buf.firstIndex(of: 0) ?? buf.count
+        let bytes = buf.prefix(len).map { UInt8(bitPattern: $0) }
+        return String(bytes: bytes, encoding: .utf8) ?? ""
     }
 
     private static func ipv4PrefixLength(mask: UnsafeMutablePointer<sockaddr>?) -> Int {
