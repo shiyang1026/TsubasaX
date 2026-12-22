@@ -85,12 +85,33 @@ final class IPv4RouteAndStorageTests: XCTestCase {
         var backupLegacy = AppConfig(schemaVersion: 1)
         backupLegacy.settings.mobileNetwork.tunStack = .gvisor
         backupLegacy.settings.mobileNetwork.includeAllNetworks = false
+        backupLegacy.settings.logLevel = "info"
         try store.markLastGood(backupLegacy)
         try Data("broken{".utf8).write(to: dir.appendingPathComponent("config.json"))
         let recoveredMigrated = store.load()
         XCTAssertTrue(recoveredMigrated.recoveredFromBackup)
         XCTAssertEqual(recoveredMigrated.config.schemaVersion, AppConfig.currentSchemaVersion)
         XCTAssertEqual(recoveredMigrated.config.settings.mobileNetwork.tunStack, .system)
+        XCTAssertEqual(recoveredMigrated.config.settings.logLevel, "warn")
+
+        // Schema v2 default logLevel "info" must migrate to "warn", while explicit "debug" stays intact.
+        var v2Info = AppConfig(schemaVersion: 2)
+        v2Info.settings.logLevel = "info"
+        try store.save(v2Info)
+        let v2Migrated = store.load()
+        XCTAssertEqual(v2Migrated.config.schemaVersion, AppConfig.currentSchemaVersion)
+        XCTAssertEqual(v2Migrated.config.settings.logLevel, "warn")
+
+        var v2Debug = AppConfig(schemaVersion: 2)
+        v2Debug.settings.logLevel = "debug"
+        try store.save(v2Debug)
+        XCTAssertEqual(store.load().config.settings.logLevel, "debug")
+
+        // Explicit user switch back to "info" on schemaVersion 3 must remain sticky.
+        var v3Info = v2Migrated.config
+        v3Info.settings.logLevel = "info"
+        try store.save(v3Info)
+        XCTAssertEqual(store.load().config.settings.logLevel, "info")
     }
 
     func testRulesetStoreEnforcesBudgetAndRollback() throws {

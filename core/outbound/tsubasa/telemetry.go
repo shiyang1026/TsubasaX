@@ -6,18 +6,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/sagernet/sing-box/adapter"
 )
 
 type PathTelemetry struct {
-	ID       uint8   `json:"id"`
-	Active   bool    `json:"active"`
-	Dead     bool    `json:"dead"`
-	RTTms    float64 `json:"rtt_ms"`
-	LossRate float64 `json:"loss_rate,omitempty"`
-	Known    bool    `json:"known"`
-	Sent     uint64  `json:"sent"`
-	Received uint64  `json:"received"`
+	ID         uint8   `json:"id"`
+	Active     bool    `json:"active"`
+	Dead       bool    `json:"dead"`
+	RTTms      float64 `json:"rtt_ms"`
+	LossRate   float64 `json:"loss_rate,omitempty"`
+	Known      bool    `json:"known"`
+	LossInRate float64 `json:"loss_in_rate,omitempty"`
+	InKnown    bool    `json:"in_known"`
+	Pressed    bool    `json:"pressed"`
+	Sent       uint64  `json:"sent"`
+	Received   uint64  `json:"received"`
 }
 
 type HopTelemetry struct {
@@ -104,13 +108,14 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 		snap.ActiveTransport = TransportUDP
 	}
 
+	var rawPaths []link.PathStat
 	if sess.udpClient != nil {
 		snap.StreamsAvailable = sess.udpClient.StreamsAvailable()
 		snap.DatagramsAvailable = sess.udpClient.DatagramsAvailable()
 		snap.OpenStreams = sess.udpClient.StreamsOpen()
 		snap.ChannelMode = o.udpChannelMode(sess.udpClient)
 
-		rawPaths := sess.udpClient.Paths()
+		rawPaths = sess.udpClient.Paths()
 		if len(rawPaths) > 0 {
 			snap.Paths = make([]PathTelemetry, 0, len(rawPaths))
 			for _, p := range rawPaths {
@@ -120,11 +125,16 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 					Dead:     p.Dead,
 					RTTms:    durationMs(p.MinRTT),
 					Known:    p.Known,
+					InKnown:  p.InKnown,
+					Pressed:  p.Pressed,
 					Sent:     p.Sent,
 					Received: p.Recv,
 				}
 				if p.Known {
 					pt.LossRate = p.Loss
+				}
+				if p.InKnown {
+					pt.LossInRate = p.LossIn
 				}
 				snap.Paths = append(snap.Paths, pt)
 			}
@@ -137,6 +147,11 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 		snap.MinRTTms = durationMs(st.MinRTT)
 		snap.BtlBwMbps = st.BtlBw * 8 / 1e6
 		snap.LossRate = st.Loss
+		if snap.LossRate == 0 {
+			if p, ok := primaryActivePath(rawPaths); ok && p.Known {
+				snap.LossRate = p.Loss
+			}
+		}
 		snap.FECDelivered = st.Delivered
 		snap.FECRecovered = st.Recovered
 		if st.Delivered > 0 {
@@ -213,6 +228,21 @@ func writeJSONError(w http.ResponseWriter, code int, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(map[string]string{"message": message})
+}
+
+func primaryActivePath(paths []link.PathStat) (link.PathStat, bool) {
+	var best link.PathStat
+	found := false
+	for _, p := range paths {
+		if !p.Active {
+			continue
+		}
+		if !found || (p.Known && (!best.Known || p.Loss > best.Loss)) {
+			best = p
+			found = true
+		}
+	}
+	return best, found
 }
 
 func durationMs(d time.Duration) float64 {

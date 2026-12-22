@@ -184,7 +184,7 @@ public struct UserRule: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct AppConfig: Codable, Sendable, Equatable {
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
 
     public var schemaVersion: Int
     public var nodes: [TsubasaNode]
@@ -222,6 +222,11 @@ public struct AppConfig: Codable, Sendable, Equatable {
            copy.settings.mobileNetwork.tunStack == .gvisor
         {
             copy.settings.mobileNetwork.tunStack = .system
+        }
+        if copy.schemaVersion < 3,
+           copy.settings.logLevel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "info"
+        {
+            copy.settings.logLevel = AppSettings.defaultLogLevel
         }
         copy.schemaVersion = Self.currentSchemaVersion
         return (copy, true)

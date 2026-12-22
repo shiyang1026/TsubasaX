@@ -259,7 +259,16 @@ extension PacketTunnelProvider {
 
         let handle = currentServiceHandle()
         setServiceHandle(nil)
+        var stopContext = ["reason": "\(reason.rawValue)"]
         if let handle {
+            if let snapshotData = try? handle.statusSnapshotJSON(),
+               let snapshot = try? AtomicFileStore.makeDefaultDecoder().decode(
+                   CoreStatusSnapshot.self,
+                   from: snapshotData
+               )
+            {
+                stopContext = snapshot.tunnelStopLogContext(stopReason: reason.rawValue)
+            }
             try? handle.close()
         }
 
@@ -273,7 +282,7 @@ extension PacketTunnelProvider {
             level: "info",
             event: "tunnel_stopped",
             message: "PacketTunnel 已停止",
-            context: ["reason": "\(reason.rawValue)"]
+            context: stopContext
         )
         stateCoordinator.writeExtensionLogTail(logBuffer.snapshot(limit: 200))
     }

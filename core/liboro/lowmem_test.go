@@ -53,7 +53,7 @@ func TestSetupAppliesLowMemoryDefaultsAndExplicitOverrides(t *testing.T) {
 
 	if engine.IsLowMemory() {
 		assert.Equal(t, int64(26<<20), debug.SetMemoryLimit(-1))
-		assert.Equal(t, defaultLowMemMaxProcs, runtime.GOMAXPROCS(0))
+		assert.Equal(t, 1, runtime.GOMAXPROCS(0))
 		prevGC := debug.SetGCPercent(defaultLowMemGCPercent)
 		assert.Equal(t, defaultLowMemGCPercent, prevGC)
 	}
@@ -64,11 +64,11 @@ func TestSetupAppliesLowMemoryDefaultsAndExplicitOverrides(t *testing.T) {
 		TempPath:         filepath.Join(base, "tmp"),
 		MemoryLimitBytes: 40 << 20,
 		GCPercent:        25,
-		MaxProcs:         1,
+		MaxProcs:         2,
 	}))
 	expectedSoft := computeSoftMemoryLimit(40<<20, engine.IsLowMemory())
 	assert.Equal(t, expectedSoft, debug.SetMemoryLimit(-1))
-	assert.Equal(t, 1, runtime.GOMAXPROCS(0))
+	assert.Equal(t, 2, runtime.GOMAXPROCS(0))
 	prevGC := debug.SetGCPercent(25)
 	assert.Equal(t, 25, prevGC)
 }

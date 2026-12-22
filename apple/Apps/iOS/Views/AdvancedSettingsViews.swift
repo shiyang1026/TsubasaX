@@ -9,7 +9,7 @@ struct AdvancedDNSSettingsView: View {
     @State private var directServer = ""
     @State private var bootstrapServer = ""
     @State private var urlTestURL = ""
-    @State private var logLevel = "info"
+    @State private var logLevel = AppSettings.defaultLogLevel
     @State private var didLoad = false
     @State private var errorMessage: String?
 
@@ -61,7 +61,7 @@ struct AdvancedDNSSettingsView: View {
                     directServer = "223.5.5.5"
                     bootstrapServer = ""
                     urlTestURL = OroConstants.defaultURLTest
-                    logLevel = "info"
+                    logLevel = AppSettings.defaultLogLevel
                     errorMessage = nil
                 }
             }

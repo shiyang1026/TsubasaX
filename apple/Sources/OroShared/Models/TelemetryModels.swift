@@ -61,6 +61,9 @@ public struct TsubasaPathTelemetry: Codable, Sendable, Equatable {
     public let rttMS: Double
     public let lossRate: Double?
     public let known: Bool
+    public let lossInRate: Double?
+    public let inKnown: Bool?
+    public let pressed: Bool?
     public let sent: UInt64
     public let received: UInt64
 
@@ -71,6 +74,9 @@ public struct TsubasaPathTelemetry: Codable, Sendable, Equatable {
         case rttMS = "rtt_ms"
         case lossRate = "loss_rate"
         case known
+        case lossInRate = "loss_in_rate"
+        case inKnown = "in_known"
+        case pressed
         case sent
         case received
     }
@@ -138,6 +144,21 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
             return true
         }
         return lossRate > 0.05
+    }
+
+    public var primaryActivePath: TsubasaPathTelemetry? {
+        guard let paths, !paths.isEmpty else { return nil }
+        var best: TsubasaPathTelemetry?
+        for path in paths where path.active {
+            guard let current = best else {
+                best = path
+                continue
+            }
+            if path.known, !current.known || (path.lossRate ?? 0) > (current.lossRate ?? 0) {
+                best = path
+            }
+        }
+        return best
     }
 }
 

@@ -199,6 +199,8 @@ public struct MobileNetworkSettings: Codable, Sendable, Equatable {
 }
 
 public struct AppSettings: Codable, Sendable, Equatable {
+    public static let defaultLogLevel = "warn"
+
     public var theme: ThemePreference
     public var language: AppLanguage
     public var outboundMode: OutboundMode
@@ -215,7 +217,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         outboundMode: OutboundMode = .rule,
         rulesetCadence: RulesetCadence = .weekly,
         urlTestURL: String = OroConstants.defaultURLTest,
-        logLevel: String = "info",
+        logLevel: String = AppSettings.defaultLogLevel,
         dns: DNSSettings = DNSSettings(),
         mobileNetwork: MobileNetworkSettings = MobileNetworkSettings(),
         onboardingCompleted: Bool = false

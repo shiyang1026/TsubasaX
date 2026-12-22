@@ -20,7 +20,8 @@ const (
 	defaultLowMemLimitBytes   = int64(oomkiller.DefaultAppleNetworkExtensionMemoryLimit)
 	defaultLowMemReserveBytes = 24 << 20
 	defaultLowMemGCPercent    = 35
-	defaultLowMemMaxProcs     = 2
+	// Single Go P in low-memory NE avoids cross-core wakep() interrupt wakeups (XNU EXC_RESOURCE WAKEUPS) and stream.Conn contention.
+	defaultLowMemMaxProcs = 1
 
 	MemoryPressureNormal   int32 = 0
 	MemoryPressureWarning  int32 = 1

@@ -26,6 +26,8 @@ final class CoreProfileGeneratorTests: XCTestCase {
         )
         let defaultInbounds = try XCTUnwrap(defaultRoot["inbounds"] as? [[String: Any]])
         XCTAssertEqual(defaultInbounds.first?["stack"] as? String, "system")
+        let defaultLog = try XCTUnwrap(defaultRoot["log"] as? [String: Any])
+        XCTAssertEqual(defaultLog["level"] as? String, "warn")
         let defaultServices = try XCTUnwrap(defaultRoot["services"] as? [[String: Any]])
         XCTAssertEqual(defaultServices.first?["safety_margin"] as? String, "5MB")
 
@@ -33,6 +35,7 @@ final class CoreProfileGeneratorTests: XCTestCase {
         config.settings.mobileNetwork.tunStack = .system
         config.settings.mobileNetwork.includeAllNetworks = true
         config.settings.dns.enableIPv6 = false
+        config.settings.logLevel = ""
 
         let rendered = try CoreProfileGenerator.generate(
             config: config,
@@ -45,6 +48,9 @@ final class CoreProfileGeneratorTests: XCTestCase {
 
         let jsonData = Data(rendered.json.utf8)
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+
+        let renderedLog = try XCTUnwrap(root["log"] as? [String: Any])
+        XCTAssertEqual(renderedLog["level"] as? String, "warn")
 
         let services = try XCTUnwrap(root["services"] as? [[String: Any]])
         XCTAssertEqual(services.first?["type"] as? String, "oom-killer")
@@ -62,8 +68,30 @@ final class CoreProfileGeneratorTests: XCTestCase {
 
         let route = try XCTUnwrap(root["route"] as? [String: Any])
         let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
-        XCTAssertTrue(rules.contains { ($0["ip_version"] as? Int) == 6 && ($0["action"] as? String) == "reject" })
+        let rejectIPv6Idx = try XCTUnwrap(
+            rules.firstIndex { ($0["ip_version"] as? Int) == 6 && ($0["action"] as? String) == "reject" }
+        )
+        let sniffIdx = try XCTUnwrap(rules.firstIndex { ($0["action"] as? String) == "sniff" })
+        XCTAssertEqual(rejectIPv6Idx, 0)
+        XCTAssertLessThan(rejectIPv6Idx, sniffIdx)
         XCTAssertNil(route["find_process"])
+
+        // When IPv6 is explicitly enabled on iOS, IPv6 traffic must not be rejected,
+        // and uppercase/padded log levels must normalize to lowercase for sing-box.
+        config.settings.dns.enableIPv6 = true
+        config.settings.logLevel = "  DEBUG \n"
+        let ipv6Rendered = try CoreProfileGenerator.generate(
+            config: config,
+            options: ProfileRenderOptions(isIOS: true)
+        )
+        let ipv6Root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(ipv6Rendered.json.utf8)) as? [String: Any]
+        )
+        let ipv6Log = try XCTUnwrap(ipv6Root["log"] as? [String: Any])
+        XCTAssertEqual(ipv6Log["level"] as? String, "debug")
+        let ipv6Route = try XCTUnwrap(ipv6Root["route"] as? [String: Any])
+        let ipv6Rules = try XCTUnwrap(ipv6Route["rules"] as? [[String: Any]])
+        XCTAssertFalse(ipv6Rules.contains { ($0["ip_version"] as? Int) == 6 && ($0["action"] as? String) == "reject" })
 
         let experimental = try XCTUnwrap(root["experimental"] as? [String: Any])
         let clashAPI = try XCTUnwrap(experimental["clash_api"] as? [String: Any])

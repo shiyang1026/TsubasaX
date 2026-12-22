@@ -80,10 +80,12 @@ public enum CoreProfileGenerator {
             cacheFilePath: options.cacheFilePath
         )
 
-        let logLevel = config.settings.logLevel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let logLevel = config.settings.logLevel
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         var doc: [String: Any] = [
             "log": [
-                "level": logLevel.isEmpty ? "info" : logLevel,
+                "level": logLevel.isEmpty ? AppSettings.defaultLogLevel : logLevel,
                 "timestamp": true,
             ],
             "dns": dns,

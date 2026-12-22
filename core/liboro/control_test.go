@@ -155,7 +155,7 @@ func TestIOSGeneratedProfileSchemaAcceptedByCheckConfig(t *testing.T) {
 	}))
 
 	profile := map[string]any{
-		"log": map[string]any{"level": "info", "timestamp": true},
+		"log": map[string]any{"level": "warn", "timestamp": true},
 		"services": []map[string]any{
 			{
 				"type":          "oom-killer",
@@ -206,11 +206,11 @@ func TestIOSGeneratedProfileSchemaAcceptedByCheckConfig(t *testing.T) {
 		},
 		"route": map[string]any{
 			"rules": []map[string]any{
+				{"ip_version": 6, "action": "reject"},
 				{"action": "sniff", "sniffer": []string{"tls", "http", "quic", "dns"}},
 				{"protocol": "dns", "action": "hijack-dns"},
 				{"clash_mode": "Direct", "outbound": "direct"},
 				{"clash_mode": "Global", "outbound": "默认出口"},
-				{"ip_version": 6, "action": "reject"},
 				{"ip_is_private": true, "outbound": "direct"},
 				{"rule_set": []string{"geosite-ai"}, "outbound": "AI 专线"},
 				{"rule_set": []string{"geosite-cn", "geoip-cn"}, "outbound": "国内直连"},

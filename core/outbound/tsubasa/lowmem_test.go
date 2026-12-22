@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/sagernet/sing-box/adapter"
@@ -117,7 +118,10 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.True(t, rc.lowMemory)
 		assert.Equal(t, defaultPaths, rc.paths)
 		assert.True(t, rc.udpOverStream)
+		assert.False(t, rc.fec.Enabled)
 		assert.False(t, rc.fec.HARQ)
+		assert.False(t, rc.measure)
+		assert.False(t, rc.buildRelayConfig(make([]byte, 32), "udp", nil).Measure)
 		assert.Equal(t, lowMemDefaultFECMaxGen, rc.fec.MaxGen)
 		assert.Equal(t, lowMemReorderDepth, rc.reorderDepth)
 		assert.Equal(t, lowMemDefaultIdleTimeout, rc.idleTimeout)
@@ -140,14 +144,49 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Empty(t, warnings)
 		assert.Equal(t, 4, rc.paths)
 		assert.False(t, rc.udpOverStream)
+		assert.True(t, rc.fec.Enabled)
+		assert.True(t, rc.buildRelayConfig(make([]byte, 32), "udp", nil).Measure)
+	})
+
+	t.Run("measure enabled explicitly or via cc and fec defaults on desktop", func(t *testing.T) {
+		measureOn := true
+		rcMeasure, _, err := resolveOptions(Options{
+			Server:  "198.51.100.10:15300",
+			PSK:     pskHex,
+			Measure: &measureOn,
+		})
+		require.NoError(t, err)
+		assert.True(t, rcMeasure.measure)
+		assert.True(t, rcMeasure.buildRelayConfig(make([]byte, 32), "udp", nil).Measure)
+
+		rcCC, _, err := resolveOptions(Options{
+			Server: "198.51.100.10:15300",
+			PSK:    pskHex,
+			CC:     true,
+		})
+		require.NoError(t, err)
+		assert.False(t, rcCC.measure)
+		assert.True(t, rcCC.buildRelayConfig(make([]byte, 32), "udp", nil).Measure)
+
+		withLowMemoryOverride(t, false)
+		rcDesktop, _, err := resolveOptions(Options{
+			Server: "198.51.100.10:15300",
+			PSK:    pskHex,
+		})
+		require.NoError(t, err)
+		assert.True(t, rcDesktop.fec.Enabled)
+		assert.False(t, rcDesktop.measure)
+		assert.False(t, rcDesktop.buildRelayConfig(make([]byte, 32), "udp", nil).Measure)
 	})
 
 	t.Run("clamps excessive options with structured warnings", func(t *testing.T) {
+		fecTrue := true
 		harqTrue := true
 		rc, warnings, err := resolveOptions(Options{
 			Server:           "198.51.100.10:15300",
 			PSK:              pskHex,
 			Paths:            6,
+			FEC:              &fecTrue,
 			HARQ:             &harqTrue,
 			FECMaxGen:        64,
 			FECMinRedundancy: 20,
@@ -161,6 +200,7 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, lowMemMaxPaths, rc.paths)
+		assert.True(t, rc.fec.Enabled)
 		assert.False(t, rc.fec.HARQ)
 		assert.Equal(t, lowMemMaxFECMaxGen, rc.fec.MaxGen)
 		assert.Equal(t, lowMemMaxFECMaxGen, rc.fec.MinRedundancy)
@@ -183,6 +223,23 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 			assert.True(t, clampedFields[expected], "expected clamp warning for %s", expected)
 		}
 	})
+}
+
+func TestPrimaryActivePathSelection(t *testing.T) {
+	_, ok := primaryActivePath(nil)
+	assert.False(t, ok)
+
+	_, ok = primaryActivePath([]link.PathStat{{ID: 0, Active: false, Known: true, Loss: 0.2}})
+	assert.False(t, ok)
+
+	p, ok := primaryActivePath([]link.PathStat{
+		{ID: 0, Active: true, Known: false, Loss: 0.0},
+		{ID: 1, Active: true, Known: true, Loss: 0.03, InKnown: true, LossIn: 0.01, Pressed: true},
+		{ID: 2, Active: true, Known: true, Loss: 0.12, Pressed: false},
+	})
+	require.True(t, ok)
+	assert.Equal(t, uint8(2), p.ID)
+	assert.InDelta(t, 0.12, p.Loss, 1e-9)
 }
 
 func TestDerivePSKHexContract(t *testing.T) {

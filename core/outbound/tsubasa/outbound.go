@@ -307,6 +307,11 @@ func (o *Outbound) teardownSession(sess *activeSession, reason string) {
 	if sess.originator != nil {
 		_ = sess.originator.Close()
 	}
+	attrs := []any{
+		logging.KeyEvent, "session_stopped",
+		"reason", reason,
+		"channel_mode", sess.activeMode,
+	}
 	if sess.transport != nil {
 		st := sess.transport.Stats()
 		o.statsMu.Lock()
@@ -316,12 +321,41 @@ func (o *Outbound) teardownSession(sess *activeSession, reason string) {
 			sess.archived = true
 		}
 		o.statsMu.Unlock()
+
+		lossRate := st.Loss
+		var pathAttrs []any
+		if sess.udpClient != nil {
+			if activePath, ok := primaryActivePath(sess.udpClient.Paths()); ok {
+				if lossRate == 0 && activePath.Known {
+					lossRate = activePath.Loss
+				}
+				pathAttrs = append(pathAttrs,
+					"path_sent", activePath.Sent,
+					"path_recv", activePath.Recv,
+					"path_pressed", activePath.Pressed,
+				)
+				if activePath.Known {
+					pathAttrs = append(pathAttrs, "path_loss_out", activePath.Loss)
+				}
+				if activePath.InKnown {
+					pathAttrs = append(pathAttrs, "path_loss_in", activePath.LossIn)
+				}
+			}
+		}
+		attrs = append(attrs,
+			"bytes_up", st.BytesUp,
+			"bytes_down", st.BytesDown,
+			"min_rtt_ms", durationMs(st.MinRTT),
+			"last_rtt_ms", durationMs(st.LastRTT),
+			"btlbw_mbps", st.BtlBw*8/1e6,
+			"loss_rate", lossRate,
+			"max_wire", st.MaxWire,
+			"fec_delivered", st.Delivered,
+			"fec_recovered", st.Recovered,
+		)
+		attrs = append(attrs, pathAttrs...)
 	}
-	o.slogLogger.Info("tsubasa session stopped",
-		logging.KeyEvent, "session_stopped",
-		"reason", reason,
-		"channel_mode", sess.activeMode,
-	)
+	o.slogLogger.Info("tsubasa session stopped", attrs...)
 }
 
 // acquireSession returns an active session and holds an in-flight dial pin so

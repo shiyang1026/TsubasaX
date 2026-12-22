@@ -487,6 +487,13 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 		rc.reorderDepth = lowMemReorderDepth
 	}
 
+	rc.streamsTCP = boolOrTrue(opts.StreamsTCP)
+	if opts.UDPOverStream != nil {
+		rc.udpOverStream = *opts.UDPOverStream
+	} else {
+		rc.udpOverStream = lowMem
+	}
+
 	if opts.FECMaxGen < 0 || opts.FECMinRedundancy < 0 || opts.FECMaxRedundancy < 0 {
 		return rc, nil, errors.New("fec parameters must not be negative")
 	}
@@ -494,7 +501,14 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 		return rc, nil, fmt.Errorf("fec_residual_target %v out of range [0, 1)", opts.FECResidualTarget)
 	}
 
-	fecEnabled := boolOrTrue(opts.FEC)
+	var fecEnabled bool
+	if opts.FEC != nil {
+		fecEnabled = *opts.FEC
+	} else {
+		// Wire v2 Streams carries TCP and UDP with built-in RLNC; keeping legacy link-layer FEC
+		// off by default in low-memory mode eliminates an unused 40 Hz wakeup ticker.
+		fecEnabled = !lowMem || !rc.streamsTCP || !rc.udpOverStream
+	}
 	fecMaxGen := opts.FECMaxGen
 	if fecMaxGen == 0 {
 		if lowMem {
@@ -568,13 +582,9 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	rc.calibrate = boolOrTrue(opts.Calibrate)
 	rc.pmtu = boolOrTrue(opts.PMTU)
 	rc.cc = opts.CC
-	rc.measure = boolOrTrue(opts.Measure)
-	rc.streamsTCP = boolOrTrue(opts.StreamsTCP)
-	if opts.UDPOverStream != nil {
-		rc.udpOverStream = *opts.UDPOverStream
-	} else {
-		rc.udpOverStream = lowMem
-	}
+	// Match upstream tsubasa-tun: avoid pinning the 100 Hz link ackLoop while idle;
+	// buildRelayConfig still enables Measure for CC or multipath, and Streams drives reports on demand.
+	rc.measure = opts.Measure != nil && *opts.Measure
 
 	tunAddrRaw := strings.TrimSpace(opts.TunAddr)
 	if tunAddrRaw == "" {

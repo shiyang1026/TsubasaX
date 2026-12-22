@@ -84,18 +84,20 @@ enum CoreProfileRoutingBuilder {
         ruleSetTags: Set<String>,
         isIOS: Bool
     ) throws -> [String: Any] {
-        var rules: [[String: Any]] = [
+        var rules: [[String: Any]] = []
+
+        // Place IPv6 reject before sniff so sing-box PreMatch rejects IPv6 at L3 (SYN -> RST+ACK,
+        // UDP -> ICMPv6 Port Unreachable) without completing a local TCP handshake on system stack.
+        if isIOS, !config.settings.dns.enableIPv6 {
+            rules.append(["ip_version": 6, "action": "reject"])
+        }
+
+        rules.append(contentsOf: [
             ["action": "sniff", "sniffer": ["tls", "http", "quic", "dns"]],
             ["protocol": "dns", "action": "hijack-dns"],
             ["clash_mode": "Direct", "outbound": OroConstants.outboundDirect],
             ["clash_mode": "Global", "outbound": OroConstants.groupDefault],
-        ]
-
-        // When IPv6 is disabled on iOS, reject IPv6 traffic routed into TUN immediately so Happy Eyeballs
-        // falls back to IPv4 without leaking through the physical interface.
-        if isIOS, !config.settings.dns.enableIPv6 {
-            rules.append(["ip_version": 6, "action": "reject"])
-        }
+        ])
 
         for rule in config.userRules where rule.enabled {
             if isIOS, rule.kind == .processName {
