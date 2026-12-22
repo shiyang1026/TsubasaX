@@ -157,8 +157,11 @@ extension AppState {
     }
 
     func refreshSubscription(id: UUID) async throws {
-        guard !refreshingSubscriptionIDs.contains(id) else { return }
-        guard let idx = config.subscriptions.firstIndex(where: { $0.id == id }) else { return }
+        guard !refreshingSubscriptionIDs.contains(id),
+              let idx = config.subscriptions.firstIndex(where: { $0.id == id })
+        else {
+            return
+        }
         let source = config.subscriptions[idx]
         guard let url = URL(string: source.url) else { return }
         refreshingSubscriptionIDs.insert(id)

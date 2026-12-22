@@ -23,8 +23,11 @@ public struct IPv4CIDR: Sendable, Equatable, Hashable {
     public static func parse(_ raw: String) -> IPv4CIDR? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = trimmed.split(separator: "/")
-        guard parts.count == 1 || parts.count == 2 else { return nil }
-        guard let ip = parseIPv4(String(parts[0])) else { return nil }
+        guard parts.count == 1 || parts.count == 2,
+              let ip = parseIPv4(String(parts[0]))
+        else {
+            return nil
+        }
         let prefix: Int
         if parts.count == 2 {
             guard let parsed = Int(parts[1]), (0...32).contains(parsed) else { return nil }

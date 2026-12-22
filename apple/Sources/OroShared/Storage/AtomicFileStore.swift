@@ -20,8 +20,8 @@ public enum AtomicFileStore {
         }
     }
 
-    public static func encodeAndWriteAtomic<T: Encodable>(
-        _ value: T,
+    public static func encodeAndWriteAtomic(
+        _ value: some Encodable,
         to destination: URL,
         encoder: JSONEncoder = makeDefaultEncoder(),
         fileManager: FileManager = .default

@@ -74,7 +74,6 @@ public struct TrafficRateChartCard: View {
         .padding(.vertical, 4)
     }
 
-    @ViewBuilder
     private func rateMetric(
         title: String,
         rate: Double,

@@ -1,6 +1,5 @@
 import Foundation
 import XCTest
-
 @testable import OroShared
 
 final class TsubasaURIParserTests: XCTestCase {

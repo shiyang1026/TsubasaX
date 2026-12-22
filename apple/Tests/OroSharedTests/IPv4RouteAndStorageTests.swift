@@ -1,6 +1,5 @@
 import Foundation
 import XCTest
-
 @testable import OroShared
 
 final class IPv4RouteAndStorageTests: XCTestCase {
@@ -209,24 +208,24 @@ extension IPv4RouteAndStorageTests {
             TsubasaNode(name: "N1", server: "198.51.100.1:15300", derivedPSK: String(repeating: "ff", count: 32)),
         ]
 
+        let extTail = "{\"psk\":\"deadbeef\",\"msg\":\"tsubasa://rawpass@2.2.2.2:443\"}\n"
+            + "Authorization: Bearer super-jwt-token password=\"a b\" (secret=xyz99)"
         let input = DiagnosticBundleInput(
             config: cfg,
             environment: DiagnosticEnvironmentInfo(appVersion: "0.1.0", osVersion: "iOS 26.0", coreVersion: "dev"),
             statusSnapshot: TunnelSharedStatusSnapshot(state: .connected, processFootprintBytes: 24_000_000),
             crashHistory: CrashHistoryRecord(),
             appLogStore: logStore,
-            extensionLogTail:
-                "{\"psk\":\"deadbeef\",\"msg\":\"tsubasa://rawpass@2.2.2.2:443\"}\n"
-                + "Authorization: Bearer super-jwt-token password=\"a b\" (secret=xyz99)"
+            extensionLogTail: extTail
         )
         let bundleURL = try DiagnosticBundleBuilder.buildRedactedBundle(
             input: input,
             outputDirectory: dir.appendingPathComponent("diag", isDirectory: true),
-            maxBytes: 16_384
+            maxBytes: 16384
         )
 
         let data = try Data(contentsOf: bundleURL)
-        XCTAssertLessThanOrEqual(data.count, 16_384)
+        XCTAssertLessThanOrEqual(data.count, 16384)
         let text = try XCTUnwrap(String(data: data, encoding: .utf8))
         XCTAssertFalse(text.contains("top-secret-token"))
         XCTAssertFalse(text.contains("live-sub-token"))

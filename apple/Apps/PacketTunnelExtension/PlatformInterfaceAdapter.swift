@@ -126,11 +126,12 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
         }
 
         var tunFD = LiboroGetTunnelFileDescriptor()
-        if tunFD < 0 {
-            // Fallback to KVC only when the utun FD sits beyond the standard scan ceiling.
-            if let kvcFD = provider.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, kvcFD >= 0 {
-                tunFD = kvcFD
-            }
+        // Fallback to KVC only when the utun FD sits beyond the standard scan ceiling.
+        if tunFD < 0,
+           let kvcFD = provider.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32,
+           kvcFD >= 0
+        {
+            tunFD = kvcFD
         }
         guard tunFD >= 0 else {
             throw makeAdapterError(code: 2004, message: "无法获取 utun 文件描述符")
@@ -287,7 +288,7 @@ extension PlatformInterfaceAdapter {
         settings.ipv4Settings = buildIPv4Settings(options: options)
         settings.ipv6Settings = buildIPv6Settings(options: options)
 
-        let rawDNSServers = collectStrings(try options.getDNSServerAddress())
+        let rawDNSServers = try collectStrings(options.getDNSServerAddress())
         let dnsServers = metadata.enableIPv6
             ? rawDNSServers
             : rawDNSServers.filter { !IPv4CIDR.isIPv6Literal($0) }

@@ -205,6 +205,7 @@ jobs:
     timeout-minutes: 30
     env:
       GOMOBILE_VERSION: v0.1.13
+      XCODEGEN_VERSION: 2.49.1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -265,9 +266,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          xg_dir="$cache_root/tools/xcodegen-${XCODEGEN_VERSION}"
+          if [ ! -x "$xg_dir/bin/xcodegen" ]; then
+            mkdir -p "$cache_root/tools"
+            tmp_dir="$(mktemp -d "${cache_root}/tools/.xg.XXXXXX")"
+            trap 'rm -rf "${tmp_dir:-}"' EXIT
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" \
+              -o "$tmp_dir/xcodegen.zip"
+            unzip -qo "$tmp_dir/xcodegen.zip" -d "$tmp_dir/out"
+            chmod +x "$tmp_dir/out/xcodegen/bin/xcodegen"
+            xattr -dr com.apple.quarantine "$tmp_dir/out/xcodegen" 2>/dev/null || true
+            "$tmp_dir/out/xcodegen/bin/xcodegen" --version >/dev/null
+            rm -rf "$xg_dir"
+            mv "$tmp_dir/out/xcodegen" "$xg_dir"
+            rm -rf "$tmp_dir"
+            trap - EXIT
           fi
+          export PATH="$xg_dir/bin:$PATH"
           xcodegen --version
           (cd apple && xcodegen generate --spec project.yml)
 

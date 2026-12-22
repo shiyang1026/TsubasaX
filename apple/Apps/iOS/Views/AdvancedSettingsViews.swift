@@ -135,16 +135,14 @@ struct AdvancedDNSSettingsView: View {
         guard value.rangeOfCharacter(from: forbidden) == nil else { return false }
         let labels = value.split(separator: ".", omittingEmptySubsequences: false)
         guard !labels.isEmpty else { return false }
-        for label in labels {
-            guard !label.isEmpty, label.count <= 63,
-                  !label.hasPrefix("-"), !label.hasSuffix("-")
-            else {
-                return false
-            }
-            guard label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
-                return false
-            }
-        }
-        return true
+        return labels.allSatisfy(isValidDNSLabel)
+    }
+
+    private func isValidDNSLabel(_ label: Substring) -> Bool {
+        !label.isEmpty
+            && label.count <= 63
+            && !label.hasPrefix("-")
+            && !label.hasSuffix("-")
+            && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
     }
 }

@@ -243,18 +243,17 @@ private final class QRCameraViewController: UIViewController, AVCaptureMetadataO
         else {
             return
         }
-        let angle: CGFloat
-        switch orientation {
+        let angle: CGFloat = switch orientation {
         case .portrait:
-            angle = 90
+            90
         case .portraitUpsideDown:
-            angle = 270
+            270
         case .landscapeLeft:
-            angle = 180
+            180
         case .landscapeRight:
-            angle = 0
+            0
         default:
-            angle = 90
+            90
         }
         if connection.isVideoRotationAngleSupported(angle) {
             connection.videoRotationAngle = angle

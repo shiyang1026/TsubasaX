@@ -1,6 +1,5 @@
 import Foundation
 import XCTest
-
 @testable import OroCoreBridge
 @testable import OroShared
 

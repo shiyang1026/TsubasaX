@@ -54,12 +54,7 @@ extension AppState {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw TsubasaURIError.emptyInput }
 
-        let parsedList: [ParsedTsubasaURI]
-        if trimmed.contains("\n") || trimmed.contains("\r") || !trimmed.lowercased().hasPrefix("tsubasa://") {
-            parsedList = try TsubasaURIParser.parseSubscription(Data(trimmed.utf8))
-        } else {
-            parsedList = [try TsubasaURIParser.parseURI(trimmed)]
-        }
+        let parsedList = try parseURIsOrPayload(trimmed)
 
         let derived = try await deriveNodesOffMainActor(parsedList, subscriptionID: nil)
         storeDerivedSecrets(derived)
@@ -360,6 +355,17 @@ extension AppState {
         for idx in config.userRules.indices where config.userRules[idx].outbound == oldTag {
             config.userRules[idx].outbound = newTag
         }
+    }
+
+    private func parseURIsOrPayload(_ trimmed: String) throws -> [ParsedTsubasaURI] {
+        let isBatch = trimmed.contains("\n")
+            || trimmed.contains("\r")
+            || !trimmed.lowercased().hasPrefix("tsubasa://")
+        if isBatch {
+            return try TsubasaURIParser.parseSubscription(Data(trimmed.utf8))
+        }
+        let single = try TsubasaURIParser.parseURI(trimmed)
+        return [single]
     }
 
     private func deriveUpdatedPSK(

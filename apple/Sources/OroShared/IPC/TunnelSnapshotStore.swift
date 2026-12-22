@@ -202,8 +202,8 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
     }
 }
 
-extension TunnelStateCoordinator {
-    public func updateRunningFootprint(_ bytes: UInt64, pid: Int32 = ProcessInfo.processInfo.processIdentifier) {
+public extension TunnelStateCoordinator {
+    func updateRunningFootprint(_ bytes: UInt64, pid: Int32 = ProcessInfo.processInfo.processIdentifier) {
         let existing = try? AtomicFileStore.readAndDecode(ExtensionSentinel.self, from: paths.sharedSentinelURL)
         let sentinel = ExtensionSentinel(
             pid: pid,
@@ -218,7 +218,7 @@ extension TunnelStateCoordinator {
         )
     }
 
-    public func recordStartupFailure(
+    func recordStartupFailure(
         reason: String,
         lastFootprintBytes: UInt64,
         pid: Int32 = ProcessInfo.processInfo.processIdentifier,
@@ -242,7 +242,7 @@ extension TunnelStateCoordinator {
         markExtensionCleanStop(stopReason: -1, lastFootprintBytes: lastFootprintBytes, pid: pid)
     }
 
-    public func markExtensionCleanStop(
+    func markExtensionCleanStop(
         stopReason: Int,
         lastFootprintBytes: UInt64,
         pid: Int32 = ProcessInfo.processInfo.processIdentifier
@@ -261,7 +261,7 @@ extension TunnelStateCoordinator {
         )
     }
 
-    public func writeExtensionLogTail(_ entries: [OroLogEntry]) {
+    func writeExtensionLogTail(_ entries: [OroLogEntry]) {
         let encoder = AtomicFileStore.makeDefaultEncoder()
         encoder.outputFormatting = [.sortedKeys]
         var buffer = Data()
@@ -274,7 +274,7 @@ extension TunnelStateCoordinator {
         try? AtomicFileStore.writeAtomic(buffer, to: paths.sharedExtensionLogTailURL, fileManager: fileManager)
     }
 
-    public func readExtensionLogTail() -> String {
+    func readExtensionLogTail() -> String {
         guard let data = try? Data(contentsOf: paths.sharedExtensionLogTailURL),
               let text = String(data: data, encoding: .utf8)
         else {
