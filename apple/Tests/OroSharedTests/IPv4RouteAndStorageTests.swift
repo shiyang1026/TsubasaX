@@ -1,0 +1,242 @@
+import Foundation
+import XCTest
+
+@testable import OroShared
+
+final class IPv4RouteAndStorageTests: XCTestCase {
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oro-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        return dir
+    }
+
+    func testCIDRSubtractionCarvesOutTunSubnetCleanly() throws {
+        let base = try XCTUnwrap(IPv4CIDR.parse("172.16.0.0/12"))
+        let tun = try XCTUnwrap(IPv4CIDR.parse("172.19.0.1/30"))
+        let pieces = IPv4RoutePlanner.subtract(base: base, removing: tun)
+
+        XCTAssertEqual(pieces.count, 18)
+        let totalHosts: UInt64 = pieces.reduce(0) { $0 + (UInt64(1) << UInt64(32 - $1.prefixLength)) }
+        let expected: UInt64 = (UInt64(1) << 20) - 4
+        XCTAssertEqual(totalHosts, expected)
+
+        for piece in pieces {
+            let mask: UInt32 = ~UInt32(0) << UInt32(32 - piece.prefixLength)
+            XCTAssertNotEqual(tun.network & mask, piece.network, "Excluded route must never overlap TUN subnet")
+        }
+    }
+
+    func testConfigStoreRollsBackToLastGoodOnCorruption() throws {
+        let dir = try makeTempDir()
+        let store = AppConfigStore(
+            configURL: dir.appendingPathComponent("config.json"),
+            lastGoodURL: dir.appendingPathComponent("config.last-good.json")
+        )
+
+        var cfg = AppConfig()
+        cfg.settings.outboundMode = .global
+        try store.save(cfg)
+        try store.markLastGood(cfg)
+
+        try Data("corrupted-json{{{".utf8).write(to: dir.appendingPathComponent("config.json"))
+        let recovered = store.load()
+        XCTAssertTrue(recovered.recoveredFromBackup)
+        XCTAssertEqual(recovered.config.settings.outboundMode, .global)
+        XCTAssertNotNil(recovered.warningMessage)
+    }
+
+    func testRulesetStoreEnforcesBudgetAndRollback() throws {
+        let dir = try makeTempDir()
+        let store = RulesetStore(directory: dir, maxBudgetBytes: 64)
+
+        let v1 = Data("srs-v1-payload".utf8)
+        _ = try store.stageAndReplace(
+            tag: "geosite-cn",
+            url: "https://example.com/a.srs",
+            data: v1,
+            etag: "e1"
+        ) { _ in }
+        let v2 = Data("srs-v2-payload".utf8)
+        _ = try store.stageAndReplace(
+            tag: "geosite-cn",
+            url: "https://example.com/a.srs",
+            data: v2,
+            etag: "e2"
+        ) { _ in }
+        XCTAssertEqual(try Data(contentsOf: store.fileURL(for: "geosite-cn")), v2)
+        XCTAssertTrue(store.hasBackup(for: "geosite-cn"))
+        XCTAssertTrue(store.rollbackToPrevious(tag: "geosite-cn"))
+        XCTAssertFalse(store.hasBackup(for: "geosite-cn"))
+        XCTAssertEqual(try Data(contentsOf: store.fileURL(for: "geosite-cn")), v1)
+        let rolled = try XCTUnwrap(store.loadRecords().first(where: { $0.tag == "geosite-cn" }))
+        XCTAssertEqual(rolled.origin, "rollback")
+        XCTAssertEqual(rolled.size, Int64(v1.count))
+        XCTAssertNil(rolled.etag)
+
+        store.recordFailure(tag: "geosite-cn", url: "https://example.com/a.srs", errorMessage: "timeout")
+        XCTAssertEqual(store.loadRecords().first?.lastError, "timeout")
+        store.markChecked(tag: "geosite-cn")
+        XCTAssertNil(store.loadRecords().first?.lastError)
+
+        let oversized = Data(repeating: 0x01, count: 128)
+        XCTAssertThrowsError(
+            try store.stageAndReplace(
+                tag: "geosite-cn",
+                url: "https://example.com/a.srs",
+                data: oversized,
+                etag: nil
+            ) { _ in }
+        )
+    }
+}
+
+extension IPv4RouteAndStorageTests {
+    func testCrashLoopBreakerDetectsAbnormalExitAndTripsCircuit() throws {
+        let dir = try makeTempDir()
+        let paths = OroContainerPaths(
+            sharedRoot: dir.appendingPathComponent("shared", isDirectory: true),
+            privateRoot: dir.appendingPathComponent("private", isDirectory: true),
+            privateCacheRoot: dir.appendingPathComponent("cache", isDirectory: true)
+        )
+        let coordinator = TunnelStateCoordinator(
+            paths: paths,
+            windowSeconds: 60,
+            maxAbnormalExitsInWindow: 3,
+            cooldownSeconds: 120
+        )
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let d1 = coordinator.evaluateAndMarkExtensionStart(pid: 100, now: t0)
+        XCTAssertFalse(d1.detectedPreviousCrash)
+        XCTAssertFalse(d1.circuitTripped)
+
+        // Simulate 3 consecutive abnormal kills without clean stopTunnel.
+        let d2 = coordinator.evaluateAndMarkExtensionStart(pid: 101, now: t0.addingTimeInterval(5))
+        XCTAssertTrue(d2.detectedPreviousCrash)
+        XCTAssertFalse(d2.circuitTripped)
+
+        let d3 = coordinator.evaluateAndMarkExtensionStart(pid: 102, now: t0.addingTimeInterval(10))
+        XCTAssertTrue(d3.detectedPreviousCrash)
+        XCTAssertFalse(d3.circuitTripped)
+
+        let d4 = coordinator.evaluateAndMarkExtensionStart(pid: 103, now: t0.addingTimeInterval(15))
+        XCTAssertTrue(d4.detectedPreviousCrash)
+        XCTAssertTrue(d4.circuitTripped)
+
+        // Tripped cooldown retry must not double-count the already consumed abnormal exit.
+        let d4Retry = coordinator.evaluateAndMarkExtensionStart(pid: 1031, now: t0.addingTimeInterval(20))
+        XCTAssertFalse(d4Retry.detectedPreviousCrash)
+        XCTAssertTrue(d4Retry.circuitTripped)
+        XCTAssertEqual(d4Retry.recentCrashCount, 3)
+
+        // Clean stop resets abnormal signal when user clears circuit.
+        coordinator.resetCrashHistory()
+        let d5 = coordinator.evaluateAndMarkExtensionStart(pid: 104, now: t0.addingTimeInterval(25))
+        XCTAssertFalse(d5.circuitTripped)
+        coordinator.markExtensionCleanStop(stopReason: 1, lastFootprintBytes: 22_000_000, pid: 104)
+        let d6 = coordinator.evaluateAndMarkExtensionStart(pid: 105, now: t0.addingTimeInterval(30))
+        XCTAssertFalse(d6.detectedPreviousCrash)
+
+        // Repeated startup failures also trip the On-Demand crash-loop breaker.
+        coordinator.resetCrashHistory()
+        coordinator.recordStartupFailure(reason: "bad profile", lastFootprintBytes: 10_000_000, pid: 201, now: t0)
+        coordinator.recordStartupFailure(
+            reason: "bad profile",
+            lastFootprintBytes: 10_000_000,
+            pid: 202,
+            now: t0.addingTimeInterval(5)
+        )
+        coordinator.recordStartupFailure(
+            reason: "bad profile",
+            lastFootprintBytes: 10_000_000,
+            pid: 203,
+            now: t0.addingTimeInterval(10)
+        )
+        let dStartFail = coordinator.evaluateAndMarkExtensionStart(pid: 204, now: t0.addingTimeInterval(12))
+        XCTAssertTrue(dStartFail.circuitTripped)
+    }
+
+    func testDisableOrphanedRulesPreservesCustomGroupTargets() {
+        var cfg = AppConfig()
+        cfg.nodes = [TsubasaNode(name: "N1", server: "198.51.100.1:15300")]
+        cfg.customGroups = [CustomGroupConfig(tag: "Media", outbounds: ["N1"])]
+        cfg.userRules = [
+            UserRule(kind: .domainSuffix, pattern: "media.example", outbound: "Media"),
+            UserRule(kind: .domainSuffix, pattern: "gone.example", outbound: "DeletedNode"),
+        ]
+        let disabled = cfg.disableOrphanedUserRules()
+        XCTAssertEqual(disabled, 1)
+        XCTAssertTrue(cfg.userRules[0].enabled)
+        XCTAssertFalse(cfg.userRules[1].enabled)
+    }
+
+    func testDeduplicateNodeNamesAvoidsSuffixCollisions() {
+        var cfg = AppConfig()
+        cfg.customGroups = [CustomGroupConfig(tag: "Media", outbounds: ["HK"])]
+        cfg.nodes = [
+            TsubasaNode(name: "HK", server: "198.51.100.1:15300"),
+            TsubasaNode(name: "HK", server: "198.51.100.2:15300"),
+            TsubasaNode(name: "HK (2)", server: "198.51.100.3:15300"),
+            TsubasaNode(name: "Media", server: "198.51.100.4:15300"),
+        ]
+        cfg.deduplicateNodeNames()
+        let names = cfg.nodes.map(\.name)
+        XCTAssertEqual(Set(names).count, 4)
+        XCTAssertEqual(names.prefix(3), ["HK", "HK (2)", "HK (2) (2)"])
+        XCTAssertNotEqual(names[3], "Media")
+    }
+
+    func testDiagnosticBundleRedactsSecretsAndRespectsLimit() throws {
+        let dir = try makeTempDir()
+        let logStore = OroRollingLogStore(directory: dir.appendingPathComponent("logs", isDirectory: true))
+        let logEntry = OroLogEntry(
+            level: "info",
+            component: "test",
+            event: "sub_fetch",
+            message: "fetched https://panel.example.com/sub/top-secret-token and tsubasa://my-secret@1.2.3.4:443"
+        )
+        logStore.append(logEntry)
+
+        var cfg = AppConfig()
+        cfg.subscriptions = [
+            SubscriptionSource(name: "Main", url: "https://panel.example.com/sub/live-sub-token"),
+        ]
+        cfg.nodes = [
+            TsubasaNode(name: "N1", server: "198.51.100.1:15300", derivedPSK: String(repeating: "ff", count: 32)),
+        ]
+
+        let input = DiagnosticBundleInput(
+            config: cfg,
+            environment: DiagnosticEnvironmentInfo(appVersion: "0.1.0", osVersion: "iOS 26.0", coreVersion: "dev"),
+            statusSnapshot: TunnelSharedStatusSnapshot(state: .connected, processFootprintBytes: 24_000_000),
+            crashHistory: CrashHistoryRecord(),
+            appLogStore: logStore,
+            extensionLogTail:
+                "{\"psk\":\"deadbeef\",\"msg\":\"tsubasa://rawpass@2.2.2.2:443\"}\n"
+                + "Authorization: Bearer super-jwt-token password=\"a b\" (secret=xyz99)"
+        )
+        let bundleURL = try DiagnosticBundleBuilder.buildRedactedBundle(
+            input: input,
+            outputDirectory: dir.appendingPathComponent("diag", isDirectory: true),
+            maxBytes: 16_384
+        )
+
+        let data = try Data(contentsOf: bundleURL)
+        XCTAssertLessThanOrEqual(data.count, 16_384)
+        let text = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertFalse(text.contains("top-secret-token"))
+        XCTAssertFalse(text.contains("live-sub-token"))
+        XCTAssertFalse(text.contains("my-secret"))
+        XCTAssertFalse(text.contains("rawpass"))
+        XCTAssertFalse(text.contains("deadbeef"))
+        XCTAssertFalse(text.contains("super-jwt-token"))
+        XCTAssertFalse(text.contains("xyz99"))
+        XCTAssertFalse(text.contains("a b"))
+        XCTAssertFalse(text.contains(String(repeating: "ff", count: 32)))
+        XCTAssertTrue(text.contains(OroLogging.redactedPlaceholder))
+    }
+}

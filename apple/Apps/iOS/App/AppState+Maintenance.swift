@@ -1,0 +1,331 @@
+import Foundation
+import OroCoreBridge
+import OroShared
+import OSLog
+import UIKit
+
+extension AppState {
+    func syncSelectedDefaultMember() {
+        let next = config.selectedMembers[OroConstants.groupDefault]
+            ?? (config.hasActiveNodes ? OroConstants.groupAuto : OroConstants.outboundDirect)
+        if selectedDefaultMember != next {
+            selectedDefaultMember = next
+        }
+    }
+
+    func refreshObservabilityNow() async {
+        guard isTunnelActive else { return }
+        if observabilitySegment == .connections {
+            await refreshConnections()
+        } else {
+            await refreshLogsIncremental()
+        }
+    }
+
+    func recordAppLog(
+        level: String,
+        event: String,
+        message: String,
+        context: [String: String] = [:]
+    ) {
+        let entry = OroLogEntry(
+            level: level,
+            component: "ios-app",
+            event: event,
+            message: message,
+            context: context
+        )
+        appLogStore.append(entry)
+        let redacted = OroLogging.redactText(message)
+        switch level {
+        case "error", "fatal":
+            logger.error("\(event, privacy: .public): \(redacted, privacy: .public)")
+        case "warn":
+            logger.warning("\(event, privacy: .public): \(redacted, privacy: .public)")
+        default:
+            logger.info("\(event, privacy: .public): \(redacted, privacy: .public)")
+        }
+    }
+
+    func clearVisibleLogs() {
+        logs = []
+    }
+
+    func shouldCheckDueRefreshes(now: Date = Date()) -> Bool {
+        guard now.timeIntervalSince(lastDueRefreshCheckAt) >= 600 else { return false }
+        lastDueRefreshCheckAt = now
+        return true
+    }
+
+    func refreshCrashWarning() {
+        let history = stateCoordinator.readCrashHistory()
+        if let until = history.circuitTrippedUntil, until > Date() {
+            crashWarningSummary = history.lastSummary
+        } else if !history.abnormalExitTimestamps.isEmpty {
+            crashWarningSummary = history.lastSummary
+        } else {
+            crashWarningSummary = nil
+        }
+    }
+
+    func dismissAndResetCrashWarning() {
+        stateCoordinator.resetCrashHistory()
+        crashWarningSummary = nil
+    }
+
+    func ensureBaselineRulesetsAsync() async {
+        let dirPath = paths.sharedRulesetsDirectory.path
+        let runtime = coreRuntime
+        let store = rulesetStore
+        let updated: [RulesetRecord] = await Task.detached(priority: .utility) {
+            _ = try? runtime.ensureBaselineRulesets(directory: dirPath)
+            return store.loadRecords()
+        }.value
+        if !updated.isEmpty {
+            rulesets = updated
+        }
+        await refreshRulesetMetadataCache()
+    }
+
+    func refreshRulesetMetadataCache() async {
+        let store = rulesetStore
+        let currentTags = rulesets.map(\.tag)
+        let snapshot = await Task.detached(priority: .utility) {
+            let total = store.totalCachedBytes()
+            let backups = Set(currentTags.filter { store.hasBackup(for: $0) })
+            return (total, backups)
+        }.value
+        rulesetCachedBytes = snapshot.0
+        rulesetBackupTags = snapshot.1
+    }
+
+    func refreshDueSubscriptionsAndRulesetsIfNeeded() async {
+        guard shouldCheckDueRefreshes() else { return }
+        let now = Date()
+
+        for sub in config.subscriptions where sub.enabled {
+            guard let interval = sub.cadence.intervalSeconds else { continue }
+            let due = sub.lastUpdatedAt.map { now.timeIntervalSince($0) >= interval } ?? true
+            if due {
+                try? await refreshSubscription(id: sub.id)
+            }
+        }
+
+        if let rulesetInterval = config.settings.rulesetCadence.intervalSeconds {
+            let current = rulesets.isEmpty ? rulesetStore.loadRecords() : rulesets
+            let oldest = current.map(\.updatedAt).min() ?? Date.distantPast
+            if current.isEmpty || now.timeIntervalSince(oldest) >= rulesetInterval {
+                await updateAllRulesets()
+            }
+        }
+    }
+
+    func rollbackRuleset(tag: String) -> Bool {
+        let ok = rulesetStore.rollbackToPrevious(tag: tag)
+        if ok {
+            rulesets = rulesetStore.loadRecords()
+            rulesetBackupTags.remove(tag)
+            Task { await refreshRulesetMetadataCache() }
+            if isTunnelActive {
+                hasPendingConfigChanges = true
+            }
+            bannerMessage = "已将规则集 \(tag) 回滚至上一可用版本"
+            recordAppLog(level: "info", event: "ruleset_rolled_back", message: "回滚规则集", context: ["tag": tag])
+        }
+        return ok
+    }
+
+    func loadPersistedLogsIfEmpty(forceReload: Bool = false) {
+        guard forceReload || logs.isEmpty else { return }
+        let dec = AtomicFileStore.makeDefaultDecoder()
+        var merged: [OroLogEntry] = []
+
+        let extTail = stateCoordinator.readExtensionLogTail()
+        for line in extTail.split(separator: "\n") {
+            if let entry = try? dec.decode(OroLogEntry.self, from: Data(line.utf8)) {
+                merged.append(entry)
+            }
+        }
+        for chunk in appLogStore.readRecentEntries(maxBytes: 64 * 1024) {
+            for line in chunk.split(separator: "\n") {
+                if let entry = try? dec.decode(OroLogEntry.self, from: Data(line.utf8)) {
+                    merged.append(entry)
+                }
+            }
+        }
+        guard !merged.isEmpty else { return }
+        merged.sort { $0.timestamp < $1.timestamp }
+        // Offset historical persisted IDs away from live extension sequences (1..N) to keep SwiftUI IDs unique.
+        let historySeqBase: UInt64 = 1 << 62
+        var normalized: [OroLogEntry] = []
+        let recent = merged.suffix(300)
+        normalized.reserveCapacity(recent.count)
+        for (idx, item) in recent.enumerated() {
+            normalized.append(
+                OroLogEntry(
+                    seq: historySeqBase + UInt64(idx + 1),
+                    timestamp: item.timestamp,
+                    level: item.level,
+                    component: item.component,
+                    event: item.event,
+                    message: item.message,
+                    context: item.context
+                )
+            )
+        }
+        logs = normalized
+    }
+
+    func updateAllRulesets() async {
+        guard !isUpdatingRulesets else { return }
+        isUpdatingRulesets = true
+        defer { isUpdatingRulesets = false }
+
+        let existingByTag = Dictionary(uniqueKeysWithValues: rulesetStore.loadRecords().map { ($0.tag, $0) })
+        let runtime = coreRuntime
+        var anyUpdated = false
+
+        for spec in RulesetSourceSpec.defaults {
+            do {
+                let fetched = try await fetchRulesetData(url: spec.url, etag: existingByTag[spec.tag]?.etag)
+                if fetched.notModified {
+                    rulesetStore.markChecked(tag: spec.tag)
+                    continue
+                }
+                guard let data = fetched.data else {
+                    throw BoundedDownloadError.invalidResponse
+                }
+                let etag = fetched.etag
+                let store = rulesetStore
+                _ = try await Task.detached(priority: .utility) {
+                    try store.stageAndReplace(
+                        tag: spec.tag,
+                        url: spec.url.absoluteString,
+                        data: data,
+                        etag: etag
+                    ) { bytes in
+                        try runtime.validateSRS(data: bytes)
+                    }
+                }.value
+                anyUpdated = true
+            } catch {
+                rulesetStore.recordFailure(
+                    tag: spec.tag,
+                    url: spec.url.absoluteString,
+                    errorMessage: error.localizedDescription
+                )
+                recordAppLog(
+                    level: "warn",
+                    event: "ruleset_update_failed",
+                    message: error.localizedDescription,
+                    context: ["tag": spec.tag]
+                )
+            }
+        }
+        rulesets = rulesetStore.loadRecords()
+        await refreshRulesetMetadataCache()
+        if anyUpdated, isTunnelActive {
+            hasPendingConfigChanges = true
+        }
+    }
+
+    @discardableResult
+    func exportDiagnosticBundleAsync() async -> URL? {
+        guard !isExportingDiagnostic else { return exportedDiagnosticURL }
+        isExportingDiagnostic = true
+        defer { isExportingDiagnostic = false }
+
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let buildVer = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        let env = DiagnosticEnvironmentInfo(
+            appVersion: "\(appVer) (\(buildVer))",
+            osVersion: "iOS \(UIDevice.current.systemVersion)",
+            coreVersion: coreRuntime.version()
+        )
+        let diagDir = paths.privateCacheRoot.appendingPathComponent("diagnostics", isDirectory: true)
+        let configCopy = config
+        let coordinator = stateCoordinator
+        let logStore = appLogStore
+
+        do {
+            let url = try await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                if let stale = try? fm.contentsOfDirectory(at: diagDir, includingPropertiesForKeys: nil) {
+                    for file in stale {
+                        try? fm.removeItem(at: file)
+                    }
+                }
+                let input = DiagnosticBundleInput(
+                    config: configCopy,
+                    environment: env,
+                    statusSnapshot: coordinator.readStatusSnapshot(),
+                    crashHistory: coordinator.readCrashHistory(),
+                    appLogStore: logStore,
+                    extensionLogTail: coordinator.readExtensionLogTail()
+                )
+                return try DiagnosticBundleBuilder.buildRedactedBundle(
+                    input: input,
+                    outputDirectory: diagDir
+                )
+            }.value
+            exportedDiagnosticURL = url
+            return url
+        } catch {
+            lastErrorMessage = "生成诊断包失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func clearAllLocalDataAndVPN() async {
+        isBusy = true
+        defer { isBusy = false }
+        await disconnect()
+        try? await tunnelClient.removePreferences()
+        keychain.deleteAllSecrets()
+        configStore.removeAll()
+        rulesetStore.removeAll()
+        appLogStore.removeAll()
+        stateCoordinator.resetCrashHistory()
+        let diagDir = paths.privateCacheRoot.appendingPathComponent("diagnostics", isDirectory: true)
+        try? FileManager.default.removeItem(at: diagDir)
+        try? FileManager.default.removeItem(at: paths.sharedRuntimeProfileURL)
+        try? FileManager.default.removeItem(at: paths.sharedRuntimeMetaURL)
+        try? FileManager.default.removeItem(at: paths.sharedStatusSnapshotURL)
+        try? FileManager.default.removeItem(at: paths.sharedExtensionLogTailURL)
+
+        config = AppConfig()
+        selectedDefaultMember = OroConstants.groupAuto
+        resolvedDefaultNode = ""
+        groups = []
+        connections = ConnectionsSnapshotEnvelope()
+        logs = []
+        trafficSamples = []
+        nodeDelays = [:]
+        rulesets = []
+        rulesetCachedBytes = 0
+        rulesetBackupTags = []
+        exportedDiagnosticURL = nil
+        pendingExternalImport = nil
+        connectedSince = nil
+        hasPendingConfigChanges = false
+        crashWarningSummary = nil
+        vpnPermissionDenied = false
+        lastErrorMessage = nil
+        bannerMessage = "已彻底清除系统 VPN 配置、本地配置与敏感凭据"
+    }
+
+    private nonisolated func fetchRulesetData(url: URL, etag: String?) async throws -> BoundedDownloadResult {
+        do {
+            return try await BoundedHTTPDownloader.fetch(
+                url: url,
+                etag: etag,
+                timeout: 30,
+                maxBytes: OroConstants.maxRulesetCacheBytes
+            )
+        } catch let BoundedDownloadError.httpStatus(code) {
+            throw RulesetStoreError.downloadFailed(code)
+        } catch let BoundedDownloadError.exceedsLimit(limit) {
+            throw RulesetStoreError.exceedsBudget(limit)
+        }
+    }
+}

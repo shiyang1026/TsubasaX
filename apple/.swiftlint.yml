@@ -32,7 +32,6 @@ opt_in_rules:
   - force_unwrapping
   - implicitly_unwrapped_optional
   - last_where
-  - modifier_order
   - overridden_super_call
   - private_action
   - private_outlet
@@ -67,6 +66,7 @@ file_length:
 cyclomatic_complexity:
   warning: 15
   error: 25
+  ignores_case_statements: true
 
 identifier_name:
   min_length:

@@ -19,9 +19,20 @@ public enum OroLogging {
     }
 
     private static let sensitiveKeyTokens: Set<String> = [
-        "password", "passwd", "pwd", "psk", "token", "secret",
-        "authorization", "credential", "credentials", "apikey",
-        "privatekey", "passphrase", "cookie", "via",
+        "password",
+        "passwd",
+        "pwd",
+        "psk",
+        "token",
+        "secret",
+        "authorization",
+        "credential",
+        "credentials",
+        "apikey",
+        "privatekey",
+        "passphrase",
+        "cookie",
+        "via",
     ]
 
     public static func logger(category: String) -> Logger {
@@ -50,6 +61,34 @@ public enum OroLogging {
 
     public static func redactURI(_ raw: String) -> String {
         OroURIRedactor.redactURI(raw)
+    }
+
+    public static func redactText(_ raw: String) -> String {
+        let uriRedacted = redactURI(raw)
+        return redactSubscriptionTokenPaths(uriRedacted)
+    }
+
+    private static func redactSubscriptionTokenPaths(_ input: String) -> String {
+        guard input.contains("/sub/") else { return input }
+        var output = ""
+        var cursor = input.startIndex
+        while let range = input.range(of: "/sub/", range: cursor..<input.endIndex) {
+            output.append(contentsOf: input[cursor..<range.upperBound])
+            var tokenEnd = range.upperBound
+            while tokenEnd < input.endIndex {
+                let ch = input[tokenEnd]
+                if ch.isWhitespace || ch == "?" || ch == "#" || ch == "/" || ch == "\"" || ch == "'" || ch == ")" {
+                    break
+                }
+                tokenEnd = input.index(after: tokenEnd)
+            }
+            if tokenEnd > range.upperBound {
+                output.append(redactedPlaceholder)
+            }
+            cursor = tokenEnd
+        }
+        output.append(contentsOf: input[cursor..<input.endIndex])
+        return output
     }
 
     private static func splitIdentifierTokens(_ raw: String) -> [String] {
@@ -198,7 +237,9 @@ private enum OroURIRedactor {
         let scrubbed = redactURI(value)
         return (scrubbed, scrubbed != value)
     }
+}
 
+extension OroURIRedactor {
     private static func redactSingleURI(_ uri: String) -> String? {
         guard let sepRange = uri.range(of: "://") else { return nil }
         let schemePrefix = String(uri[..<sepRange.upperBound])
@@ -290,7 +331,8 @@ private enum OroURIRedactor {
     }
 }
 
-public struct OroLogEntry: Codable, Sendable, Equatable {
+public struct OroLogEntry: Codable, Sendable, Equatable, Identifiable {
+    public let seq: UInt64
     public let timestamp: Date
     public let level: String
     public let component: String
@@ -298,7 +340,12 @@ public struct OroLogEntry: Codable, Sendable, Equatable {
     public let message: String
     public let context: [String: String]
 
+    public var id: UInt64 {
+        seq
+    }
+
     public init(
+        seq: UInt64 = 0,
         timestamp: Date = Date(),
         level: String,
         component: String,
@@ -306,18 +353,34 @@ public struct OroLogEntry: Codable, Sendable, Equatable {
         message: String,
         context: [String: String] = [:]
     ) {
+        self.seq = seq
         self.timestamp = timestamp
         self.level = level
         self.component = component
         self.event = event
-        self.message = OroLogging.redactURI(message)
+        self.message = Self.truncate(OroLogging.redactText(message), maxBytes: 512)
         self.context = context.reduce(into: [:]) { acc, pair in
             if OroLogging.isSensitiveKey(pair.key) {
                 acc[pair.key] = OroLogging.redactedPlaceholder
             } else {
-                acc[pair.key] = OroLogging.redactURI(pair.value)
+                acc[pair.key] = Self.truncate(OroLogging.redactText(pair.value), maxBytes: 256)
             }
         }
+    }
+
+    private static func truncate(_ text: String, maxBytes: Int) -> String {
+        guard text.utf8.count > maxBytes else { return text }
+        var end = text.startIndex
+        var count = 0
+        for idx in text.indices {
+            let len = text[idx].utf8.count
+            if count + len > maxBytes {
+                break
+            }
+            count += len
+            end = text.index(after: idx)
+        }
+        return String(text[..<end]) + "..."
     }
 }
 
@@ -327,6 +390,7 @@ public final class OroLogRingBuffer: @unchecked Sendable {
     private var slots: [OroLogEntry?]
     private var head = 0
     private var count = 0
+    private var nextSeq: UInt64 = 1
 
     public init(capacity: Int) {
         let cap = max(1, capacity)
@@ -334,9 +398,25 @@ public final class OroLogRingBuffer: @unchecked Sendable {
         slots = Array(repeating: nil, count: cap)
     }
 
-    public func append(_ entry: OroLogEntry) {
+    @discardableResult
+    public func append(
+        level: String,
+        component: String,
+        event: String,
+        message: String,
+        context: [String: String] = [:]
+    ) -> OroLogEntry {
         lock.lock()
-        defer { lock.unlock() }
+        let seq = nextSeq
+        nextSeq += 1
+        let entry = OroLogEntry(
+            seq: seq,
+            level: level,
+            component: component,
+            event: event,
+            message: message,
+            context: context
+        )
         let writeIndex = (head + count) % capacity
         slots[writeIndex] = entry
         if count == capacity {
@@ -344,18 +424,57 @@ public final class OroLogRingBuffer: @unchecked Sendable {
         } else {
             count += 1
         }
+        lock.unlock()
+        return entry
     }
 
-    public func snapshot() -> [OroLogEntry] {
+    public func append(_ entry: OroLogEntry) {
+        lock.lock()
+        let assignedSeq = entry.seq > 0 ? entry.seq : nextSeq
+        if assignedSeq >= nextSeq {
+            nextSeq = assignedSeq + 1
+        }
+        let stored = OroLogEntry(
+            seq: assignedSeq,
+            timestamp: entry.timestamp,
+            level: entry.level,
+            component: entry.component,
+            event: entry.event,
+            message: entry.message,
+            context: entry.context
+        )
+        let writeIndex = (head + count) % capacity
+        slots[writeIndex] = stored
+        if count == capacity {
+            head = (head + 1) % capacity
+        } else {
+            count += 1
+        }
+        lock.unlock()
+    }
+
+    public func snapshot(sinceSeq: UInt64 = 0, limit: Int = 200) -> [OroLogEntry] {
         lock.lock()
         defer { lock.unlock() }
         var out: [OroLogEntry] = []
-        out.reserveCapacity(count)
+        out.reserveCapacity(min(count, max(1, limit)))
         for i in 0..<count {
-            if let entry = slots[(head + i) % capacity] {
+            guard let entry = slots[(head + i) % capacity] else { continue }
+            if entry.seq > sinceSeq {
                 out.append(entry)
             }
         }
+        if limit > 0, out.count > limit {
+            return Array(out.suffix(limit))
+        }
         return out
+    }
+
+    public func clear() {
+        lock.lock()
+        slots = Array(repeating: nil, count: capacity)
+        head = 0
+        count = 0
+        lock.unlock()
     }
 }

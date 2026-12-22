@@ -1,0 +1,288 @@
+import Foundation
+import OroShared
+
+public enum CoreMemoryPressureLevel: Int32, Sendable {
+    case normal = 0
+    case warning = 1
+    case critical = 2
+}
+
+public enum CoreBridgeError: LocalizedError {
+    case runtimeUnavailable
+    case invalidArguments(String)
+    case coreFailure(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .runtimeUnavailable:
+            return "核心库 Liboro.xcframework 未链接"
+        case let .invalidArguments(msg):
+            return "参数无效：\(msg)"
+        case let .coreFailure(msg):
+            return msg
+        }
+    }
+}
+
+public protocol CoreRuntimeProvider: Sendable {
+    func version() -> String
+    func coreVersion() -> String
+    func singBoxVersion() -> String
+    func deriveTsubasaPSK(password: String) throws -> String
+    func validateSRS(data: Data) throws
+    func ensureBaselineRulesets(directory: String) throws -> String
+    func checkConfig(_ json: String) throws
+    func readMemoryStats() -> MemoryStatsSnapshot
+    func freeOSMemory()
+}
+
+public protocol CoreServiceHandle: Sendable {
+    func start() throws
+    func close() throws
+    func closeIdleConnections()
+    func handleMemoryPressure(_ level: CoreMemoryPressureLevel)
+    func resetNetwork() throws
+    func statusSnapshotJSON() throws -> Data
+    func groupsSnapshotJSON() throws -> Data
+    func connectionsSnapshotJSON(limit: Int32) throws -> Data
+    func queryControlRoute(path: String) throws -> Data
+    func setOutboundMode(_ mode: String) throws
+    func selectOutbound(group: String, outbound: String) throws
+    func closeConnection(id: String) throws
+    func closeAllConnections() throws
+    func urlTestOutbound(tag: String, url: String, timeoutMS: Int32) throws -> Int32
+    func urlTestGroupJSON(group: String, url: String, timeoutMS: Int32) throws -> Data
+}
+
+public struct UnavailableCoreRuntime: CoreRuntimeProvider {
+    public init() {}
+
+    public func version() -> String {
+        "oro-core (unavailable)"
+    }
+
+    public func coreVersion() -> String {
+        "unavailable"
+    }
+
+    public func singBoxVersion() -> String {
+        "unavailable"
+    }
+
+    public func deriveTsubasaPSK(password _: String) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    public func validateSRS(data _: Data) throws {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    public func ensureBaselineRulesets(directory _: String) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    public func checkConfig(_: String) throws {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    public func readMemoryStats() -> MemoryStatsSnapshot {
+        MemoryStatsSnapshot()
+    }
+
+    public func freeOSMemory() {}
+}
+
+public enum AppMessageRouter {
+    public static func handle(
+        requestData: Data,
+        service: (any CoreServiceHandle)?,
+        logBuffer: OroLogRingBuffer,
+        onModeChanged: ((OutboundMode) -> Void)? = nil,
+        onSelectionChanged: ((String, String) -> Void)? = nil
+    ) -> Data {
+        let encoder = AtomicFileStore.makeDefaultEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let decoder = AtomicFileStore.makeDefaultDecoder()
+
+        let request: AppMessageRequest = if requestData.isEmpty {
+            .status
+        } else if let decoded = try? decoder.decode(AppMessageRequest.self, from: requestData) {
+            decoded
+        } else {
+            return (try? encoder.encode(AppMessageResponse.failure("无效的 IPC 请求载荷"))) ?? Data()
+        }
+
+        let callbacks = MessageCallbacks(
+            onModeChanged: onModeChanged,
+            onSelectionChanged: onSelectionChanged
+        )
+        let response = execute(
+            request: request,
+            service: service,
+            logBuffer: logBuffer,
+            callbacks: callbacks
+        )
+        return (try? encoder.encode(response)) ?? Data()
+    }
+
+    private struct MessageCallbacks {
+        let onModeChanged: ((OutboundMode) -> Void)?
+        let onSelectionChanged: ((String, String) -> Void)?
+    }
+
+    private static func execute(
+        request: AppMessageRequest,
+        service: (any CoreServiceHandle)?,
+        logBuffer: OroLogRingBuffer,
+        callbacks: MessageCallbacks
+    ) -> AppMessageResponse {
+        if request.action == .logs {
+            let entries = logBuffer.snapshot(
+                sinceSeq: request.sinceSeq ?? 0,
+                limit: Int(request.limit ?? 150)
+            )
+            return .successLogs(entries)
+        }
+        guard let service else {
+            return .failure("核心隧道服务未运行")
+        }
+        do {
+            return try dispatchCoreAction(request: request, service: service, callbacks: callbacks)
+        } catch {
+            return .failure(error.localizedDescription)
+        }
+    }
+
+    private static let queryValueAllowed: CharacterSet = {
+        var set = CharacterSet.urlQueryAllowed
+        set.remove(charactersIn: "&=+#")
+        return set
+    }()
+
+    private static func dispatchCoreAction(
+        request: AppMessageRequest,
+        service: any CoreServiceHandle,
+        callbacks: MessageCallbacks
+    ) throws -> AppMessageResponse {
+        if let queryReply = try dispatchQueryAction(request: request, service: service) {
+            return queryReply
+        }
+        return try dispatchControlAction(request: request, service: service, callbacks: callbacks)
+    }
+
+    private static func dispatchQueryAction(
+        request: AppMessageRequest,
+        service: any CoreServiceHandle
+    ) throws -> AppMessageResponse? {
+        switch request.action {
+        case .status:
+            let data = try service.statusSnapshotJSON()
+            return .success(payloadJSON: String(data: data, encoding: .utf8))
+        case .groups:
+            let data = try service.groupsSnapshotJSON()
+            return .success(payloadJSON: String(data: data, encoding: .utf8))
+        case .connections:
+            let data = try service.connectionsSnapshotJSON(limit: request.limit ?? 200)
+            return .success(payloadJSON: String(data: data, encoding: .utf8))
+        case .telemetry:
+            let routePath = resolveTelemetryRoute(from: request)
+            let data = try service.queryControlRoute(path: routePath)
+            return .success(payloadJSON: String(data: data, encoding: .utf8))
+        case .logs:
+            return .success()
+        default:
+            return nil
+        }
+    }
+}
+
+extension AppMessageRouter {
+    private static func dispatchControlAction(
+        request: AppMessageRequest,
+        service: any CoreServiceHandle,
+        callbacks: MessageCallbacks
+    ) throws -> AppMessageResponse {
+        switch request.action {
+        case .setMode:
+            guard let mode = request.mode, !mode.isEmpty else {
+                return .failure("缺少路由模式参数")
+            }
+            try service.setOutboundMode(mode)
+            callbacks.onModeChanged?(OutboundMode.fromClashMode(mode))
+            return .success()
+        case .selectOutbound:
+            guard let group = request.group, let outbound = request.outbound else {
+                return .failure("缺少策略组或目标节点参数")
+            }
+            try service.selectOutbound(group: group, outbound: outbound)
+            callbacks.onSelectionChanged?(group, outbound)
+            return .success()
+        case .closeConnection:
+            guard let id = request.connectionID, !id.isEmpty else {
+                return .failure("缺少连接 ID")
+            }
+            try service.closeConnection(id: id)
+            return .success()
+        case .closeAllConnections:
+            try service.closeAllConnections()
+            return .success()
+        case .urlTestOutbound:
+            return try dispatchURLTestOutbound(request: request, service: service)
+        case .urlTestGroup:
+            return try dispatchURLTestGroup(request: request, service: service)
+        case .resetNetwork:
+            try service.resetNetwork()
+            return .success()
+        case .reclaimMemory:
+            service.handleMemoryPressure(.warning)
+            return .success()
+        default:
+            return .success()
+        }
+    }
+
+    private static func dispatchURLTestOutbound(
+        request: AppMessageRequest,
+        service: any CoreServiceHandle
+    ) throws -> AppMessageResponse {
+        guard let tag = request.outbound, !tag.isEmpty else {
+            return .failure("缺少测速目标节点")
+        }
+        let delay = try service.urlTestOutbound(
+            tag: tag,
+            url: request.testURL ?? OroConstants.defaultURLTest,
+            timeoutMS: request.timeoutMS ?? 5000
+        )
+        return .success(delayMS: delay)
+    }
+
+    private static func dispatchURLTestGroup(
+        request: AppMessageRequest,
+        service: any CoreServiceHandle
+    ) throws -> AppMessageResponse {
+        guard let group = request.group, !group.isEmpty else {
+            return .failure("缺少测速策略组")
+        }
+        let data = try service.urlTestGroupJSON(
+            group: group,
+            url: request.testURL ?? OroConstants.defaultURLTest,
+            timeoutMS: request.timeoutMS ?? 5000
+        )
+        return .success(payloadJSON: String(data: data, encoding: .utf8))
+    }
+
+    private static func resolveTelemetryRoute(from request: AppMessageRequest) -> String {
+        if let explicit = request.routePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           explicit.hasPrefix("/")
+        {
+            return explicit
+        }
+        if let tag = request.tag?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !tag.isEmpty,
+           let encoded = tag.addingPercentEncoding(withAllowedCharacters: queryValueAllowed)
+        {
+            return "/oro/tsubasa/telemetry?tag=\(encoded)"
+        }
+        return "/oro/tsubasa/telemetry"
+    }
+}

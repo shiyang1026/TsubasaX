@@ -1,0 +1,436 @@
+import Foundation
+import OroCoreBridge
+import OroShared
+import UIKit
+
+struct ManualNodeDraft {
+    let name: String
+    let server: String
+    let password: String
+    let transport: String
+    let obfs: Bool
+    let obfsPrefix: String
+    let sni: String
+    let pin: String
+    let look: String
+    let via: String
+    var clearVia = false
+}
+
+extension AppState {
+    func prepareRuntimeFilesForTunnel() async throws {
+        await ensureBaselineRulesetsAsync()
+        try await ensureAllActiveNodesHaveDerivedPSK()
+
+        // Use relative "cache.db" so sing-box resolves it inside the extension's private working directory
+        // instead of the main app's sandbox container (which the extension cannot access).
+        let renderOptions = ProfileRenderOptions(
+            isIOS: true,
+            cacheFilePath: "cache.db",
+            rulesetDirectory: paths.sharedRulesetsDirectory.path
+        )
+        let rendered = try CoreProfileGenerator.generate(config: config, options: renderOptions)
+
+        let runtime = coreRuntime
+        let jsonToCheck = rendered.json
+        try await Task.detached(priority: .userInitiated) {
+            try runtime.checkConfig(jsonToCheck)
+        }.value
+
+        let net = config.settings.mobileNetwork
+        let meta = SharedRuntimeMetadata(
+            outboundMode: config.settings.outboundMode,
+            enableIPv6: config.settings.dns.enableIPv6,
+            conservativeMTU: net.conservativeMTU,
+            includeAllNetworks: net.includeAllNetworks,
+            excludeLocalNetworks: net.excludeLocalNetworks,
+            excludeAPNs: net.excludeAPNs,
+            excludeCellularServices: net.excludeCellularServices,
+            serverHosts: rendered.serverHosts,
+            tunIPv4: net.tunIPv4Address,
+            tunIPv6: net.tunIPv6Address
+        )
+
+        guard let profileData = rendered.json.data(using: .utf8) else {
+            throw ProfileGeneratorError.serializationFailed
+        }
+        try AtomicFileStore.writeAtomic(profileData, to: paths.sharedRuntimeProfileURL)
+        try AtomicFileStore.encodeAndWriteAtomic(meta, to: paths.sharedRuntimeMetaURL)
+    }
+
+    func importSingleURI(_ rawURI: String) async throws {
+        let parsed = try TsubasaURIParser.parseURI(rawURI)
+        try await addNode(from: parsed, subscriptionID: nil)
+    }
+
+    func addManualNode(_ draft: ManualNodeDraft) async throws {
+        let normalizedServer = try TsubasaURIParser.normalizeHostPortStrict(draft.server)
+        let normalizedPin = try TsubasaURIParser.normalizeTLSPin(draft.pin)
+        let trimmedPass = draft.password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPass.isEmpty else { throw TsubasaURIError.missingPassword }
+        let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmedName.isEmpty ? normalizedServer : trimmedName
+
+        let parsed = ParsedTsubasaURI(
+            name: finalName,
+            server: normalizedServer,
+            password: trimmedPass,
+            transport: draft.transport,
+            obfs: draft.obfs,
+            obfsPrefix: draft.obfs ? (draft.obfsPrefix.isEmpty ? "tls" : draft.obfsPrefix) : "",
+            sni: draft.sni.trimmingCharacters(in: .whitespacesAndNewlines),
+            pin: normalizedPin,
+            look: draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            via: draft.via.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        try TsubasaURIParser.validate(parsed)
+        try await addNode(from: parsed, subscriptionID: nil)
+    }
+
+    func addSubscription(name: String, urlString: String, cadence: SubscriptionCadence) async throws {
+        let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmedURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http"
+        else {
+            throw NSError(
+                domain: "ai.allreal.oroproxy",
+                code: 3001,
+                userInfo: [NSLocalizedDescriptionKey: "请输入有效的 http/https 订阅地址"]
+            )
+        }
+        if let existing = config.subscriptions.first(where: { $0.url == trimmedURL }) {
+            try await refreshSubscription(id: existing.id)
+            return
+        }
+
+        // Fetch, parse, and derive before persisting so failed imports never leave dead duplicate entries.
+        let fetched = try await fetchSubscriptionData(url: url, etag: nil)
+        guard let data = fetched.data else {
+            throw TsubasaURIError.emptyInput
+        }
+        let parsedNodes = try TsubasaURIParser.parseSubscription(data)
+        let subName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (url.host ?? "远端订阅")
+            : name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var source = SubscriptionSource(name: subName, url: trimmedURL, cadence: cadence)
+        let derivedNodes = try await deriveNodesOffMainActor(parsedNodes, subscriptionID: source.id)
+
+        if let existing = config.subscriptions.first(where: { $0.url == trimmedURL }) {
+            try await refreshSubscription(id: existing.id)
+            return
+        }
+        storeDerivedSecrets(derivedNodes)
+        source.etag = fetched.etag
+        source.lastUpdatedAt = Date()
+        source.nodeCount = derivedNodes.count
+        config.subscriptions.append(source)
+        config.replaceSubscriptionNodes(subscriptionID: source.id, imported: derivedNodes.map(\.node))
+        config.disableOrphanedUserRules()
+        config.settings.onboardingCompleted = true
+        syncSelectedDefaultMember()
+        saveConfig(requiresReconnect: true)
+        recordAppLog(
+            level: "info",
+            event: "subscription_added",
+            message: "已导入远端订阅",
+            context: ["nodes": "\(derivedNodes.count)"]
+        )
+    }
+
+    @discardableResult
+    func refreshAllSubscriptions() async -> Bool {
+        guard !isUpdatingSubscriptions else { return false }
+        isUpdatingSubscriptions = true
+        defer { isUpdatingSubscriptions = false }
+        let targets = config.subscriptions.filter(\.enabled)
+        guard !targets.isEmpty else { return true }
+        var allSucceeded = true
+        for sub in targets {
+            do {
+                try await refreshSubscription(id: sub.id)
+            } catch {
+                allSucceeded = false
+            }
+        }
+        return allSucceeded
+    }
+
+    func refreshSubscription(id: UUID) async throws {
+        guard !refreshingSubscriptionIDs.contains(id) else { return }
+        guard let idx = config.subscriptions.firstIndex(where: { $0.id == id }) else { return }
+        let source = config.subscriptions[idx]
+        guard let url = URL(string: source.url) else { return }
+        refreshingSubscriptionIDs.insert(id)
+        defer { refreshingSubscriptionIDs.remove(id) }
+
+        do {
+            let fetched = try await fetchSubscriptionData(url: url, etag: source.etag)
+            guard let data = fetched.data else {
+                if let curIdx = config.subscriptions.firstIndex(where: { $0.id == id }) {
+                    config.subscriptions[curIdx].lastUpdatedAt = Date()
+                    config.subscriptions[curIdx].lastError = nil
+                    saveConfig()
+                }
+                return
+            }
+            let parsedNodes = try TsubasaURIParser.parseSubscription(data)
+            let derivedNodes = try await deriveNodesOffMainActor(parsedNodes, subscriptionID: source.id)
+
+            guard let curIdx = config.subscriptions.firstIndex(where: { $0.id == id }) else { return }
+            let staleNodeIDs = config.nodes.filter { $0.subscriptionID == source.id }.map(\.id)
+            storeDerivedSecrets(derivedNodes)
+
+            config.replaceSubscriptionNodes(
+                subscriptionID: source.id,
+                imported: derivedNodes.map(\.node)
+            )
+            config.disableOrphanedUserRules()
+            config.subscriptions[curIdx].etag = fetched.etag
+            config.subscriptions[curIdx].lastUpdatedAt = Date()
+            config.subscriptions[curIdx].lastError = nil
+            config.settings.onboardingCompleted = true
+            syncSelectedDefaultMember()
+            try configStore.save(config)
+            if isTunnelActive {
+                hasPendingConfigChanges = true
+            }
+            for oldID in staleNodeIDs {
+                keychain.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: oldID))
+                keychain.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: oldID))
+            }
+            recordAppLog(
+                level: "info",
+                event: "subscription_refreshed",
+                message: "订阅更新成功",
+                context: ["nodes": "\(derivedNodes.count)"]
+            )
+        } catch {
+            if let curIdx = config.subscriptions.firstIndex(where: { $0.id == id }) {
+                config.subscriptions[curIdx].lastError = error.localizedDescription
+                saveConfig()
+            }
+            recordAppLog(level: "error", event: "subscription_failed", message: error.localizedDescription)
+            throw error
+        }
+    }
+
+    func deleteNode(id: UUID) {
+        config.nodes.removeAll { $0.id == id }
+        keychain.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: id))
+        keychain.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: id))
+        config.disableOrphanedUserRules()
+        syncSelectedDefaultMember()
+        saveConfig(requiresReconnect: true)
+    }
+
+    func deleteSubscription(id: UUID) {
+        for node in config.nodes where node.subscriptionID == id {
+            keychain.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: node.id))
+            keychain.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id))
+        }
+        config.nodes.removeAll { $0.subscriptionID == id }
+        config.subscriptions.removeAll { $0.id == id }
+        config.disableOrphanedUserRules()
+        syncSelectedDefaultMember()
+        saveConfig(requiresReconnect: true)
+    }
+
+    func testNodeDelay(tag: String) async {
+        guard isTunnelActive, !testingNodeTags.contains(tag) else { return }
+        testingNodeTags.insert(tag)
+        defer { testingNodeTags.remove(tag) }
+        do {
+            let reply = try await tunnelClient.sendMessage(
+                AppMessageRequest(
+                    action: .urlTestOutbound,
+                    outbound: tag,
+                    testURL: config.settings.urlTestURL,
+                    timeoutMS: 5000
+                )
+            )
+            if let delay = reply.delayMS {
+                nodeDelays[tag] = Int(delay)
+            }
+        } catch {
+            nodeDelays[tag] = 0
+        }
+    }
+
+    func testGroupDelay(groupTag: String) async {
+        guard isTunnelActive else { return }
+        let members = groups.first(where: { $0.tag == groupTag })?.all ?? []
+        for member in members {
+            testingNodeTags.insert(member)
+        }
+        defer {
+            for member in members {
+                testingNodeTags.remove(member)
+            }
+        }
+        do {
+            let reply = try await tunnelClient.sendMessage(
+                AppMessageRequest(
+                    action: .urlTestGroup,
+                    group: groupTag,
+                    testURL: config.settings.urlTestURL,
+                    timeoutMS: 6000
+                ),
+                timeoutSeconds: 50.0
+            )
+            if let json = reply.payloadJSON,
+               let data = json.data(using: .utf8),
+               let parsed = try? JSONDecoder().decode([String: UInt16].self, from: data)
+            {
+                for (tag, ms) in parsed {
+                    nodeDelays[tag] = Int(ms)
+                }
+            }
+            await refreshGroups()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func closeConnection(id: String) async {
+        guard isTunnelActive else { return }
+        _ = try? await tunnelClient.sendMessage(AppMessageRequest(action: .closeConnection, connectionID: id))
+        await refreshConnections()
+    }
+
+    func closeAllConnections() async {
+        guard isTunnelActive else { return }
+        _ = try? await tunnelClient.sendMessage(AppMessageRequest(action: .closeAllConnections))
+        await refreshConnections()
+    }
+
+    func triggerMemoryReclaim() async {
+        guard isTunnelActive else { return }
+        _ = try? await tunnelClient.sendMessage(AppMessageRequest(action: .reclaimMemory))
+        await pollStatusOnce()
+    }
+
+    func triggerNetworkReset() async {
+        guard isTunnelActive else { return }
+        _ = try? await tunnelClient.sendMessage(AppMessageRequest(action: .resetNetwork))
+        await pollStatusOnce()
+    }
+
+    struct DerivedNodePair {
+        let node: TsubasaNode
+        let password: String
+        let viaPassword: String
+    }
+
+    private nonisolated func fetchSubscriptionData(url: URL, etag: String?) async throws -> BoundedDownloadResult {
+        do {
+            return try await BoundedHTTPDownloader.fetch(
+                url: url,
+                etag: etag,
+                timeout: 15,
+                maxBytes: UInt64(TsubasaURIParser.maxSubscriptionBytes)
+            )
+        } catch BoundedDownloadError.exceedsLimit {
+            throw TsubasaURIError.bodyTooLarge
+        }
+    }
+
+    func storeDerivedSecrets(_ derivedNodes: [DerivedNodePair]) {
+        for pair in derivedNodes {
+            try? keychain.setSecret(
+                pair.password,
+                account: OroKeychainStore.nodePasswordAccount(nodeID: pair.node.id)
+            )
+            if !pair.viaPassword.isEmpty {
+                try? keychain.setSecret(
+                    pair.viaPassword,
+                    account: OroKeychainStore.nodeViaPasswordAccount(nodeID: pair.node.id)
+                )
+            }
+        }
+    }
+
+    func deriveNodesOffMainActor(
+        _ items: [ParsedTsubasaURI],
+        subscriptionID: UUID?
+    ) async throws -> [DerivedNodePair] {
+        let runtime = coreRuntime
+        return try await Task.detached(priority: .userInitiated) {
+            var cache: [String: String] = [:]
+            var result: [DerivedNodePair] = []
+            result.reserveCapacity(items.count)
+            for item in items {
+                let psk: String
+                if let hit = cache[item.password] {
+                    psk = hit
+                } else {
+                    psk = try runtime.deriveTsubasaPSK(password: item.password)
+                    cache[item.password] = psk
+                }
+                var viaPSK = ""
+                if !item.via.isEmpty {
+                    if let hit = cache[item.via] {
+                        viaPSK = hit
+                    } else {
+                        viaPSK = try runtime.deriveTsubasaPSK(password: item.via)
+                        cache[item.via] = viaPSK
+                    }
+                }
+                let node = item.toNode(
+                    derivedPSK: psk,
+                    derivedViaPSK: viaPSK,
+                    subscriptionID: subscriptionID
+                )
+                result.append(DerivedNodePair(node: node, password: item.password, viaPassword: item.via))
+            }
+            return result
+        }.value
+    }
+
+    private struct PendingPSKDerivation {
+        let index: Int
+        let password: String
+        let viaPassword: String
+    }
+
+    private struct DerivedPSKResult {
+        let index: Int
+        let psk: String
+        let viaPSK: String
+    }
+
+    private func ensureAllActiveNodesHaveDerivedPSK() async throws {
+        var missing: [PendingPSKDerivation] = []
+        for idx in config.nodes.indices where config.nodes[idx].enabled && config.nodes[idx].derivedPSK.isEmpty {
+            let nodeID = config.nodes[idx].id
+            guard let pw = keychain.getSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: nodeID)),
+                  !pw.isEmpty
+            else {
+                throw ProfileGeneratorError.missingDerivedPSK(config.nodes[idx].name)
+            }
+            let via = keychain.getSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: nodeID)) ?? ""
+            missing.append(PendingPSKDerivation(index: idx, password: pw, viaPassword: via))
+        }
+        guard !missing.isEmpty else { return }
+
+        let runtime = coreRuntime
+        let pending = missing
+        let derived: [DerivedPSKResult] = try await Task.detached(priority: .userInitiated) {
+            var out: [DerivedPSKResult] = []
+            for item in pending {
+                let psk = try runtime.deriveTsubasaPSK(password: item.password)
+                let viaPSK = item.viaPassword.isEmpty
+                    ? ""
+                    : try runtime.deriveTsubasaPSK(password: item.viaPassword)
+                out.append(DerivedPSKResult(index: item.index, psk: psk, viaPSK: viaPSK))
+            }
+            return out
+        }.value
+
+        for item in derived where config.nodes.indices.contains(item.index) {
+            config.nodes[item.index].derivedPSK = item.psk
+            config.nodes[item.index].derivedViaPSK = item.viaPSK
+        }
+        saveConfig()
+    }
+}

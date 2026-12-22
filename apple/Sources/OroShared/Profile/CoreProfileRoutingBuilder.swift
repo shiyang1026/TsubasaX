@@ -1,0 +1,285 @@
+import Foundation
+
+enum CoreProfileRoutingBuilder {
+    static func buildLocalRuleSets(directory: String?) -> ([[String: Any]], Set<String>) {
+        guard let dir = directory?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty else {
+            return ([], [])
+        }
+        let fm = FileManager.default
+        let baseURL = URL(fileURLWithPath: dir, isDirectory: true)
+        var sets: [[String: Any]] = []
+        var tags: Set<String> = []
+        let candidates = [
+            (OroConstants.rulesetGeositeCN, "\(OroConstants.rulesetGeositeCN).srs"),
+            (OroConstants.rulesetGeoIPCN, "\(OroConstants.rulesetGeoIPCN).srs"),
+            (OroConstants.rulesetGeositeAI, "\(OroConstants.rulesetGeositeAI).srs"),
+        ]
+        for (tag, filename) in candidates {
+            let fileURL = baseURL.appendingPathComponent(filename)
+            if fm.fileExists(atPath: fileURL.path) {
+                sets.append([
+                    "type": "local",
+                    "tag": tag,
+                    "format": "binary",
+                    "path": fileURL.path,
+                ])
+                tags.insert(tag)
+            }
+        }
+        return (sets, tags)
+    }
+
+    static func buildDNS(
+        config: AppConfig,
+        ruleSetTags: Set<String>,
+        isIOS: Bool
+    ) throws -> [String: Any] {
+        let dns = config.settings.dns
+        var servers: [[String: Any]] = []
+
+        let bootstrap = dns.bootstrapServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if bootstrap.isEmpty {
+            servers.append(["type": "local", "tag": OroConstants.dnsBootstrap])
+        } else {
+            guard IPv4CIDR.isIPv4Literal(bootstrap) || IPv4CIDR.isIPv6Literal(bootstrap) else {
+                throw ProfileGeneratorError.invalidDNS("Bootstrap DNS 必须为 IP 地址：\(bootstrap)")
+            }
+            servers.append(["type": "udp", "tag": OroConstants.dnsBootstrap, "server": bootstrap])
+        }
+
+        servers.append(buildDirectDNSServer(dns: dns))
+        servers.append(buildRemoteDNSServer(dns: dns))
+
+        let fakeIPEnabled = !dns.disableFakeIP
+        if fakeIPEnabled {
+            var fakeIP: [String: Any] = [
+                "type": "fakeip",
+                "tag": OroConstants.dnsFakeIP,
+                "inet4_range": dns.fakeIPv4Range,
+            ]
+            if dns.enableIPv6 {
+                fakeIP["inet6_range"] = dns.fakeIPv6Range
+            }
+            servers.append(fakeIP)
+        }
+
+        let rules = buildDNSRules(config: config, ruleSetTags: ruleSetTags, fakeIPEnabled: fakeIPEnabled)
+        var doc: [String: Any] = [
+            "servers": servers,
+            "rules": rules,
+            "final": OroConstants.dnsRemote,
+            "strategy": dns.enableIPv6 ? "prefer_ipv4" : "ipv4_only",
+            "reverse_mapping": true,
+        ]
+        if isIOS {
+            doc["cache_capacity"] = OroConstants.defaultIOSDNSCacheCapacity
+        }
+        return doc
+    }
+
+    static func buildRoute(
+        config: AppConfig,
+        declaredOutbounds: Set<String>,
+        ruleSets: [[String: Any]],
+        ruleSetTags: Set<String>,
+        isIOS: Bool
+    ) throws -> [String: Any] {
+        var rules: [[String: Any]] = [
+            ["action": "sniff", "sniffer": ["tls", "http", "quic", "dns"]],
+            ["protocol": "dns", "action": "hijack-dns"],
+            ["clash_mode": "Direct", "outbound": OroConstants.outboundDirect],
+            ["clash_mode": "Global", "outbound": OroConstants.groupDefault],
+        ]
+
+        // When IPv6 is disabled on iOS, reject IPv6 traffic routed into TUN immediately so Happy Eyeballs
+        // falls back to IPv4 without leaking through the physical interface.
+        if isIOS, !config.settings.dns.enableIPv6 {
+            rules.append(["ip_version": 6, "action": "reject"])
+        }
+
+        for rule in config.userRules where rule.enabled {
+            if isIOS, rule.kind == .processName {
+                throw ProfileGeneratorError.unsupportedProcessRuleOnIOS
+            }
+            let pattern = rule.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pattern.isEmpty else {
+                throw ProfileGeneratorError.invalidUserRule("规则匹配值不能为空")
+            }
+            var entry = buildRuleMatcher(kind: rule.kind, pattern: pattern)
+            if rule.reject {
+                entry["action"] = "reject"
+            } else {
+                let target = rule.outbound.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !target.isEmpty, declaredOutbounds.contains(target) else {
+                    throw ProfileGeneratorError.invalidUserRule("未知出站策略：\(target)")
+                }
+                entry["outbound"] = target
+            }
+            rules.append(entry)
+        }
+
+        rules.append(["ip_is_private": true, "outbound": OroConstants.outboundDirect])
+
+        if ruleSetTags.contains(OroConstants.rulesetGeositeAI) {
+            rules.append(["rule_set": [OroConstants.rulesetGeositeAI], "outbound": OroConstants.groupAI])
+        }
+
+        var cnSets: [String] = []
+        if ruleSetTags.contains(OroConstants.rulesetGeositeCN) { cnSets.append(OroConstants.rulesetGeositeCN) }
+        if ruleSetTags.contains(OroConstants.rulesetGeoIPCN) { cnSets.append(OroConstants.rulesetGeoIPCN) }
+        if !cnSets.isEmpty {
+            rules.append(["rule_set": cnSets, "outbound": OroConstants.groupDirectCN])
+        }
+
+        var route: [String: Any] = [
+            "rules": rules,
+            "final": OroConstants.groupDefault,
+            "default_domain_resolver": OroConstants.dnsBootstrap,
+        ]
+        if !isIOS {
+            route["find_process"] = true
+            route["auto_detect_interface"] = true
+        }
+        if !ruleSets.isEmpty {
+            route["rule_set"] = ruleSets
+        }
+        return route
+    }
+
+    static func buildExperimental(config: AppConfig, cacheFilePath: String?) -> [String: Any] {
+        var cacheFile: [String: Any] = [
+            "enabled": true,
+            "store_fakeip": !config.settings.dns.disableFakeIP,
+        ]
+        if let path = cacheFilePath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            cacheFile["path"] = path
+        }
+        return [
+            "cache_file": cacheFile,
+            "clash_api": [
+                "default_mode": config.settings.outboundMode.clashModeName,
+            ],
+        ]
+    }
+}
+
+extension CoreProfileRoutingBuilder {
+    private static func buildDNSRules(
+        config: AppConfig,
+        ruleSetTags: Set<String>,
+        fakeIPEnabled: Bool
+    ) -> [[String: Any]] {
+        let queryTypes = config.settings.dns.enableIPv6 ? ["A", "AAAA"] : ["A"]
+        var rules: [[String: Any]] = [
+            ["clash_mode": "Direct", "server": OroConstants.dnsDirect],
+        ]
+        if fakeIPEnabled {
+            rules.append(["clash_mode": "Global", "query_type": queryTypes, "server": OroConstants.dnsFakeIP])
+        }
+        rules.append(["clash_mode": "Global", "server": OroConstants.dnsRemote])
+
+        for rule in config.userRules where rule.enabled && rule.kind.isDomainRule {
+            let pattern = rule.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pattern.isEmpty else { continue }
+            var matcher = buildRuleMatcher(kind: rule.kind, pattern: pattern)
+            if rule.reject {
+                matcher["action"] = "reject"
+                rules.append(matcher)
+            } else if rule.outbound == OroConstants.outboundDirect || rule.outbound == OroConstants.groupDirectCN {
+                matcher["server"] = OroConstants.dnsDirect
+                rules.append(matcher)
+            } else if fakeIPEnabled {
+                var fakeMatcher = matcher
+                fakeMatcher["query_type"] = queryTypes
+                fakeMatcher["server"] = OroConstants.dnsFakeIP
+                matcher["server"] = OroConstants.dnsRemote
+                rules.append(fakeMatcher)
+                rules.append(matcher)
+            } else {
+                matcher["server"] = OroConstants.dnsRemote
+                rules.append(matcher)
+            }
+        }
+
+        if ruleSetTags.contains(OroConstants.rulesetGeositeCN) {
+            rules.append(["rule_set": [OroConstants.rulesetGeositeCN], "server": OroConstants.dnsDirect])
+        }
+        if fakeIPEnabled {
+            rules.append(["query_type": queryTypes, "server": OroConstants.dnsFakeIP])
+        }
+        return rules
+    }
+
+    private static func buildDirectDNSServer(dns: DNSSettings) -> [String: Any] {
+        let host = dns.directServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveHost = host.isEmpty ? "223.5.5.5" : host
+        var obj: [String: Any] = ["tag": OroConstants.dnsDirect]
+        switch dns.directProtocol {
+        case .local:
+            obj["type"] = "local"
+        case .udp:
+            obj["type"] = "udp"
+            obj["server"] = effectiveHost
+            attachDomainResolverIfNeeded(&obj, host: effectiveHost)
+        case .dot:
+            obj["type"] = "tls"
+            obj["server"] = effectiveHost
+            attachDomainResolverIfNeeded(&obj, host: effectiveHost)
+        case .doh:
+            obj["type"] = "https"
+            obj["server"] = effectiveHost
+            obj["path"] = "/dns-query"
+            attachDomainResolverIfNeeded(&obj, host: effectiveHost)
+        }
+        return obj
+    }
+
+    private static func buildRemoteDNSServer(dns: DNSSettings) -> [String: Any] {
+        let defaultHost = dns.remoteProtocol == .doq ? "dns.adguard-dns.com" : "1.1.1.1"
+        let host = dns.remoteServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveHost = host.isEmpty ? defaultHost : host
+        var obj: [String: Any] = [
+            "tag": OroConstants.dnsRemote,
+            "server": effectiveHost,
+            "detour": OroConstants.groupDefault,
+        ]
+        switch dns.remoteProtocol {
+        case .doh:
+            obj["type"] = "https"
+            obj["path"] = "/dns-query"
+        case .dot:
+            obj["type"] = "tls"
+        case .doq:
+            obj["type"] = "quic"
+        }
+        attachDomainResolverIfNeeded(&obj, host: effectiveHost)
+        return obj
+    }
+
+    private static func attachDomainResolverIfNeeded(_ obj: inout [String: Any], host: String) {
+        if !IPv4CIDR.isIPv4Literal(host), !IPv4CIDR.isIPv6Literal(host) {
+            obj["domain_resolver"] = OroConstants.dnsBootstrap
+        }
+    }
+
+    private static func buildRuleMatcher(kind: RuleMatcherKind, pattern: String) -> [String: Any] {
+        [matcherKey(for: kind): [pattern]]
+    }
+
+    private static func matcherKey(for kind: RuleMatcherKind) -> String {
+        switch kind {
+        case .domain:
+            return "domain"
+        case .domainSuffix:
+            return "domain_suffix"
+        case .domainKeyword:
+            return "domain_keyword"
+        case .domainRegex:
+            return "domain_regex"
+        case .ipCIDR:
+            return "ip_cidr"
+        case .processName:
+            return "process_name"
+        }
+    }
+}

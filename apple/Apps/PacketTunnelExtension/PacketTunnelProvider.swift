@@ -1,0 +1,407 @@
+import Foundation
+import NetworkExtension
+import OroCoreBridge
+import OroShared
+import OSLog
+
+#if canImport(Liboro)
+import Liboro
+#endif
+
+final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
+    private let controlQueue = DispatchQueue(label: "ai.allreal.oroproxy.tunnel-control", qos: .userInitiated)
+    private let ipcQueue = DispatchQueue(
+        label: "ai.allreal.oroproxy.tunnel-ipc",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let stateLock = NSLock()
+    private let logger = OroLogging.logger(category: "PacketTunnel")
+    private let logBuffer = OroLogRingBuffer(capacity: 512)
+
+    private let containerPaths = OroContainerPaths.resolve()
+
+    private lazy var stateCoordinator = TunnelStateCoordinator(paths: containerPaths)
+    private lazy var rollingLogs = OroRollingLogStore(
+        directory: containerPaths.extensionLogsDirectory,
+        prefix: "oro-extension"
+    )
+
+    private var serviceHandle: (any CoreServiceHandle)?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var memorySampleTimer: DispatchSourceTimer?
+    private var lastWarningPressureAt = Date.distantPast
+    private var lastCriticalPressureAt = Date.distantPast
+    private var currentOutboundMode: OutboundMode = .rule
+    private var currentSelectedDefault = ""
+
+    #if canImport(Liboro)
+    private var platformAdapter: PlatformInterfaceAdapter?
+    private let runtime = LiveLiboroRuntime()
+    #endif
+
+    override func startTunnel(
+        options _: [String: NSObject]? = nil,
+        completionHandler: @escaping @Sendable ((any Error)?) -> Void
+    ) {
+        controlQueue.async { [weak self] in
+            guard let self else {
+                completionHandler(nil)
+                return
+            }
+            startTunnelOnControlQueue(completionHandler: completionHandler)
+        }
+    }
+
+    override func stopTunnel(
+        with reason: NEProviderStopReason,
+        completionHandler: @escaping @Sendable () -> Void
+    ) {
+        controlQueue.async { [weak self] in
+            guard let self else {
+                completionHandler()
+                return
+            }
+            stopTunnelOnControlQueue(reason: reason)
+            completionHandler()
+        }
+    }
+
+    override func sleep(completionHandler: @escaping @Sendable () -> Void) {
+        controlQueue.async { [weak self] in
+            guard let self else {
+                completionHandler()
+                return
+            }
+            // Pause periodic timers and quiesce idle tsubasa sessions so cellular radio enters RRC Idle.
+            stopMemorySampler()
+            currentServiceHandle()?.closeIdleConnections()
+            #if canImport(Liboro)
+            runtime.freeOSMemory()
+            #endif
+            stateCoordinator.writeExtensionLogTail(logBuffer.snapshot(limit: 200))
+            recordLog(level: "info", event: "tunnel_sleep", message: "设备休眠，已清理空闲会话并暂停采样")
+            completionHandler()
+        }
+    }
+
+    override func wake() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            recordLog(level: "info", event: "tunnel_wake", message: "设备唤醒，正在复核底层网络路径")
+            startMemorySampler()
+            #if canImport(Liboro)
+            if let adapter = platformAdapter {
+                adapter.refreshPathNow { [weak self] in
+                    try? self?.currentServiceHandle()?.resetNetwork()
+                }
+            } else {
+                try? currentServiceHandle()?.resetNetwork()
+            }
+            #else
+            try? currentServiceHandle()?.resetNetwork()
+            #endif
+        }
+    }
+
+    override func handleAppMessage(
+        _ messageData: Data,
+        completionHandler: (@Sendable (Data?) -> Void)? = nil
+    ) {
+        guard let completionHandler else { return }
+        // Dispatch IPC on a concurrent queue so slow URL tests never block stopTunnel/sleep/memory pressure.
+        ipcQueue.async { [weak self] in
+            guard let self else {
+                completionHandler(nil)
+                return
+            }
+            let handle = currentServiceHandle()
+            let reply = AppMessageRouter.handle(
+                requestData: messageData,
+                service: handle,
+                logBuffer: logBuffer,
+                onModeChanged: { [weak self] newMode in
+                    self?.updateOutboundMode(newMode)
+                    self?.publishStatusSnapshot(state: .connected)
+                },
+                onSelectionChanged: { [weak self] group, outbound in
+                    if group == OroConstants.groupDefault {
+                        self?.updateSelectedDefault(outbound)
+                        self?.publishStatusSnapshot(state: .connected)
+                    }
+                }
+            )
+            completionHandler(reply)
+        }
+    }
+}
+
+extension PacketTunnelProvider {
+    private func currentServiceHandle() -> (any CoreServiceHandle)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return serviceHandle
+    }
+
+    private func setServiceHandle(_ handle: (any CoreServiceHandle)?) {
+        stateLock.lock()
+        serviceHandle = handle
+        stateLock.unlock()
+    }
+
+    private func readOutboundMode() -> OutboundMode {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentOutboundMode
+    }
+
+    private func updateOutboundMode(_ mode: OutboundMode) {
+        stateLock.lock()
+        currentOutboundMode = mode
+        stateLock.unlock()
+    }
+
+    private func readSelectedDefault() -> String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentSelectedDefault
+    }
+
+    private func updateSelectedDefault(_ tag: String) {
+        stateLock.lock()
+        currentSelectedDefault = tag
+        stateLock.unlock()
+    }
+
+    private func startTunnelOnControlQueue(completionHandler: @escaping @Sendable ((any Error)?) -> Void) {
+        rollingLogs.pruneExpiredAndExcess()
+
+        let decision = stateCoordinator.evaluateAndMarkExtensionStart()
+        if decision.detectedPreviousCrash, let summary = decision.summary {
+            recordLog(level: "warn", event: "previous_abnormal_exit", message: summary)
+        }
+        if decision.circuitTripped {
+            let msg = decision.summary ?? "短时间内连续异常退出，已触发自动重连熔断"
+            recordLog(level: "error", event: "crash_loop_circuit_tripped", message: msg)
+            publishStatusSnapshot(state: .disconnected, lastError: msg)
+            completionHandler(makeError(code: 1010, message: msg))
+            return
+        }
+
+        do {
+            let profileJSON = try String(contentsOf: containerPaths.sharedRuntimeProfileURL, encoding: .utf8)
+            let metadata = try AtomicFileStore.readAndDecode(
+                SharedRuntimeMetadata.self,
+                from: containerPaths.sharedRuntimeMetaURL
+            )
+            updateOutboundMode(metadata.outboundMode)
+
+            #if canImport(Liboro)
+            try startLiboroCore(profileJSON: profileJSON, metadata: metadata)
+            #else
+            throw CoreBridgeError.runtimeUnavailable
+            #endif
+
+            startMemoryPressureMonitor()
+            startMemorySampler()
+            publishStatusSnapshot(state: .connected)
+            recordLog(level: "info", event: "tunnel_started", message: "PacketTunnel 已就绪")
+            completionHandler(nil)
+        } catch {
+            let desc = OroLogging.redactText(error.localizedDescription)
+            recordLog(level: "error", event: "tunnel_start_failed", message: desc)
+            stateCoordinator.recordStartupFailure(reason: desc, lastFootprintBytes: currentFootprint())
+            publishStatusSnapshot(state: .disconnected, lastError: desc)
+            stateCoordinator.writeExtensionLogTail(logBuffer.snapshot(limit: 200))
+            completionHandler(error)
+        }
+    }
+
+    #if canImport(Liboro)
+    private func startLiboroCore(profileJSON: String, metadata: SharedRuntimeMetadata) throws {
+        try runtime.configure(
+            paths: containerPaths,
+            memoryLimitBytes: OroConstants.extensionMemoryHardLimitBytes
+        )
+        let adapter = PlatformInterfaceAdapter(
+            provider: self,
+            metadata: metadata,
+            logBuffer: logBuffer
+        )
+        var err: NSError?
+        guard let boxService = LiboroNewService(profileJSON, adapter, &err) else {
+            throw err ?? CoreBridgeError.coreFailure("创建 liboro 核心实例失败")
+        }
+        let handle = LiveLiboroServiceHandle(service: boxService)
+        do {
+            try handle.start()
+        } catch {
+            try? handle.close()
+            adapter.stopPathMonitors()
+            throw error
+        }
+        platformAdapter = adapter
+        setServiceHandle(handle)
+        // Immediately return transient .srs decoding and startup pages to XNU to settle below 30 MiB.
+        runtime.freeOSMemory()
+    }
+    #endif
+
+    private func stopTunnelOnControlQueue(reason: NEProviderStopReason) {
+        stopMemorySampler()
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+
+        #if canImport(Liboro)
+        platformAdapter?.stopPathMonitors()
+        platformAdapter = nil
+        #endif
+
+        let handle = currentServiceHandle()
+        setServiceHandle(nil)
+        if let handle {
+            try? handle.close()
+        }
+
+        let footprint = currentFootprint()
+        stateCoordinator.markExtensionCleanStop(
+            stopReason: reason.rawValue,
+            lastFootprintBytes: footprint
+        )
+        publishStatusSnapshot(state: .disconnected)
+        recordLog(
+            level: "info",
+            event: "tunnel_stopped",
+            message: "PacketTunnel 已停止",
+            context: ["reason": "\(reason.rawValue)"]
+        )
+        stateCoordinator.writeExtensionLogTail(logBuffer.snapshot(limit: 200))
+    }
+
+    private func startMemoryPressureMonitor() {
+        memoryPressureSource?.cancel()
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: controlQueue
+        )
+        source.setEventHandler { [weak self] in
+            guard let self, let event = memoryPressureSource?.data else { return }
+            if event.contains(.critical) {
+                triggerMemoryReclaim(level: .critical, origin: "dispatch_source_critical")
+            } else if event.contains(.warning) {
+                triggerMemoryReclaim(level: .warning, origin: "dispatch_source_warning")
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    private func startMemorySampler() {
+        stopMemorySampler()
+        let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+        timer.schedule(deadline: .now() + 15, repeating: 15, leeway: .seconds(3))
+        timer.setEventHandler { [weak self] in
+            self?.sampleMemoryFootprint()
+        }
+        timer.resume()
+        memorySampleTimer = timer
+    }
+
+    private func stopMemorySampler() {
+        memorySampleTimer?.cancel()
+        memorySampleTimer = nil
+    }
+
+    private func sampleMemoryFootprint() {
+        let footprint = currentFootprint()
+        stateCoordinator.updateRunningFootprint(footprint)
+        if footprint >= UInt64(OroConstants.extensionMemoryCriticalBytes) {
+            triggerMemoryReclaim(level: .critical, origin: "footprint_threshold_critical")
+        } else if footprint >= UInt64(OroConstants.extensionMemoryWarningBytes) {
+            triggerMemoryReclaim(level: .warning, origin: "footprint_threshold_warning")
+        }
+    }
+
+    private func triggerMemoryReclaim(level: CoreMemoryPressureLevel, origin: String) {
+        let now = Date()
+        switch level {
+        case .critical:
+            guard now.timeIntervalSince(lastCriticalPressureAt) >= 2 else { return }
+            lastCriticalPressureAt = now
+        case .warning:
+            guard now.timeIntervalSince(lastWarningPressureAt) >= 5 else { return }
+            lastWarningPressureAt = now
+        case .normal:
+            return
+        }
+
+        let before = currentFootprint()
+        currentServiceHandle()?.handleMemoryPressure(level)
+        let after = currentFootprint()
+        stateCoordinator.updateRunningFootprint(after)
+        recordLog(
+            level: level == .critical ? "error" : "warn",
+            event: "memory_pressure_reclaim",
+            message: "执行内存压力回收",
+            context: [
+                "origin": origin,
+                "level": "\(level.rawValue)",
+                "before": ByteRateFormatter.formatBytes(before),
+                "after": ByteRateFormatter.formatBytes(after),
+            ]
+        )
+    }
+
+    private func currentFootprint() -> UInt64 {
+        #if canImport(Liboro)
+        return runtime.readMemoryStats().processFootprint
+        #else
+        return 0
+        #endif
+    }
+
+    private func publishStatusSnapshot(state: ConnectionLifecycleState, lastError: String? = nil) {
+        stateCoordinator.writeStatusSnapshot(
+            TunnelSharedStatusSnapshot(
+                state: state,
+                outboundMode: readOutboundMode(),
+                selectedDefault: readSelectedDefault(),
+                processFootprintBytes: currentFootprint(),
+                lastError: lastError
+            )
+        )
+    }
+
+    private func recordLog(
+        level: String,
+        event: String,
+        message: String,
+        context: [String: String] = [:]
+    ) {
+        let entry = logBuffer.append(
+            level: level,
+            component: "packet-tunnel",
+            event: event,
+            message: message,
+            context: context
+        )
+        rollingLogs.append(entry)
+        let redacted = OroLogging.redactText(message)
+        switch level {
+        case "error", "fatal":
+            logger.error("\(event, privacy: .public): \(redacted, privacy: .public)")
+        case "warn":
+            logger.warning("\(event, privacy: .public): \(redacted, privacy: .public)")
+        default:
+            logger.info("\(event, privacy: .public): \(redacted, privacy: .public)")
+        }
+    }
+
+    private func makeError(code: Int, message: String) -> NSError {
+        NSError(
+            domain: "ai.allreal.oroproxy.packet-tunnel",
+            code: code,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
+    }
+}

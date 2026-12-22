@@ -1,0 +1,483 @@
+name: Build & Publish iOS Client
+
+on:
+  push:
+    tags:
+      - 'ios-v*'
+  workflow_dispatch:
+    inputs:
+      distribution:
+        description: 'Packaging mode: unsigned / development / ad-hoc / app-store (TestFlight)'
+        required: true
+        default: 'app-store'
+        type: choice
+        options:
+          - app-store
+          - ad-hoc
+          - development
+          - unsigned
+      bundle_id:
+        description: 'Main App Bundle ID override (extension becomes <bundle_id>.packet-tunnel)'
+        required: false
+        default: ''
+      app_group_id:
+        description: 'App Group ID override (defaults to group.ai.allreal.oroproxy)'
+        required: false
+        default: ''
+      marketing_version:
+        description: 'CFBundleShortVersionString (e.g. 0.1.0)'
+        required: false
+        default: '0.1.0'
+      build_number:
+        description: 'CFBundleVersion positive integer (defaults to github.run_number)'
+        required: false
+        default: ''
+      without_tsubasa:
+        description: 'Build commercial-clean liboro without PolyForm-Noncommercial tsubasa'
+        required: false
+        default: false
+        type: boolean
+      upload_testflight:
+        description: 'Upload validated app-store IPA to TestFlight when ASC secrets are configured'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-ios:
+    name: Build iOS IPA and validate App Store Connect
+    runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
+    timeout-minutes: 40
+    env:
+      GOMOBILE_VERSION: v0.1.13
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: |
+            pkg/logging/go.sum
+            core/go.sum
+
+      - name: Configure isolated Go caches and gomobile on macOS
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          gm_bin="$cache_root/tools/gomobile-${GOMOBILE_VERSION}/bin"
+          mkdir -p "$gm_bin"
+          if [ "$RUNNER_ENV" = "self-hosted" ]; then
+            mkdir -p "$cache_root/go-build" "$cache_root/go-mod"
+            export GOCACHE="$cache_root/go-build"
+            export GOMODCACHE="$cache_root/go-mod"
+            {
+              printf 'GOCACHE=%s\n' "$GOCACHE"
+              printf 'GOMODCACHE=%s\n' "$GOMODCACHE"
+            } >> "$GITHUB_ENV"
+          fi
+
+          if [ ! -x "$gm_bin/gomobile" ] || [ ! -x "$gm_bin/gobind" ]; then
+            tmp_bin="$(mktemp -d "${cache_root}/tools/.gm.XXXXXX")"
+            trap 'rm -rf "${tmp_bin:-}"' EXIT
+            GOBIN="$tmp_bin" GOWORK=off go install "github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}"
+            GOBIN="$tmp_bin" GOWORK=off go install "github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}"
+            mv -f "$tmp_bin/gomobile" "$gm_bin/gomobile"
+            mv -f "$tmp_bin/gobind" "$gm_bin/gobind"
+            rm -rf "$tmp_bin"
+            trap - EXIT
+          fi
+          printf '%s\n' "$gm_bin" >> "$GITHUB_PATH"
+
+      - name: Run SwiftPM unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift test --package-path apple
+
+      - name: Resolve iOS build and signing configuration
+        id: cfg
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DIST: ${{ github.event.inputs.distribution }}
+          INPUT_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
+          INPUT_APP_GROUP: ${{ github.event.inputs.app_group_id }}
+          INPUT_VERSION: ${{ github.event.inputs.marketing_version }}
+          INPUT_BUILD_NUM: ${{ github.event.inputs.build_number }}
+          INPUT_WITHOUT_TSUBASA: ${{ github.event.inputs.without_tsubasa }}
+          INPUT_UPLOAD_TF: ${{ github.event.inputs.upload_testflight }}
+          SECRET_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+          SECRET_APP_GROUP: ${{ secrets.IOS_APP_GROUP_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          HAS_CERT: ${{ secrets.IOS_CERT_P12 != '' && secrets.IOS_CERT_PASSWORD != '' }}
+          HAS_ADHOC_PROFILES: ${{ secrets.IOS_APP_PROFILE != '' && secrets.IOS_EXT_PROFILE != '' }}
+          HAS_APPSTORE_PROFILES: ${{ secrets.IOS_APPSTORE_APP_PROFILE != '' && secrets.IOS_APPSTORE_EXT_PROFILE != '' }}
+          HAS_ASC_KEY: ${{ secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_API_KEY_P8 != '' }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          dist = os.environ.get("INPUT_DIST") or "app-store"
+          if event_name == "push" and ref_name.startswith("ios-v"):
+              dist = "app-store"
+
+          bundle_id = (os.environ.get("INPUT_BUNDLE_ID") or os.environ.get("SECRET_BUNDLE_ID") or "ai.allreal.oroproxy.ios").strip()
+          ext_bundle_id = f"{bundle_id}.packet-tunnel"
+          app_group = (os.environ.get("INPUT_APP_GROUP") or os.environ.get("SECRET_APP_GROUP") or "group.ai.allreal.oroproxy").strip()
+
+          marketing = (os.environ.get("INPUT_VERSION") or "0.1.0").strip()
+          if event_name == "push" and ref_name.startswith("ios-v"):
+              tag_ver = ref_name[len("ios-v"):].split("-", 1)[0]
+              if tag_ver:
+                  marketing = tag_ver
+
+          build_num = (os.environ.get("INPUT_BUILD_NUM") or os.environ["RUN_NUMBER"]).strip()
+          without_tsubasa = os.environ.get("INPUT_WITHOUT_TSUBASA", "false").lower() == "true"
+
+          has_cert = os.environ["HAS_CERT"] == "true"
+          has_team = bool(os.environ.get("APPLE_TEAM_ID", "").strip())
+          has_profiles = (
+              os.environ["HAS_APPSTORE_PROFILES"] == "true"
+              if dist == "app-store"
+              else os.environ["HAS_ADHOC_PROFILES"] == "true"
+          )
+
+          signed = dist != "unsigned"
+          if signed:
+              missing = []
+              if not has_cert:
+                  missing.append("IOS_CERT_P12 / IOS_CERT_PASSWORD")
+              if not has_team:
+                  missing.append("APPLE_TEAM_ID")
+              if not has_profiles:
+                  if dist == "app-store":
+                      missing.append("IOS_APPSTORE_APP_PROFILE / IOS_APPSTORE_EXT_PROFILE")
+                  else:
+                      missing.append("IOS_APP_PROFILE / IOS_EXT_PROFILE")
+              if missing:
+                  raise SystemExit(
+                      f"ERROR: distribution={dist} requires signing secrets: {', '.join(missing)}"
+                  )
+
+          validate_asc = signed and dist == "app-store" and os.environ["HAS_ASC_KEY"] == "true"
+          upload_tf = validate_asc and os.environ.get("INPUT_UPLOAD_TF", "true").lower() == "true"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"dist={dist}\n")
+              out.write(f"signed={'true' if signed else 'false'}\n")
+              out.write(f"bundle_id={bundle_id}\n")
+              out.write(f"ext_bundle_id={ext_bundle_id}\n")
+              out.write(f"app_group_id={app_group}\n")
+              out.write(f"marketing_version={marketing}\n")
+              out.write(f"build_number={build_num}\n")
+              out.write(f"without_tsubasa={'true' if without_tsubasa else 'false'}\n")
+              out.write(f"validate_asc={'true' if validate_asc else 'false'}\n")
+              out.write(f"upload_testflight={'true' if upload_tf else 'false'}\n")
+          PY
+
+      - name: Build liboro.xcframework for iOS device
+        shell: bash
+        env:
+          WITHOUT_TSUBASA: ${{ steps.cfg.outputs.without_tsubasa }}
+          MARKETING_VERSION: ${{ steps.cfg.outputs.marketing_version }}
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          ts_flag="-tsubasa=true"
+          if [ "$WITHOUT_TSUBASA" = "true" ]; then
+            ts_flag="-tsubasa=false"
+          fi
+          (cd core && go run ./cmd/build-liboro -target ios -platform ios "$ts_flag" -version "${MARKETING_VERSION}+${short_sha:-dev}")
+          test -f core/dist/liboro.xcframework/Info.plist
+
+      - name: Install XcodeGen and generate Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          (cd apple && xcodegen generate --spec project.yml)
+
+      - name: Import Apple Signing Certificate and Provisioning Profiles
+        if: steps.cfg.outputs.signed == 'true'
+        id: sign
+        shell: bash
+        env:
+          DIST_MODE: ${{ steps.cfg.outputs.dist }}
+          IOS_CERT_P12: ${{ secrets.IOS_CERT_P12 }}
+          IOS_CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+          IOS_APP_PROFILE: ${{ secrets.IOS_APP_PROFILE }}
+          IOS_EXT_PROFILE: ${{ secrets.IOS_EXT_PROFILE }}
+          IOS_APPSTORE_APP_PROFILE: ${{ secrets.IOS_APPSTORE_APP_PROFILE }}
+          IOS_APPSTORE_EXT_PROFILE: ${{ secrets.IOS_APPSTORE_EXT_PROFILE }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/oro-ios-signing.keychain-db"
+          keychain_pw="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_pw" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_pw" "$keychain"
+
+          printf '%s' "$IOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" \
+            -P "$IOS_CERT_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pw" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+
+          if [ "$DIST_MODE" = "development" ]; then
+            id_pattern='/Apple Development|iPhone Developer/'
+          else
+            id_pattern='/Apple Distribution|iPhone Distribution/'
+          fi
+          sign_id="$(security find-identity -v -p codesigning "$keychain" | awk -F '"' "$id_pattern{print \$2; exit}")"
+          test -n "$sign_id"
+
+          prof_dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$prof_dir"
+          if [ "$DIST_MODE" = "app-store" ]; then
+            printf '%s' "$IOS_APPSTORE_APP_PROFILE" | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
+            printf '%s' "$IOS_APPSTORE_EXT_PROFILE" | base64 --decode > "$RUNNER_TEMP/ext.mobileprovision"
+          else
+            printf '%s' "$IOS_APP_PROFILE" | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
+            printf '%s' "$IOS_EXT_PROFILE" | base64 --decode > "$RUNNER_TEMP/ext.mobileprovision"
+          fi
+
+          SIGN_ID="$sign_id" python3 - <<'PY'
+          import os, plistlib, shutil, subprocess, sys
+
+          dist = os.environ["DIST_MODE"]
+          prof_dir = os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles")
+          meta = {}
+
+          for label, path in [("app", os.path.join(os.environ["RUNNER_TEMP"], "app.mobileprovision")),
+                              ("ext", os.path.join(os.environ["RUNNER_TEMP"], "ext.mobileprovision"))]:
+              raw = subprocess.check_output(["security", "cms", "-D", "-i", path])
+              pl = plistlib.loads(raw)
+              uuid = pl["UUID"]
+              name = pl["Name"]
+              has_devs = bool(pl.get("ProvisionedDevices"))
+              print(f"[{label}] UUID={uuid} Name={name} Devices={len(pl.get('ProvisionedDevices', []))}")
+              if dist == "app-store" and has_devs:
+                  sys.exit(f"ERROR: {label} profile contains ProvisionedDevices (not an App Store profile)")
+              shutil.copyfile(path, os.path.join(prof_dir, f"{uuid}.mobileprovision"))
+              meta[label] = (uuid, name)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"sign_id={os.environ['SIGN_ID']}\n")
+              out.write(f"app_uuid={meta['app'][0]}\n")
+              out.write(f"app_name={meta['app'][1]}\n")
+              out.write(f"ext_uuid={meta['ext'][0]}\n")
+              out.write(f"ext_name={meta['ext'][1]}\n")
+          PY
+
+      - name: Archive and export iOS IPA
+        shell: bash
+        env:
+          SIGNED: ${{ steps.cfg.outputs.signed }}
+          DIST_MODE: ${{ steps.cfg.outputs.dist }}
+          BUNDLE_ID: ${{ steps.cfg.outputs.bundle_id }}
+          EXT_BUNDLE_ID: ${{ steps.cfg.outputs.ext_bundle_id }}
+          APP_GROUP_ID: ${{ steps.cfg.outputs.app_group_id }}
+          MARKETING_VERSION: ${{ steps.cfg.outputs.marketing_version }}
+          BUILD_NUM: ${{ steps.cfg.outputs.build_number }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SIGN_ID: ${{ steps.sign.outputs.sign_id }}
+          APP_UUID: ${{ steps.sign.outputs.app_uuid }}
+          EXT_UUID: ${{ steps.sign.outputs.ext_uuid }}
+        run: |
+          set -euo pipefail
+          out_dir="apple/dist/ios-arm64"
+          mkdir -p "$out_dir"
+          archive_path="$RUNNER_TEMP/OroProxy.xcarchive"
+          export_dir="$RUNNER_TEMP/ipa-export"
+          rm -rf "$archive_path" "$export_dir"
+
+          if [ "$SIGNED" = "true" ]; then
+            xcodebuild archive \
+              -project apple/OroProxy.xcodeproj \
+              -scheme OroProxy \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -archivePath "$archive_path" \
+              DEVELOPMENT_TEAM="$TEAM_ID" \
+              CODE_SIGN_STYLE=Manual \
+              CODE_SIGN_IDENTITY="$SIGN_ID" \
+              ORO_APP_PROFILE_SPECIFIER="$APP_UUID" \
+              ORO_EXT_PROFILE_SPECIFIER="$EXT_UUID" \
+              ORO_APP_BUNDLE_ID="$BUNDLE_ID" \
+              ORO_TUNNEL_BUNDLE_ID="$EXT_BUNDLE_ID" \
+              ORO_APP_GROUP_ID="$APP_GROUP_ID" \
+              MARKETING_VERSION="$MARKETING_VERSION" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUM"
+
+            export_method="$DIST_MODE"
+            if [ "$DIST_MODE" = "app-store" ]; then
+              export_method="app-store-connect"
+            fi
+
+            cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>method</key>
+              <string>${export_method}</string>
+              <key>signingStyle</key>
+              <string>manual</string>
+              <key>teamID</key>
+              <string>${TEAM_ID}</string>
+              <key>signingCertificate</key>
+              <string>${SIGN_ID}</string>
+              <key>stripSwiftSymbols</key>
+              <true/>
+              <key>provisioningProfiles</key>
+              <dict>
+                  <key>${BUNDLE_ID}</key>
+                  <string>${APP_UUID}</string>
+                  <key>${EXT_BUNDLE_ID}</key>
+                  <string>${EXT_UUID}</string>
+              </dict>
+          </dict>
+          </plist>
+          EOF
+
+            xcodebuild -exportArchive \
+              -archivePath "$archive_path" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$export_dir"
+
+            built_ipa="$(find "$export_dir" -maxdepth 1 -name '*.ipa' | head -n 1)"
+            test -f "$built_ipa"
+            cp "$built_ipa" "$out_dir/OroProxy-${MARKETING_VERSION}-${DIST_MODE}-b${BUILD_NUM}.ipa"
+          else
+            xcodebuild archive \
+              -project apple/OroProxy.xcodeproj \
+              -scheme OroProxy \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -archivePath "$archive_path" \
+              ORO_APP_BUNDLE_ID="$BUNDLE_ID" \
+              ORO_TUNNEL_BUNDLE_ID="$EXT_BUNDLE_ID" \
+              ORO_APP_GROUP_ID="$APP_GROUP_ID" \
+              MARKETING_VERSION="$MARKETING_VERSION" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY=""
+
+            work_dir="$RUNNER_TEMP/unsigned-ipa"
+            rm -rf "$work_dir"
+            mkdir -p "$work_dir/Payload"
+            cp -R "$archive_path/Products/Applications/OroProxy.app" "$work_dir/Payload/"
+            abs_out="$(cd "$out_dir" && pwd)/OroProxy-${MARKETING_VERSION}-unsigned-b${BUILD_NUM}.ipa"
+            (cd "$work_dir" && ditto -c -k --sequesterRsrc --keepParent Payload "$abs_out")
+          fi
+
+      - name: Inspect IPA structure, PrivacyInfo, and signatures
+        shell: bash
+        env:
+          SIGNED: ${{ steps.cfg.outputs.signed }}
+        run: |
+          set -euo pipefail
+          ipa="$(find apple/dist/ios-arm64 -maxdepth 1 -name '*.ipa' | head -n 1)"
+          test -f "$ipa"
+          ls -lh "$ipa"
+
+          tmp_inspect="$RUNNER_TEMP/ipa-inspect"
+          rm -rf "$tmp_inspect"
+          mkdir -p "$tmp_inspect"
+          unzip -q "$ipa" -d "$tmp_inspect"
+
+          app="$tmp_inspect/Payload/OroProxy.app"
+          ext="$app/PlugIns/PacketTunnelExtension.appex"
+          test -d "$app"
+          test -d "$ext"
+          test -f "$app/PrivacyInfo.xcprivacy"
+          test -f "$ext/PrivacyInfo.xcprivacy"
+          du -sh "$app" "$ext"
+          if [ "$SIGNED" = "true" ]; then
+            codesign --verify --deep --strict -vv "$app"
+          fi
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OroProxy-iOS-${{ steps.cfg.outputs.dist }}-b${{ steps.cfg.outputs.build_number }}
+          path: apple/dist/ios-arm64/*.ipa
+          retention-days: 30
+
+      - name: Validate with App Store Connect and upload to TestFlight
+        if: steps.cfg.outputs.validate_asc == 'true'
+        shell: bash
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          DO_UPLOAD: ${{ steps.cfg.outputs.upload_testflight }}
+        run: |
+          set -euo pipefail
+          ipa="$(find apple/dist/ios-arm64 -maxdepth 1 -name '*.ipa' | head -n 1)"
+          test -f "$ipa"
+
+          key_dir="$HOME/.appstoreconnect/private_keys"
+          mkdir -p "$key_dir"
+          key_file="$key_dir/AuthKey_${ASC_KEY_ID}.p8"
+          trap 'rm -f "${key_file:-}"' EXIT
+          printf '%s' "$ASC_API_KEY_P8" | base64 --decode > "$key_file"
+          chmod 600 "$key_file"
+
+          xcrun altool --validate-app \
+            -f "$ipa" \
+            -t ios \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+          if [ "$DO_UPLOAD" = "true" ]; then
+            xcrun altool --upload-app \
+              -f "$ipa" \
+              -t ios \
+              --apiKey "$ASC_KEY_ID" \
+              --apiIssuer "$ASC_ISSUER_ID"
+          fi
+
+      - name: Clean up temporary signing keychain and credentials
+        if: always() && steps.cfg.outputs.signed == 'true'
+        shell: bash
+        env:
+          APP_UUID: ${{ steps.sign.outputs.app_uuid }}
+          EXT_UUID: ${{ steps.sign.outputs.ext_uuid }}
+        run: |
+          keychain="$RUNNER_TEMP/oro-ios-signing.keychain-db"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain" || true
+          fi
+          security list-keychains -d user -s login.keychain-db || true
+          prof_dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+          if [ -n "$APP_UUID" ]; then
+            rm -f "$prof_dir/${APP_UUID}.mobileprovision"
+          fi
+          if [ -n "$EXT_UUID" ]; then
+            rm -f "$prof_dir/${EXT_UUID}.mobileprovision"
+          fi
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/app.mobileprovision" "$RUNNER_TEMP/ext.mobileprovision"

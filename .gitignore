@@ -21,6 +21,10 @@ target/
 *.aab
 *.aar
 *.xcframework/
+*.xcarchive/
+apple/.build/
+apple/OroProxy.xcodeproj/
+DerivedData/
 *-sources.jar
 *.AppImage
 *.deb

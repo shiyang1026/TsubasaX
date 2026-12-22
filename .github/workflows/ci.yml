@@ -198,11 +198,11 @@ jobs:
           ./core/dist/oro-core-linux-amd64 version -json
 
   core-mobile-ios:
-    name: Core iOS XCFramework build
+    name: Core iOS XCFramework and iOS app build
     needs: scope
-    if: needs.scope.outputs.core_mobile == 'true'
+    if: needs.scope.outputs.core_mobile == 'true' || needs.scope.outputs.apple == 'true'
     runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       GOMOBILE_VERSION: v0.1.13
     steps:
@@ -260,6 +260,46 @@ jobs:
           sim_bin="$(find core/dist/liboro.xcframework -path '*/ios-*-simulator/Liboro.framework/Liboro' -size +0c)"
           test -n "$ios_bin"
           test -n "$sim_bin"
+
+      - name: Generate Xcode project and build iOS App + PacketTunnelExtension
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          (cd apple && xcodegen generate --spec project.yml)
+
+          derived_sim="${RUNNER_TEMP}/oro-ios-derived-sim"
+          xcodebuild build \
+            -project apple/OroProxy.xcodeproj \
+            -scheme OroProxy \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$derived_sim" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          derived_ios="${RUNNER_TEMP}/oro-ios-derived-device"
+          xcodebuild build \
+            -project apple/OroProxy.xcodeproj \
+            -scheme OroProxy \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$derived_ios" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          app_bundle="${derived_ios}/Build/Products/Release-iphoneos/OroProxy.app"
+          ext_bundle="${app_bundle}/PlugIns/PacketTunnelExtension.appex"
+          test -d "$app_bundle"
+          test -d "$ext_bundle"
+          test -f "${app_bundle}/PrivacyInfo.xcprivacy"
+          test -f "${ext_bundle}/PrivacyInfo.xcprivacy"
+          du -sh "$app_bundle" "$ext_bundle"
 
   core-mobile-android:
     name: Core Android AAR build
@@ -622,6 +662,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -f apple/Package.swift ]; then
+            swift build --package-path apple
             swift test --package-path apple
           else
             sdk_path="$(xcrun --sdk macosx --show-sdk-path)"

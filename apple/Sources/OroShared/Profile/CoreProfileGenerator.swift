@@ -1,0 +1,415 @@
+import Foundation
+
+public enum ProfileGeneratorError: LocalizedError, Equatable {
+    case invalidNodeTag(String)
+    case missingDerivedPSK(String)
+    case invalidCustomGroup(String)
+    case invalidUserRule(String)
+    case unsupportedProcessRuleOnIOS
+    case invalidDNS(String)
+    case serializationFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case let .invalidNodeTag(tag):
+            return "节点名称无效或重复：\(tag)"
+        case let .missingDerivedPSK(tag):
+            return "节点 \(tag) 缺少预派生 PSK，请先在主应用中派生后再连接"
+        case let .invalidCustomGroup(msg):
+            return "自定义策略组配置无效：\(msg)"
+        case let .invalidUserRule(msg):
+            return "自定义规则无效：\(msg)"
+        case .unsupportedProcessRuleOnIOS:
+            return "受 iOS 系统沙盒限制，不支持按进程名（PROCESS-NAME）分流规则"
+        case let .invalidDNS(msg):
+            return "DNS 配置无效：\(msg)"
+        case .serializationFailed:
+            return "运行配置 JSON 编码失败"
+        }
+    }
+}
+
+public struct ProfileRenderOptions: Sendable {
+    public let isIOS: Bool
+    public let cacheFilePath: String?
+    public let rulesetDirectory: String?
+
+    public init(
+        isIOS: Bool = true,
+        cacheFilePath: String? = nil,
+        rulesetDirectory: String? = nil
+    ) {
+        self.isIOS = isIOS
+        self.cacheFilePath = cacheFilePath
+        self.rulesetDirectory = rulesetDirectory
+    }
+}
+
+public struct RenderedCoreProfile: Sendable {
+    public let json: String
+    public let serverHosts: [String]
+
+    public init(json: String, serverHosts: [String]) {
+        self.json = json
+        self.serverHosts = serverHosts
+    }
+}
+
+public enum CoreProfileGenerator {
+    public static func generate(
+        config: AppConfig,
+        options: ProfileRenderOptions
+    ) throws -> RenderedCoreProfile {
+        let built = try buildOutbounds(config: config, isIOS: options.isIOS)
+        let (ruleSets, ruleSetTags) = CoreProfileRoutingBuilder.buildLocalRuleSets(directory: options.rulesetDirectory)
+        let inbounds = buildInbounds(config: config, isIOS: options.isIOS)
+        let dns = try CoreProfileRoutingBuilder.buildDNS(
+            config: config,
+            ruleSetTags: ruleSetTags,
+            isIOS: options.isIOS
+        )
+        let route = try CoreProfileRoutingBuilder.buildRoute(
+            config: config,
+            declaredOutbounds: built.declaredTags,
+            ruleSets: ruleSets,
+            ruleSetTags: ruleSetTags,
+            isIOS: options.isIOS
+        )
+        let experimental = CoreProfileRoutingBuilder.buildExperimental(
+            config: config,
+            cacheFilePath: options.cacheFilePath
+        )
+
+        let logLevel = config.settings.logLevel.trimmingCharacters(in: .whitespacesAndNewlines)
+        var doc: [String: Any] = [
+            "log": [
+                "level": logLevel.isEmpty ? "info" : logLevel,
+                "timestamp": true,
+            ],
+            "dns": dns,
+            "inbounds": inbounds,
+            "outbounds": built.outbounds,
+            "route": route,
+            "experimental": experimental,
+        ]
+        if options.isIOS {
+            doc["services"] = [
+                [
+                    "type": "oom-killer",
+                    "tag": "oom-killer",
+                    "memory_limit": "\(OroConstants.extensionMemoryHardLimitMiB)MB",
+                    "safety_margin": "\(OroConstants.extensionMemorySafetyMarginMiB)MB",
+                ],
+            ]
+        }
+
+        let data = try JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys])
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw ProfileGeneratorError.serializationFailed
+        }
+        return RenderedCoreProfile(json: json, serverHosts: built.serverHosts)
+    }
+
+    private static func buildInbounds(config: AppConfig, isIOS: Bool) -> [[String: Any]] {
+        let mobile = config.settings.mobileNetwork
+        var addresses = [mobile.tunIPv4Address]
+        let ipv6Prefix = mobile.tunIPv6Address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ipv6Prefix.isEmpty, isIOS || config.settings.dns.enableIPv6 {
+            addresses.append(ipv6Prefix)
+        }
+        // sing-tun rejects system/mixed stacks when includeAllNetworks is active on Apple NetworkExtension.
+        let iosStack = mobile.includeAllNetworks ? IOSTUNStack.gvisor.rawValue : mobile.tunStack.rawValue
+        let stack = isIOS ? iosStack : "mixed"
+        let tunInbound: [String: Any] = [
+            "type": "tun",
+            "tag": "tun-in",
+            "address": addresses,
+            "dns_mode": "hijack",
+            "auto_route": true,
+            "strict_route": true,
+            "stack": stack,
+            "mtu": Int(mobile.effectiveMTU),
+        ]
+        return [tunInbound]
+    }
+
+    private struct BuiltOutboundsResult {
+        let outbounds: [[String: Any]]
+        let declaredTags: Set<String>
+        let serverHosts: [String]
+    }
+
+    private static func buildOutbounds(
+        config: AppConfig,
+        isIOS: Bool
+    ) throws -> BuiltOutboundsResult {
+        var outbounds: [[String: Any]] = []
+        var declared: Set<String> = []
+        var nodeTags: [String] = []
+        var hosts: [String] = []
+        var seenHosts: Set<String> = []
+
+        for node in config.activeNodes {
+            let tag = node.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if tag.isEmpty || OroConstants.reservedOutboundTags.contains(tag) {
+                throw ProfileGeneratorError.invalidNodeTag(node.name)
+            }
+            if !declared.insert(tag).inserted {
+                throw ProfileGeneratorError.invalidNodeTag(tag)
+            }
+            let psk = node.derivedPSK.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isIOS, psk.isEmpty {
+                throw ProfileGeneratorError.missingDerivedPSK(tag)
+            }
+            nodeTags.append(tag)
+            outbounds.append(buildTsubasaOutbound(node: node, tag: tag, psk: psk))
+
+            let host = extractServerHost(node.server)
+            if !host.isEmpty, seenHosts.insert(host).inserted {
+                hosts.append(host)
+            }
+        }
+
+        outbounds.append(["type": "direct", "tag": OroConstants.outboundDirect])
+        outbounds.append(["type": "block", "tag": OroConstants.outboundBlock])
+        declared.insert(OroConstants.outboundDirect)
+        declared.insert(OroConstants.outboundBlock)
+
+        appendBuiltInGroups(
+            config: config,
+            nodeTags: nodeTags,
+            isIOS: isIOS,
+            outbounds: &outbounds,
+            declared: &declared
+        )
+        try appendCustomGroups(config: config, outbounds: &outbounds, declared: &declared)
+        return BuiltOutboundsResult(outbounds: outbounds, declaredTags: declared, serverHosts: hosts)
+    }
+
+    private static func buildTsubasaOutbound(
+        node: TsubasaNode,
+        tag: String,
+        psk: String
+    ) -> [String: Any] {
+        var obj: [String: Any] = [
+            "type": "tsubasa",
+            "tag": tag,
+            "server": node.server,
+            "psk": psk,
+            "obfs": node.obfs,
+        ]
+        if !node.transport.isEmpty { obj["transport"] = node.transport }
+        if !node.obfsPrefix.isEmpty { obj["obfs_prefix"] = node.obfsPrefix }
+        if !node.sni.isEmpty { obj["sni"] = node.sni }
+        if !node.pin.isEmpty { obj["tls_pin"] = node.pin }
+        if !node.look.isEmpty { obj["look"] = node.look }
+        if !node.derivedViaPSK.isEmpty { obj["via_psk"] = node.derivedViaPSK }
+        return obj
+    }
+}
+
+extension CoreProfileGenerator {
+    private static func appendBuiltInGroups(
+        config: AppConfig,
+        nodeTags: [String],
+        isIOS: Bool,
+        outbounds: inout [[String: Any]],
+        declared: inout Set<String>
+    ) {
+        let testURL = config.settings.urlTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveURL = testURL.isEmpty ? OroConstants.defaultURLTest : testURL
+        let probeInterval = isIOS ? "5m" : "3m"
+
+        if nodeTags.isEmpty {
+            appendEmptyNodeGroups(outbounds: &outbounds)
+        } else {
+            let groupCtx = GroupBuildContext(
+                config: config,
+                nodeTags: nodeTags,
+                testURL: effectiveURL,
+                probeInterval: probeInterval
+            )
+            appendPopulatedNodeGroups(
+                context: groupCtx,
+                outbounds: &outbounds,
+                declared: &declared
+            )
+        }
+
+        declared.insert(OroConstants.groupDefault)
+        declared.insert(OroConstants.groupAI)
+        declared.insert(OroConstants.groupDirectCN)
+    }
+
+    private static func appendEmptyNodeGroups(outbounds: inout [[String: Any]]) {
+        outbounds.append([
+            "type": "selector",
+            "tag": OroConstants.groupDefault,
+            "outbounds": [OroConstants.outboundDirect],
+            "default": OroConstants.outboundDirect,
+        ])
+        outbounds.append([
+            "type": "selector",
+            "tag": OroConstants.groupAI,
+            "outbounds": [OroConstants.groupDefault, OroConstants.outboundDirect],
+            "default": OroConstants.groupDefault,
+        ])
+        outbounds.append([
+            "type": "selector",
+            "tag": OroConstants.groupDirectCN,
+            "outbounds": [OroConstants.outboundDirect, OroConstants.groupDefault],
+            "default": OroConstants.outboundDirect,
+        ])
+    }
+
+    private struct GroupBuildContext {
+        let config: AppConfig
+        let nodeTags: [String]
+        let testURL: String
+        let probeInterval: String
+    }
+
+    private static func appendPopulatedNodeGroups(
+        context: GroupBuildContext,
+        outbounds: inout [[String: Any]],
+        declared: inout Set<String>
+    ) {
+        let config = context.config
+        let nodeTags = context.nodeTags
+        let testURL = context.testURL
+        let probeInterval = context.probeInterval
+        outbounds.append([
+            "type": "urltest",
+            "tag": OroConstants.groupAuto,
+            "outbounds": nodeTags,
+            "url": testURL,
+            "interval": probeInterval,
+            "tolerance": 50,
+        ])
+        outbounds.append([
+            "type": "fallback",
+            "tag": OroConstants.groupFallback,
+            "outbounds": nodeTags,
+            "url": testURL,
+            "interval": probeInterval,
+        ])
+        declared.insert(OroConstants.groupAuto)
+        declared.insert(OroConstants.groupFallback)
+
+        let defaultMembers = [OroConstants.groupAuto, OroConstants.groupFallback]
+            + nodeTags + [OroConstants.outboundDirect]
+        let defaultSelected = selectedOrFallback(
+            config.selectedMembers[OroConstants.groupDefault],
+            members: defaultMembers,
+            fallback: OroConstants.groupAuto
+        )
+        let aiMembers = [OroConstants.groupDefault, OroConstants.groupAuto, OroConstants.groupFallback] + nodeTags
+        let aiSelected = selectedOrFallback(
+            config.selectedMembers[OroConstants.groupAI],
+            members: aiMembers,
+            fallback: OroConstants.groupDefault
+        )
+        let cnMembers = [OroConstants.outboundDirect, OroConstants.groupDefault]
+        let cnSelected = selectedOrFallback(
+            config.selectedMembers[OroConstants.groupDirectCN],
+            members: cnMembers,
+            fallback: OroConstants.outboundDirect
+        )
+
+        outbounds.append([
+            "type": "selector",
+            "tag": OroConstants.groupDefault,
+            "outbounds": defaultMembers,
+            "default": defaultSelected,
+        ])
+        outbounds.append([
+            "type": "selector",
+            "tag": OroConstants.groupAI,
+            "outbounds": aiMembers,
+            "default": aiSelected,
+        ])
+        outbounds.append([
+            "type": "selector",
+            "tag": OroConstants.groupDirectCN,
+            "outbounds": cnMembers,
+            "default": cnSelected,
+        ])
+    }
+
+    private static func appendCustomGroups(
+        config: AppConfig,
+        outbounds: inout [[String: Any]],
+        declared: inout Set<String>
+    ) throws {
+        let testURL = config.settings.urlTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveURL = testURL.isEmpty ? OroConstants.defaultURLTest : testURL
+
+        for group in config.customGroups {
+            let tag = group.tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tag.isEmpty, !declared.contains(tag) else {
+                throw ProfileGeneratorError.invalidCustomGroup(group.tag)
+            }
+            let members = group.outbounds.filter { $0 != tag && declared.contains($0) }
+            guard !members.isEmpty else {
+                continue
+            }
+            declared.insert(tag)
+            outbounds.append(
+                buildCustomGroupObject(
+                    group,
+                    tag: tag,
+                    members: members,
+                    effectiveURL: effectiveURL
+                )
+            )
+        }
+    }
+
+    private static func buildCustomGroupObject(
+        _ group: CustomGroupConfig,
+        tag: String,
+        members: [String],
+        effectiveURL: String
+    ) -> [String: Any] {
+        var obj: [String: Any] = [
+            "type": group.groupType.rawValue,
+            "tag": tag,
+            "outbounds": members,
+        ]
+        if group.interruptExistConnections {
+            obj["interrupt_exist_connections"] = true
+        }
+        switch group.groupType {
+        case .selector:
+            if let def = group.defaultMember, members.contains(def) { obj["default"] = def }
+        case .urltest:
+            obj["url"] = group.url ?? effectiveURL
+            if let interval = group.interval { obj["interval"] = interval }
+            if let tol = group.toleranceMS { obj["tolerance"] = Int(tol) }
+        case .fallback:
+            obj["url"] = group.url ?? effectiveURL
+            if let interval = group.interval { obj["interval"] = interval }
+        case .loadbalance:
+            obj["url"] = group.url ?? effectiveURL
+            if let interval = group.interval { obj["interval"] = interval }
+            if let strategy = group.strategy { obj["strategy"] = strategy }
+        }
+        return obj
+    }
+
+    private static func selectedOrFallback(_ candidate: String?, members: [String], fallback: String) -> String {
+        if let candidate, members.contains(candidate) { return candidate }
+        return fallback
+    }
+
+    private static func extractServerHost(_ server: String) -> String {
+        let trimmed = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") {
+            return String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+        }
+        if let colon = trimmed.lastIndex(of: ":") {
+            return String(trimmed[..<colon])
+        }
+        return trimmed
+    }
+}
