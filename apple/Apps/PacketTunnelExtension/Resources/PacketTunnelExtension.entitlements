@@ -8,7 +8,7 @@
 	</array>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>$(ORO_APP_GROUP_ID)</string>
+		<string>group.ai.allreal.oroproxy</string>
 	</array>
 </dict>
 </plist>

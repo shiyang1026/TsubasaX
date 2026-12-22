@@ -331,6 +331,22 @@ jobs:
           export_dir="$RUNNER_TEMP/ipa-export"
           rm -rf "$archive_path" "$export_dir"
 
+          # Xcode GatherProvisioningInputs does not expand custom build settings inside .entitlements files.
+          python3 - <<'PY'
+          import os, plistlib
+
+          group_id = os.environ["APP_GROUP_ID"]
+          for path in (
+              "apple/Apps/iOS/Resources/OroProxy.entitlements",
+              "apple/Apps/PacketTunnelExtension/Resources/PacketTunnelExtension.entitlements",
+          ):
+              with open(path, "rb") as f:
+                  pl = plistlib.load(f)
+              pl["com.apple.security.application-groups"] = [group_id]
+              with open(path, "wb") as f:
+                  plistlib.dump(pl, f, fmt=plistlib.FMT_XML, sort_keys=False)
+          PY
+
           if [ "$SIGNED" = "true" ]; then
             xcodebuild archive \
               -project apple/OroProxy.xcodeproj \
@@ -416,6 +432,7 @@ jobs:
         shell: bash
         env:
           SIGNED: ${{ steps.cfg.outputs.signed }}
+          EXPECTED_APP_GROUP_ID: ${{ steps.cfg.outputs.app_group_id }}
         run: |
           set -euo pipefail
           ipa="$(find apple/dist/ios-arm64 -maxdepth 1 -name '*.ipa' | head -n 1)"
@@ -433,6 +450,11 @@ jobs:
           test -d "$ext"
           test -f "$app/PrivacyInfo.xcprivacy"
           test -f "$ext/PrivacyInfo.xcprivacy"
+          app_group_plist="$(plutil -extract OROAppGroupID raw "$app/Info.plist")"
+          ext_group_plist="$(plutil -extract OROAppGroupID raw "$ext/Info.plist")"
+          echo "Resolved Info.plist OROAppGroupID: app=${app_group_plist}, ext=${ext_group_plist}"
+          test "$app_group_plist" = "$EXPECTED_APP_GROUP_ID"
+          test "$ext_group_plist" = "$EXPECTED_APP_GROUP_ID"
           du -sh "$app" "$ext"
           if [ "$SIGNED" = "true" ]; then
             codesign --verify --deep --strict -vv "$app"
