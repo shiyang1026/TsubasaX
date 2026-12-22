@@ -774,6 +774,17 @@ fn region_flag_inference_and_ephemeral_delay_probe_profile() {
     );
 }
 
+fn setup_test_tempdir() -> tempfile::TempDir {
+    // Use CARGO_TARGET_TMPDIR instead of OS %TEMP% because Windows CI service accounts
+    // map %TEMP% to C:\Windows\Temp, which setup_engine intentionally rejects as WINDIR.
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let _ = std::fs::create_dir_all(&base);
+    match tempfile::tempdir_in(&base) {
+        Ok(dir) => dir,
+        Err(err) => panic!("tempdir_in({}) failed: {err}", base.display()),
+    }
+}
+
 #[test]
 fn setup_engine_validates_paths_and_safety_guards() {
     use oro_windows_ui::setup_engine::{
@@ -797,9 +808,7 @@ fn setup_engine_validates_paths_and_safety_guards() {
         }
     }
 
-    let Ok(tmp) = tempfile::tempdir() else {
-        panic!("tempdir failed");
-    };
+    let tmp = setup_test_tempdir();
     let payload = tmp.path().join("payload");
     let foreign = tmp.path().join("foreign");
     let portable_dir = tmp.path().join("portable");
@@ -838,9 +847,7 @@ fn setup_engine_runs_transactional_install_upgrade_and_uninstall() {
         run_safe_uninstall, run_transactional_install,
     };
 
-    let Ok(tmp) = tempfile::tempdir() else {
-        panic!("tempdir failed");
-    };
+    let tmp = setup_test_tempdir();
     let payload = tmp.path().join("payload");
     let empty_target = tmp.path().join("OroProxyEmptyFresh");
     let target = tmp.path().join("OroProxyInstall");
@@ -854,7 +861,7 @@ fn setup_engine_runs_transactional_install_upgrade_and_uninstall() {
     assert!(std::fs::write(payload.join(APP_CORE_EXE), b"core-v1").is_ok());
     assert!(std::fs::write(fake_user_data.join("config.json"), b"{}").is_ok());
 
-    let Ok(empty_receipt) = run_transactional_install(
+    let empty_receipt = match run_transactional_install(
         &InstallOptions {
             payload_dir: payload.clone(),
             target_dir: empty_target.clone(),
@@ -863,8 +870,9 @@ fn setup_engine_runs_transactional_install_upgrade_and_uninstall() {
             sandbox_mode: true,
         },
         |_| {},
-    ) else {
-        panic!("empty dir fresh install failed");
+    ) {
+        Ok(receipt) => receipt,
+        Err(err) => panic!("empty dir fresh install failed: {err:?}"),
     };
     assert!(!empty_receipt.upgraded);
 
@@ -892,16 +900,18 @@ fn setup_engine_runs_transactional_install_upgrade_and_uninstall() {
         install_helper_service: false,
         sandbox_mode: true,
     };
-    let Ok(receipt) = run_transactional_install(&install_opts, |_| {}) else {
-        panic!("fresh transactional install failed");
+    let receipt = match run_transactional_install(&install_opts, |_| {}) {
+        Ok(receipt) => receipt,
+        Err(err) => panic!("fresh transactional install failed: {err:?}"),
     };
     assert!(!receipt.upgraded);
     assert_eq!(receipt.files_installed, 3);
     assert!(target.join(APP_UI_EXE).is_file());
 
     assert!(std::fs::write(payload.join(APP_UI_EXE), b"ui-v2").is_ok());
-    let Ok(upgrade_receipt) = run_transactional_install(&install_opts, |_| {}) else {
-        panic!("in-place upgrade failed");
+    let upgrade_receipt = match run_transactional_install(&install_opts, |_| {}) {
+        Ok(receipt) => receipt,
+        Err(err) => panic!("in-place upgrade failed: {err:?}"),
     };
     assert!(upgrade_receipt.upgraded);
     let Ok(updated_bytes) = std::fs::read(target.join(APP_UI_EXE)) else {
