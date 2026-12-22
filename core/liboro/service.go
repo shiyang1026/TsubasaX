@@ -87,9 +87,7 @@ func (s *BoxService) CloseIdleConnections() {
 	if instance == nil {
 		return
 	}
-	if b := instance.Box(); b != nil {
-		b.CloseIdleConnections()
-	}
+	instance.CloseIdleConnections()
 }
 
 func (s *BoxService) reclaimMemory(level engine.MemoryPressureLevel) []engine.OutboundPlugin {

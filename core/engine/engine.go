@@ -71,7 +71,7 @@ const (
 
 type Instance struct {
 	mu           sync.Mutex
-	pressureWG   sync.WaitGroup
+	opWG         sync.WaitGroup
 	box          *box.Box
 	runCtx       context.Context
 	cancel       context.CancelFunc
@@ -361,7 +361,7 @@ func (i *Instance) Close() error {
 	if prevState == stateStarting && startDone != nil {
 		<-startDone
 	}
-	i.pressureWG.Wait()
+	i.opWG.Wait()
 
 	var closeErr error
 	if err := b.Close(); err != nil {
@@ -394,9 +394,9 @@ func (i *Instance) ReclaimMemory(level MemoryPressureLevel) []OutboundPlugin {
 	}
 	b := i.box
 	runCtx := i.runCtx
-	i.pressureWG.Add(1)
+	i.opWG.Add(1)
 	i.mu.Unlock()
-	defer i.pressureWG.Done()
+	defer i.opWG.Done()
 
 	b.CloseIdleConnections()
 	if level == MemoryPressureNormal {

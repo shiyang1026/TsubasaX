@@ -46,6 +46,7 @@ type OutboundPlugin struct {
 	Name             string
 	Register         func(r *outbound.Registry)
 	ControlRoutes    func(outbounds adapter.OutboundManager) map[string]http.Handler
+	TelemetryPath    string
 	OnMemoryPressure func(level MemoryPressureLevel)
 }
 
@@ -93,6 +94,7 @@ func RegisterPlugin(plugin OutboundPlugin) error {
 		Name:             name,
 		Register:         plugin.Register,
 		ControlRoutes:    plugin.ControlRoutes,
+		TelemetryPath:    strings.TrimSpace(plugin.TelemetryPath),
 		OnMemoryPressure: plugin.OnMemoryPressure,
 	})
 	return nil
@@ -152,6 +154,7 @@ func mergePlugins(extra []OutboundPlugin) ([]OutboundPlugin, error) {
 			Name:             name,
 			Register:         p.Register,
 			ControlRoutes:    p.ControlRoutes,
+			TelemetryPath:    strings.TrimSpace(p.TelemetryPath),
 			OnMemoryPressure: p.OnMemoryPressure,
 		})
 	}

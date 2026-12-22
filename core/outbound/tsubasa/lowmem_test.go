@@ -117,6 +117,8 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemDefaultFECMaxGen, rc.fec.MaxGen)
 		assert.Equal(t, lowMemReorderDepth, rc.reorderDepth)
 		assert.Equal(t, lowMemDefaultIdleTimeout, rc.idleTimeout)
+		assert.Equal(t, lowMemDefaultKeepalive, rc.keepalive)
+		assert.Equal(t, time.Duration(0), rc.hop)
 		assert.Equal(t, lowMemDefaultStreamWindow, rc.streamWindow)
 		assert.Equal(t, lowMemDefaultConnWindow, rc.connWindow)
 		assert.Equal(t, lowMemDefaultStreamSendBuffer, rc.streamSendBuffer)
@@ -133,6 +135,8 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 			FECMinRedundancy: 20,
 			FECMaxRedundancy: 32,
 			IdleTimeout:      badoption.Duration(5 * time.Minute),
+			Keepalive:        badoption.Duration(5 * time.Second),
+			Hop:              badoption.Duration(1 * time.Minute),
 			StreamWindow:     8 << 20,
 			ConnWindow:       32 << 20,
 			StreamSendBuffer: 8 << 20,
@@ -144,6 +148,8 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemMaxFECMaxGen, rc.fec.MinRedundancy)
 		assert.Equal(t, lowMemMaxFECMaxGen, rc.fec.MaxRedundancy)
 		assert.Equal(t, lowMemMaxIdleTimeout, rc.idleTimeout)
+		assert.Equal(t, lowMemMinKeepalive, rc.keepalive)
+		assert.Equal(t, lowMemMinHop, rc.hop)
 		assert.Equal(t, lowMemMaxStreamWindow, rc.streamWindow)
 		assert.Equal(t, lowMemMaxConnWindow, rc.connWindow)
 		assert.Equal(t, lowMemMaxStreamSendBuffer, rc.streamSendBuffer)
@@ -154,7 +160,7 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		}
 		for _, expected := range []string{
 			"paths", "harq", "fec_max_gen", "fec_min_redundancy", "fec_max_redundancy",
-			"idle_timeout", "stream_window", "conn_window", "stream_send_buffer",
+			"idle_timeout", "keepalive", "hop", "stream_window", "conn_window", "stream_send_buffer",
 		} {
 			assert.True(t, clampedFields[expected], "expected clamp warning for %s", expected)
 		}
@@ -325,6 +331,59 @@ func TestLazyOriginatorAndHighConcurrencyStreamReclaim(t *testing.T) {
 	assert.True(t, snap.Quiesced)
 	assert.Equal(t, int64(0), snap.ActiveConnections)
 	assert.GreaterOrEqual(t, snap.QuiesceCount, uint64(1))
+}
+
+func TestInterfaceUpdatedResetsActiveSessionAndRemainsIdleWhenQuiesced(t *testing.T) {
+	withLowMemoryOverride(t, true)
+
+	pskBytes, pskHex := makeTestPSK(0x66)
+	relayAddr, echoAddr, stop := startLocalRelayAndEcho(t, pskBytes)
+	defer stop()
+
+	fecOff := false
+	calibOff := false
+	pmtuOff := false
+	rawOb, err := NewOutbound(context.Background(), nil, boxlog.NewNOPFactory().NewLogger("ts-iface"), "ts-iface", Options{
+		Server:      relayAddr,
+		PSK:         pskHex,
+		FEC:         &fecOff,
+		Calibrate:   &calibOff,
+		PMTU:        &pmtuOff,
+		IdleTimeout: badoption.Duration(30 * time.Second),
+	})
+	require.NoError(t, err)
+	ob := rawOb.(*Outbound)
+
+	scope := adapter.NewScope(context.Background(), boxlog.NewNOPFactory().NewLogger("scope"))
+	require.NoError(t, ob.Start(adapter.StartStateInitialize, scope))
+	require.NoError(t, ob.Start(adapter.StartStateStart, scope))
+	defer func() { _ = ob.Close() }()
+
+	// Calling InterfaceUpdated while idle must remain quiesced without waking sockets.
+	ob.InterfaceUpdated(context.Background())
+	assert.True(t, ob.Telemetry().Quiesced)
+
+	dst := M.ParseSocksaddr(echoAddr)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn1, err := ob.DialContext(ctx, N.NetworkTCP, dst)
+	require.NoError(t, err)
+	require.NoError(t, conn1.Close())
+	assert.False(t, ob.Telemetry().Quiesced)
+
+	// Interface change tears down the stale session immediately so subsequent traffic re-dials on the new path.
+	ob.InterfaceUpdated(context.Background())
+	assert.True(t, ob.Telemetry().Quiesced)
+
+	conn2, err := ob.DialContext(ctx, N.NetworkTCP, dst)
+	require.NoError(t, err)
+	defer func() { _ = conn2.Close() }()
+	_, err = conn2.Write([]byte("ping"))
+	require.NoError(t, err)
+	buf := make([]byte, 4)
+	_, err = io.ReadFull(conn2, buf)
+	require.NoError(t, err)
+	assert.Equal(t, "ping", string(buf))
 }
 
 func TestLazyOriginatorActivatesOnDemandWithLowMemBounds(t *testing.T) {

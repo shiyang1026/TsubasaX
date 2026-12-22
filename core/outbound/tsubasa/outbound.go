@@ -40,15 +40,17 @@ const (
 )
 
 var (
-	_ adapter.Outbound             = (*Outbound)(nil)
-	_ adapter.Lifecycle            = (*Outbound)(nil)
-	_ adapter.IdleConnectionKeeper = (*Outbound)(nil)
+	_ adapter.Outbound                = (*Outbound)(nil)
+	_ adapter.Lifecycle               = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
 )
 
 func Plugin() engine.OutboundPlugin {
 	return engine.OutboundPlugin{
-		Name:     Type,
-		Register: RegisterOutbound,
+		Name:          Type,
+		Register:      RegisterOutbound,
+		TelemetryPath: TelemetryPath,
 		ControlRoutes: func(outbounds adapter.OutboundManager) map[string]http.Handler {
 			return map[string]http.Handler{
 				TelemetryPath: TelemetryHandler(outbounds),
@@ -91,6 +93,7 @@ type Outbound struct {
 	lifecycleStop  context.CancelFunc
 	session        *activeSession
 	startingCh     chan struct{}
+	startingCancel context.CancelFunc
 	startErr       error
 	closed         bool
 	idleLoopStop   context.CancelFunc
@@ -172,6 +175,10 @@ func (o *Outbound) Close() error {
 		o.idleLoopStop()
 		o.idleLoopStop = nil
 	}
+	if o.startingCancel != nil {
+		o.startingCancel()
+		o.startingCancel = nil
+	}
 	if o.lifecycleStop != nil {
 		o.lifecycleStop()
 	}
@@ -193,6 +200,30 @@ func (o *Outbound) SetKeepIdleConnections(keep bool) {
 
 func (o *Outbound) CloseIdleConnections() {
 	o.quiesceIfIdle(true)
+}
+
+func (o *Outbound) InterfaceUpdated(_ context.Context) {
+	o.resetSessionOnInterfaceChange()
+}
+
+func (o *Outbound) resetSessionOnInterfaceChange() {
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return
+	}
+	cancelStart := o.startingCancel
+	o.startingCancel = nil
+	sess := o.session
+	o.session = nil
+	o.mu.Unlock()
+
+	if cancelStart != nil {
+		cancelStart()
+	}
+	if sess != nil {
+		o.teardownSession(sess, "interface_updated")
+	}
 }
 
 func (o *Outbound) touchActivity() {
@@ -338,24 +369,33 @@ func (o *Outbound) acquireSession(ctx context.Context) (*activeSession, func(), 
 			parentCtx = context.WithoutCancel(ctx)
 		}
 		waitCh := make(chan struct{})
+		connectCtx, connectCancel := context.WithCancel(parentCtx)
 		o.startingCh = waitCh
+		o.startingCancel = connectCancel
 		o.startErr = nil
 		o.bgWG.Add(1)
 		o.mu.Unlock()
 
 		// Run session establishment independently of any single caller's ctx so a
-		// short-lived dialer cannot abort a shared handshake or TCP/TLS fallback.
+		// short-lived dialer cannot abort a shared handshake or TCP/TLS fallback,
+		// while interface switches can still interrupt a stalled dial immediately.
 		go func() {
 			defer o.bgWG.Done()
-			sess, err := o.connectSession(parentCtx)
+			defer connectCancel()
+			sess, err := o.connectSession(parentCtx, connectCtx)
 
 			o.mu.Lock()
-			if err == nil && o.closed {
+			o.startingCancel = nil
+			if err == nil && (o.closed || connectCtx.Err() != nil) {
 				o.startingCh = nil
-				o.startErr = net.ErrClosed
+				if o.closed {
+					o.startErr = net.ErrClosed
+				} else {
+					o.startErr = connectCtx.Err()
+				}
 				close(waitCh)
 				o.mu.Unlock()
-				o.teardownSession(sess, "closed_during_start")
+				o.teardownSession(sess, "aborted_during_start")
 				return
 			}
 			if err == nil {
@@ -454,7 +494,7 @@ func (o *Outbound) resolveUDPServers(ctx context.Context) ([]*net.UDPAddr, error
 	return addrs, nil
 }
 
-func (o *Outbound) connectSession(parentCtx context.Context) (*activeSession, error) {
+func (o *Outbound) connectSession(parentCtx, dialParentCtx context.Context) (*activeSession, error) {
 	psk, err := deriveOrUsePSK(o.cfg.rawPSK, o.cfg.password)
 	if err != nil {
 		return nil, err
@@ -475,7 +515,7 @@ func (o *Outbound) connectSession(parentCtx context.Context) (*activeSession, er
 
 	switch o.cfg.transport {
 	case TransportTCP:
-		dialCtx, dialCancel := context.WithTimeout(parentCtx, defaultConnectTimeout)
+		dialCtx, dialCancel := context.WithTimeout(dialParentCtx, defaultConnectTimeout)
 		sc, mode, startErr := o.startStreamClient(sessCtx, dialCtx, orig, psk, ctrl)
 		dialCancel()
 		if startErr != nil {
@@ -494,7 +534,7 @@ func (o *Outbound) connectSession(parentCtx context.Context) (*activeSession, er
 		return sess, nil
 
 	case TransportAuto:
-		udpCli, udpErr := o.startUDPClientWithTimeout(sessCtx, parentCtx, orig, psk, ctrl, o.cfg.fallbackTimeout)
+		udpCli, udpErr := o.startUDPClientWithTimeout(sessCtx, dialParentCtx, orig, psk, ctrl, o.cfg.fallbackTimeout)
 		if udpErr == nil {
 			sess := &activeSession{
 				ctx:        sessCtx,
@@ -508,7 +548,7 @@ func (o *Outbound) connectSession(parentCtx context.Context) (*activeSession, er
 			o.startRuntimeFallbackMonitor(parentCtx, sess)
 			return sess, nil
 		}
-		if parentCtx.Err() != nil {
+		if dialParentCtx.Err() != nil {
 			cleanup()
 			return nil, udpErr
 		}
@@ -518,7 +558,7 @@ func (o *Outbound) connectSession(parentCtx context.Context) (*activeSession, er
 			"tcp_server", o.cfg.tcpServer,
 		)
 		o.fallbackCount.Add(1)
-		dialCtx, dialCancel := context.WithTimeout(parentCtx, defaultConnectTimeout)
+		dialCtx, dialCancel := context.WithTimeout(dialParentCtx, defaultConnectTimeout)
 		sc, mode, tcpErr := o.startStreamClient(sessCtx, dialCtx, orig, psk, ctrl)
 		dialCancel()
 		if tcpErr != nil {
@@ -537,7 +577,7 @@ func (o *Outbound) connectSession(parentCtx context.Context) (*activeSession, er
 		return sess, nil
 
 	default:
-		dialCtx, dialCancel := context.WithTimeout(parentCtx, defaultConnectTimeout)
+		dialCtx, dialCancel := context.WithTimeout(dialParentCtx, defaultConnectTimeout)
 		udpCli, udpErr := o.startUDPClient(sessCtx, dialCtx, orig, psk, ctrl)
 		dialCancel()
 		if udpErr != nil {

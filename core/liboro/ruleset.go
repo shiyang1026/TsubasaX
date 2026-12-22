@@ -1,0 +1,35 @@
+package liboro
+
+import (
+	"context"
+	"encoding/json"
+	"runtime/debug"
+
+	"github.com/allrealai/oro-proxy/core/ruleset"
+)
+
+func ValidateSRS(data []byte) error {
+	err := ruleset.ValidateSRS(context.Background(), data)
+	debug.FreeOSMemory()
+	return err
+}
+
+func EnsureBaselineRulesets(dir string) (string, error) {
+	mgr, err := ruleset.NewManager(ruleset.Config{
+		Dir:     dir,
+		Cadence: ruleset.CadenceManual,
+	})
+	if err != nil {
+		return "", err
+	}
+	records, err := mgr.EnsureBaseline(context.Background())
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(map[string]any{"rulesets": records})
+	if err != nil {
+		return "", err
+	}
+	debug.FreeOSMemory()
+	return string(raw), nil
+}

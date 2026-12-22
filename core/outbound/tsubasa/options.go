@@ -58,6 +58,9 @@ const (
 	lowMemReorderDepth            int           = 64
 	lowMemDefaultIdleTimeout      time.Duration = 30 * time.Second
 	lowMemMaxIdleTimeout          time.Duration = 60 * time.Second
+	lowMemDefaultKeepalive        time.Duration = 25 * time.Second
+	lowMemMinKeepalive            time.Duration = 25 * time.Second
+	lowMemMinHop                  time.Duration = 5 * time.Minute
 )
 
 var (
@@ -458,7 +461,29 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	}
 	rc.hop = time.Duration(opts.Hop)
 	rc.fallbackTimeout = durationOrDefault(opts.FallbackTimeout, defaultFallbackTimeout)
-	rc.keepalive = durationOrDefault(opts.Keepalive, defaultKeepalive)
+	if lowMem {
+		rc.keepalive = durationOrDefault(opts.Keepalive, lowMemDefaultKeepalive)
+		if rc.keepalive < lowMemMinKeepalive {
+			warnings = append(warnings, clampWarning{
+				Field:     "keepalive",
+				Requested: rc.keepalive.String(),
+				Applied:   lowMemMinKeepalive.String(),
+				Reason:    "avoid aggressive cellular radio wakeups in low-memory mode",
+			})
+			rc.keepalive = lowMemMinKeepalive
+		}
+		if rc.hop > 0 && rc.hop < lowMemMinHop {
+			warnings = append(warnings, clampWarning{
+				Field:     "hop",
+				Requested: rc.hop.String(),
+				Applied:   lowMemMinHop.String(),
+				Reason:    "avoid frequent port-hop handshakes draining mobile battery",
+			})
+			rc.hop = lowMemMinHop
+		}
+	} else {
+		rc.keepalive = durationOrDefault(opts.Keepalive, defaultKeepalive)
+	}
 	rc.failover = durationOrDefault(opts.Failover, defaultFailover)
 	rc.reorder = boolOrTrue(opts.Reorder)
 	rc.reorderHold = time.Duration(opts.ReorderHold)
