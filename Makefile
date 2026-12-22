@@ -2,10 +2,11 @@
 # Oro Proxy — Orthogonal Monorepo Makefile
 #
 # Axes:
-#   1. Scope      : core | desktop | server | pkg | dev
+#   1. Scope      : core | desktop | apple | server | pkg | deploy | dev
 #   2. Lifecycle  : fmt | fmt-check | lint | test | build | check | clean
-#   3. Parameters : PROFILE=debug|release, DEV_DIR=.dev-run, LOG_LEVEL=info,
-#                   CONTROL_ADDR=127.0.0.1:8080, CONTROL_TOKEN=dev-admin-token
+#   3. Parameters : PROFILE=debug|release, PLATFORM=<os/arch>, VERSION=dev,
+#                   IOS_PLATFORMS=ios,iossimulator, IOS_DEST=<xcodebuild dest>,
+#                   DEVICE=<devicectl id>, DEV_DIR=.dev-run, LOG_LEVEL=info
 # ==============================================================================
 
 .DEFAULT_GOAL := help
@@ -17,28 +18,13 @@
 ifeq ($(OS),Windows_NT)
   HOST_OS := windows
   EXE := .exe
-  GO_ARCH_RAW := $(PROCESSOR_ARCHITECTURE)
-  ifeq ($(GO_ARCH_RAW),ARM64)
-    HOST_ARCH := arm64
-  else
-    HOST_ARCH := amd64
-  endif
+  HOST_ARCH := $(if $(filter ARM64,$(PROCESSOR_ARCHITECTURE)),arm64,amd64)
 else
   UNAME_S := $(shell uname -s)
   UNAME_M := $(shell uname -m)
-  ifeq ($(UNAME_S),Darwin)
-    HOST_OS := darwin
-  else
-    HOST_OS := linux
-  endif
+  HOST_OS := $(if $(filter Darwin,$(UNAME_S)),darwin,linux)
   EXE :=
-  ifeq ($(UNAME_M),arm64)
-    HOST_ARCH := arm64
-  else ifeq ($(UNAME_M),aarch64)
-    HOST_ARCH := arm64
-  else
-    HOST_ARCH := amd64
-  endif
+  HOST_ARCH := $(if $(filter arm64 aarch64,$(UNAME_M)),arm64,amd64)
 endif
 
 HOST_PLATFORM := $(HOST_OS)/$(HOST_ARCH)
@@ -56,50 +42,76 @@ CONTROL_ADDR  ?= 127.0.0.1:8080
 CONTROL_TOKEN ?= dev-admin-token
 ARGS          ?=
 
+IOS_PLATFORMS ?= ios,iossimulator
+IOS_DEST      ?= generic/platform=iOS Simulator
+IOS_BUNDLE_ID ?= ai.allreal.oroproxy.ios
+DEVICE        ?=
+
 GO            ?= go
 GOFMT         ?= gofmt
 GOLANGCI_LINT ?= golangci-lint
 CARGO         ?= cargo
+SWIFT         ?= swift
+SWIFTFORMAT   ?= swiftformat
+SWIFTLINT     ?= swiftlint
+XCODEGEN      ?= xcodegen
+XCODEBUILD    ?= xcodebuild
 NEXTEST       ?= $(shell $(CARGO) nextest --version >/dev/null 2>&1 && echo 1 || echo 0)
 
 ifeq ($(PROFILE),release)
   CARGO_PROFILE_FLAG := --release
   CARGO_TARGET_DIR   := desktop/target/release
+  XCODE_CONFIG       := Release
 else
   CARGO_PROFILE_FLAG :=
   CARGO_TARGET_DIR   := desktop/target/debug
+  XCODE_CONFIG       := Debug
 endif
 
-CORE_BIN_NAME   := oro-core-$(HOST_OS)-$(HOST_ARCH)$(EXE)
-CORE_BIN_PATH   := core/dist/$(CORE_BIN_NAME)
-SERVER_BIN_DIR  := $(DEV_DIR)/bin
-DEV_CLIENT_DIR  := $(DEV_DIR)/client
-DEV_CONTROL_DIR := $(DEV_DIR)/control
-DEV_HELPER_DIR  := $(DEV_DIR)/helper
+CORE_BIN_PATH    := core/dist/oro-core-$(HOST_OS)-$(HOST_ARCH)$(EXE)
+SERVER_BIN_DIR   := $(DEV_DIR)/bin
+DEV_CLIENT_DIR   := $(DEV_DIR)/client
+DEV_CONTROL_DIR  := $(DEV_DIR)/control
+DEV_HELPER_DIR   := $(DEV_DIR)/helper
+IOS_DERIVED_DIR  := $(DEV_DIR)/ios-derived
+
+# Include Apple targets automatically on macOS when matching tools are installed.
+ifeq ($(HOST_OS),darwin)
+  HAS_SWIFTFORMAT := $(shell command -v $(SWIFTFORMAT) >/dev/null 2>&1 && echo 1 || echo 0)
+  HAS_XCODE       := $(shell $(XCODEBUILD) -version >/dev/null 2>&1 && echo 1 || echo 0)
+  ifeq ($(HAS_SWIFTFORMAT),1)
+    APPLE_FMT_TARGET       := apple/fmt
+    APPLE_FMT_CHECK_TARGET := apple/fmt-check
+  endif
+  ifeq ($(HAS_XCODE),1)
+    APPLE_TEST_TARGET := apple/test
+  endif
+  APPLE_CLEAN_TARGET := apple/clean
+endif
 
 # ------------------------------------------------------------------------------
 # Self-Documenting Help
 # ------------------------------------------------------------------------------
 .PHONY: help
 help: ## Show available targets grouped by orthogonal namespace
-	@awk 'BEGIN { FS = ":.*## "; printf "\nUsage:\n  make <target> [PROFILE=debug|release] [LOG_LEVEL=debug|info] [CONTROL_ADDR=127.0.0.1:8080]\n" } \
+	@awk 'BEGIN { FS = ":.*## "; printf "\nUsage:\n  make [-j] <target> [PROFILE=debug|release] [VERSION=dev] [DEVICE=<id>]\n" } \
 		/^##@/ { printf "\n%s\n", substr($$0, 5) } \
 		/^[a-zA-Z0-9_\/-]+:.*## / { printf "  %-22s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 ##@ Global Lifecycle Aggregators (Format -> Lint -> Test -> Build)
 
 .PHONY: fmt fmt-check lint test build check clean
-fmt: core/fmt desktop/fmt server/fmt pkg/fmt ## Format all Go and Rust workspaces
-fmt-check: core/fmt-check desktop/fmt-check server/fmt-check pkg/fmt-check ## Verify formatting across all workspaces
-lint: core/lint desktop/lint server/lint pkg/lint ## Run static analysis across all workspaces
-test: core/test desktop/test server/test pkg/test ## Run unit and integration tests across all workspaces
-build: core/build desktop/build server/build ## Build all host binaries (PROFILE=debug|release)
+fmt: core/fmt desktop/fmt server/fmt pkg/fmt $(APPLE_FMT_TARGET) ## Format all supported workspaces
+fmt-check: core/fmt-check desktop/fmt-check server/fmt-check pkg/fmt-check $(APPLE_FMT_CHECK_TARGET) ## Verify formatting across all supported workspaces
+lint: core/lint desktop/lint server/lint pkg/lint deploy/lint ## Run static analysis across workspaces and scripts
+test: core/test desktop/test server/test pkg/test $(APPLE_TEST_TARGET) ## Run unit and integration tests (supports make -j)
+build: core/build desktop/build server/build ## Build host binaries (PROFILE=debug|release)
 check: fmt-check lint test build ## Run full local pre-commit gate (fmt-check -> lint -> test -> build)
-clean: core/clean desktop/clean server/clean dev/clean ## Remove local build outputs and dev sandbox
+clean: core/clean desktop/clean server/clean $(APPLE_CLEAN_TARGET) dev/clean ## Remove local build outputs and dev sandbox
 
 ##@ Proxy Core (core/)
 
-.PHONY: core/fmt core/fmt-check core/lint core/test core/build core/clean
+.PHONY: core/fmt core/fmt-check core/lint core/test core/build core/build-ios core/clean
 core/fmt: ## Format Go sources in core/
 	cd core && $(GOFMT) -w .
 
@@ -114,6 +126,9 @@ core/test: ## Run Go tests in core/
 
 core/build: ## Build oro-core binary for PLATFORM (default: host)
 	cd core && $(GO) run ./cmd/build-liboro -target desktop -platform $(PLATFORM) -version $(VERSION)
+
+core/build-ios: ## Build iOS liboro.xcframework (IOS_PLATFORMS=ios,iossimulator|ios)
+	cd core && $(GO) run ./cmd/build-liboro -target ios -platform $(IOS_PLATFORMS) -version $(VERSION)
 
 core/clean: ## Remove core/dist build artifacts
 	rm -rf core/dist
@@ -139,9 +154,44 @@ desktop/build: ## Build oro-helper and oro-windows-ui (PROFILE=debug|release)
 desktop/clean: ## Clean Rust build artifacts in desktop/
 	cd desktop && $(CARGO) clean
 
+##@ Apple Clients (apple/)
+
+.PHONY: apple/fmt apple/fmt-check apple/lint apple/test apple/gen apple/build apple/run apple/clean
+apple/fmt: ## Format Swift sources in apple/
+	cd apple && $(SWIFTFORMAT) --config .swiftformat .
+
+apple/fmt-check: ## Check Swift formatting in apple/
+	cd apple && $(SWIFTFORMAT) --lint --config .swiftformat .
+
+apple/lint: ## Run SwiftLint strictly in apple/
+	cd apple && $(SWIFTLINT) lint --strict
+
+apple/test: ## Run SwiftPM unit tests in apple/
+	$(SWIFT) test --package-path apple
+
+apple/gen: ## Generate apple/OroProxy.xcodeproj from apple/project.yml
+	cd apple && $(XCODEGEN) generate --spec project.yml
+
+apple/build: apple/gen ## Build iOS app + PacketTunnelExtension (PROFILE, IOS_DEST, ARGS)
+	$(XCODEBUILD) build \
+		-project apple/OroProxy.xcodeproj \
+		-scheme OroProxy \
+		-configuration $(XCODE_CONFIG) \
+		-destination '$(IOS_DEST)' \
+		-derivedDataPath '$(IOS_DERIVED_DIR)' \
+		$(ARGS)
+
+apple/run: ## Install and launch built iOS .app on device (requires DEVICE=<id>)
+	@test -n "$(DEVICE)" || { echo "DEVICE is required (discover via: xcrun devicectl list devices)" >&2; exit 2; }
+	xcrun devicectl device install app --device "$(DEVICE)" "$(IOS_DERIVED_DIR)/Build/Products/$(XCODE_CONFIG)-iphoneos/OroProxy.app"
+	xcrun devicectl device process launch --terminate-existing --console --device "$(DEVICE)" "$(IOS_BUNDLE_ID)"
+
+apple/clean: ## Remove apple SwiftPM, XcodeGen, and DerivedData outputs
+	rm -rf apple/.build apple/OroProxy.xcodeproj "$(IOS_DERIVED_DIR)"
+
 ##@ Control Plane & Node CLI (server/)
 
-.PHONY: server/fmt server/fmt-check server/lint server/test server/build server/clean
+.PHONY: server/fmt server/fmt-check server/lint server/test server/build server/artifacts server/clean
 server/fmt: ## Format Go sources in server/
 	cd server && $(GOFMT) -w .
 
@@ -160,12 +210,15 @@ server/build: ## Build oro-node, oro-control, and oro-ctl into $(DEV_DIR)/bin/
 	cd server && $(GO) build -o ../$(SERVER_BIN_DIR)/oro-control$(EXE) ./cmd/oro-control
 	cd server && $(GO) build -o ../$(SERVER_BIN_DIR)/oro-ctl$(EXE) ./cmd/oro-ctl
 
-server/clean: ## Remove built server binaries in $(DEV_DIR)/bin/
-	rm -rf $(SERVER_BIN_DIR)
+server/artifacts: ## Build linux-amd64 & linux-arm64 release tarballs + SHA256SUMS into server/dist/
+	bash deploy/scripts/build-server-artifacts.sh "$(VERSION)" server/dist
 
-##@ Shared Packages (pkg/)
+server/clean: ## Remove built server binaries and release artifacts
+	rm -rf $(SERVER_BIN_DIR) server/dist
 
-.PHONY: pkg/fmt pkg/fmt-check pkg/lint pkg/test
+##@ Shared Packages (pkg/) & Deploy Scripts (deploy/)
+
+.PHONY: pkg/fmt pkg/fmt-check pkg/lint pkg/test deploy/lint
 pkg/fmt: ## Format Go sources in pkg/
 	cd pkg && $(GOFMT) -w .
 
@@ -177,6 +230,14 @@ pkg/lint: ## Run golangci-lint in pkg/
 
 pkg/test: ## Run Go tests in pkg/
 	cd pkg && $(GO) test -race ./...
+
+deploy/lint: ## Syntax-check and shellcheck deploy shell scripts
+	bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh
+	@if command -v shellcheck >/dev/null 2>&1; then \
+		shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh; \
+	else \
+		echo "shellcheck not found; skipped shellcheck lint" >&2; \
+	fi
 
 ##@ Local Dev Self-Test Sandbox ($(DEV_DIR)/)
 
