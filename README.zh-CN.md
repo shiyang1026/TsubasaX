@@ -100,6 +100,7 @@ make dev/control
 
 仓库内其他文档：
 
+- [服务端与控制面使用指南](./server/README.zh-CN.md)
 - [部署资产说明](./deploy/README.md)
 - [Git Commit 规范](./docs/git-commit-specification.md)
 

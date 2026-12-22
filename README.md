@@ -100,6 +100,7 @@ All clients enforce consistent lifecycle guarantees:
 
 Additional references:
 
+- [Server & Control Plane Guide](./server/README.md)
 - [Deployment Assets Guide](./deploy/README.md)
 - [Git Commit Specification](./docs/git-commit-specification.md)
 
