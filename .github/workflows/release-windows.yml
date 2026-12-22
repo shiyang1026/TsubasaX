@@ -119,20 +119,15 @@ jobs:
           }
 
           function Get-IsccVersion([string]$ExePath) {
-            $dir = Split-Path -Parent $ExePath
-            foreach ($probe in @($ExePath, (Join-Path $dir 'ISCmplr.dll'), (Join-Path $dir 'Compil32.exe'))) {
-              if (-not (Test-Path $probe)) { continue }
-              $vi = (Get-Item $probe).VersionInfo
-              foreach ($raw in @($vi.ProductVersion, $vi.FileVersion)) {
-                if ($raw -and $raw -match '(\d+\.\d+\.\d+)') {
-                  $v = [Version]$Matches[1]
-                  if ($v -gt [Version]'0.0.0') { return $v }
-                }
-              }
-            }
-            $banner = (& $ExePath '/?' 2>&1 | Out-String)
+            # ISCC.exe embeds 0.0.0.0 in its static PE VersionInfo; query the compiler engine directly.
+            $verOut = (& $ExePath '--version' 2>&1 | Out-String)
             $global:LASTEXITCODE = 0
-            if ($banner -match '(?i)Inno Setup\s+(\d+\.\d+\.\d+)' -or $banner -match '(?i)version\s+(\d+\.\d+\.\d+)') {
+            if ($verOut -match '(?m)^\s*(\d+\.\d+\.\d+)') {
+              return [Version]$Matches[1]
+            }
+            $engineOut = ('' | & $ExePath '-' 2>&1 | Out-String)
+            $global:LASTEXITCODE = 0
+            if ($engineOut -match '(?i)Compiler engine version:\s*Inno Setup\s+(\d+\.\d+\.\d+)') {
               return [Version]$Matches[1]
             }
             return [Version]'0.0.0'
