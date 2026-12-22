@@ -37,7 +37,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-go@v7
@@ -269,21 +268,11 @@ jobs:
             "oro-proxy-tsubasa-noncommercial-$semVer-windows-amd64"
           }
 
-          $prevTag = ''
-          $winTags = @(& git tag --list 'windows-v*' --sort=-v:refname)
-          if ($LASTEXITCODE -eq 0) {
-            $candidate = $winTags | Where-Object { $_ -and $_ -ne $rawTag } | Select-Object -First 1
-            if ($candidate) {
-              $prevTag = $candidate.Trim()
-            }
-          }
-
           "tag_name=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "semver=$semVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "is_prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "artifact_prefix=$bundlePrefix" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "prev_tag=$prevTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "tag=$rawTag semver=$semVer prerelease=$isPre prev_tag=$prevTag prefix=$bundlePrefix"
+          Write-Host "tag=$rawTag semver=$semVer prerelease=$isPre prefix=$bundlePrefix"
 
       - name: Build Windows installer, portable archive, and checksums
         shell: pwsh
@@ -363,26 +352,14 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      - name: Publish GitHub Release for windows-v* tags
+      - name: Prepare GitHub Release notes for windows-v* tags
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/windows-v')
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
           SEMVER_VERSION: ${{ steps.meta.outputs.semver }}
-          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
           ARTIFACT_PREFIX: ${{ steps.meta.outputs.artifact_prefix }}
-          PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
-          REPO_NAME: ${{ github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $outDir = Join-Path $PWD 'dist\windows-release'
-          $assets = @(
-            (Join-Path $outDir "$($env:ARTIFACT_PREFIX)-setup.exe"),
-            (Join-Path $outDir "$($env:ARTIFACT_PREFIX)-portable.zip"),
-            (Join-Path $outDir 'SHA256SUMS')
-          )
-
           $notesFile = Join-Path $env:RUNNER_TEMP 'windows-release-notes.md'
           $notes = @"
           ## Oro Proxy Windows Client ($($env:SEMVER_VERSION))
@@ -401,39 +378,21 @@ jobs:
           "@
           Set-Content -Path $notesFile -Value $notes -Encoding UTF8
 
-          $viewOut = & gh release view $env:TAG_NAME --repo $env:REPO_NAME 2>&1
-          $viewCode = $LASTEXITCODE
-          $global:LASTEXITCODE = 0
-          $exists = $false
-          if ($viewCode -eq 0) {
-            $exists = $true
-          } elseif (-not ($viewOut | Out-String).Contains('release not found', [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Failed to query GitHub Release status (exit $viewCode): $($viewOut | Out-String)"
-          }
-
-          if ($exists) {
-            & gh release upload $env:TAG_NAME @assets --clobber --repo $env:REPO_NAME
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & gh release edit $env:TAG_NAME --notes-file $notesFile --repo $env:REPO_NAME
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            $createArgs = @(
-              'release', 'create', $env:TAG_NAME
-            ) + $assets + @(
-              '--repo', $env:REPO_NAME,
-              '--title', "Oro Proxy Windows $($env:SEMVER_VERSION)",
-              '--notes-file', $notesFile,
-              '--generate-notes'
-            )
-            if (-not [string]::IsNullOrWhiteSpace($env:PREV_TAG)) {
-              $createArgs += @('--notes-start-tag', $env:PREV_TAG)
-            }
-            if ($env:IS_PRERELEASE -eq 'true') {
-              $createArgs += '--prerelease'
-            }
-            & gh @createArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+      - name: Publish GitHub Release for windows-v* tags
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/windows-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: Oro Proxy Windows ${{ steps.meta.outputs.semver }}
+          body_path: ${{ runner.temp }}/windows-release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/windows-release/${{ steps.meta.outputs.artifact_prefix }}-setup.exe
+            dist/windows-release/${{ steps.meta.outputs.artifact_prefix }}-portable.zip
+            dist/windows-release/SHA256SUMS
 
       - name: Stop sccache server on self-hosted Windows
         if: always() && runner.environment == 'self-hosted'
