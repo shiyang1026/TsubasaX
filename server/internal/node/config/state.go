@@ -50,7 +50,17 @@ const (
 	FirewallUFW       = "ufw"
 	FirewallFirewalld = "firewalld"
 	FirewallNone      = "none"
+
+	FirewallRulePort      = "port"
+	FirewallRuleRouteIn   = "route-in"
+	FirewallRuleRouteOut  = "route-out"
+	FirewallRuleInterface = "interface"
 )
+
+type ManagedFirewallRule struct {
+	Kind string `json:"kind"`
+	Spec string `json:"spec"`
+}
 
 type Paths struct {
 	ConfigDir string
@@ -144,37 +154,39 @@ func ParseHopRange(raw string) (HopRange, error) {
 }
 
 type NodeConfig struct {
-	Version           int       `json:"version"`
-	NodeName          string    `json:"node_name"`
-	DeployMode        string    `json:"deploy_mode"`
-	PublicHost        string    `json:"public_host"`
-	Domain            string    `json:"domain,omitempty"`
-	SNI               string    `json:"sni,omitempty"`
-	UDPPort           uint16    `json:"udp_port"`
-	TCPPort           uint16    `json:"tcp_port,omitempty"`
-	HopRange          HopRange  `json:"hop_range,omitzero"`
-	TunName           string    `json:"tun_name"`
-	TunCIDR           string    `json:"tun_cidr"`
-	TunCIDR6          string    `json:"tun_cidr6,omitempty"`
-	TunMTU            int       `json:"tun_mtu"`
-	Obfs              bool      `json:"obfs"`
-	ObfsPrefix        string    `json:"obfs_prefix,omitempty"`
-	FEC               bool      `json:"fec"`
-	HARQ              bool      `json:"harq"`
-	Streams           bool      `json:"streams"`
-	IdleTimeout       string    `json:"idle_timeout"`
-	MaxRate           string    `json:"max_rate,omitempty"`
-	TLSMode           string    `json:"tls_mode"`
-	TLSPin            string    `json:"tls_pin,omitempty"`
-	ACMEEmail         string    `json:"acme_email,omitempty"`
-	ACMEChallenge     string    `json:"acme_challenge,omitempty"`
-	ACMEDirectory     string    `json:"acme_directory,omitempty"`
-	ExternalInterface string    `json:"external_interface,omitempty"`
-	GoMemLimit        string    `json:"go_mem_limit,omitempty"`
-	TsubasaBin        string    `json:"tsubasa_bin"`
-	FirewallBackend   string    `json:"firewall_backend,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	Version              int                   `json:"version"`
+	NodeName             string                `json:"node_name"`
+	DeployMode           string                `json:"deploy_mode"`
+	PublicHost           string                `json:"public_host"`
+	Domain               string                `json:"domain,omitempty"`
+	SNI                  string                `json:"sni,omitempty"`
+	UDPPort              uint16                `json:"udp_port"`
+	TCPPort              uint16                `json:"tcp_port,omitempty"`
+	HopRange             HopRange              `json:"hop_range,omitzero"`
+	TunName              string                `json:"tun_name"`
+	TunCIDR              string                `json:"tun_cidr"`
+	TunCIDR6             string                `json:"tun_cidr6,omitempty"`
+	TunMTU               int                   `json:"tun_mtu"`
+	Obfs                 bool                  `json:"obfs"`
+	ObfsPrefix           string                `json:"obfs_prefix,omitempty"`
+	FEC                  bool                  `json:"fec"`
+	HARQ                 bool                  `json:"harq"`
+	Streams              bool                  `json:"streams"`
+	IdleTimeout          string                `json:"idle_timeout"`
+	MaxRate              string                `json:"max_rate,omitempty"`
+	TLSMode              string                `json:"tls_mode"`
+	TLSPin               string                `json:"tls_pin,omitempty"`
+	ACMEEmail            string                `json:"acme_email,omitempty"`
+	ACMEChallenge        string                `json:"acme_challenge,omitempty"`
+	ACMEDirectory        string                `json:"acme_directory,omitempty"`
+	ExternalInterface    string                `json:"external_interface,omitempty"`
+	GoMemLimit           string                `json:"go_mem_limit,omitempty"`
+	TsubasaBin           string                `json:"tsubasa_bin"`
+	FirewallBackend      string                `json:"firewall_backend,omitempty"`
+	FirewallRulesTracked bool                  `json:"firewall_rules_tracked,omitempty"`
+	ManagedFirewallRules []ManagedFirewallRule `json:"managed_firewall_rules,omitempty"`
+	CreatedAt            time.Time             `json:"created_at"`
+	UpdatedAt            time.Time             `json:"updated_at"`
 }
 
 func DefaultNodeConfig() NodeConfig {

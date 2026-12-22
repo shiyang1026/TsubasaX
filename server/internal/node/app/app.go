@@ -45,13 +45,14 @@ type App struct {
 	ACMETLSAddr        string
 	RestartVerifyDelay time.Duration
 	SkipBinaryVerify   bool
+	CheckPortAvailable func(ctx context.Context, proto string, port uint16, allowedPID int) error
 }
 
 func New(paths config.Paths, logger *slog.Logger) *App {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &App{
+	a := &App{
 		Paths:              paths.Normalized(),
 		SystemdDir:         system.DefaultSystemdDir,
 		SysctlPath:         netops.DefaultSysctlPath,
@@ -66,6 +67,10 @@ func New(paths config.Paths, logger *slog.Logger) *App {
 		TunDevicePath:      "/dev/net/tun",
 		RestartVerifyDelay: defaultRestartVerifyDelay,
 	}
+	a.CheckPortAvailable = func(ctx context.Context, proto string, port uint16, allowedPID int) error {
+		return netops.CheckPortAvailable(ctx, a.Runner, proto, port, allowedPID)
+	}
+	return a
 }
 
 func (a *App) now() time.Time {
@@ -169,6 +174,41 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 	}
 
 	p := a.paths()
+	prevCfg, prevCfgErr := config.Load(p.NodeJSONPath())
+	var inheritedFirewallRules []config.ManagedFirewallRule
+	if prevCfgErr == nil {
+		if opts.SkipFirewall {
+			// Preserve existing firewall ownership records when reinstalling with --skip-firewall.
+			cfg.FirewallBackend = prevCfg.FirewallBackend
+			cfg.FirewallRulesTracked = prevCfg.FirewallRulesTracked
+			cfg.ManagedFirewallRules = prevCfg.ManagedFirewallRules
+		} else if prevCfg.FirewallBackend == cfg.FirewallBackend {
+			inheritedFirewallRules = prevCfg.ManagedFirewallRules
+		}
+	}
+
+	var (
+		wasActive    bool
+		nftWasActive bool
+		hadNFTTable  bool
+	)
+	if cfg.DeployMode == config.DeployModeSystemd {
+		var allowedPID int
+		if a.Runner != nil {
+			_, wasActive = system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
+			_, nftWasActive = system.SystemctlIsActive(ctx, a.Runner, system.UnitNFTService)
+			if exists, herr := netops.HasNFTablesTable(ctx, a.Runner); herr == nil {
+				hadNFTTable = exists
+			}
+			if wasActive {
+				allowedPID = system.SystemctlMainPID(ctx, a.Runner, system.UnitMainService)
+			}
+		}
+		if err = a.preflightInstallPorts(ctx, cfg, allowedPID); err != nil {
+			return InstallResult{}, err
+		}
+	}
+
 	tx := system.NewTransaction(a.logger())
 	committed := false
 	defer func() {
@@ -181,6 +221,31 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 			}
 		}
 	}()
+
+	// Register bottom-of-stack rollbacks BEFORE mutating any file/unit so LIFO rollback
+	// restores previous configs, units, and daemon-reload first, then reloads the prior
+	// nftables rules and restarts the previously active service last.
+	if cfg.DeployMode == config.DeployModeSystemd && a.Runner != nil {
+		if wasActive {
+			tx.AddRollback("restart_previous_main_service", func() error {
+				return system.SystemctlRestart(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
+			})
+		}
+		if hadNFTTable {
+			tx.AddRollback("restore_previous_nftables", func() error {
+				cleanCtx := context.WithoutCancel(ctx)
+				if fileExists(p.NFTablesPath()) {
+					if aerr := netops.ApplyNFTables(cleanCtx, a.Runner, p.NFTablesPath()); aerr != nil {
+						return aerr
+					}
+				}
+				if nftWasActive {
+					return system.SystemctlStart(cleanCtx, a.Runner, system.UnitNFTService)
+				}
+				return nil
+			})
+		}
+	}
 
 	// Step 1: Ensure directories exist with safe permissions.
 	if derr := system.EnsureDir(p.ConfigDir, 0o755); derr != nil {
@@ -225,19 +290,39 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 		return InstallResult{}, werr
 	}
 
-	if werr := a.writeManagedJSON(p.NodeJSONPath(), cfg, tx); werr != nil {
-		return InstallResult{}, werr
-	}
-
 	// Step 5: Host-level tuning, nftables, firewall, and systemd units (systemd mode only).
+	// In systemd mode node.json is persisted once inside applySystemdHostSetup after
+	// firewall rule ownership is resolved so there is no redundant double write.
 	if cfg.DeployMode == config.DeployModeSystemd {
-		if serr := a.applySystemdHostSetup(ctx, cfg, p, opts, tx); serr != nil {
+		if serr := a.applySystemdHostSetup(ctx, &cfg, p, opts, inheritedFirewallRules, wasActive, nftWasActive, hadNFTTable, tx); serr != nil {
 			return InstallResult{}, serr
+		}
+	} else {
+		if werr := a.writeManagedJSON(p.NodeJSONPath(), cfg, tx); werr != nil {
+			return InstallResult{}, werr
 		}
 	}
 
 	tx.Commit()
 	committed = true
+
+	if cfg.DeployMode == config.DeployModeSystemd && !opts.SkipFirewall && prevCfgErr == nil && prevCfg.FirewallRulesTracked && a.Runner != nil {
+		var stale []config.ManagedFirewallRule
+		if prevCfg.FirewallBackend == cfg.FirewallBackend {
+			stale = staleManagedFirewallRules(prevCfg.ManagedFirewallRules, cfg.ManagedFirewallRules)
+		} else {
+			stale = prevCfg.ManagedFirewallRules
+		}
+		if len(stale) > 0 && prevCfg.FirewallBackend != "" && prevCfg.FirewallBackend != config.FirewallNone {
+			if cerr := netops.ApplyFirewallCloseRules(ctx, a.Runner, prevCfg.FirewallBackend, stale); cerr != nil {
+				a.logger().Warn("failed to close obsolete oro-node firewall rules after reinstall",
+					logging.KeyEvent, "firewall_stale_cleanup_warning",
+					"backend", prevCfg.FirewallBackend,
+					logging.KeyErr, cerr,
+				)
+			}
+		}
+	}
 
 	sh, err := link.Build(cfg, initialPeer, "")
 	if err != nil {
@@ -486,7 +571,104 @@ func (a *App) ensureInitialPeer(store *peers.Store, p config.Paths, peerName, pa
 	return created, nil
 }
 
-func (a *App) applySystemdHostSetup(ctx context.Context, cfg config.NodeConfig, p config.Paths, opts InstallOptions, tx *system.Transaction) error {
+func (a *App) preflightInstallPorts(ctx context.Context, cfg config.NodeConfig, allowedPID int) error {
+	if a.CheckPortAvailable == nil {
+		return nil
+	}
+	if err := a.CheckPortAvailable(ctx, "udp", cfg.UDPPort, allowedPID); err != nil {
+		a.logger().Warn("port availability preflight failed",
+			logging.KeyEvent, "preflight_port_conflict",
+			"proto", "udp",
+			"port", cfg.UDPPort,
+			logging.KeyErr, err,
+		)
+		return err
+	}
+	if cfg.TCPPort > 0 {
+		if err := a.CheckPortAvailable(ctx, "tcp", cfg.TCPPort, allowedPID); err != nil {
+			a.logger().Warn("port availability preflight failed",
+				logging.KeyEvent, "preflight_port_conflict",
+				"proto", "tcp",
+				"port", cfg.TCPPort,
+				logging.KeyErr, err,
+			)
+			return err
+		}
+	}
+	a.logger().Info("port availability preflight passed",
+		logging.KeyEvent, "preflight_ports_passed",
+		"udp_port", cfg.UDPPort,
+		"tcp_port", cfg.TCPPort,
+		"allowed_pid", allowedPID,
+	)
+	return nil
+}
+
+func (a *App) verifyMainServiceActive(ctx context.Context) error {
+	if a.RestartVerifyDelay > 0 {
+		timer := time.NewTimer(a.RestartVerifyDelay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+	state, active := system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if active {
+		a.logger().Info("verified oro-node service is active",
+			logging.KeyEvent, "service_verified_active",
+			"unit", system.UnitMainService,
+		)
+		return nil
+	}
+	recent := system.JournalRecentLines(ctx, a.Runner, system.UnitMainService, 10)
+	a.logger().Error("oro-node service failed post-start liveness check",
+		logging.KeyEvent, "service_verify_failed",
+		"unit", system.UnitMainService,
+		"state", state,
+	)
+	if recent != "" {
+		return fmt.Errorf("%s failed to remain active (state=%s):\n%s", system.UnitMainService, state, recent)
+	}
+	return fmt.Errorf("%s failed to remain active (state=%s)", system.UnitMainService, state)
+}
+
+func staleManagedFirewallRules(prev, current []config.ManagedFirewallRule) []config.ManagedFirewallRule {
+	if len(prev) == 0 {
+		return nil
+	}
+	keep := make(map[config.ManagedFirewallRule]struct{}, len(current))
+	for _, r := range current {
+		keep[r] = struct{}{}
+	}
+	var stale []config.ManagedFirewallRule
+	for _, r := range prev {
+		if _, ok := keep[r]; !ok {
+			stale = append(stale, r)
+		}
+	}
+	return stale
+}
+
+func (a *App) applySystemdHostSetup(
+	ctx context.Context,
+	cfg *config.NodeConfig,
+	p config.Paths,
+	opts InstallOptions,
+	inheritedFirewallRules []config.ManagedFirewallRule,
+	wasActive bool,
+	nftWasActive bool,
+	hadNFTTable bool,
+	tx *system.Transaction,
+) error {
+	if a.Runner == nil {
+		return errors.New("system command runner is not configured")
+	}
+
 	if !opts.SkipSysctl {
 		var ramBytes uint64
 		if a.TotalRAMBytes != nil {
@@ -517,18 +699,38 @@ func (a *App) applySystemdHostSetup(ctx context.Context, cfg config.NodeConfig, 
 		if err := netops.ApplyNFTables(ctx, a.Runner, p.NFTablesPath()); err != nil {
 			return err
 		}
-		tx.AddRollback("remove_nftables", func() error {
-			return netops.RemoveNFTables(context.WithoutCancel(ctx), a.Runner)
-		})
+		if !hadNFTTable {
+			tx.AddRollback("remove_nftables", func() error {
+				return netops.RemoveNFTables(context.WithoutCancel(ctx), a.Runner)
+			})
+		}
 	}
 
 	if !opts.SkipFirewall && cfg.FirewallBackend != "" && cfg.FirewallBackend != config.FirewallNone {
-		if err := netops.ApplyFirewallOpen(ctx, a.Runner, cfg.FirewallBackend, cfg); err != nil {
+		managed, newlyAdded, err := netops.ApplyFirewallOpen(ctx, a.Runner, cfg.FirewallBackend, *cfg, inheritedFirewallRules)
+		if err != nil {
 			return err
 		}
-		tx.AddRollback("close_firewall_ports", func() error {
-			return netops.ApplyFirewallClose(context.WithoutCancel(ctx), a.Runner, cfg.FirewallBackend, cfg)
-		})
+		if len(newlyAdded) > 0 {
+			backend := cfg.FirewallBackend
+			tx.AddRollback("close_firewall_ports", func() error {
+				return netops.ApplyFirewallCloseRules(context.WithoutCancel(ctx), a.Runner, backend, newlyAdded)
+			})
+		}
+		desiredCount := len(netops.DesiredFirewallRules(cfg.FirewallBackend, *cfg))
+		cfg.FirewallRulesTracked = true
+		cfg.ManagedFirewallRules = managed
+		a.logger().Info("configured host firewall rules",
+			logging.KeyEvent, "firewall_configured",
+			"backend", cfg.FirewallBackend,
+			"managed_count", len(managed),
+			"newly_added_count", len(newlyAdded),
+			"preserved_host_count", max(0, desiredCount-len(managed)),
+		)
+	}
+
+	if werr := a.writeManagedJSON(p.NodeJSONPath(), *cfg, tx); werr != nil {
+		return werr
 	}
 
 	nftBin := "/usr/sbin/nft"
@@ -574,28 +776,46 @@ func (a *App) applySystemdHostSetup(ctx context.Context, cfg config.NodeConfig, 
 	}
 
 	if !opts.SkipNFTables {
+		// Register disable rollback before enable --now so a failed start never leaves dangling .wants symlinks.
+		if !nftWasActive {
+			tx.AddRollback("disable_nft_service", func() error {
+				return system.SystemctlDisableStop(context.WithoutCancel(ctx), a.Runner, system.UnitNFTService)
+			})
+		}
 		if err := system.SystemctlEnableNow(ctx, a.Runner, system.UnitNFTService); err != nil {
 			return fmt.Errorf("enable %s: %w", system.UnitNFTService, err)
 		}
-		tx.AddRollback("disable_nft_service", func() error {
-			return system.SystemctlDisableStop(context.WithoutCancel(ctx), a.Runner, system.UnitNFTService)
-		})
 	}
 
+	if !wasActive {
+		tx.AddRollback("disable_main_service", func() error {
+			return system.SystemctlDisableStop(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
+		})
+	}
 	if err := system.SystemctlEnableNow(ctx, a.Runner, system.UnitMainService); err != nil {
 		return fmt.Errorf("enable %s: %w", system.UnitMainService, err)
 	}
-	tx.AddRollback("disable_main_service", func() error {
-		return system.SystemctlDisableStop(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
-	})
+	if wasActive {
+		// Reinstall over a running unit must restart to pick up the updated config.
+		if err := system.SystemctlRestart(ctx, a.Runner, system.UnitMainService); err != nil {
+			return fmt.Errorf("restart %s: %w", system.UnitMainService, err)
+		}
+	}
+
+	if err := a.verifyMainServiceActive(ctx); err != nil {
+		return err
+	}
 
 	if cfg.TLSMode == config.TLSModeACME {
+		_, renewWasActive := system.SystemctlIsActive(ctx, a.Runner, system.UnitRenewTimer)
+		if !renewWasActive {
+			tx.AddRollback("disable_renew_timer", func() error {
+				return system.SystemctlDisableStop(context.WithoutCancel(ctx), a.Runner, system.UnitRenewTimer)
+			})
+		}
 		if err := system.SystemctlEnableNow(ctx, a.Runner, system.UnitRenewTimer); err != nil {
 			return fmt.Errorf("enable %s: %w", system.UnitRenewTimer, err)
 		}
-		tx.AddRollback("disable_renew_timer", func() error {
-			return system.SystemctlDisableStop(context.WithoutCancel(ctx), a.Runner, system.UnitRenewTimer)
-		})
 	}
 	return nil
 }
@@ -1197,7 +1417,9 @@ func (a *App) Uninstall(ctx context.Context, purge bool) error {
 	for _, unit := range units {
 		unitPath := system.UnitPath(a.SystemdDir, unit)
 		if fileExists(unitPath) {
-			_ = system.SystemctlDisableStop(ctx, a.Runner, unit)
+			if a.Runner != nil {
+				_ = system.SystemctlDisableStop(ctx, a.Runner, unit)
+			}
 			if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
 			}
@@ -1213,8 +1435,14 @@ func (a *App) Uninstall(ctx context.Context, purge bool) error {
 			}
 		}
 		if cfgErr == nil && cfg.FirewallBackend != "" && cfg.FirewallBackend != config.FirewallNone {
-			if err := netops.ApplyFirewallClose(ctx, a.Runner, cfg.FirewallBackend, cfg); err != nil {
-				errs = append(errs, err)
+			var fwErr error
+			if cfg.FirewallRulesTracked {
+				fwErr = netops.ApplyFirewallCloseRules(ctx, a.Runner, cfg.FirewallBackend, cfg.ManagedFirewallRules)
+			} else {
+				fwErr = netops.ApplyFirewallClose(ctx, a.Runner, cfg.FirewallBackend, cfg)
+			}
+			if fwErr != nil {
+				errs = append(errs, fwErr)
 			}
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -157,10 +158,42 @@ func SystemctlStop(ctx context.Context, runner Runner, unit string) error {
 }
 
 func SystemctlIsActive(ctx context.Context, runner Runner, unit string) (string, bool) {
+	if runner == nil {
+		return "unknown", false
+	}
 	res, err := runner.Run(ctx, "systemctl", "is-active", unit)
 	state := strings.TrimSpace(res.Stdout)
 	if state == "" {
 		state = "unknown"
 	}
 	return state, err == nil && state == "active"
+}
+
+func SystemctlMainPID(ctx context.Context, runner Runner, unit string) int {
+	if runner == nil {
+		return 0
+	}
+	res, err := runner.Run(ctx, "systemctl", "show", "-p", "MainPID", "--value", unit)
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(res.Stdout))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+func JournalRecentLines(ctx context.Context, runner Runner, unit string, lines int) string {
+	if runner == nil || lines <= 0 {
+		return ""
+	}
+	if _, err := runner.LookPath("journalctl"); err != nil {
+		return ""
+	}
+	res, err := runner.Run(ctx, "journalctl", "-u", unit, "-n", strconv.Itoa(lines), "--no-pager", "--output=cat")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(res.Stdout)
 }

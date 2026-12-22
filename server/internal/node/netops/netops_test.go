@@ -1,6 +1,10 @@
 package netops_test
 
 import (
+	"context"
+	"errors"
+	"net"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,6 +12,7 @@ import (
 
 	"github.com/allrealai/oro-proxy/server/internal/node/config"
 	"github.com/allrealai/oro-proxy/server/internal/node/netops"
+	"github.com/allrealai/oro-proxy/server/internal/node/system"
 )
 
 func TestRenderNFTablesIsolatedDualStackAndSafeCoexistence(t *testing.T) {
@@ -106,4 +111,199 @@ func TestFirewallOpenAndCloseCommands(t *testing.T) {
 	assert.Equal(t, []string{"firewall-cmd", "--reload"}, fwdOpen[4])
 
 	assert.Nil(t, netops.FirewallOpenCommands(config.FirewallNone, cfg))
+}
+
+type stubRunner struct {
+	calls       []string
+	ufwAdded    string
+	ssOutput    string
+	failOnMatch string
+	fwdExisting map[string]bool
+}
+
+func (s *stubRunner) Run(_ context.Context, name string, args ...string) (system.CommandResult, error) {
+	line := strings.TrimSpace(name + " " + strings.Join(args, " "))
+	s.calls = append(s.calls, line)
+	if s.failOnMatch != "" && strings.Contains(line, s.failOnMatch) {
+		return system.CommandResult{ExitCode: 1}, errors.New("injected error")
+	}
+	if line == "ufw show added" {
+		return system.CommandResult{Stdout: s.ufwAdded}, nil
+	}
+	if name == "ss" {
+		return system.CommandResult{Stdout: s.ssOutput}, nil
+	}
+	if name == "firewall-cmd" {
+		for _, a := range args {
+			if strings.HasPrefix(a, "--query-port=") || strings.HasPrefix(a, "--query-interface=") {
+				if s.fwdExisting[a] {
+					return system.CommandResult{Stdout: "yes\n"}, nil
+				}
+				return system.CommandResult{Stdout: "no\n", ExitCode: 1}, errors.New("not present")
+			}
+		}
+	}
+	return system.CommandResult{}, nil
+}
+
+func (s *stubRunner) RunWithStdin(ctx context.Context, _ string, name string, args ...string) (system.CommandResult, error) {
+	return s.Run(ctx, name, args...)
+}
+
+func (s *stubRunner) LookPath(name string) (string, error) {
+	return "/usr/sbin/" + name, nil
+}
+
+func TestParseUFWAddedRulesAndHostRuleProtection(t *testing.T) {
+	added := strings.Join([]string{
+		"Added user rules (see 'ufw status' for running firewall):",
+		"ufw allow 80/tcp comment 'HTTP (ACME / redirect)'",
+		"ufw allow 443/tcp comment 'Caddy HTTPS'",
+		"ufw allow 443/udp comment 'Caddy HTTP3'",
+		"ufw allow 53",
+		"ufw allow from 10.0.0.0/8 to any port 8443 proto udp",
+		"ufw allow from any to 10.0.0.5 port 8444 proto tcp",
+		"ufw allow out to any port 8445 proto tcp",
+		"ufw allow in on docker0 to any port 8446 proto tcp",
+		"ufw allow from any port 8447 to any proto tcp",
+		"ufw allow proto tcp from any to any port 8448",
+		"ufw allow 20000:50000/udp comment 'oro-node'",
+		"ufw route allow in on tsub0 comment 'oro-node'",
+	}, "\n")
+
+	parsed := netops.ParseUFWAddedRules(added)
+	assert.True(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "443/tcp"}].Present)
+	assert.False(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "443/tcp"}].OwnedByUs)
+	assert.True(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "53/tcp"}].Present)
+	assert.True(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "53/udp"}].Present)
+	assert.True(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "8448/tcp"}].Present)
+	assert.False(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "8443/udp"}].Present)
+	assert.False(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "8444/tcp"}].Present)
+	assert.False(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "8445/tcp"}].Present)
+	assert.False(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "8446/tcp"}].Present)
+	assert.False(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "8447/tcp"}].Present)
+	assert.True(t, parsed[config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "20000:50000/udp"}].OwnedByUs)
+
+	cfg := config.DefaultNodeConfig()
+	cfg.PublicHost = "203.0.113.10"
+	cfg.UDPPort = 443
+	cfg.TCPPort = 443
+	cfg.HopRange = config.HopRange{Start: 20000, End: 50000}
+	cfg.TunName = "tsub0"
+
+	runner := &stubRunner{ufwAdded: added}
+	managed, newlyAdded, err := netops.ApplyFirewallOpen(context.Background(), runner, config.FirewallUFW, cfg, nil)
+	require.NoError(t, err)
+
+	// 443/udp & 443/tcp belong to Caddy and must neither be overwritten nor tracked as managed.
+	assert.NotContains(t, managed, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "443/tcp"})
+	assert.NotContains(t, managed, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "443/udp"})
+	assert.Contains(t, managed, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "20000:50000/udp"})
+	assert.Contains(t, managed, config.ManagedFirewallRule{Kind: config.FirewallRuleRouteIn, Spec: "tsub0"})
+	assert.Equal(t, []config.ManagedFirewallRule{{Kind: config.FirewallRuleRouteOut, Spec: "tsub0"}}, newlyAdded)
+
+	for _, call := range runner.calls {
+		assert.NotContains(t, call, "allow 443/tcp")
+		assert.NotContains(t, call, "allow 443/udp")
+	}
+
+	// OpenACMEChallengePort must be a no-op when 80/tcp is already allowed by the host.
+	acmeRunner := &stubRunner{ufwAdded: added}
+	closeACME, err := netops.OpenACMEChallengePort(context.Background(), acmeRunner, config.FirewallUFW, 80)
+	require.NoError(t, err)
+	closeACME()
+	assert.Equal(t, []string{"ufw show added"}, acmeRunner.calls)
+}
+
+func TestApplyFirewallOpenPartialFailureRollsBackOnlyNewlyAdded(t *testing.T) {
+	cfg := config.DefaultNodeConfig()
+	cfg.PublicHost = "203.0.113.10"
+	cfg.UDPPort = 8443
+	cfg.TCPPort = 443
+	cfg.HopRange = config.HopRange{Start: 20000, End: 50000}
+
+	runner := &stubRunner{
+		ufwAdded:    "ufw allow 443/tcp comment 'Caddy HTTPS'\n",
+		failOnMatch: "allow 20000:50000/udp",
+	}
+	_, _, err := netops.ApplyFirewallOpen(context.Background(), runner, config.FirewallUFW, cfg, nil)
+	require.Error(t, err)
+
+	assert.Contains(t, runner.calls, "ufw --force delete allow 8443/udp")
+	for _, call := range runner.calls {
+		assert.NotContains(t, call, "delete allow 443/tcp", "pre-existing host rule must not be deleted on rollback")
+	}
+}
+
+func TestParseSSListeningOwnersAndKernelPortProbe(t *testing.T) {
+	ssOut := `UNCONN 0 0 *:443 *:* users:(("caddy",pid=994704,fd=7),("caddy",pid=994704,fd=8))`
+	owners := netops.ParseSSListeningOwners(ssOut)
+	assert.Equal(t, []netops.PortOwner{{Process: "caddy", PID: 994704}}, owners)
+
+	// Real kernel TCP bind conflict test.
+	ln, err := net.Listen("tcp", ":0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	tcpPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+
+	runner := &stubRunner{
+		ssOutput: `LISTEN 0 4096 *:8443 *:* users:(("caddy",pid=994704,fd=10))`,
+	}
+	err = netops.CheckPortAvailable(context.Background(), runner, "tcp", tcpPort, 0)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "caddy (pid 994704)")
+	assert.Contains(t, err.Error(), "--tcp-port")
+
+	// Allowed PID matches the sole owner -> reinstall over self succeeds.
+	require.NoError(t, netops.CheckPortAvailable(context.Background(), runner, "tcp", tcpPort, 994704))
+
+	// Real kernel UDP bind conflict test.
+	pc, err := net.ListenPacket("udp", ":0")
+	require.NoError(t, err)
+	defer func() { _ = pc.Close() }()
+	udpPort := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+
+	err = netops.CheckPortAvailable(context.Background(), runner, "udp", udpPort, 12345)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--udp-port")
+
+	// After releasing the socket, kernel probe succeeds.
+	require.NoError(t, pc.Close())
+	require.NoError(t, netops.CheckPortAvailable(context.Background(), runner, "udp", udpPort, 0))
+
+	// Anonymous/kernel listening line alongside allowedPID must still reject conflict.
+	mixedSS := "UNCONN 0 0 0.0.0.0:8443 0.0.0.0:* users:((\"tsubasa-tun\",pid=994704,fd=7))\nUNCONN 0 0 [::]:8443 [::]:*\n"
+	mixedOwners := netops.ParseSSListeningOwners(mixedSS)
+	assert.Len(t, mixedOwners, 2)
+	assert.Contains(t, mixedOwners, netops.PortOwner{})
+
+	ln2, err := net.Listen("tcp", ":0")
+	require.NoError(t, err)
+	defer func() { _ = ln2.Close() }()
+	mixedRunner := &stubRunner{ssOutput: mixedSS}
+	require.Error(t, netops.CheckPortAvailable(context.Background(), mixedRunner, "tcp", uint16(ln2.Addr().(*net.TCPAddr).Port), 994704))
+}
+
+func TestFirewalldACMERuntimeCheckAndStagedRollbackWithoutReload(t *testing.T) {
+	// Permanent-only port must still be opened in runtime for ACME challenges.
+	fwdRunner := &stubRunner{fwdExisting: map[string]bool{}}
+	closeACME, err := netops.OpenACMEChallengePort(context.Background(), fwdRunner, config.FirewallFirewalld, 80)
+	require.NoError(t, err)
+	assert.Contains(t, fwdRunner.calls, "firewall-cmd --query-port=80/tcp")
+	assert.Contains(t, fwdRunner.calls, "firewall-cmd --add-port=80/tcp")
+	closeACME()
+	assert.Contains(t, fwdRunner.calls, "firewall-cmd --remove-port=80/tcp")
+
+	// Staged --permanent failure must remove staged rules without triggering --reload.
+	cfg := config.DefaultNodeConfig()
+	cfg.PublicHost = "203.0.113.10"
+	cfg.UDPPort = 8443
+	cfg.TCPPort = 8443
+	cfg.HopRange = config.HopRange{Start: 20000, End: 50000}
+
+	failRunner := &stubRunner{failOnMatch: "--add-port=20000-50000/udp"}
+	_, _, err = netops.ApplyFirewallOpen(context.Background(), failRunner, config.FirewallFirewalld, cfg, nil)
+	require.Error(t, err)
+	assert.Contains(t, failRunner.calls, "firewall-cmd --permanent --remove-port=8443/udp")
+	assert.NotContains(t, failRunner.calls, "firewall-cmd --reload")
 }

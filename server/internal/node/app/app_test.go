@@ -28,12 +28,15 @@ import (
 )
 
 type fakeRunner struct {
-	mu          sync.Mutex
-	calls       []string
-	failOnMatch string
-	nftActive   bool
-	svcActive   bool
-	ufwActive   bool
+	mu           sync.Mutex
+	calls        []string
+	failOnMatch  string
+	nftActive    bool
+	svcActive    bool
+	svcCrashLoop bool
+	journalOut   string
+	ufwActive    bool
+	ufwAdded     string
 }
 
 func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (system.CommandResult, error) {
@@ -54,6 +57,8 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (system
 			return system.CommandResult{Stdout: "Status: active\n"}, nil
 		}
 		return system.CommandResult{Stdout: "Status: inactive\n"}, nil
+	case line == "ufw show added":
+		return system.CommandResult{Stdout: f.ufwAdded}, nil
 	case line == "firewall-cmd --state":
 		return system.CommandResult{ExitCode: 1}, errors.New("not running")
 	case name == "nft" && len(args) >= 2 && args[0] == "-f":
@@ -68,7 +73,9 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (system
 		f.nftActive = false
 		return system.CommandResult{}, nil
 	case name == "systemctl" && len(args) >= 3 && args[0] == "enable" && args[2] == system.UnitMainService:
-		f.svcActive = true
+		if !f.svcCrashLoop {
+			f.svcActive = true
+		}
 		return system.CommandResult{}, nil
 	case name == "systemctl" && len(args) >= 3 && args[0] == "disable" && args[2] == system.UnitMainService:
 		f.svcActive = false
@@ -77,7 +84,12 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (system
 		if f.svcActive {
 			return system.CommandResult{Stdout: "active\n"}, nil
 		}
+		if f.svcCrashLoop {
+			return system.CommandResult{Stdout: "activating\n", ExitCode: 3}, errors.New("activating")
+		}
 		return system.CommandResult{Stdout: "inactive\n", ExitCode: 3}, errors.New("inactive")
+	case name == "journalctl":
+		return system.CommandResult{Stdout: f.journalOut}, nil
 	default:
 		return system.CommandResult{}, nil
 	}
@@ -115,6 +127,7 @@ func newTestApp(t *testing.T, runner *fakeRunner) (*app.App, string) {
 	a.TunDevicePath = tunDev
 	a.RestartVerifyDelay = 0
 	a.SkipBinaryVerify = true
+	a.CheckPortAvailable = func(context.Context, string, uint16, int) error { return nil }
 	return a, tsBin
 }
 
@@ -249,6 +262,234 @@ func TestInstallRollsBackCompletelyOnSystemdStartFailure(t *testing.T) {
 		_, statErr := os.Stat(path)
 		assert.True(t, errors.Is(statErr, os.ErrNotExist), "expected %s to be rolled back", path)
 	}
+}
+
+func TestInstallFailsFastOnPortConflictWithoutTouchingHost(t *testing.T) {
+	runner := &fakeRunner{ufwActive: true}
+	a, tsBin := newTestApp(t, runner)
+	a.CheckPortAvailable = func(_ context.Context, proto string, port uint16, _ int) error {
+		if proto == "udp" && port == 443 {
+			return errors.New("udp port 443 is already in use by caddy (pid 994704)")
+		}
+		return nil
+	}
+
+	_, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "Conflict-Test",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     443,
+		TCPPort:     443,
+		HopRange:    "20000-50000",
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "caddy (pid 994704)")
+	assert.False(t, runner.nftActive)
+	_, statErr := os.Stat(a.Paths.NodeJSONPath())
+	assert.True(t, errors.Is(statErr, os.ErrNotExist))
+}
+
+func TestInstallRollsBackWhenServiceCrashLoopsAfterEnableAndPreservesHostFirewall(t *testing.T) {
+	runner := &fakeRunner{
+		ufwActive:    true,
+		svcCrashLoop: true,
+		journalOut:   "tsubasa-tun: UDP listen: listen udp :443: bind: address already in use",
+		ufwAdded:     "ufw allow 443/tcp comment 'Caddy HTTPS'\nufw allow 443/udp comment 'Caddy HTTP3'\n",
+	}
+	a, tsBin := newTestApp(t, runner)
+
+	_, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "CrashLoop-Test",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     443,
+		TCPPort:     443,
+		HopRange:    "20000-50000",
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "state=activating")
+	assert.Contains(t, err.Error(), "address already in use")
+	assert.False(t, runner.nftActive)
+	_, statErr := os.Stat(a.Paths.ServerTOMLPath())
+	assert.True(t, errors.Is(statErr, os.ErrNotExist))
+
+	assert.Contains(t, runner.calls, "ufw --force delete allow 20000:50000/udp")
+	for _, call := range runner.calls {
+		assert.NotContains(t, call, "delete allow 443/tcp")
+		assert.NotContains(t, call, "delete allow 443/udp")
+	}
+}
+
+func TestInstallAndUninstallPreservePreexistingHostFirewallRules(t *testing.T) {
+	runner := &fakeRunner{
+		ufwActive: true,
+		ufwAdded:  "ufw allow 443/tcp comment 'Caddy HTTPS'\nufw allow 443/udp comment 'Caddy HTTP3'\n",
+	}
+	a, tsBin := newTestApp(t, runner)
+
+	res, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "Coexist-Test",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     443,
+		TCPPort:     443,
+		HopRange:    "20000-50000",
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.NoError(t, err)
+	assert.True(t, res.Config.FirewallRulesTracked)
+	assert.NotContains(t, res.Config.ManagedFirewallRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "443/tcp"})
+	assert.NotContains(t, res.Config.ManagedFirewallRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "443/udp"})
+
+	require.NoError(t, a.Uninstall(context.Background(), true))
+	assert.Contains(t, runner.calls, "ufw --force delete allow 20000:50000/udp")
+	for _, call := range runner.calls {
+		assert.NotContains(t, call, "delete allow 443/tcp")
+		assert.NotContains(t, call, "delete allow 443/udp")
+	}
+}
+
+func TestReinstallFailureRollsBackBeforeRestartingPriorService(t *testing.T) {
+	runner := &fakeRunner{ufwActive: true}
+	a, tsBin := newTestApp(t, runner)
+
+	_, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "Orig-Edge",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     8443,
+		TCPPort:     8443,
+		HopRange:    "20000-50000",
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.NoError(t, err)
+	origServerTOML, err := os.ReadFile(a.Paths.ServerTOMLPath())
+	require.NoError(t, err)
+
+	// Reinstall fails after restarting the service: rollback must restore files/nftables
+	// and restart the original service LAST without disabling oro-node or removing nftables.
+	runner.calls = nil
+	runner.svcCrashLoop = true
+	runner.svcActive = true
+	// Make post-restart is-active fail while pre-install check saw active.
+	failOnRestart := &reinstallCrashRunner{fakeRunner: runner}
+	a.Runner = failOnRestart
+
+	_, err = a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "Broken-Reinstall",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     9443,
+		TCPPort:     9443,
+		HopRange:    "20000-50000",
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.Error(t, err)
+
+	restoredTOML, err := os.ReadFile(a.Paths.ServerTOMLPath())
+	require.NoError(t, err)
+	assert.Equal(t, string(origServerTOML), string(restoredTOML))
+	assert.True(t, runner.nftActive, "existing nftables table must remain loaded after reinstall rollback")
+
+	lastDaemonReload := -1
+	lastRestart := -1
+	for i, call := range runner.calls {
+		assert.NotContains(t, call, "disable --now oro-node.service")
+		if call == "systemctl daemon-reload" {
+			lastDaemonReload = i
+		}
+		if call == "systemctl restart oro-node.service" {
+			lastRestart = i
+		}
+	}
+	assert.Greater(t, lastRestart, lastDaemonReload, "rollback must restart previous service after daemon-reload and file restoration")
+}
+
+type reinstallCrashRunner struct {
+	*fakeRunner
+	restarted bool
+}
+
+func (r *reinstallCrashRunner) Run(ctx context.Context, name string, args ...string) (system.CommandResult, error) {
+	if name == "systemctl" && len(args) >= 2 && args[0] == "restart" && args[1] == system.UnitMainService {
+		if !r.restarted {
+			r.restarted = true
+			r.svcActive = false
+		} else {
+			r.svcActive = true
+		}
+	}
+	return r.fakeRunner.Run(ctx, name, args...)
+}
+
+func TestReinstallSkipFirewallPreservesTrackedOwnership(t *testing.T) {
+	runner := &fakeRunner{ufwActive: true}
+	a, tsBin := newTestApp(t, runner)
+
+	first, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "Keep-FW",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     8443,
+		TCPPort:     8443,
+		HopRange:    "20000-50000",
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.NoError(t, err)
+	require.True(t, first.Config.FirewallRulesTracked)
+	require.NotEmpty(t, first.Config.ManagedFirewallRules)
+
+	second, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:     "Keep-FW",
+		DeployMode:   config.DeployModeSystemd,
+		PublicHost:   "203.0.113.10",
+		UDPPort:      8443,
+		TCPPort:      8443,
+		HopRange:     "20000-50000",
+		TunName:      "tsub0",
+		TunCIDR:      "10.9.0.1/24",
+		TunMTU:       1380,
+		Obfs:         true,
+		IdleTimeout:  "2m",
+		TsubasaBin:   tsBin,
+		SkipFirewall: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, first.Config.FirewallBackend, second.Config.FirewallBackend)
+	assert.True(t, second.Config.FirewallRulesTracked)
+	assert.Equal(t, first.Config.ManagedFirewallRules, second.Config.ManagedFirewallRules)
 }
 
 func TestUpgradeVerifiesChecksumsAndRollsBackOnUnhealthyService(t *testing.T) {
