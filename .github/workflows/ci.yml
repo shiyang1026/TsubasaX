@@ -182,12 +182,22 @@ jobs:
             shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh
           fi
           bash deploy/scripts/build-server-artifacts.sh "${short_sha:-dev}" server/dist
-          test -s "server/dist/oro-node-${short_sha:-dev}-linux-amd64"
-          test -s "server/dist/oro-node-${short_sha:-dev}-linux-arm64"
-          test -s "server/dist/oro-node-tsubasa-noncommercial-${short_sha:-dev}-linux-amd64.tar.gz"
-          test -s "server/dist/oro-node-tsubasa-noncommercial-${short_sha:-dev}-linux-arm64.tar.gz"
+          for arch in amd64 arm64; do
+            test -s "server/dist/oro-node-${short_sha:-dev}-linux-${arch}.tar.gz"
+            test -s "server/dist/oro-node-tsubasa-noncommercial-${short_sha:-dev}-linux-${arch}.tar.gz"
+            test -s "server/dist/oro-control-${short_sha:-dev}-linux-${arch}.tar.gz"
+            test -s "server/dist/oro-ctl-${short_sha:-dev}-linux-${arch}.tar.gz"
+          done
+          test -s "server/dist/install.sh"
           test -s "server/dist/SHA256SUMS"
-          "./server/dist/oro-node-${short_sha:-dev}-linux-amd64" version --json
+          verify_dir="$(mktemp -d)"
+          tar -xzf "server/dist/oro-node-${short_sha:-dev}-linux-amd64.tar.gz" -C "$verify_dir"
+          tar -xzf "server/dist/oro-control-${short_sha:-dev}-linux-amd64.tar.gz" -C "$verify_dir"
+          tar -xzf "server/dist/oro-ctl-${short_sha:-dev}-linux-amd64.tar.gz" -C "$verify_dir"
+          "${verify_dir}/oro-node-${short_sha:-dev}-linux-amd64/oro-node" version --json
+          "${verify_dir}/oro-control-${short_sha:-dev}-linux-amd64/oro-control" version --json
+          "${verify_dir}/oro-ctl-${short_sha:-dev}-linux-amd64/oro-ctl" version --json
+          rm -rf "$verify_dir"
 
           for target in linux/amd64 darwin/arm64 windows/amd64; do
             (cd core && go run ./cmd/build-liboro -target desktop -platform "$target" -version "${short_sha:-dev}")

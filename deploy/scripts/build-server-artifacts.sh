@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds precompiled linux/amd64 and linux/arm64 server artifacts with strict
+# Builds precompiled linux/amd64 and linux/arm64 server release artifacts with strict
 # PolyForm-Noncommercial-1.0.0 isolation between oro-node and tsubasa-tun.
 # Bare tsubasa-tun binaries are never published standalone; they are exclusively
 # packaged inside oro-node-tsubasa-noncommercial-*.tar.gz alongside LICENSE,
@@ -14,6 +14,13 @@ VERSION="${1:-dev}"
 OUT_DIR="${2:-${REPO_ROOT}/server/dist}"
 COMMIT="$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
 ARCHES=("amd64" "arm64")
+
+case "$VERSION" in
+	""|*/*|*..*|*[[:space:][:cntrl:]]*)
+		echo "ERROR: invalid VERSION ${VERSION@Q} (must be non-empty without '/', '..', whitespace, or control chars)" >&2
+		exit 1
+		;;
+esac
 
 # Enforce PolyForm-Noncommercial-1.0.0 isolation: server/go.mod must never depend on tsubasa.
 if grep -q 'github.com/AFK-in-RL/tsubasa' "${REPO_ROOT}/server/go.mod"; then
@@ -29,7 +36,7 @@ fi
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
-rm -f "${OUT_DIR}/SHA256SUMS"
+rm -f "${OUT_DIR}/SHA256SUMS" "${OUT_DIR}/install.sh"
 
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/oro-server-build.XXXXXX")"
 trap 'rm -rf "${tmp_root:-}"' EXIT
@@ -61,28 +68,46 @@ build_third_party_notice() {
 	} > "$out_file"
 }
 
+assert_no_tsubasa_dep() {
+	local bin_path="$1"
+	local mod_info
+	mod_info="$(go version -m "$bin_path")"
+	if grep -Fq 'github.com/AFK-in-RL/tsubasa' <<< "$mod_info"; then
+		echo "ERROR: open-source binary ${bin_path} unexpectedly links github.com/AFK-in-RL/tsubasa" >&2
+		exit 1
+	fi
+}
+
+checksum_targets=()
+bin_root="${tmp_root}/bin"
+pkg_root="${tmp_root}/pkg"
+mkdir -p "$bin_root" "$pkg_root"
+
 for arch in "${ARCHES[@]}"; do
-	oro_bin="${OUT_DIR}/oro-node-${VERSION}-linux-${arch}"
-	control_bin="${OUT_DIR}/oro-control-${VERSION}-linux-${arch}"
-	ctl_bin="${OUT_DIR}/oro-ctl-${VERSION}-linux-${arch}"
-	ts_bin="${tmp_root}/tsubasa-tun-${VERSION}-linux-${arch}"
+	oro_bin="${bin_root}/oro-node-${VERSION}-linux-${arch}"
+	control_bin="${bin_root}/oro-control-${VERSION}-linux-${arch}"
+	ctl_bin="${bin_root}/oro-ctl-${VERSION}-linux-${arch}"
+	ts_bin="${bin_root}/tsubasa-tun-${VERSION}-linux-${arch}"
 
 	echo "Building oro-node, oro-control, and oro-ctl (${VERSION}, linux/${arch}) ..."
 	(
 		cd "${REPO_ROOT}/server"
-		CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+		GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
 			go build -trimpath \
 			-ldflags="-s -w -X main.buildVersion=${VERSION} -X main.buildCommit=${COMMIT}" \
 			-o "$oro_bin" ./cmd/oro-node
-		CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+		GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
 			go build -trimpath \
 			-ldflags="-s -w -X main.buildVersion=${VERSION} -X main.buildCommit=${COMMIT}" \
 			-o "$control_bin" ./cmd/oro-control
-		CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+		GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
 			go build -trimpath \
 			-ldflags="-s -w -X main.buildVersion=${VERSION} -X main.buildCommit=${COMMIT}" \
 			-o "$ctl_bin" ./cmd/oro-ctl
 	)
+	assert_no_tsubasa_dep "$oro_bin"
+	assert_no_tsubasa_dep "$control_bin"
+	assert_no_tsubasa_dep "$ctl_bin"
 
 	echo "Building isolated noncommercial tsubasa-tun (${TSUBASA_VERSION}, linux/${arch}) ..."
 	(
@@ -94,15 +119,18 @@ for arch in "${ARCHES[@]}"; do
 	)
 
 	# 1. Standalone oro-node archive (free of PolyForm-Noncommercial code).
-	oro_pkg="${tmp_root}/oro-node-${VERSION}-linux-${arch}"
-	mkdir -p "$oro_pkg"
+	oro_pkg_name="oro-node-${VERSION}-linux-${arch}"
+	oro_pkg="${pkg_root}/${oro_pkg_name}"
+	mkdir -p "${oro_pkg}/systemd"
 	cp "$oro_bin" "${oro_pkg}/oro-node"
 	chmod 0755 "${oro_pkg}/oro-node"
-	tar -C "$tmp_root" -czf "${OUT_DIR}/oro-node-${VERSION}-linux-${arch}.tar.gz" "oro-node-${VERSION}-linux-${arch}"
+	cp "${REPO_ROOT}/deploy/systemd/"oro-node*.service "${REPO_ROOT}/deploy/systemd/"oro-node*.timer "${oro_pkg}/systemd/"
+	tar -C "$pkg_root" -czf "${OUT_DIR}/${oro_pkg_name}.tar.gz" "$oro_pkg_name"
+	checksum_targets+=("${oro_pkg_name}.tar.gz")
 
 	# 2. Isolated noncommercial bundle archive with mandatory LICENSE, NOTICE, and third-party notices.
 	bundle_name="oro-node-tsubasa-noncommercial-${VERSION}-linux-${arch}"
-	bundle_dir="${tmp_root}/${bundle_name}"
+	bundle_dir="${pkg_root}/${bundle_name}"
 	mkdir -p "${bundle_dir}/systemd"
 	cp "$oro_bin" "${bundle_dir}/oro-node"
 	cp "$ts_bin" "${bundle_dir}/tsubasa-tun"
@@ -111,17 +139,37 @@ for arch in "${ARCHES[@]}"; do
 	cp "${TSUBASA_MOD_DIR}/NOTICE" "${bundle_dir}/NOTICE"
 	build_third_party_notice "$ts_bin" "${bundle_dir}/THIRD-PARTY-LICENSES.txt"
 	cp "${REPO_ROOT}/deploy/systemd/"oro-node*.service "${REPO_ROOT}/deploy/systemd/"oro-node*.timer "${bundle_dir}/systemd/"
-	tar -C "$tmp_root" -czf "${OUT_DIR}/${bundle_name}.tar.gz" "$bundle_name"
+	tar -C "$pkg_root" -czf "${OUT_DIR}/${bundle_name}.tar.gz" "$bundle_name"
+	checksum_targets+=("${bundle_name}.tar.gz")
+
+	# 3. Standalone oro-control archive (free of PolyForm-Noncommercial code).
+	control_pkg_name="oro-control-${VERSION}-linux-${arch}"
+	control_pkg="${pkg_root}/${control_pkg_name}"
+	mkdir -p "${control_pkg}/systemd"
+	cp "$control_bin" "${control_pkg}/oro-control"
+	chmod 0755 "${control_pkg}/oro-control"
+	cp "${REPO_ROOT}/deploy/systemd/oro-control.service" "${control_pkg}/systemd/"
+	tar -C "$pkg_root" -czf "${OUT_DIR}/${control_pkg_name}.tar.gz" "$control_pkg_name"
+	checksum_targets+=("${control_pkg_name}.tar.gz")
+
+	# 4. Standalone oro-ctl archive.
+	ctl_pkg_name="oro-ctl-${VERSION}-linux-${arch}"
+	ctl_pkg="${pkg_root}/${ctl_pkg_name}"
+	mkdir -p "$ctl_pkg"
+	cp "$ctl_bin" "${ctl_pkg}/oro-ctl"
+	chmod 0755 "${ctl_pkg}/oro-ctl"
+	tar -C "$pkg_root" -czf "${OUT_DIR}/${ctl_pkg_name}.tar.gz" "$ctl_pkg_name"
+	checksum_targets+=("${ctl_pkg_name}.tar.gz")
 done
+
+install -m 0755 "${REPO_ROOT}/deploy/scripts/install.sh" "${OUT_DIR}/install.sh"
+checksum_targets+=("install.sh")
 
 (
 	cd "$OUT_DIR"
-	sha256sum \
-		"oro-node-${VERSION}-linux-"* \
-		"oro-control-${VERSION}-linux-"* \
-		"oro-ctl-${VERSION}-linux-"* \
-		"oro-node-tsubasa-noncommercial-${VERSION}-linux-"*.tar.gz \
-		> SHA256SUMS
+	printf '%s\n' "${checksum_targets[@]}" | LC_ALL=C sort | while IFS= read -r file; do
+		sha256sum "$file"
+	done > SHA256SUMS
 	sha256sum -c SHA256SUMS
 )
 

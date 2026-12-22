@@ -7,17 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. server-v0.1.0)'
+        description: 'Release version tag (e.g. server-v0.1.0-alpha.1)'
         required: true
         default: 'dev'
       push_image:
-        description: 'Push multi-arch Docker image to GHCR'
+        description: 'Push multi-arch Docker images (oro-node-noncommercial, oro-control) to GHCR'
         type: boolean
         default: false
 
-permissions:
-  contents: write
-  packages: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,12 +24,60 @@ concurrency:
 jobs:
   build-binaries:
     name: Build precompiled linux-amd64 and linux-arm64 server artifacts
+    permissions:
+      contents: read
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
     timeout-minutes: 20
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      semver: ${{ steps.meta.outputs.semver }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      tsubasa_version: ${{ steps.meta.outputs.tsubasa_version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag_name="$REF_NAME"
+          else
+            tag_name="${INPUT_VERSION:-dev}"
+          fi
+          case "$tag_name" in
+            ""|*/*|*..*|*[[:space:][:cntrl:]]*)
+              echo "ERROR: invalid release tag ${tag_name@Q}" >&2
+              exit 1
+              ;;
+          esac
+
+          semver="${tag_name#server-v}"
+          semver="${semver#v}"
+          if [ "$tag_name" = "dev" ] || [[ "$semver" == *-* ]]; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
+
+          ts_ver="$(awk '$1 == "github.com/AFK-in-RL/tsubasa" { print $2; exit }' core/go.mod)"
+          test -n "$ts_ver"
+
+          {
+            printf 'tag_name=%s\n' "$tag_name"
+            printf 'semver=%s\n' "$semver"
+            printf 'is_prerelease=%s\n' "$is_prerelease"
+            printf 'tsubasa_version=%s\n' "$ts_ver"
+            printf 'short_sha=%s\n' "${GITHUB_SHA:0:7}"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v7
         with:
@@ -57,10 +103,23 @@ jobs:
       - name: Build and verify server artifacts
         shell: bash
         env:
-          RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.tag_name }}
         run: |
           set -euo pipefail
+          bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh
+          fi
+
           bash deploy/scripts/build-server-artifacts.sh "$RELEASE_VERSION" server/dist
+          for arch in amd64 arm64; do
+            test -s "server/dist/oro-node-${RELEASE_VERSION}-linux-${arch}.tar.gz"
+            test -s "server/dist/oro-node-tsubasa-noncommercial-${RELEASE_VERSION}-linux-${arch}.tar.gz"
+            test -s "server/dist/oro-control-${RELEASE_VERSION}-linux-${arch}.tar.gz"
+            test -s "server/dist/oro-ctl-${RELEASE_VERSION}-linux-${arch}.tar.gz"
+          done
+          test -s "server/dist/install.sh"
+          test -s "server/dist/SHA256SUMS"
           ls -lh server/dist
 
       - name: Upload server release artifacts
@@ -71,8 +130,11 @@ jobs:
           if-no-files-found: error
 
   build-docker:
-    name: Build multi-arch noncommercial Docker image
+    name: Build multi-arch Docker images (oro-node-noncommercial & oro-control)
     needs: build-binaries
+    permissions:
+      contents: read
+      packages: write
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
     timeout-minutes: 25
     steps:
@@ -80,19 +142,37 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Extract pinned tsubasa version
-        id: versions
+      - name: Compute Docker image tags
+        id: tags
         shell: bash
         env:
-          RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG_NAME: ${{ needs.build-binaries.outputs.tag_name }}
+          SEMVER: ${{ needs.build-binaries.outputs.semver }}
+          IS_PRERELEASE: ${{ needs.build-binaries.outputs.is_prerelease }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          ts_ver="$(awk '$1 == "github.com/AFK-in-RL/tsubasa" { print $2; exit }' core/go.mod)"
-          test -n "$ts_ver"
+          owner_lc="${REPO_OWNER,,}"
+          node_image="ghcr.io/${owner_lc}/oro-node-noncommercial"
+          control_image="ghcr.io/${owner_lc}/oro-control"
+          node_tags="${node_image}:${TAG_NAME}"
+          control_tags="${control_image}:${TAG_NAME}"
+          if [ -n "$SEMVER" ] && [ "$SEMVER" != "$TAG_NAME" ]; then
+            node_tags="${node_tags}"$'\n'"${node_image}:${SEMVER}"
+            control_tags="${control_tags}"$'\n'"${control_image}:${SEMVER}"
+          fi
+          if [ "$IS_PRERELEASE" != "true" ] && [ "$EVENT_NAME" = "push" ]; then
+            node_tags="${node_tags}"$'\n'"${node_image}:latest"
+            control_tags="${control_tags}"$'\n'"${control_image}:latest"
+          fi
           {
-            printf 'tsubasa_version=%s\n' "$ts_ver"
-            printf 'build_version=%s\n' "$RELEASE_VERSION"
-            printf 'short_sha=%s\n' "${GITHUB_SHA:0:7}"
+            echo "node_tags<<EOF"
+            echo "$node_tags"
+            echo "EOF"
+            echo "control_tags<<EOF"
+            echo "$control_tags"
+            echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3
@@ -106,25 +186,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and optionally push multi-arch Docker image
+      - name: Build and optionally push oro-node-noncommercial image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/docker/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name == 'push' || inputs.push_image == true }}
-          tags: |
-            ghcr.io/allrealai/oro-node-noncommercial:${{ steps.versions.outputs.build_version }}
-            ghcr.io/allrealai/oro-node-noncommercial:latest
+          tags: ${{ steps.tags.outputs.node_tags }}
           build-args: |
-            TSUBASA_VERSION=${{ steps.versions.outputs.tsubasa_version }}
-            BUILD_VERSION=${{ steps.versions.outputs.build_version }}
-            BUILD_COMMIT=${{ steps.versions.outputs.short_sha }}
+            TSUBASA_VERSION=${{ needs.build-binaries.outputs.tsubasa_version }}
+            BUILD_VERSION=${{ needs.build-binaries.outputs.tag_name }}
+            BUILD_COMMIT=${{ needs.build-binaries.outputs.short_sha }}
+
+      - name: Build and optionally push oro-control image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.control
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' || inputs.push_image == true }}
+          tags: ${{ steps.tags.outputs.control_tags }}
+          build-args: |
+            BUILD_VERSION=${{ needs.build-binaries.outputs.tag_name }}
+            BUILD_COMMIT=${{ needs.build-binaries.outputs.short_sha }}
 
   publish-release:
     name: Publish GitHub Release for server-v* tags
     needs: [build-binaries, build-docker]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/server-v')
+    permissions:
+      contents: write
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
     timeout-minutes: 10
     steps:
@@ -133,19 +225,69 @@ jobs:
           name: oro-node-server-artifacts
           path: server/dist
 
-      - name: Create or update GitHub Release
+      - name: Generate Release Notes
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ github.ref_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG_NAME: ${{ needs.build-binaries.outputs.tag_name }}
+          SEMVER: ${{ needs.build-binaries.outputs.semver }}
           REPO_NAME: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG_NAME" --repo "$REPO_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" server/dist/* --clobber --repo "$REPO_NAME"
-          else
-            gh release create "$TAG_NAME" server/dist/* \
-              --repo "$REPO_NAME" \
-              --title "$TAG_NAME" \
-              --generate-notes
-          fi
+          owner_lc="${REPO_OWNER,,}"
+          cat > "${RUNNER_TEMP}/server-release-notes.md" <<EOF
+          ## Oro Proxy Server (${SEMVER})
+
+          ### Release Artifacts
+          - **Installer script**: \`install.sh\` (supports public releases, private repo \`GITHUB_TOKEN\`, and custom \`--base-url\` mirrors such as Cloudflare R2)
+          - **Single-node noncommercial bundle**: \`oro-node-tsubasa-noncommercial-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\` (\`oro-node\` + \`tsubasa-tun\` + systemd units + license notices)
+          - **Standalone open-source archives**: \`oro-node-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\`, \`oro-control-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\`, \`oro-ctl-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\`
+          - **Checksums**: \`SHA256SUMS\`
+
+          ### Container Images (GHCR, \`linux/amd64\` & \`linux/arm64\`)
+          - \`ghcr.io/${owner_lc}/oro-node-noncommercial:${TAG_NAME}\`
+          - \`ghcr.io/${owner_lc}/oro-control:${TAG_NAME}\`
+
+          ### Quick Install (Linux VPS)
+          \`\`\`bash
+          # Private repository (requires Contents:Read PAT)
+          export GITHUB_TOKEN="<your-read-only-token>"
+          curl -fsSL -H "Authorization: Bearer \${GITHUB_TOKEN}" \\
+            -H "Accept: application/vnd.github.raw" \\
+            "https://api.github.com/repos/${REPO_NAME}/contents/deploy/scripts/install.sh?ref=${TAG_NAME}" \\
+            | sudo -E bash -s -- --version "${TAG_NAME}" -- --name "MyNode" --host "<PUBLIC_IP>"
+
+          # Custom mirror / Cloudflare R2
+          curl -fsSL "https://<MIRROR_BASE_URL>/install.sh" \\
+            | sudo bash -s -- --base-url "https://<MIRROR_BASE_URL>" -- --name "MyNode" --host "<PUBLIC_IP>"
+          \`\`\`
+
+          ### Integrity Verification
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          \`\`\`
+
+          > Noncommercial bundle notice: \`oro-node-tsubasa-noncommercial-*\` and \`ghcr.io/${owner_lc}/oro-node-noncommercial\` include precompiled \`github.com/AFK-in-RL/tsubasa\` under \`PolyForm-Noncommercial-1.0.0\` (\`LICENSE\`, \`NOTICE\`, and \`THIRD-PARTY-LICENSES.txt\` are bundled inside the archive and container image).
+          EOF
+
+      - name: Publish GitHub Release for server-v* tags
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-binaries.outputs.tag_name }}
+          name: Oro Proxy Server ${{ needs.build-binaries.outputs.semver }}
+          body_path: ${{ runner.temp }}/server-release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ needs.build-binaries.outputs.is_prerelease == 'true' }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: |
+            server/dist/oro-node-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
+            server/dist/oro-node-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
+            server/dist/oro-node-tsubasa-noncommercial-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
+            server/dist/oro-node-tsubasa-noncommercial-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
+            server/dist/oro-control-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
+            server/dist/oro-control-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
+            server/dist/oro-ctl-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
+            server/dist/oro-ctl-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
+            server/dist/install.sh
+            server/dist/SHA256SUMS
