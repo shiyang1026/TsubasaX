@@ -303,8 +303,8 @@ extension SettingsTabView {
     private var mobileNetworkSection: some View {
         Section {
             Picker("TUN 协议栈", selection: tunStackBinding) {
-                Text("gVisor（推荐）").tag(IOSTUNStack.gvisor)
-                Text("System（实验）").tag(IOSTUNStack.system)
+                Text("System（推荐）").tag(IOSTUNStack.system)
+                Text("gVisor（兼容）").tag(IOSTUNStack.gvisor)
             }
 
             Toggle("弱网兼容 MTU（1280）", isOn: conservativeMTUBinding)

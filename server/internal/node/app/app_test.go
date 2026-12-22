@@ -9,12 +9,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,6 +121,7 @@ func newTestApp(t *testing.T, runner *fakeRunner) (*app.App, string) {
 	}, nil)
 	a.SystemdDir = filepath.Join(root, "systemd")
 	a.SysctlPath = filepath.Join(root, "sysctl.d", "99-oro-node.conf")
+	a.ModulesLoadPath = filepath.Join(root, "modules-load.d", "oro-node.conf")
 	a.LicenseDir = filepath.Join(root, "licenses")
 	a.OroNodeBin = oroBin
 	a.Runner = runner
@@ -609,4 +612,126 @@ func TestCertRenewTLSALPN01RestoresServiceOnCancelledContext(t *testing.T) {
 	runner.mu.Unlock()
 	assert.Contains(t, calls, "systemctl stop oro-node.service")
 	assert.Contains(t, calls, "systemctl start oro-node.service")
+}
+
+func TestBBRAndHotReload(t *testing.T) {
+	runner := &fakeRunner{}
+	a, tsBin := newTestApp(t, runner)
+
+	var bbrLoaded atomic.Bool
+	var modprobeCalls atomic.Int32
+	a.BBRAvailable = bbrLoaded.Load
+	a.TryLoadBBR = func(_ context.Context) bool {
+		modprobeCalls.Add(1)
+		bbrLoaded.Store(true)
+		return true
+	}
+
+	// Dry-run must not trigger host modprobe side effects.
+	_, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:   "DryRun-NoModprobe",
+		DeployMode: config.DeployModeSystemd,
+		PublicHost: "203.0.113.10",
+		UDPPort:    8443,
+		TCPPort:    8443,
+		TsubasaBin: tsBin,
+		DryRun:     true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), modprobeCalls.Load())
+
+	res, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "BBR-Live-Test",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     8443,
+		TCPPort:     8443,
+		HopRange:    "20000-50000",
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		ObfsPrefix:  "tls",
+		FEC:         true,
+		HARQ:        true,
+		Streams:     true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), modprobeCalls.Load())
+	assert.Equal(t, "16M", res.Config.ConnWindow)
+	assert.Equal(t, config.DefaultControlSocket, res.Config.ControlSocket)
+	modBytes, modErr := os.ReadFile(a.ModulesLoadPath)
+	require.NoError(t, modErr)
+	assert.Contains(t, string(modBytes), "tcp_bbr\n")
+
+	runner.mu.Lock()
+	calls := append([]string(nil), runner.calls...)
+	runner.mu.Unlock()
+	assert.Contains(t, calls, "tc qdisc replace dev eth0 root fq")
+
+	// Start a mock Unix control socket and verify PeersAdd hot-reloads without restarting systemd.
+	sockPath := filepath.Join(t.TempDir(), "c.sock")
+	ln, err := net.Listen("unix", sockPath)
+	require.NoError(t, err)
+	var reloadHits atomic.Int32
+	var reloadStatus atomic.Int32
+	reloadStatus.Store(http.StatusOK)
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/v1/reload" {
+				reloadHits.Add(1)
+				w.WriteHeader(int(reloadStatus.Load()))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	cfg, err := config.Load(a.Paths.NodeJSONPath())
+	require.NoError(t, err)
+	cfg.ControlSocket = sockPath
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+
+	runner.mu.Lock()
+	runner.calls = nil
+	runner.mu.Unlock()
+
+	_, _, err = a.PeersAdd(context.Background(), peers.AddOptions{Name: "hot-peer"}, false)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), reloadHits.Load())
+	runner.mu.Lock()
+	afterHotCalls := append([]string(nil), runner.calls...)
+	runner.mu.Unlock()
+	assert.NotContains(t, afterHotCalls, "systemctl restart oro-node.service")
+
+	// When the control endpoint returns an error, PeersRevoke falls back to systemctl restart.
+	reloadStatus.Store(http.StatusInternalServerError)
+	require.NoError(t, a.PeersRevoke(context.Background(), "hot-peer", "test", false))
+	assert.Equal(t, int32(2), reloadHits.Load())
+	runner.mu.Lock()
+	afterFallbackCalls := append([]string(nil), runner.calls...)
+	runner.mu.Unlock()
+	assert.Contains(t, afterFallbackCalls, "systemctl restart oro-node.service")
+
+	// Cancelled caller context must return context.Canceled without falling back to systemctl restart.
+	runner.mu.Lock()
+	runner.calls = nil
+	runner.mu.Unlock()
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = a.PeersRestore(cancelledCtx, "hot-peer", false)
+	require.ErrorIs(t, err, context.Canceled)
+	runner.mu.Lock()
+	afterCancelCalls := append([]string(nil), runner.calls...)
+	runner.mu.Unlock()
+	assert.NotContains(t, afterCancelCalls, "systemctl restart oro-node.service")
+
+	// Uninstall cleans up modules-load.d file alongside sysctl.
+	require.NoError(t, a.Uninstall(context.Background(), true))
+	_, statErr := os.Stat(a.ModulesLoadPath)
+	assert.True(t, errors.Is(statErr, os.ErrNotExist))
 }

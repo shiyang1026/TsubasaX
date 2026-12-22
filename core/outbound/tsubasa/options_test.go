@@ -151,6 +151,21 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 				"route": {"final": "ts-pin"}
 			}`,
 		},
+		{
+			name:              "legacy cc_compete and failover fields remain accepted",
+			plaintextPassword: true,
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-legacy",
+					"server": "198.51.100.10:15300",
+					"password": "test-password",
+					"cc_compete": true,
+					"failover": "3s"
+				}],
+				"route": {"final": "ts-legacy"}
+			}`,
+		},
 	}
 
 	plugin := tsubasa.Plugin()
@@ -220,10 +235,6 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 		{
 			name:   "invalid obfs prefix",
 			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","obfs_prefix":"http"}],"route":{"final":"bad"}}`,
-		},
-		{
-			name:   "cc_compete without cc",
-			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","cc_compete":true}],"route":{"final":"bad"}}`,
 		},
 		{
 			name:   "negative mtu",

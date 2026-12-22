@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -833,11 +834,7 @@ func TestInteropUDPMultipathFECHARQUnderPacketLoss(t *testing.T) {
 	assert.Greater(t, snap.FECDelivered, uint64(0))
 	assert.Greater(t, snap.FECRecovered, uint64(0), "FEC must report recovered datagrams under 15% loss")
 	assert.Greater(t, snap.FECRepairRate, 0.0)
-	if engine.IsLowMemory() {
-		assert.Len(t, snap.Paths, 1)
-	} else {
-		assert.GreaterOrEqual(t, len(snap.Paths), 2)
-	}
+	assert.GreaterOrEqual(t, len(snap.Paths), 2)
 }
 
 func TestInteropPortRangeHopAndAutoFallbackToTCPTLS(t *testing.T) {
@@ -1476,11 +1473,20 @@ func TestInteropUDPOverStream(t *testing.T) {
 	defer pc.Close()
 	assert.NotNil(t, pc.LocalAddr())
 
-	_, err = pc.WriteTo([]byte("uos-packet-echo"), dest)
-	require.NoError(t, err)
-	require.NoError(t, pc.SetReadDeadline(time.Now().Add(5*time.Second)))
-	n, from, err := pc.ReadFrom(buf)
-	require.NoError(t, err)
+	// Datagrams in tsubasa/internal/stream expire after datagramMaxAge (50ms) under heavy -race scheduling jitter.
+	var from net.Addr
+	for attempt := range 5 {
+		_, err = pc.WriteTo([]byte("uos-packet-echo"), dest)
+		require.NoError(t, err)
+		require.NoError(t, pc.SetReadDeadline(time.Now().Add(time.Second)))
+		n, from, err = pc.ReadFrom(buf)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) || attempt == 4 {
+			require.NoError(t, err)
+		}
+	}
 	assert.Equal(t, "uos-packet-echo", string(buf[:n]))
 	assert.NotNil(t, from)
 

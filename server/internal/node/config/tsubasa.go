@@ -47,6 +47,12 @@ func RenderServerTOML(cfg NodeConfig, paths Paths) (string, error) {
 	if strings.TrimSpace(cfg.MaxRate) != "" {
 		writeKV(&b, "max-rate", strconv.Quote(strings.TrimSpace(cfg.MaxRate)))
 	}
+	if strings.TrimSpace(cfg.ConnWindow) != "" {
+		writeKV(&b, "conn-window", strconv.Quote(strings.TrimSpace(cfg.ConnWindow)))
+	}
+	if strings.TrimSpace(cfg.ControlSocket) != "" {
+		writeKV(&b, "control", strconv.Quote("unix:"+strings.TrimSpace(cfg.ControlSocket)))
+	}
 	if cfg.TCPPort > 0 {
 		writeKV(&b, "tcp-listen", strconv.Quote(fmt.Sprintf(":%d", cfg.TCPPort)))
 		if cfg.TLSMode != TLSModeNone {

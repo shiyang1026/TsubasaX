@@ -1,7 +1,7 @@
 code.pfad.fr/check v1.1.0 h1:GWvjdzhSEgHvEHe2uJujDcpmZoySKuHQNrZMfzfO0bE=
 code.pfad.fr/check v1.1.0/go.mod h1:NiUH13DtYsb7xp5wll0U4SXx7KhXQVCtRgdC96IPfoM=
-github.com/AFK-in-RL/tsubasa v1.300.7 h1:nzzZlqdqLMg2wzq9FZAD4E2Fe6dspGTlZ22U+KkEkR8=
-github.com/AFK-in-RL/tsubasa v1.300.7/go.mod h1:qgr+vqfkfo/Ru/dwOWTM4YBY8ExFkPiuJq5rxfYsC9I=
+github.com/AFK-in-RL/tsubasa v1.310.29 h1:vOxWXx7+FCvC2Joar5Gxi4H8VJJJU9EzIhtvtJ2O5Uo=
+github.com/AFK-in-RL/tsubasa v1.310.29/go.mod h1:qgr+vqfkfo/Ru/dwOWTM4YBY8ExFkPiuJq5rxfYsC9I=
 github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyUc+g=
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
 github.com/ajg/form v1.5.1 h1:t9c7v8JUKu/XxOGBU0yjNpaMloxGEJhUkqFRq0ibGeU=

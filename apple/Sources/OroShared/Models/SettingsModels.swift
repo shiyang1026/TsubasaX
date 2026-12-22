@@ -176,7 +176,7 @@ public struct MobileNetworkSettings: Codable, Sendable, Equatable {
     }
 
     public init(
-        tunStack: IOSTUNStack = .gvisor,
+        tunStack: IOSTUNStack = .system,
         conservativeMTU: Bool = false,
         includeAllNetworks: Bool = false,
         excludeLocalNetworks: Bool = true,

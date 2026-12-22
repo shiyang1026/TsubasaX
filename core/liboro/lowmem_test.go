@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter/outbound"
+	boxlog "github.com/sagernet/sing-box/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -26,7 +27,7 @@ func saveAndRestoreFullRuntime(t *testing.T) {
 
 func TestComputeSoftMemoryLimitBoundaries(t *testing.T) {
 	assert.Equal(t, int64(0), computeSoftMemoryLimit(0, true))
-	assert.Equal(t, int64(32<<20), computeSoftMemoryLimit(50<<20, true))
+	assert.Equal(t, int64(26<<20), computeSoftMemoryLimit(50<<20, true))
 	assert.Equal(t, int64(40<<20), computeSoftMemoryLimit(50<<20, false))
 	assert.Equal(t, int64(10<<20), computeSoftMemoryLimit(20<<20, true))
 	assert.Equal(t, int64(12<<20), computeSoftMemoryLimit(24<<20, true))
@@ -51,7 +52,7 @@ func TestSetupAppliesLowMemoryDefaultsAndExplicitOverrides(t *testing.T) {
 	}))
 
 	if engine.IsLowMemory() {
-		assert.Equal(t, int64(32<<20), debug.SetMemoryLimit(-1))
+		assert.Equal(t, int64(26<<20), debug.SetMemoryLimit(-1))
 		assert.Equal(t, defaultLowMemMaxProcs, runtime.GOMAXPROCS(0))
 		prevGC := debug.SetGCPercent(defaultLowMemGCPercent)
 		assert.Equal(t, defaultLowMemGCPercent, prevGC)
@@ -178,6 +179,56 @@ func TestEngineInstanceMemoryPressureNotifiesPluginHook(t *testing.T) {
 	inst.HandleMemoryPressure(engine.MemoryPressureCritical)
 	assert.Equal(t, int32(2), calls.Load())
 	assert.Equal(t, int32(engine.MemoryPressureCritical), lastLevel.Load())
+}
+
+type recordingLogPlatform struct {
+	fakePlatformInterface
+	levels []int32
+}
+
+func (r *recordingLogPlatform) WriteLog(level int32, _ string) {
+	r.levels = append(r.levels, level)
+}
+
+func TestPlatformLogWriterFiltersByConfiguredLevel(t *testing.T) {
+	rec := &recordingLogPlatform{}
+	w := newPlatformLogWriter(rec, `{"log":{"level":"info"}}`)
+	w.WriteMessage(boxlog.LevelError, "err")
+	w.WriteMessage(boxlog.LevelWarn, "warn")
+	w.WriteMessage(boxlog.LevelInfo, "info")
+	w.WriteMessage(boxlog.LevelDebug, "debug-filtered")
+	w.WriteMessage(boxlog.LevelTrace, "trace-filtered")
+	assert.Equal(t, []int32{
+		int32(boxlog.LevelError),
+		int32(boxlog.LevelWarn),
+		int32(boxlog.LevelInfo),
+	}, rec.levels)
+
+	recDisabled := &recordingLogPlatform{}
+	wDisabled := newPlatformLogWriter(recDisabled, `{"log":{"disabled":true,"level":"debug"}}`)
+	wDisabled.WriteMessage(boxlog.LevelError, "suppressed")
+	assert.Empty(t, recDisabled.levels)
+
+	// JSONC comments and trailing commas must parse consistently with engine.New.
+	lvl, dis := parseConfigLogPolicy(`{
+		// sing-box extended json comment
+		"log": { "level": "warn", },
+	}`)
+	assert.Equal(t, boxlog.LevelWarn, lvl)
+	assert.False(t, dis)
+
+	// Empty, invalid level, or malformed JSON falls back safely to LevelInfo enabled.
+	lvlEmpty, disEmpty := parseConfigLogPolicy(`{"log":{"level":""}}`)
+	assert.Equal(t, boxlog.LevelInfo, lvlEmpty)
+	assert.False(t, disEmpty)
+
+	lvlInvalid, disInvalid := parseConfigLogPolicy(`{"log":{"level":"bogus"}}`)
+	assert.Equal(t, boxlog.LevelInfo, lvlInvalid)
+	assert.False(t, disInvalid)
+
+	lvlMalformed, disMalformed := parseConfigLogPolicy(`not-json`)
+	assert.Equal(t, boxlog.LevelInfo, lvlMalformed)
+	assert.False(t, disMalformed)
 }
 
 func BenchmarkMemoryPressureRecovery(b *testing.B) {

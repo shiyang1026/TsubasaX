@@ -18,8 +18,8 @@ import (
 const (
 	defaultGCPercent          = 100
 	defaultLowMemLimitBytes   = int64(oomkiller.DefaultAppleNetworkExtensionMemoryLimit)
-	defaultLowMemReserveBytes = 18 << 20
-	defaultLowMemGCPercent    = 30
+	defaultLowMemReserveBytes = 24 << 20
+	defaultLowMemGCPercent    = 35
 	defaultLowMemMaxProcs     = 2
 
 	MemoryPressureNormal   int32 = 0

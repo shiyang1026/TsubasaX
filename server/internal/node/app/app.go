@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,6 +34,7 @@ type App struct {
 	Paths              config.Paths
 	SystemdDir         string
 	SysctlPath         string
+	ModulesLoadPath    string
 	LicenseDir         string
 	OroNodeBin         string
 	Runner             system.Runner
@@ -40,6 +43,8 @@ type App struct {
 	Now                func() time.Time
 	TotalRAMBytes      func() uint64
 	BBRAvailable       func() bool
+	TryLoadBBR         func(context.Context) bool
+	CurrentSysctl      func() netops.SysctlSnapshot
 	TunDevicePath      string
 	ACMEHTTPAddr       string
 	ACMETLSAddr        string
@@ -56,6 +61,7 @@ func New(paths config.Paths, logger *slog.Logger) *App {
 		Paths:              paths.Normalized(),
 		SystemdDir:         system.DefaultSystemdDir,
 		SysctlPath:         netops.DefaultSysctlPath,
+		ModulesLoadPath:    netops.DefaultModulesLoadPath,
 		LicenseDir:         DefaultLicenseDir,
 		OroNodeBin:         config.DefaultOroNodeBin,
 		Runner:             system.OSRunner{},
@@ -64,8 +70,12 @@ func New(paths config.Paths, logger *slog.Logger) *App {
 		Now:                func() time.Time { return time.Now().UTC() },
 		TotalRAMBytes:      netops.ReadHostTotalMemoryBytes,
 		BBRAvailable:       netops.DetectBBRAvailable,
+		CurrentSysctl:      netops.ReadCurrentSysctl,
 		TunDevicePath:      "/dev/net/tun",
 		RestartVerifyDelay: defaultRestartVerifyDelay,
+	}
+	a.TryLoadBBR = func(ctx context.Context) bool {
+		return netops.LoadBBRModule(ctx, a.Runner)
 	}
 	a.CheckPortAvailable = func(ctx context.Context, proto string, port uint16, allowedPID int) error {
 		return netops.CheckPortAvailable(ctx, a.Runner, proto, port, allowedPID)
@@ -429,9 +439,13 @@ func (a *App) buildInstallConfig(ctx context.Context, opts InstallOptions) (conf
 	if a.TotalRAMBytes != nil {
 		ramBytes = a.TotalRAMBytes()
 	}
-	bbr := a.BBRAvailable != nil && a.BBRAvailable()
-	profile := netops.ComputeTuningProfile(ramBytes, bbr, cfg.TunCIDR6 != "", cfg.ExternalInterface)
+	// Do not run modprobe during config construction (--dry-run, --skip-sysctl, docker mode).
+	profile := netops.ComputeTuningProfile(ramBytes, false, cfg.TunCIDR6 != "", cfg.ExternalInterface)
 	cfg.GoMemLimit = profile.GoMemLimit
+	cfg.ConnWindow = profile.ConnWindow
+	if cfg.DeployMode == config.DeployModeSystemd {
+		cfg.ControlSocket = config.DefaultControlSocket
+	}
 
 	if cfg.DeployMode == config.DeployModeSystemd && !opts.SkipFirewall && a.Runner != nil {
 		cfg.FirewallBackend = netops.DetectFirewall(ctx, a.Runner)
@@ -674,8 +688,12 @@ func (a *App) applySystemdHostSetup(
 		if a.TotalRAMBytes != nil {
 			ramBytes = a.TotalRAMBytes()
 		}
-		bbr := a.BBRAvailable != nil && a.BBRAvailable()
+		bbr := a.detectBBR(ctx)
+		netops.LoadConntrackModule(ctx, a.Runner)
 		profile := netops.ComputeTuningProfile(ramBytes, bbr, cfg.TunCIDR6 != "", cfg.ExternalInterface)
+		if a.CurrentSysctl != nil {
+			profile = profile.ApplyNonDowngradingBounds(a.CurrentSysctl())
+		}
 		sysctlContent := netops.RenderSysctlConf(profile)
 
 		// Register runtime reload BEFORE file write so LIFO rollback restores file first, then reloads sysctl.
@@ -690,8 +708,35 @@ func (a *App) applySystemdHostSetup(
 		if err := a.writeManagedFile(a.SysctlPath, []byte(sysctlContent), 0o644, tx); err != nil {
 			return err
 		}
+		if a.ModulesLoadPath != "" {
+			if modConf := netops.RenderModulesLoadConf(profile); modConf != "" {
+				if err := a.writeManagedFile(a.ModulesLoadPath, []byte(modConf), 0o644, tx); err != nil {
+					return err
+				}
+			}
+		}
 		if err := netops.ApplySysctlFile(ctx, a.Runner, a.SysctlPath); err != nil {
 			return err
+		}
+		if profile.EnableBBR && cfg.ExternalInterface != "" {
+			applied, fqErr := netops.ApplyLiveFQ(ctx, a.Runner, cfg.ExternalInterface)
+			if fqErr != nil {
+				a.logger().Warn("failed to apply live fq qdisc on external interface",
+					logging.KeyEvent, "live_fq_warning",
+					"interface", cfg.ExternalInterface,
+					logging.KeyErr, fqErr,
+				)
+			} else if applied {
+				a.logger().Info("applied live fq qdisc on external interface",
+					logging.KeyEvent, "live_fq_applied",
+					"interface", cfg.ExternalInterface,
+				)
+			} else {
+				a.logger().Info("skipped live fq qdisc application because tc is unavailable",
+					logging.KeyEvent, "live_fq_skipped",
+					"interface", cfg.ExternalInterface,
+				)
+			}
 		}
 	}
 
@@ -1450,6 +1495,11 @@ func (a *App) Uninstall(ctx context.Context, purge bool) error {
 	if err := os.Remove(a.SysctlPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		errs = append(errs, err)
 	}
+	if a.ModulesLoadPath != "" {
+		if err := os.Remove(a.ModulesLoadPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
 
 	if purge {
 		if err := os.RemoveAll(p.ConfigDir); err != nil {
@@ -1467,12 +1517,72 @@ func (a *App) Uninstall(ctx context.Context, purge bool) error {
 	return errors.Join(errs...)
 }
 
+func (a *App) detectBBR(ctx context.Context) bool {
+	if a.BBRAvailable == nil {
+		return false
+	}
+	if a.BBRAvailable() {
+		return true
+	}
+	if a.TryLoadBBR != nil && a.TryLoadBBR(ctx) {
+		return a.BBRAvailable()
+	}
+	return false
+}
+
 func (a *App) maybeReloadService(ctx context.Context, cfg config.NodeConfig, noReload bool) error {
 	if noReload || cfg.DeployMode != config.DeployModeSystemd {
 		return nil
 	}
+	if sock := strings.TrimSpace(cfg.ControlSocket); sock != "" && fileExists(sock) {
+		err := reloadViaControlSocket(ctx, sock)
+		if err == nil {
+			a.logger().Info("reloaded peers via tsubasa control socket without interrupting active sessions",
+				logging.KeyEvent, "peers_hot_reloaded",
+				"control_socket", sock,
+			)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		a.logger().Warn("tsubasa control socket reload failed, falling back to systemd restart",
+			logging.KeyEvent, "control_reload_fallback",
+			"control_socket", sock,
+			logging.KeyErr, err,
+		)
+	}
 	if err := system.SystemctlRestart(ctx, a.Runner, system.UnitMainService); err != nil {
 		return fmt.Errorf("reload %s: %w", system.UnitMainService, err)
+	}
+	return nil
+}
+
+func reloadViaControlSocket(ctx context.Context, socketPath string) error {
+	// Upstream POST /v1/reload synchronously derives Argon2id keys for all peers (up to 64 on a 1-vCPU VPS).
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "unix", socketPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://unix/v1/reload", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("control reload returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }

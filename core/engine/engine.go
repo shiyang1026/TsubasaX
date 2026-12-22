@@ -105,6 +105,9 @@ func RunProcessMemoryReclaim(level MemoryPressureLevel, extraPlugins ...Outbound
 	}
 	NotifyPluginMemoryPressure(level, extraPlugins...)
 	if level >= MemoryPressureCritical {
+		// One explicit GC plus debug.FreeOSMemory's internal GC executes two cycles total,
+		// draining sync.Pool victims (such as stream byteQueue and multiReadPool buffers)
+		// before scavenging freed spans back to the OS.
 		runtime.GC()
 	}
 	debug.FreeOSMemory()
@@ -408,23 +411,8 @@ func (i *Instance) ReclaimMemory(level MemoryPressureLevel) []OutboundPlugin {
 			dnsRouter.ClearCache()
 		}
 	}
-
-	if level >= MemoryPressureCritical && (runCtx == nil || runCtx.Err() == nil) {
-		// Close active connections and purge TUN/router caches directly without
-		// invoking outbound-group InterfaceUpdated probes during an OOM emergency.
-		if runCtx != nil {
-			if connMgr := service.FromContext[adapter.ConnectionManager](runCtx); connMgr != nil {
-				connMgr.CloseAll()
-			}
-		}
-		for _, inb := range b.Inbound().Inbounds() {
-			if listener, ok := inb.(adapter.InterfaceUpdateListener); ok {
-				listener.InterfaceUpdated(runCtx)
-			}
-		}
-		b.Router().ResetNetwork()
-		b.CloseIdleConnections()
-	}
+	// Keep memory pressure reclaim non-destructive so active streams survive transient spikes;
+	// oom-killer owns the last-resort ResetNetwork near the hard Jetsam ceiling.
 	return extra
 }
 

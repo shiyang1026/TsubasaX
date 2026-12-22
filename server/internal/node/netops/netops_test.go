@@ -55,8 +55,11 @@ func TestRenderNFTablesWithoutHopOrExternalInterface(t *testing.T) {
 
 func TestComputeTuningProfileAndSysctlRendering(t *testing.T) {
 	small := netops.ComputeTuningProfile(512*1024*1024, true, true, "eth0")
-	assert.Equal(t, 4*1024*1024, small.RmemMax)
-	assert.Equal(t, 4*1024*1024, small.WmemMax)
+	assert.Equal(t, 8*1024*1024, small.RmemMax)
+	assert.Equal(t, 8*1024*1024, small.WmemMax)
+	assert.Equal(t, 512*1024, small.RmemDefault)
+	assert.Equal(t, 4096, small.NetdevMaxBacklog)
+	assert.Equal(t, "16M", small.ConnWindow)
 	assert.Equal(t, "307MiB", small.GoMemLimit)
 	assert.True(t, small.EnableBBR)
 
@@ -64,21 +67,76 @@ func TestComputeTuningProfileAndSysctlRendering(t *testing.T) {
 	assert.Contains(t, conf, "net.ipv4.ip_forward = 1")
 	assert.Contains(t, conf, "net.ipv6.conf.all.forwarding = 1")
 	assert.Contains(t, conf, "net.ipv6.conf.eth0.accept_ra = 2")
-	assert.Contains(t, conf, "net.core.rmem_max = 4194304")
+	assert.Contains(t, conf, "net.core.rmem_max = 8388608")
+	assert.Contains(t, conf, "net.core.rmem_default = 524288")
+	assert.Contains(t, conf, "net.core.netdev_max_backlog = 4096")
+	assert.Contains(t, conf, "net.ipv4.tcp_mtu_probing = 1")
+	assert.Contains(t, conf, "net.netfilter.nf_conntrack_max = 65536")
 	assert.Contains(t, conf, "net.ipv4.tcp_congestion_control = bbr")
 
+	medium := netops.ComputeTuningProfile(1024*1024*1024, true, false, "eth0")
+	assert.Equal(t, 16*1024*1024, medium.RmemMax)
+	assert.Equal(t, 1*1024*1024, medium.RmemDefault)
+	assert.Equal(t, 16384, medium.NetdevMaxBacklog)
+	assert.Empty(t, medium.ConnWindow)
+
 	large := netops.ComputeTuningProfile(4*1024*1024*1024, false, false, "")
-	assert.Equal(t, 8*1024*1024, large.RmemMax)
+	assert.Equal(t, 64*1024*1024, large.RmemMax)
 	assert.Equal(t, "1024MiB", large.GoMemLimit)
+	assert.Empty(t, large.ConnWindow)
 	largeConf := netops.RenderSysctlConf(large)
 	assert.NotContains(t, largeConf, "bbr")
 	assert.NotContains(t, largeConf, "ipv6")
+
+	// Non-downgrading bounds preserve higher host limits (including tcp_rmem/tcp_wmem) and omit unavailable conntrack.
+	bounded := large.ApplyNonDowngradingBounds(netops.SysctlSnapshot{
+		RmemMax:            128 * 1024 * 1024,
+		WmemMax:            16 * 1024 * 1024,
+		NetdevMaxBacklog:   32768,
+		TCPRmem:            [3]int{8192, 262144, 67108864},
+		TCPWmem:            [3]int{4096, 65536, 16777216},
+		ConntrackAvailable: false,
+	})
+	assert.Equal(t, 128*1024*1024, bounded.RmemMax)
+	assert.Equal(t, 64*1024*1024, bounded.WmemMax)
+	assert.Equal(t, 32768, bounded.NetdevMaxBacklog)
+	assert.Equal(t, "8192 262144 67108864", bounded.TCPRmem)
+	assert.Equal(t, "4096 131072 33554432", bounded.TCPWmem)
+	assert.Equal(t, 0, bounded.ConntrackMax)
+	assert.NotContains(t, netops.RenderSysctlConf(bounded), "nf_conntrack_max")
+
+	// Available conntrack with higher existing cap is preserved, and modules-load conf includes both modules.
+	withCT := small.ApplyNonDowngradingBounds(netops.SysctlSnapshot{
+		ConntrackAvailable: true,
+		ConntrackMax:       262144,
+	})
+	assert.Equal(t, 262144, withCT.ConntrackMax)
+	modConf := netops.RenderModulesLoadConf(withCT)
+	assert.Contains(t, modConf, "tcp_bbr\n")
+	assert.Contains(t, modConf, "nf_conntrack\n")
 
 	vlan := netops.ComputeTuningProfile(512*1024*1024, false, true, "eth0.100")
 	assert.Contains(t, netops.RenderSysctlConf(vlan), "net/ipv6/conf/eth0.100/accept_ra = 2")
 
 	tiny := netops.ComputeTuningProfile(256*1024*1024, false, false, "")
 	assert.Equal(t, "192MiB", tiny.GoMemLimit)
+
+	runner := &stubRunner{}
+	assert.True(t, netops.LoadBBRModule(context.Background(), runner))
+	applied, fqErr := netops.ApplyLiveFQ(context.Background(), runner, "eth0")
+	require.NoError(t, fqErr)
+	assert.True(t, applied)
+	assert.Contains(t, runner.calls, "modprobe tcp_bbr")
+	assert.Contains(t, runner.calls, "tc qdisc replace dev eth0 root fq")
+
+	failRunner := &stubRunner{failOnMatch: "tc qdisc replace"}
+	applied, fqErr = netops.ApplyLiveFQ(context.Background(), failRunner, "eth0")
+	require.Error(t, fqErr)
+	assert.False(t, applied)
+
+	applied, fqErr = netops.ApplyLiveFQ(context.Background(), nil, "eth0")
+	require.NoError(t, fqErr)
+	assert.False(t, applied)
 }
 
 func TestParseMemInfoAndDefaultRoute(t *testing.T) {

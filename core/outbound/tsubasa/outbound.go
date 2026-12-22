@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	boxlog "github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/memory"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -32,11 +34,13 @@ import (
 type syscallRawConn = syscall.RawConn
 
 const (
-	idleCheckInterval       = 5 * time.Second
-	runtimeFallbackPoll     = 500 * time.Millisecond
-	runtimeFallbackRetryMax = 30 * time.Second
-	defaultConnectTimeout   = 15 * time.Second
-	udpDatagramFlowTimeout  = 2 * time.Minute
+	idleCheckInterval        = 5 * time.Second
+	runtimeFallbackPoll      = 500 * time.Millisecond
+	runtimeFallbackRetryMax  = 30 * time.Second
+	defaultConnectTimeout    = 15 * time.Second
+	udpDatagramFlowTimeout   = 2 * time.Minute
+	defaultDatagramRecvQueue = 256
+	lowMemDatagramRecvQueue  = 64
 )
 
 var (
@@ -109,6 +113,7 @@ type Outbound struct {
 
 	quiesceCount  atomic.Uint64
 	fallbackCount atomic.Uint64
+	pacer         *uploadPacer
 }
 
 func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLogger, tag string, opts Options) (adapter.Outbound, error) {
@@ -124,6 +129,12 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLog
 		slogLogger: slog.Default().With(logging.KeyComponent, "outbound/tsubasa", "tag", tag),
 		networkMgr: service.FromContext[adapter.NetworkManager](ctx),
 		cfg:        rc,
+	}
+	if rc.lowMemory {
+		ob.pacer = newUploadPacer(uploadPacerConfig{
+			rttProvider: ob.currentRTT,
+			memProvider: memory.Total,
+		})
 	}
 	for _, w := range warnings {
 		ob.slogLogger.Warn("clamped tsubasa option for low-memory mode",
@@ -883,7 +894,7 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		if o.cfg.streamsTCP && sess.udpClient != nil && sess.udpClient.StreamsAvailable() {
 			conn, openErr := sess.udpClient.OpenStream(destination.String())
 			if openErr == nil {
-				return o.wrapConn(conn), nil
+				return o.wrapConn(conn, sess.done(), o.pacer), nil
 			}
 			if !errors.Is(openErr, relay.ErrNoStreams) {
 				return nil, openErr
@@ -893,13 +904,13 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		return o.wrapConn(conn), nil
+		return o.wrapConn(conn, sess.done(), o.pacer), nil
 
 	case N.NetworkUDP:
 		if o.cfg.udpOverStream && sess.udpClient != nil && sess.udpClient.DatagramsAvailable() {
 			flow, openErr := sess.udpClient.OpenUDP(destination.String())
 			if openErr == nil {
-				return o.wrapConn(&datagramConn{flow: flow, remote: destination.String()}), nil
+				return o.wrapConn(&datagramConn{flow: flow, remote: destination.String()}, sess.done(), nil), nil
 			}
 			if !errors.Is(openErr, relay.ErrNoStreams) {
 				return nil, openErr
@@ -909,7 +920,7 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		return o.wrapConn(conn), nil
+		return o.wrapConn(conn, sess.done(), nil), nil
 
 	default:
 		return nil, fmt.Errorf("tsubasa: unsupported network %q", network)
@@ -930,7 +941,11 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	defer releaseDial()
 
 	if o.cfg.udpOverStream && sess.udpClient != nil && sess.udpClient.DatagramsAvailable() {
-		return o.wrapPacketConn(newDatagramPacketConn(sess.udpClient)), nil
+		recvQueue := defaultDatagramRecvQueue
+		if o.cfg.lowMemory {
+			recvQueue = lowMemDatagramRecvQueue
+		}
+		return o.wrapPacketConn(newDatagramPacketConn(sess.udpClient, recvQueue)), nil
 	}
 
 	pc, err := sess.originator.ListenPacket(destination)
@@ -964,12 +979,37 @@ func (o *Outbound) onConnClosed() {
 	}
 }
 
-func (o *Outbound) wrapConn(conn net.Conn) net.Conn {
+func (o *Outbound) currentRTT() time.Duration {
+	o.mu.Lock()
+	sess := o.session
+	o.mu.Unlock()
+	if sess == nil || sess.transport == nil {
+		return 0
+	}
+	st := sess.transport.Stats()
+	if st.MinRTT > 0 {
+		return st.MinRTT
+	}
+	return st.LastRTT
+}
+
+func (s *activeSession) done() <-chan struct{} {
+	if s == nil || s.ctx == nil {
+		return nil
+	}
+	return s.ctx.Done()
+}
+
+func (o *Outbound) wrapConn(conn net.Conn, sessDone <-chan struct{}, pacer *uploadPacer) net.Conn {
 	o.activeConns.Add(1)
 	o.touchActivity()
 	base := &trackedConn{
 		Conn:     conn,
 		outbound: o,
+		pacer:    pacer,
+		sessDone: sessDone,
+		closedCh: make(chan struct{}),
+		dlNotify: make(chan struct{}, 1),
 	}
 	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 		return &trackedWriteCloserConn{
@@ -991,8 +1031,14 @@ func (o *Outbound) wrapPacketConn(pc net.PacketConn) net.PacketConn {
 
 type trackedConn struct {
 	net.Conn
-	outbound *Outbound
-	once     sync.Once
+	outbound      *Outbound
+	pacer         *uploadPacer
+	sessDone      <-chan struct{}
+	closedCh      chan struct{}
+	dlNotify      chan struct{}
+	deadlineMu    sync.Mutex
+	writeDeadline time.Time
+	once          sync.Once
 }
 
 func (c *trackedConn) Read(p []byte) (int, error) {
@@ -1004,15 +1050,67 @@ func (c *trackedConn) Read(p []byte) (int, error) {
 }
 
 func (c *trackedConn) Write(p []byte) (int, error) {
-	n, err := c.Conn.Write(p)
-	if n > 0 {
-		c.outbound.touchActivity()
+	if c.pacer == nil || len(p) == 0 {
+		n, err := c.Conn.Write(p)
+		if n > 0 {
+			c.outbound.touchActivity()
+		}
+		return n, err
 	}
-	return n, err
+	total := 0
+	for total < len(p) {
+		end := min(total+uploadPacerWriteChunk, len(p))
+		chunk := p[total:end]
+		if err := c.pacer.acquire(len(chunk), c.loadWriteDeadline, c.dlNotify, c.closedCh, c.sessDone); err != nil {
+			return total, err
+		}
+		n, err := c.Conn.Write(chunk)
+		if n > 0 {
+			total += n
+			c.outbound.touchActivity()
+		}
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
+
+func (c *trackedConn) SetDeadline(t time.Time) error {
+	c.storeWriteDeadline(t)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *trackedConn) SetWriteDeadline(t time.Time) error {
+	c.storeWriteDeadline(t)
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *trackedConn) storeWriteDeadline(t time.Time) {
+	c.deadlineMu.Lock()
+	c.writeDeadline = t
+	c.deadlineMu.Unlock()
+	select {
+	case c.dlNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (c *trackedConn) loadWriteDeadline() time.Time {
+	c.deadlineMu.Lock()
+	dl := c.writeDeadline
+	c.deadlineMu.Unlock()
+	return dl
 }
 
 func (c *trackedConn) Close() error {
-	c.once.Do(c.outbound.onConnClosed)
+	c.once.Do(func() {
+		close(c.closedCh)
+		c.outbound.onConnClosed()
+	})
 	return c.Conn.Close()
 }
 
@@ -1101,13 +1199,16 @@ type datagramPacketConn struct {
 	recvCh   chan datagramPacket
 }
 
-func newDatagramPacketConn(client *relay.Client) *datagramPacketConn {
+func newDatagramPacketConn(client *relay.Client, recvQueue int) *datagramPacketConn {
+	if recvQueue <= 0 {
+		recvQueue = defaultDatagramRecvQueue
+	}
 	return &datagramPacketConn{
 		client:   client,
 		flows:    make(map[string]relay.DatagramFlow),
 		dlNotify: make(chan struct{}, 1),
 		closedCh: make(chan struct{}),
-		recvCh:   make(chan datagramPacket, 256),
+		recvCh:   make(chan datagramPacket, recvQueue),
 	}
 }
 

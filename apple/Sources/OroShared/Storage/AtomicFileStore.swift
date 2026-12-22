@@ -103,14 +103,19 @@ public final class AppConfigStore: @unchecked Sendable {
 
     public func load() -> AppConfigLoadResult {
         if let primary = try? AtomicFileStore.readAndDecode(AppConfig.self, from: configURL) {
-            return AppConfigLoadResult(config: primary)
+            let result = primary.migrated()
+            if result.didMigrate {
+                try? save(result.config)
+            }
+            return AppConfigLoadResult(config: result.config)
         }
         if fileManager.fileExists(atPath: lastGoodURL.path),
            let backup = try? AtomicFileStore.readAndDecode(AppConfig.self, from: lastGoodURL)
         {
-            try? save(backup)
+            let migrated = backup.migrated().config
+            try? save(migrated)
             return AppConfigLoadResult(
-                config: backup,
+                config: migrated,
                 recoveredFromBackup: true,
                 warningMessage: "主配置文件损坏，已自动回滚至上一次可用的备份配置"
             )

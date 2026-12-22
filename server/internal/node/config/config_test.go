@@ -72,6 +72,14 @@ func TestNodeConfigRejectsInvalidFields(t *testing.T) {
 			name:   "invalid interface name",
 			mutate: func(c *config.NodeConfig) { c.TunName = "bad iface!" },
 		},
+		{
+			name:   "conn_window below minimum",
+			mutate: func(c *config.NodeConfig) { c.ConnWindow = "64K" },
+		},
+		{
+			name:   "relative control socket rejected",
+			mutate: func(c *config.NodeConfig) { c.ControlSocket = "run/control.sock" },
+		},
 	}
 
 	for _, tc := range cases {
@@ -91,6 +99,8 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 	cfg.TLSMode = config.TLSModeACME
 	cfg.TunCIDR6 = "fd09::1/64"
 	cfg.MaxRate = "200M"
+	cfg.ConnWindow = "16M"
+	cfg.ControlSocket = config.DefaultControlSocket
 
 	paths := config.Paths{ConfigDir: "/etc/oro-node", StateDir: "/var/lib/oro-node"}
 	rendered, err := config.RenderServerTOML(cfg, paths)
@@ -110,6 +120,8 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 	assert.Contains(t, rendered, `tcp-cert = `)
 	assert.Contains(t, rendered, `tcp-key = `)
 	assert.Contains(t, rendered, `max-rate = "200M"`)
+	assert.Contains(t, rendered, `conn-window = "16M"`)
+	assert.Contains(t, rendered, `control = "unix:/run/oro-node/control.sock"`)
 }
 
 func TestParseHopRange(t *testing.T) {

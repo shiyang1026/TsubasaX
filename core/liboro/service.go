@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -15,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 
@@ -47,7 +49,7 @@ func NewService(configContent string, platformInterface PlatformInterface) (*Box
 			iif:             platformInterface,
 			fixAndroidStack: cfg.fixAndroidStack,
 		}
-		opts.PlatformLogWriter = &platformLogWriter{iif: platformInterface}
+		opts.PlatformLogWriter = newPlatformLogWriter(platformInterface, configContent)
 	}
 
 	instance, err := engine.New(context.Background(), opts)
@@ -107,10 +109,51 @@ func (s *BoxService) HandleMemoryPressure(level int32) {
 }
 
 type platformLogWriter struct {
-	iif PlatformInterface
+	iif      PlatformInterface
+	maxLevel boxlog.Level
+	disabled bool
 }
 
+func newPlatformLogWriter(iif PlatformInterface, configContent string) *platformLogWriter {
+	maxLevel, disabled := parseConfigLogPolicy(configContent)
+	return &platformLogWriter{
+		iif:      iif,
+		maxLevel: maxLevel,
+		disabled: disabled,
+	}
+}
+
+func parseConfigLogPolicy(configContent string) (boxlog.Level, bool) {
+	type logSection struct {
+		Log struct {
+			Disabled bool   `json:"disabled"`
+			Level    string `json:"level"`
+		} `json:"log"`
+	}
+	parsed, err := json.UnmarshalExtended[logSection]([]byte(configContent))
+	if err != nil {
+		return boxlog.LevelInfo, false
+	}
+	if parsed.Log.Disabled {
+		return boxlog.LevelPanic, true
+	}
+	rawLevel := strings.TrimSpace(parsed.Log.Level)
+	if rawLevel == "" {
+		return boxlog.LevelInfo, false
+	}
+	level, err := boxlog.ParseLevel(rawLevel)
+	if err != nil {
+		return boxlog.LevelInfo, false
+	}
+	return level, false
+}
+
+// WriteMessage filters by configured log.level in Go before crossing CGo into Swift/Java,
+// because sing-box observable logger delivers all levels unfiltered to PlatformWriter.
 func (w *platformLogWriter) WriteMessage(level boxlog.Level, message string) {
+	if w.disabled || level > w.maxLevel {
+		return
+	}
 	w.iif.WriteLog(int32(level), message)
 }
 

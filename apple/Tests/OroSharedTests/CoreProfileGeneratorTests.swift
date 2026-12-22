@@ -17,6 +17,18 @@ final class CoreProfileGeneratorTests: XCTestCase {
         }
 
         config.nodes[0].derivedPSK = samplePSK
+        let defaultRendered = try CoreProfileGenerator.generate(
+            config: config,
+            options: ProfileRenderOptions(isIOS: true)
+        )
+        let defaultRoot = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(defaultRendered.json.utf8)) as? [String: Any]
+        )
+        let defaultInbounds = try XCTUnwrap(defaultRoot["inbounds"] as? [[String: Any]])
+        XCTAssertEqual(defaultInbounds.first?["stack"] as? String, "system")
+        let defaultServices = try XCTUnwrap(defaultRoot["services"] as? [[String: Any]])
+        XCTAssertEqual(defaultServices.first?["safety_margin"] as? String, "5MB")
+
         config.settings.mobileNetwork.conservativeMTU = true
         config.settings.mobileNetwork.tunStack = .system
         config.settings.mobileNetwork.includeAllNetworks = true

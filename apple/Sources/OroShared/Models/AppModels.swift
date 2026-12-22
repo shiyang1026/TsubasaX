@@ -184,6 +184,8 @@ public struct UserRule: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct AppConfig: Codable, Sendable, Equatable {
+    public static let currentSchemaVersion = 2
+
     public var schemaVersion: Int
     public var nodes: [TsubasaNode]
     public var subscriptions: [SubscriptionSource]
@@ -193,7 +195,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var settings: AppSettings
 
     public init(
-        schemaVersion: Int = 1,
+        schemaVersion: Int = AppConfig.currentSchemaVersion,
         nodes: [TsubasaNode] = [],
         subscriptions: [SubscriptionSource] = [],
         customGroups: [CustomGroupConfig] = [],
@@ -208,6 +210,21 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.userRules = userRules
         self.selectedMembers = selectedMembers
         self.settings = settings
+    }
+
+    public func migrated() -> (config: AppConfig, didMigrate: Bool) {
+        guard schemaVersion < Self.currentSchemaVersion else {
+            return (self, false)
+        }
+        var copy = self
+        if copy.schemaVersion < 2,
+           !copy.settings.mobileNetwork.includeAllNetworks,
+           copy.settings.mobileNetwork.tunStack == .gvisor
+        {
+            copy.settings.mobileNetwork.tunStack = .system
+        }
+        copy.schemaVersion = Self.currentSchemaVersion
+        return (copy, true)
     }
 
     public var activeNodes: [TsubasaNode] {

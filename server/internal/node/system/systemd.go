@@ -42,7 +42,9 @@ func RenderMainService(opts MainUnitOptions) string {
 	b.WriteString("RestartSec=3s\n")
 	b.WriteString("KillSignal=SIGTERM\n")
 	b.WriteString("TimeoutStopSec=20s\n")
-	b.WriteString("LimitNOFILE=1048576\n\n")
+	b.WriteString("LimitNOFILE=1048576\n")
+	b.WriteString("RuntimeDirectory=oro-node\n")
+	b.WriteString("RuntimeDirectoryMode=0750\n\n")
 
 	b.WriteString("# Least-privilege sandboxing: oro-node manages sysctl and nftables separately.\n")
 	b.WriteString("AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE\n")

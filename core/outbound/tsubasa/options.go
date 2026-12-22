@@ -34,7 +34,6 @@ const (
 	defaultFECMaxGen       = 16
 	defaultFECResidual     = 0.001
 	defaultKeepalive       = 15 * time.Second
-	defaultFailover        = 5 * time.Second
 	defaultFallbackTimeout = 8 * time.Second
 	defaultIdleTimeout     = 2 * time.Minute
 	defaultPaths           = 1
@@ -46,13 +45,13 @@ const (
 	TransportFakeTCP     = "faketcp"
 	TransportFakeTCPAuto = "faketcp-auto"
 
-	lowMemDefaultStreamWindow     uint64        = 512 << 10
-	lowMemMaxStreamWindow         uint64        = 1 << 20
-	lowMemDefaultConnWindow       uint64        = 2 << 20
-	lowMemMaxConnWindow           uint64        = 3 << 20
-	lowMemDefaultStreamSendBuffer int           = 256 << 10
-	lowMemMaxStreamSendBuffer     int           = 512 << 10
-	lowMemMaxPaths                int           = 1
+	lowMemDefaultStreamWindow     uint64        = 2 << 20
+	lowMemMaxStreamWindow         uint64        = 4 << 20
+	lowMemDefaultConnWindow       uint64        = 8 << 20
+	lowMemMaxConnWindow           uint64        = 12 << 20
+	lowMemDefaultStreamSendBuffer int           = 64 << 10
+	lowMemMaxStreamSendBuffer     int           = 128 << 10
+	lowMemMaxPaths                int           = 4
 	lowMemDefaultFECMaxGen        int           = 8
 	lowMemMaxFECMaxGen            int           = 16
 	lowMemReorderDepth            int           = 64
@@ -140,7 +139,7 @@ type Options struct {
 	Keepalive         badoption.Duration `json:"keepalive,omitempty"`
 	Failover          badoption.Duration `json:"failover,omitempty"`
 	StreamsTCP        *bool              `json:"streams_tcp,omitempty"`
-	UDPOverStream     bool               `json:"udp_over_stream,omitempty"`
+	UDPOverStream     *bool              `json:"udp_over_stream,omitempty"`
 	TunAddr           string             `json:"tun_addr,omitempty"`
 	TunAddr6          string             `json:"tun_addr6,omitempty"`
 	TunMTU            int                `json:"tun_mtu,omitempty"`
@@ -180,10 +179,8 @@ type resolvedConfig struct {
 	reorderDepth       int
 	reorderHold        time.Duration
 	cc                 bool
-	ccCompete          bool
 	measure            bool
 	keepalive          time.Duration
-	failover           time.Duration
 	streamsTCP         bool
 	udpOverStream      bool
 	tunAddr            netip.Addr
@@ -450,7 +447,7 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 			Field:     "paths",
 			Requested: rc.paths,
 			Applied:   lowMemMaxPaths,
-			Reason:    "multiWire read queue allocates up to 16 MiB under paths > 1",
+			Reason:    "bound concurrent multiWire reader sockets in low-memory mode",
 		})
 		rc.paths = lowMemMaxPaths
 	}
@@ -484,7 +481,6 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	} else {
 		rc.keepalive = durationOrDefault(opts.Keepalive, defaultKeepalive)
 	}
-	rc.failover = durationOrDefault(opts.Failover, defaultFailover)
 	rc.reorder = boolOrTrue(opts.Reorder)
 	rc.reorderHold = time.Duration(opts.ReorderHold)
 	if lowMem {
@@ -572,10 +568,13 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	rc.calibrate = boolOrTrue(opts.Calibrate)
 	rc.pmtu = boolOrTrue(opts.PMTU)
 	rc.cc = opts.CC
-	rc.ccCompete = opts.CCCompete
 	rc.measure = boolOrTrue(opts.Measure)
 	rc.streamsTCP = boolOrTrue(opts.StreamsTCP)
-	rc.udpOverStream = opts.UDPOverStream
+	if opts.UDPOverStream != nil {
+		rc.udpOverStream = *opts.UDPOverStream
+	} else {
+		rc.udpOverStream = lowMem
+	}
 
 	tunAddrRaw := strings.TrimSpace(opts.TunAddr)
 	if tunAddrRaw == "" {
@@ -737,8 +736,6 @@ func (rc resolvedConfig) buildRelayConfig(psk []byte, transport string, control 
 		FEC:              rc.fec,
 		Measure:          rc.measure || rc.cc || rc.paths > 1,
 		CC:               rc.cc,
-		CCCompete:        rc.ccCompete,
-		Failover:         rc.failover,
 		Obfs:             rc.obfs,
 		ObfsPrefix:       rc.obfsPrefix,
 		Look:             rc.look,
@@ -772,7 +769,6 @@ func (rc resolvedConfig) buildStreamRelayConfig(psk []byte, control func(network
 		Control:          control,
 		Look:             "",
 		LookName:         "",
-		Failover:         rc.failover,
 		StreamWindow:     rc.streamWindow,
 		ConnWindow:       rc.connWindow,
 		StreamSendBuffer: rc.streamSendBuffer,

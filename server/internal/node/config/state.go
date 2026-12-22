@@ -22,6 +22,7 @@ const (
 
 	DefaultConfigDir     = "/etc/oro-node"
 	DefaultStateDir      = "/var/lib/oro-node"
+	DefaultControlSocket = "/run/oro-node/control.sock"
 	DefaultTsubasaBin    = "/usr/local/bin/tsubasa-tun"
 	DefaultOroNodeBin    = "/usr/local/bin/oro-node"
 	DefaultUDPPort       = 443
@@ -174,6 +175,8 @@ type NodeConfig struct {
 	Streams              bool                  `json:"streams"`
 	IdleTimeout          string                `json:"idle_timeout"`
 	MaxRate              string                `json:"max_rate,omitempty"`
+	ConnWindow           string                `json:"conn_window,omitempty"`
+	ControlSocket        string                `json:"control_socket,omitempty"`
 	TLSMode              string                `json:"tls_mode"`
 	TLSPin               string                `json:"tls_pin,omitempty"`
 	ACMEEmail            string                `json:"acme_email,omitempty"`
@@ -277,6 +280,17 @@ func (c NodeConfig) Validate() error {
 	if strings.TrimSpace(c.MaxRate) != "" {
 		if err := ValidateMaxRate(c.MaxRate); err != nil {
 			return err
+		}
+	}
+	if strings.TrimSpace(c.ConnWindow) != "" {
+		if err := ValidateConnWindow(c.ConnWindow); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(c.ControlSocket) != "" {
+		sock := strings.TrimSpace(c.ControlSocket)
+		if !strings.HasPrefix(sock, "/") || strings.ContainsAny(sock, " \t\r\n\x00") {
+			return fmt.Errorf("invalid control_socket %q: must be an absolute Unix socket path", c.ControlSocket)
 		}
 	}
 	if err := c.validateTLS(); err != nil {
@@ -389,6 +403,38 @@ func ValidateMaxRate(raw string) error {
 	v, err := strconv.ParseFloat(numPart, 64)
 	if err != nil || v <= 0 {
 		return fmt.Errorf("invalid max_rate %q (expected positive number with optional k/M/G suffix)", raw)
+	}
+	return nil
+}
+
+func ValidateConnWindow(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" {
+		return nil
+	}
+	if len(s) < 2 {
+		return fmt.Errorf("invalid conn_window %q (expected whole number with K/M/G suffix, e.g. 16M)", raw)
+	}
+	var shift uint
+	switch s[len(s)-1] {
+	case 'k', 'K':
+		shift = 10
+	case 'm', 'M':
+		shift = 20
+	case 'g', 'G':
+		shift = 30
+	default:
+		return fmt.Errorf("invalid conn_window %q (expected whole number with K/M/G suffix, e.g. 16M)", raw)
+	}
+	v, err := strconv.ParseUint(s[:len(s)-1], 10, 64)
+	if err != nil || v == 0 {
+		return fmt.Errorf("invalid conn_window %q (expected positive whole number with K/M/G suffix)", raw)
+	}
+	if v > 1<<(40-shift) {
+		return fmt.Errorf("invalid conn_window %q (exceeds maximum 1T)", raw)
+	}
+	if v<<shift < 256<<10 {
+		return fmt.Errorf("invalid conn_window %q (minimum 256K)", raw)
 	}
 	return nil
 }

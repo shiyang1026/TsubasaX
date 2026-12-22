@@ -6,11 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"math"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,7 +115,8 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, warnings)
 		assert.True(t, rc.lowMemory)
-		assert.Equal(t, lowMemMaxPaths, rc.paths)
+		assert.Equal(t, defaultPaths, rc.paths)
+		assert.True(t, rc.udpOverStream)
 		assert.False(t, rc.fec.HARQ)
 		assert.Equal(t, lowMemDefaultFECMaxGen, rc.fec.MaxGen)
 		assert.Equal(t, lowMemReorderDepth, rc.reorderDepth)
@@ -124,12 +128,26 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemDefaultStreamSendBuffer, rc.streamSendBuffer)
 	})
 
+	t.Run("explicit udp_over_stream false and paths within cap respected", func(t *testing.T) {
+		udpOff := false
+		rc, warnings, err := resolveOptions(Options{
+			Server:        "198.51.100.10:15300",
+			PSK:           pskHex,
+			Paths:         4,
+			UDPOverStream: &udpOff,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, warnings)
+		assert.Equal(t, 4, rc.paths)
+		assert.False(t, rc.udpOverStream)
+	})
+
 	t.Run("clamps excessive options with structured warnings", func(t *testing.T) {
 		harqTrue := true
 		rc, warnings, err := resolveOptions(Options{
 			Server:           "198.51.100.10:15300",
 			PSK:              pskHex,
-			Paths:            4,
+			Paths:            6,
 			HARQ:             &harqTrue,
 			FECMaxGen:        64,
 			FECMinRedundancy: 20,
@@ -399,6 +417,174 @@ func TestLazyOriginatorActivatesOnDemandWithLowMemBounds(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, orig.Initialized())
 	require.NoError(t, pc.Close())
+}
+
+func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
+	var memBytes atomic.Uint64
+	var reclaimCalls atomic.Int32
+	memBytes.Store(20 << 20)
+
+	pacer := newUploadPacer(uploadPacerConfig{
+		nominalBudgetBytes: 8 << 20,
+		burstBytes:         32 << 10,
+		sampleInterval:     5 * time.Millisecond,
+		rttProvider:        func() time.Duration { return 200 * time.Millisecond },
+		memProvider:        memBytes.Load,
+		memLimitProvider:   func() int64 { return 26 << 20 },
+		reclaimFn: func() {
+			reclaimCalls.Add(1)
+		},
+	})
+
+	// With unbounded GOMEMLIMIT, phys_footprint throttling is disabled and full RTT-derived rate applies.
+	rateUnbounded, hpUnbounded := pacer.rateBytesPerSec(200*time.Millisecond, 90<<20, math.MaxInt64)
+	assert.False(t, hpUnbounded)
+	assert.InDelta(t, float64(8<<20)/0.4, rateUnbounded, 1.0)
+
+	// With 26 MiB GOMEMLIMIT (50 MiB iOS NE), watermarks are 30/36/40 MiB and scale smoothly without starvation.
+	rateClean, hpClean := pacer.rateBytesPerSec(200*time.Millisecond, 20<<20, 26<<20)
+	assert.False(t, hpClean)
+	assert.InDelta(t, float64(8<<20)/0.4, rateClean, 1.0)
+	rateMid, hpMid := pacer.rateBytesPerSec(200*time.Millisecond, 36<<20, 26<<20)
+	assert.False(t, hpMid)
+	assert.InDelta(t, rateClean*uploadPacerMidScale, rateMid, 1.0)
+	rateHigh, hpHigh := pacer.rateBytesPerSec(200*time.Millisecond, 41<<20, 26<<20)
+	assert.True(t, hpHigh)
+	assert.InDelta(t, rateClean*uploadPacerHighScale, rateHigh, 1.0)
+
+	// Extreme RTT values are clamped cleanly.
+	rMin, _ := pacer.rateBytesPerSec(uploadPacerMinRTT, 20<<20, 26<<20)
+	rTooLow, _ := pacer.rateBytesPerSec(1*time.Millisecond, 20<<20, 26<<20)
+	assert.Equal(t, rMin, rTooLow)
+	rMax, _ := pacer.rateBytesPerSec(uploadPacerMaxRTT, 20<<20, 26<<20)
+	rTooHigh, _ := pacer.rateBytesPerSec(10*time.Second, 20<<20, 26<<20)
+	assert.Equal(t, rMax, rTooHigh)
+
+	closedCh := make(chan struct{})
+	sessDone := make(chan struct{})
+	dlNotify := make(chan struct{}, 1)
+
+	// Small burst acquires immediately without blocking.
+	require.NoError(t, pacer.acquire(32<<10, nil, dlNotify, closedCh, sessDone))
+
+	// Epoch time (time.Unix(0, 0)) is a valid past deadline and must fail even when tokens are full.
+	epochDeadline := func() time.Time { return time.Unix(0, 0) }
+	require.ErrorIs(t, pacer.acquire(1024, epochDeadline, dlNotify, closedCh, sessDone), os.ErrDeadlineExceeded)
+
+	// High memory pressure triggers reclaim callback while preserving forward progress (no deadlock).
+	memBytes.Store(41 << 20)
+	time.Sleep(10 * time.Millisecond)
+	require.NoError(t, pacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
+	require.Eventually(t, func() bool { return reclaimCalls.Load() >= 1 }, time.Second, 5*time.Millisecond)
+
+	// RTT falling back to 0 (e.g. TCP fallback) resets cached RTT instead of retaining stale high RTT.
+	var rttAtomic atomic.Int64
+	rttAtomic.Store(int64(800 * time.Millisecond))
+	rttResetPacer := newUploadPacer(uploadPacerConfig{
+		sampleInterval: time.Millisecond,
+		rttProvider:    func() time.Duration { return time.Duration(rttAtomic.Load()) },
+	})
+	rttResetPacer.mu.Lock()
+	r1, _, _ := rttResetPacer.sampleLocked(time.Now())
+	rttResetPacer.mu.Unlock()
+	assert.Equal(t, 800*time.Millisecond, r1)
+	rttAtomic.Store(0)
+	time.Sleep(5 * time.Millisecond)
+	rttResetPacer.mu.Lock()
+	r2, _, _ := rttResetPacer.sampleLocked(time.Now())
+	rttResetPacer.mu.Unlock()
+	assert.Equal(t, uploadPacerFallbackRTT, r2)
+
+	// Expired write deadline aborts waiting immediately instead of blocking.
+	slowPacer := newUploadPacer(uploadPacerConfig{
+		nominalBudgetBytes: 128 << 10,
+		burstBytes:         1,
+		sampleInterval:     time.Millisecond,
+		rttProvider:        func() time.Duration { return time.Second },
+		memLimitProvider:   func() int64 { return math.MaxInt64 },
+	})
+	pastDeadline := func() time.Time { return time.Now().Add(-time.Millisecond) }
+	err := slowPacer.acquire(32<<10, pastDeadline, dlNotify, closedCh, sessDone)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+
+	// Closing the connection unblocks a paced wait promptly.
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		close(closedCh)
+	}()
+	err = slowPacer.acquire(32<<10, nil, dlNotify, closedCh, sessDone)
+	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+type stubChunkConn struct {
+	net.Conn
+	mu          sync.Mutex
+	chunks      []int
+	shortOnCall int
+	calls       int
+}
+
+func (s *stubChunkConn) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.shortOnCall > 0 && s.calls == s.shortOnCall {
+		return 0, nil
+	}
+	s.chunks = append(s.chunks, len(p))
+	return len(p), nil
+}
+
+func (s *stubChunkConn) Close() error                     { return nil }
+func (s *stubChunkConn) SetDeadline(time.Time) error      { return nil }
+func (s *stubChunkConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestTrackedConnChunkingDynamicDeadlineAndShortWriteGuard(t *testing.T) {
+	ob := &Outbound{}
+	fastPacer := newUploadPacer(uploadPacerConfig{
+		nominalBudgetBytes: 8 << 20,
+		burstBytes:         256 << 10,
+		memLimitProvider:   func() int64 { return math.MaxInt64 },
+	})
+	raw := &stubChunkConn{}
+	conn := ob.wrapConn(raw, nil, fastPacer)
+	defer func() { _ = conn.Close() }()
+
+	n, err := conn.Write(make([]byte, 80<<10))
+	require.NoError(t, err)
+	assert.Equal(t, 80<<10, n)
+	assert.Equal(t, []int{32 << 10, 32 << 10, 16 << 10}, raw.chunks)
+
+	// Zero-byte nil-error underlying write must terminate with io.ErrShortWrite.
+	shortRaw := &stubChunkConn{shortOnCall: 1}
+	shortConn := ob.wrapConn(shortRaw, nil, fastPacer)
+	defer func() { _ = shortConn.Close() }()
+	n, err = shortConn.Write(make([]byte, 1024))
+	assert.Equal(t, 0, n)
+	require.ErrorIs(t, err, io.ErrShortWrite)
+
+	// Dynamically shortening SetWriteDeadline wakes an in-flight paced write immediately.
+	slowPacer := newUploadPacer(uploadPacerConfig{
+		nominalBudgetBytes: 64 << 10,
+		burstBytes:         1,
+		rttProvider:        func() time.Duration { return time.Second },
+		memLimitProvider:   func() int64 { return math.MaxInt64 },
+	})
+	slowConn := ob.wrapConn(&stubChunkConn{}, nil, slowPacer)
+	defer func() { _ = slowConn.Close() }()
+	errCh := make(chan error, 1)
+	go func() {
+		_, wErr := slowConn.Write(make([]byte, 32<<10))
+		errCh <- wErr
+	}()
+	time.Sleep(15 * time.Millisecond)
+	require.NoError(t, slowConn.SetWriteDeadline(time.Now().Add(-time.Millisecond)))
+	select {
+	case wErr := <-errCh:
+		require.ErrorIs(t, wErr, os.ErrDeadlineExceeded)
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("SetWriteDeadline did not wake blocked paced write promptly")
+	}
 }
 
 func BenchmarkTsubasaStreamsThroughputLowMem(b *testing.B) {

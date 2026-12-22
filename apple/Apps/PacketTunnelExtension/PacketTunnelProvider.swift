@@ -386,14 +386,24 @@ extension PacketTunnelProvider {
             context: context
         )
         rollingLogs.append(entry)
-        let redacted = OroLogging.redactText(message)
+        // Reuse entry's already-redacted and length-bounded message/context so sensitive keys never leak to OSLog.
+        let suffix: String
+        if entry.context.isEmpty {
+            suffix = ""
+        } else {
+            let pairs = entry.context.keys.sorted().map { key in
+                "\(key)=\(entry.context[key] ?? "")"
+            }
+            suffix = " [" + pairs.joined(separator: " ") + "]"
+        }
+        let formatted = "\(entry.message)\(suffix)"
         switch level {
         case "error", "fatal":
-            logger.error("\(event, privacy: .public): \(redacted, privacy: .public)")
+            logger.error("\(event, privacy: .public): \(formatted, privacy: .public)")
         case "warn":
-            logger.warning("\(event, privacy: .public): \(redacted, privacy: .public)")
+            logger.warning("\(event, privacy: .public): \(formatted, privacy: .public)")
         default:
-            logger.info("\(event, privacy: .public): \(redacted, privacy: .public)")
+            logger.info("\(event, privacy: .public): \(formatted, privacy: .public)")
         }
     }
 

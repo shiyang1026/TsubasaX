@@ -204,7 +204,15 @@ extension PlatformInterfaceAdapter {
 
     private func schedulePathEvaluation(path: NWPath) {
         stateLock.lock()
+        let isInitial = lastPathSignature.isEmpty
         debounceWorkItem?.cancel()
+        if isInitial {
+            debounceWorkItem = nil
+            stateLock.unlock()
+            // Dispatch the first path immediately so sing-box does not stall on missing default interface at startup.
+            dispatchPathUpdate(path: path)
+            return
+        }
         let item = DispatchWorkItem { [weak self] in
             self?.dispatchPathUpdate(path: path)
         }
@@ -227,13 +235,16 @@ extension PlatformInterfaceAdapter {
         let signature = "\(linkSatisfied)|\(effectiveName)|\(ifaceIndex)|\(path.isExpensive)|\(path.isConstrained)"
 
         stateLock.lock()
+        guard let listener = activeListener else {
+            stateLock.unlock()
+            return false
+        }
         let prev = lastPathSignature
         lastPathSignature = signature
         currentExpensiveInterfaceName = path.isExpensive ? effectiveName : nil
-        let listener = activeListener
         stateLock.unlock()
 
-        guard signature != prev, let listener else { return false }
+        guard signature != prev else { return false }
 
         logBuffer.append(
             level: "info",

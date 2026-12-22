@@ -110,6 +110,8 @@ func TestRenderSystemdUnitsIncludeHardeningDirectives(t *testing.T) {
 		GoMemLimit:     "307MiB",
 	})
 	assert.Contains(t, mainUnit, `Environment="GOMEMLIMIT=307MiB"`)
+	assert.Contains(t, mainUnit, "RuntimeDirectory=oro-node")
+	assert.Contains(t, mainUnit, "RuntimeDirectoryMode=0750")
 	assert.Contains(t, mainUnit, "ProtectSystem=strict")
 	assert.Contains(t, mainUnit, "ProtectKernelTunables=yes")
 	assert.Contains(t, mainUnit, "DeviceAllow=/dev/net/tun rw")

@@ -48,6 +48,51 @@ final class IPv4RouteAndStorageTests: XCTestCase {
         XCTAssertNotNil(recovered.warningMessage)
     }
 
+    func testConfigStoreMigratesLegacyV1GVisorDefaultToSystemAndPreservesV2Override() throws {
+        let dir = try makeTempDir()
+        let store = AppConfigStore(
+            configURL: dir.appendingPathComponent("config.json"),
+            lastGoodURL: dir.appendingPathComponent("config.last-good.json")
+        )
+
+        var legacy = AppConfig(schemaVersion: 1)
+        legacy.settings.mobileNetwork.tunStack = .gvisor
+        legacy.settings.mobileNetwork.includeAllNetworks = false
+        try store.save(legacy)
+
+        let migrated = store.load()
+        XCTAssertEqual(migrated.config.schemaVersion, AppConfig.currentSchemaVersion)
+        XCTAssertEqual(migrated.config.settings.mobileNetwork.tunStack, .system)
+
+        // Explicit user switch back to gVisor on schemaVersion 2 must remain sticky.
+        var explicit = migrated.config
+        explicit.settings.mobileNetwork.tunStack = .gvisor
+        try store.save(explicit)
+
+        let reloaded = store.load()
+        XCTAssertEqual(reloaded.config.settings.mobileNetwork.tunStack, .gvisor)
+
+        // Legacy v1 config with includeAllNetworks enabled must stay on gVisor after migration.
+        var allNetLegacy = AppConfig(schemaVersion: 1)
+        allNetLegacy.settings.mobileNetwork.tunStack = .gvisor
+        allNetLegacy.settings.mobileNetwork.includeAllNetworks = true
+        try store.save(allNetLegacy)
+        let allNetMigrated = store.load()
+        XCTAssertEqual(allNetMigrated.config.schemaVersion, AppConfig.currentSchemaVersion)
+        XCTAssertEqual(allNetMigrated.config.settings.mobileNetwork.tunStack, .gvisor)
+
+        // Corrupted primary recovering from v1 backup must also migrate default gVisor to system.
+        var backupLegacy = AppConfig(schemaVersion: 1)
+        backupLegacy.settings.mobileNetwork.tunStack = .gvisor
+        backupLegacy.settings.mobileNetwork.includeAllNetworks = false
+        try store.markLastGood(backupLegacy)
+        try Data("broken{".utf8).write(to: dir.appendingPathComponent("config.json"))
+        let recoveredMigrated = store.load()
+        XCTAssertTrue(recoveredMigrated.recoveredFromBackup)
+        XCTAssertEqual(recoveredMigrated.config.schemaVersion, AppConfig.currentSchemaVersion)
+        XCTAssertEqual(recoveredMigrated.config.settings.mobileNetwork.tunStack, .system)
+    }
+
     func testRulesetStoreEnforcesBudgetAndRollback() throws {
         let dir = try makeTempDir()
         let store = RulesetStore(directory: dir, maxBudgetBytes: 64)
