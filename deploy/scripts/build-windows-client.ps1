@@ -11,8 +11,29 @@ if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction Sile
     $PSNativeCommandUseErrorActionPreference = $true
 }
 
-if ([string]::IsNullOrWhiteSpace($Version) -or $Version -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$' -or $Version.Contains('..')) {
-    throw "Invalid -Version value '$Version'. Must match ^[0-9A-Za-z][0-9A-Za-z._-]*$ without '..'."
+function Test-AsciiAlnum {
+    param([char]$Ch)
+    return ($Ch -ge '0' -and $Ch -le '9') -or ($Ch -ge 'A' -and $Ch -le 'Z') -or ($Ch -ge 'a' -and $Ch -le 'z')
+}
+
+function Test-SafeVersionToken {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value) -or $Value.Contains("..")) {
+        return $false
+    }
+    if (-not (Test-AsciiAlnum $Value[0])) {
+        return $false
+    }
+    foreach ($ch in $Value.ToCharArray()) {
+        if (-not ((Test-AsciiAlnum $ch) -or $ch -eq '.' -or $ch -eq '_' -or $ch -eq '-')) {
+            return $false
+        }
+    }
+    return $true
+}
+
+if (-not (Test-SafeVersionToken $Version)) {
+    throw "Invalid -Version value '$Version'. Allowed characters: ASCII letters, digits, '.', '_', '-' (starting with alphanumeric, no '..')."
 }
 
 function Invoke-Checked {
@@ -28,14 +49,18 @@ function Invoke-Checked {
 
 function Resolve-NumericVersion {
     param([string]$SemVer)
-    if ($SemVer -match '^v?(\d+)\.(\d+)\.(\d+)') {
-        $major = [int]$Matches[1]
-        $minor = [int]$Matches[2]
-        $patch = [int]$Matches[3]
-        if ($major -gt 65535 -or $minor -gt 65535 -or $patch -gt 65535) {
+    $clean = $SemVer.Trim()
+    if ($clean.StartsWith("v", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $clean = $clean.Substring(1)
+    }
+    $core = $clean.Split('-', 2)[0].Split('+', 2)[0]
+    $parsed = $null
+    if ([Version]::TryParse($core, [ref]$parsed) -and $parsed.Major -ge 0 -and $parsed.Minor -ge 0) {
+        $build = if ($parsed.Build -ge 0) { $parsed.Build } else { 0 }
+        if ($parsed.Major -gt 65535 -or $parsed.Minor -gt 65535 -or $build -gt 65535) {
             throw "Numeric version components in '$SemVer' exceed Win32 uint16 limit (65535)."
         }
-        return "$major.$minor.$patch.0"
+        return "$($parsed.Major).$($parsed.Minor).$build.0"
     }
     return "0.1.0.0"
 }
@@ -68,7 +93,7 @@ function Find-SignTool {
     $kitsRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
     if (Test-Path $kitsRoot) {
         $found = Get-ChildItem -Path $kitsRoot -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Where-Object { $_.Directory.Name -eq "x64" } |
             Sort-Object FullName -Descending |
             Select-Object -First 1
         if ($found) {
@@ -197,11 +222,21 @@ foreach ($bin in @($CoreExe, $HelperExe, $UiExe)) {
     }
 }
 
-$coreVersionMeta = & go version -m $CoreExe
+$coreVersionMeta = @(& go version -m $CoreExe)
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to inspect Go module metadata of $CoreExe (exit code $LASTEXITCODE)."
 }
-$hasTsubasaDep = [bool]($coreVersionMeta | Where-Object { $_ -match '^\s*dep\s+github\.com/AFK-in-RL/tsubasa\b' })
+$depLines = [System.Collections.Generic.List[string]]::new()
+$hasTsubasaDep = $false
+foreach ($metaLine in $coreVersionMeta) {
+    $cols = $metaLine.Trim().Split([char[]]@(' ', "`t"), [System.StringSplitOptions]::RemoveEmptyEntries)
+    if ($cols.Length -ge 2 -and $cols[0] -eq "dep") {
+        $depLines.Add($metaLine)
+        if ($cols[1] -eq "github.com/AFK-in-RL/tsubasa") {
+            $hasTsubasaDep = $true
+        }
+    }
+}
 if ($WithTsubasa -and -not $hasTsubasaDep) {
     throw "Noncommercial tsubasa bundle expected github.com/AFK-in-RL/tsubasa in $CoreExe, but it was not found."
 }
@@ -244,7 +279,6 @@ if ($WithTsubasa) {
         Copy-Item -Force $tsLicense (Join-Path $StagingDir "LICENSE-TSUBASA.txt")
         Copy-Item -Force $tsNotice (Join-Path $StagingDir "NOTICE.txt")
 
-        $deps = $coreVersionMeta | Where-Object { $_ -match "^\s*dep\s+" }
         $thirdParty = @(
             "Third-party notices for Oro Proxy Windows Client v$Version (noncommercial tsubasa bundle)",
             "",
@@ -252,7 +286,7 @@ if ($WithTsubasa) {
             "See LICENSE-TSUBASA.txt and NOTICE.txt in this directory.",
             "",
             "==== Go module dependencies in oro-core.exe ===="
-        ) + $deps
+        ) + $depLines.ToArray()
         Set-Content -Path (Join-Path $StagingDir "THIRD-PARTY-LICENSES.txt") -Value $thirdParty -Encoding UTF8
     } finally {
         Pop-Location

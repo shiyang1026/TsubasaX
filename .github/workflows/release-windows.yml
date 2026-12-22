@@ -118,17 +118,34 @@ jobs:
             return ,$list
           }
 
+          function Parse-LeadingVersion([string]$Text) {
+            $token = $Text.Trim().Split([char[]]@(' ', "`t", '-'), [System.StringSplitOptions]::RemoveEmptyEntries) | Select-Object -First 1
+            $parsed = $null
+            if ($token -and [Version]::TryParse($token, [ref]$parsed)) {
+              return $parsed
+            }
+            return $null
+          }
+
           function Get-IsccVersion([string]$ExePath) {
             # ISCC.exe embeds 0.0.0.0 in its static PE VersionInfo; query the compiler engine directly.
-            $verOut = (& $ExePath '--version' 2>&1 | Out-String)
+            $verLines = @(& $ExePath '--version' 2>&1)
             $global:LASTEXITCODE = 0
-            if ($verOut -match '(?m)^\s*(\d+\.\d+\.\d+)') {
-              return [Version]$Matches[1]
+            foreach ($line in $verLines) {
+              $v = Parse-LeadingVersion ([string]$line)
+              if ($v) { return $v }
             }
-            $engineOut = ('' | & $ExePath '-' 2>&1 | Out-String)
+            $engineLines = @('' | & $ExePath '-' 2>&1)
             $global:LASTEXITCODE = 0
-            if ($engineOut -match '(?i)Compiler engine version:\s*Inno Setup\s+(\d+\.\d+\.\d+)') {
-              return [Version]$Matches[1]
+            foreach ($line in $engineLines) {
+              $text = ([string]$line).Trim()
+              if ($text.StartsWith('Compiler engine version:', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $parts = $text.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+                if ($parts.Length -gt 0) {
+                  $v = Parse-LeadingVersion $parts[$parts.Length - 1]
+                  if ($v) { return $v }
+                }
+              }
             }
             return [Version]'0.0.0'
           }
@@ -176,7 +193,8 @@ jobs:
               }
             }
             if (-not $installed) {
-              $setupUrl = "https://github.com/jrsoftware/issrc/releases/download/is-$($pinnedVer -replace '\.', '_')/innosetup-$pinnedVer.exe"
+              $tagVer = $pinnedVer.Replace('.', '_')
+              $setupUrl = "https://github.com/jrsoftware/issrc/releases/download/is-$tagVer/innosetup-$pinnedVer.exe"
               $tmpInstaller = Join-Path $env:RUNNER_TEMP "innosetup-$pinnedVer.exe"
               Write-Host "Downloading Inno Setup $pinnedVer from $setupUrl..."
               Invoke-WebRequest -Uri $setupUrl -OutFile $tmpInstaller -UseBasicParsing
@@ -207,19 +225,44 @@ jobs:
           WITHOUT_TSUBASA: ${{ inputs.without_tsubasa }}
         run: |
           $ErrorActionPreference = 'Stop'
+          function Test-AsciiAlnum([char]$Ch) {
+            return ($Ch -ge '0' -and $Ch -le '9') -or ($Ch -ge 'A' -and $Ch -le 'Z') -or ($Ch -ge 'a' -and $Ch -le 'z')
+          }
+
+          function Test-SafeToken([string]$Value) {
+            if ([string]::IsNullOrWhiteSpace($Value) -or $Value.Contains('..')) {
+              return $false
+            }
+            if (-not (Test-AsciiAlnum $Value[0])) {
+              return $false
+            }
+            foreach ($ch in $Value.ToCharArray()) {
+              if (-not ((Test-AsciiAlnum $ch) -or $ch -eq '.' -or $ch -eq '_' -or $ch -eq '-')) {
+                return $false
+              }
+            }
+            return $true
+          }
+
           $rawTag = if ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:INPUT_VERSION) {
             $env:INPUT_VERSION.Trim()
           } else {
             $env:REF_NAME.Trim()
           }
-          if ([string]::IsNullOrWhiteSpace($rawTag) -or $rawTag -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$' -or $rawTag.Contains('..')) {
+          if (-not (Test-SafeToken $rawTag)) {
             throw "Invalid release tag or version input: '$rawTag'"
           }
-          $semVer = $rawTag -replace '^windows-v', '' -replace '^v', ''
-          if ([string]::IsNullOrWhiteSpace($semVer) -or $semVer -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$' -or $semVer.Contains('..')) {
+
+          $semVer = $rawTag
+          if ($semVer.StartsWith('windows-v', [System.StringComparison]::Ordinal)) {
+            $semVer = $semVer.Substring('windows-v'.Length)
+          } elseif ($semVer.StartsWith('v', [System.StringComparison]::Ordinal)) {
+            $semVer = $semVer.Substring(1)
+          }
+          if (-not (Test-SafeToken $semVer)) {
             throw "Invalid derived semver: '$semVer'"
           }
-          $isPre = if ($semVer -match '-') { 'true' } else { 'false' }
+          $isPre = if ($semVer.Contains('-')) { 'true' } else { 'false' }
           $bundlePrefix = if ($env:WITHOUT_TSUBASA -eq 'true') {
             "oro-proxy-$semVer-windows-amd64"
           } else {
@@ -256,13 +299,13 @@ jobs:
           if (Test-Path $outDir) {
             Remove-Item -Recurse -Force $outDir
           }
-          $scriptArgs = @(
-            '-Version', $env:SEMVER_VERSION,
-            '-OutDir', $outDir,
-            '-RequireInstaller'
-          )
+          $scriptArgs = @{
+            Version          = $env:SEMVER_VERSION
+            OutDir           = $outDir
+            RequireInstaller = $true
+          }
           if ($env:WITHOUT_TSUBASA -eq 'true') {
-            $scriptArgs += '-WithoutTsubasa'
+            $scriptArgs.WithoutTsubasa = $true
           }
           & '.\deploy\scripts\build-windows-client.ps1' @scriptArgs
           if ($LASTEXITCODE -ne 0) {
@@ -286,18 +329,23 @@ jobs:
             }
           }
 
-          $lines = Get-Content $sumsFile | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          $lines = @(Get-Content $sumsFile | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
           if ($lines.Count -lt 2) {
             throw "Expected at least 2 entries in SHA256SUMS, got $($lines.Count)"
           }
           foreach ($line in $lines) {
-            if ($line -notmatch '^([0-9a-f]{64})\s+(.+)$') {
+            $sepIdx = $line.IndexOf('  ', [System.StringComparison]::Ordinal)
+            if ($sepIdx -ne 64) {
               throw "Malformed SHA256SUMS line: $line"
             }
-            $expectedHash = $Matches[1]
-            $fileName = $Matches[2].Trim()
+            $expectedHash = $line.Substring(0, 64)
+            $hashBytes = [Convert]::FromHexString($expectedHash)
+            if ($hashBytes.Length -ne 32) {
+              throw "Invalid SHA256 digest length in line: $line"
+            }
+            $fileName = $line.Substring(66).Trim()
             $actualHash = (Get-FileHash -Path (Join-Path $outDir $fileName) -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actualHash -ne $expectedHash) {
+            if ($actualHash -ne $expectedHash.ToLowerInvariant()) {
               throw "SHA256 mismatch for $fileName (expected $expectedHash, got $actualHash)"
             }
           }
@@ -359,7 +407,7 @@ jobs:
           $exists = $false
           if ($viewCode -eq 0) {
             $exists = $true
-          } elseif (($viewOut | Out-String) -notmatch 'release not found') {
+          } elseif (-not ($viewOut | Out-String).Contains('release not found', [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "Failed to query GitHub Release status (exit $viewCode): $($viewOut | Out-String)"
           }
 
