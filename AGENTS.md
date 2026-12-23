@@ -45,6 +45,7 @@
 ## 测试与评审
 - 功能实现完成后，必须启动独立 Subagent 执行 Code Review，确保消除所有 P0/P1 缺陷。
 - 提交前本地自测：涉及当前操作系统支持的工具链变更，在请求提交或推送前必须先在本机完成 Format、Lint、单元测试与构建全链路验证，严禁跳过本地验证直接依赖远端 CI 试错；受操作系统限制无法本地编译的平台目标须在汇报中明确说明并交由对应自建 Runner 验证。
+- iOS 真机高频迭代：具备 macOS 主机与 USB 连接的 iOS 设备时，优先触发 `build-ios.yml` 的 `ad-hoc` 模式产出 Release 签名 `.ipa`，经 `gh run download` 与 `ideviceinstaller` 直装验证；功能与性能收口后再触发 `app-store` 模式发布 TestFlight。
 - 每次功能实现与 Review 修复完成后，必须确保通过全部单元测试与 CI/CD 检查。
 - 单元测试面向公开契约、边界条件与故障/异常路径编写（参考 *Software Engineering at Google* 与 SQLite 测试准则），关键解析器与协议边界辅以 Fuzz 或表驱动测试；严禁编写测试内部实现细节、镜像生产逻辑（Tautological Tests）、过度 Mock 或刷覆盖率的冗余测试。
 
