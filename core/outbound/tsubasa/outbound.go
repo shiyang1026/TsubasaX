@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -137,7 +139,7 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLog
 		})
 	}
 	for _, w := range warnings {
-		ob.slogLogger.Warn("clamped tsubasa option for low-memory mode",
+		ob.logWarn("clamped tsubasa option for low-memory mode",
 			logging.KeyEvent, "low_memory_option_clamped",
 			"field", w.Field,
 			"requested", w.Requested,
@@ -355,7 +357,56 @@ func (o *Outbound) teardownSession(sess *activeSession, reason string) {
 		)
 		attrs = append(attrs, pathAttrs...)
 	}
-	o.slogLogger.Info("tsubasa session stopped", attrs...)
+	o.logInfo("tsubasa session stopped", attrs...)
+}
+
+func (o *Outbound) logInfo(msg string, args ...any) {
+	if o.boxLogger != nil {
+		o.boxLogger.Info(formatBoxLogMessage(msg, args))
+		return
+	}
+	if o.slogLogger != nil {
+		o.slogLogger.Info(msg, args...)
+	}
+}
+
+func (o *Outbound) logWarn(msg string, args ...any) {
+	if o.boxLogger != nil {
+		o.boxLogger.Warn(formatBoxLogMessage(msg, args))
+		return
+	}
+	if o.slogLogger != nil {
+		o.slogLogger.Warn(msg, args...)
+	}
+}
+
+func formatBoxLogMessage(msg string, args []any) string {
+	redactedMsg := logging.RedactURI(msg)
+	if len(args) == 0 {
+		return redactedMsg
+	}
+	var b strings.Builder
+	b.WriteString(redactedMsg)
+	for i := 0; i+1 < len(args); i += 2 {
+		key, ok := args[i].(string)
+		if !ok || key == "" {
+			continue
+		}
+		b.WriteByte(' ')
+		b.WriteString(key)
+		b.WriteByte('=')
+		if logging.IsSensitiveKey(key) {
+			b.WriteString(logging.RedactedPlaceholder)
+			continue
+		}
+		switch v := args[i+1].(type) {
+		case float64:
+			b.WriteString(strconv.FormatFloat(v, 'g', 4, 64))
+		default:
+			b.WriteString(logging.RedactURI(fmt.Sprint(v)))
+		}
+	}
+	return b.String()
 }
 
 // acquireSession returns an active session and holds an in-flight dial pin so
@@ -597,7 +648,7 @@ func (o *Outbound) connectSession(parentCtx, dialParentCtx context.Context) (*ac
 			cleanup()
 			return nil, udpErr
 		}
-		o.slogLogger.Warn("udp handshake failed under auto transport, falling back to tcp/tls",
+		o.logWarn("udp handshake failed under auto transport, falling back to tcp/tls",
 			logging.KeyEvent, "fallback_to_tcp",
 			logging.KeyErr, udpErr,
 			"tcp_server", o.cfg.tcpServer,
@@ -835,7 +886,7 @@ func (o *Outbound) triggerRuntimeTCPFallback(parentCtx context.Context, oldSess 
 	if err != nil {
 		sessCancel()
 		_ = orig.Close()
-		o.slogLogger.Warn("runtime tcp fallback dial failed",
+		o.logWarn("runtime tcp fallback dial failed",
 			logging.KeyEvent, "runtime_fallback_failed",
 			logging.KeyErr, err,
 		)
@@ -862,7 +913,7 @@ func (o *Outbound) triggerRuntimeTCPFallback(parentCtx context.Context, oldSess 
 	o.mu.Unlock()
 
 	o.fallbackCount.Add(1)
-	o.slogLogger.Warn("switched active tsubasa session from udp to tcp/tls",
+	o.logWarn("switched active tsubasa session from udp to tcp/tls",
 		logging.KeyEvent, "fallback_to_tcp",
 		"channel_mode", mode,
 		"tcp_server", o.cfg.tcpServer,
@@ -882,7 +933,7 @@ func (o *Outbound) udpChannelMode(cli *relay.Client) string {
 }
 
 func (o *Outbound) logSessionStarted(sess *activeSession) {
-	o.slogLogger.Info("tsubasa session established",
+	o.logInfo("tsubasa session established",
 		logging.KeyEvent, "session_started",
 		"channel_mode", sess.activeMode,
 		"server", o.activeServerAddr(sess),
@@ -911,7 +962,7 @@ func (o *Outbound) activeServerAddr(sess *activeSession) string {
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	sess, releaseDial, err := o.acquireSession(ctx)
 	if err != nil {
-		o.slogLogger.Warn("tsubasa session start failed",
+		o.logWarn("tsubasa session start failed",
 			logging.KeyEvent, "dial_failed",
 			"network", network,
 			"destination", destination.String(),
@@ -944,7 +995,7 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		if o.cfg.udpOverStream && sess.udpClient != nil && sess.udpClient.DatagramsAvailable() {
 			flow, openErr := sess.udpClient.OpenUDP(destination.String())
 			if openErr == nil {
-				return o.wrapConn(&datagramConn{flow: flow, remote: destination.String()}, sess.done(), nil), nil
+				return o.wrapConn(newDatagramConn(flow, destination.String()), sess.done(), nil), nil
 			}
 			if !errors.Is(openErr, relay.ErrNoStreams) {
 				return nil, openErr
@@ -964,7 +1015,7 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	sess, releaseDial, err := o.acquireSession(ctx)
 	if err != nil {
-		o.slogLogger.Warn("tsubasa session start failed for udp",
+		o.logWarn("tsubasa session start failed for udp",
 			logging.KeyEvent, "dial_failed",
 			"network", N.NetworkUDP,
 			"destination", destination.String(),
@@ -1038,18 +1089,17 @@ func (o *Outbound) wrapConn(conn net.Conn, sessDone <-chan struct{}, pacer *uplo
 	o.activeConns.Add(1)
 	o.touchActivity()
 	base := &trackedConn{
-		Conn:     conn,
-		outbound: o,
-		pacer:    pacer,
-		sessDone: sessDone,
-		closedCh: make(chan struct{}),
-		dlNotify: make(chan struct{}, 1),
+		outbound:   o,
+		pacer:      pacer,
+		sessDone:   sessDone,
+		closedCh:   make(chan struct{}),
+		dlNotify:   make(chan struct{}, 1),
+		localAddr:  conn.LocalAddr(),
+		remoteAddr: conn.RemoteAddr(),
 	}
-	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		return &trackedWriteCloserConn{
-			trackedConn: base,
-			closeWriter: cw,
-		}
+	base.conn.Store(&conn)
+	if _, ok := conn.(interface{ CloseWrite() error }); ok {
+		return &trackedWriteCloserConn{trackedConn: base}
 	}
 	return base
 }
@@ -1057,14 +1107,20 @@ func (o *Outbound) wrapConn(conn net.Conn, sessDone <-chan struct{}, pacer *uplo
 func (o *Outbound) wrapPacketConn(pc net.PacketConn) net.PacketConn {
 	o.activeConns.Add(1)
 	o.touchActivity()
-	return &trackedPacketConn{
-		PacketConn: pc,
-		outbound:   o,
+	wrapped := &trackedPacketConn{
+		outbound:  o,
+		localAddr: pc.LocalAddr(),
 	}
+	wrapped.pc.Store(&pc)
+	return wrapped
 }
 
+// trackedConn stores the underlying net.Conn in an atomic pointer and clears it on Close so
+// closed handles cannot pin upstream tsubasa stream buffers or closed rstream.Conn state.
 type trackedConn struct {
-	net.Conn
+	conn          atomic.Pointer[net.Conn]
+	localAddr     net.Addr
+	remoteAddr    net.Addr
 	outbound      *Outbound
 	pacer         *uploadPacer
 	sessDone      <-chan struct{}
@@ -1073,10 +1129,26 @@ type trackedConn struct {
 	deadlineMu    sync.Mutex
 	writeDeadline time.Time
 	once          sync.Once
+	closeErr      error
 }
 
+func (c *trackedConn) loadConn() net.Conn {
+	ptr := c.conn.Load()
+	if ptr == nil {
+		return nil
+	}
+	return *ptr
+}
+
+func (c *trackedConn) LocalAddr() net.Addr  { return c.localAddr }
+func (c *trackedConn) RemoteAddr() net.Addr { return c.remoteAddr }
+
 func (c *trackedConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
+	conn := c.loadConn()
+	if conn == nil {
+		return 0, net.ErrClosed
+	}
+	n, err := conn.Read(p)
 	if n > 0 {
 		c.outbound.touchActivity()
 	}
@@ -1084,8 +1156,12 @@ func (c *trackedConn) Read(p []byte) (int, error) {
 }
 
 func (c *trackedConn) Write(p []byte) (int, error) {
+	conn := c.loadConn()
+	if conn == nil {
+		return 0, net.ErrClosed
+	}
 	if c.pacer == nil || len(p) == 0 {
-		n, err := c.Conn.Write(p)
+		n, err := conn.Write(p)
 		if n > 0 {
 			c.outbound.touchActivity()
 		}
@@ -1098,7 +1174,11 @@ func (c *trackedConn) Write(p []byte) (int, error) {
 		if err := c.pacer.acquire(len(chunk), c.loadWriteDeadline, c.dlNotify, c.closedCh, c.sessDone); err != nil {
 			return total, err
 		}
-		n, err := c.Conn.Write(chunk)
+		conn = c.loadConn()
+		if conn == nil {
+			return total, net.ErrClosed
+		}
+		n, err := conn.Write(chunk)
 		if n > 0 {
 			total += n
 			c.outbound.touchActivity()
@@ -1115,12 +1195,28 @@ func (c *trackedConn) Write(p []byte) (int, error) {
 
 func (c *trackedConn) SetDeadline(t time.Time) error {
 	c.storeWriteDeadline(t)
-	return c.Conn.SetDeadline(t)
+	conn := c.loadConn()
+	if conn == nil {
+		return net.ErrClosed
+	}
+	return conn.SetDeadline(t)
+}
+
+func (c *trackedConn) SetReadDeadline(t time.Time) error {
+	conn := c.loadConn()
+	if conn == nil {
+		return net.ErrClosed
+	}
+	return conn.SetReadDeadline(t)
 }
 
 func (c *trackedConn) SetWriteDeadline(t time.Time) error {
 	c.storeWriteDeadline(t)
-	return c.Conn.SetWriteDeadline(t)
+	conn := c.loadConn()
+	if conn == nil {
+		return net.ErrClosed
+	}
+	return conn.SetWriteDeadline(t)
 }
 
 func (c *trackedConn) storeWriteDeadline(t time.Time) {
@@ -1142,29 +1238,58 @@ func (c *trackedConn) loadWriteDeadline() time.Time {
 
 func (c *trackedConn) Close() error {
 	c.once.Do(func() {
+		defer c.outbound.onConnClosed()
 		close(c.closedCh)
-		c.outbound.onConnClosed()
+		if ptr := c.conn.Swap(nil); ptr != nil {
+			conn := *ptr
+			c.closeErr = conn.Close()
+			// Upstream rstream.Stream.Close() does not stop deadlineTimer until cleared with zero time.
+			_ = conn.SetReadDeadline(time.Time{})
+		}
 	})
-	return c.Conn.Close()
+	return c.closeErr
 }
 
 type trackedWriteCloserConn struct {
 	*trackedConn
-	closeWriter interface{ CloseWrite() error }
 }
 
 func (c *trackedWriteCloserConn) CloseWrite() error {
-	return c.closeWriter.CloseWrite()
+	conn := c.loadConn()
+	if conn == nil {
+		return net.ErrClosed
+	}
+	cw, ok := conn.(interface{ CloseWrite() error })
+	if !ok {
+		return nil
+	}
+	return cw.CloseWrite()
 }
 
 type trackedPacketConn struct {
-	net.PacketConn
-	outbound *Outbound
-	once     sync.Once
+	pc        atomic.Pointer[net.PacketConn]
+	localAddr net.Addr
+	outbound  *Outbound
+	once      sync.Once
+	closeErr  error
 }
 
+func (c *trackedPacketConn) loadPC() net.PacketConn {
+	ptr := c.pc.Load()
+	if ptr == nil {
+		return nil
+	}
+	return *ptr
+}
+
+func (c *trackedPacketConn) LocalAddr() net.Addr { return c.localAddr }
+
 func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	n, addr, err := c.PacketConn.ReadFrom(p)
+	pc := c.loadPC()
+	if pc == nil {
+		return 0, nil, net.ErrClosed
+	}
+	n, addr, err := pc.ReadFrom(p)
 	if n > 0 {
 		c.outbound.touchActivity()
 	}
@@ -1172,25 +1297,82 @@ func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	n, err := c.PacketConn.WriteTo(p, addr)
+	pc := c.loadPC()
+	if pc == nil {
+		return 0, net.ErrClosed
+	}
+	n, err := pc.WriteTo(p, addr)
 	if n > 0 {
 		c.outbound.touchActivity()
 	}
 	return n, err
 }
 
+func (c *trackedPacketConn) SetDeadline(t time.Time) error {
+	pc := c.loadPC()
+	if pc == nil {
+		return net.ErrClosed
+	}
+	return pc.SetDeadline(t)
+}
+
+func (c *trackedPacketConn) SetReadDeadline(t time.Time) error {
+	pc := c.loadPC()
+	if pc == nil {
+		return net.ErrClosed
+	}
+	return pc.SetReadDeadline(t)
+}
+
+func (c *trackedPacketConn) SetWriteDeadline(t time.Time) error {
+	pc := c.loadPC()
+	if pc == nil {
+		return net.ErrClosed
+	}
+	return pc.SetWriteDeadline(t)
+}
+
 func (c *trackedPacketConn) Close() error {
-	c.once.Do(c.outbound.onConnClosed)
-	return c.PacketConn.Close()
+	c.once.Do(func() {
+		defer c.outbound.onConnClosed()
+		if ptr := c.pc.Swap(nil); ptr != nil {
+			pc := *ptr
+			c.closeErr = pc.Close()
+			_ = pc.SetReadDeadline(time.Time{})
+		}
+	})
+	return c.closeErr
 }
 
 type datagramConn struct {
-	flow   relay.DatagramFlow
-	remote string
+	flow     atomic.Pointer[relay.DatagramFlow]
+	remote   string
+	once     sync.Once
+	closeErr error
+}
+
+func newDatagramConn(flow relay.DatagramFlow, remote string) *datagramConn {
+	dc := &datagramConn{remote: remote}
+	if flow != nil {
+		dc.flow.Store(&flow)
+	}
+	return dc
+}
+
+func (c *datagramConn) loadFlow() relay.DatagramFlow {
+	ptr := c.flow.Load()
+	if ptr == nil {
+		return nil
+	}
+	return *ptr
 }
 
 func (c *datagramConn) Read(p []byte) (int, error) {
-	data, err := c.flow.ReadDatagram()
+	flow := c.loadFlow()
+	if flow == nil {
+		return 0, net.ErrClosed
+	}
+	data, err := flow.ReadDatagram()
 	if err != nil {
 		return 0, err
 	}
@@ -1198,18 +1380,48 @@ func (c *datagramConn) Read(p []byte) (int, error) {
 }
 
 func (c *datagramConn) Write(p []byte) (int, error) {
-	if err := c.flow.SendDatagram(p); err != nil && !errors.Is(err, relay.ErrDatagramTooLarge) {
+	flow := c.loadFlow()
+	if flow == nil {
+		return 0, net.ErrClosed
+	}
+	if err := flow.SendDatagram(p); err != nil && !errors.Is(err, relay.ErrDatagramTooLarge) {
 		return 0, err
 	}
 	return len(p), nil
 }
 
-func (c *datagramConn) Close() error                      { return c.flow.Close() }
-func (c *datagramConn) LocalAddr() net.Addr               { return &net.UDPAddr{IP: net.IPv4zero, Port: 0} }
-func (c *datagramConn) RemoteAddr() net.Addr              { return datagramAddr(c.remote) }
-func (c *datagramConn) SetDeadline(t time.Time) error     { return c.flow.SetReadDeadline(t) }
-func (c *datagramConn) SetReadDeadline(t time.Time) error { return c.flow.SetReadDeadline(t) }
-func (c *datagramConn) SetWriteDeadline(time.Time) error  { return nil }
+func (c *datagramConn) Close() error {
+	c.once.Do(func() {
+		if ptr := c.flow.Swap(nil); ptr != nil {
+			flow := *ptr
+			c.closeErr = flow.Close()
+			// Upstream rstream.Stream.Close() leaves deadlineTimer active until cleared with zero time.
+			_ = flow.SetReadDeadline(time.Time{})
+		}
+	})
+	return c.closeErr
+}
+
+func (c *datagramConn) LocalAddr() net.Addr  { return &net.UDPAddr{IP: net.IPv4zero, Port: 0} }
+func (c *datagramConn) RemoteAddr() net.Addr { return datagramAddr(c.remote) }
+
+func (c *datagramConn) SetDeadline(t time.Time) error {
+	flow := c.loadFlow()
+	if flow == nil {
+		return net.ErrClosed
+	}
+	return flow.SetReadDeadline(t)
+}
+
+func (c *datagramConn) SetReadDeadline(t time.Time) error {
+	flow := c.loadFlow()
+	if flow == nil {
+		return net.ErrClosed
+	}
+	return flow.SetReadDeadline(t)
+}
+
+func (c *datagramConn) SetWriteDeadline(time.Time) error { return nil }
 
 type datagramAddr string
 
@@ -1224,13 +1436,15 @@ type datagramPacket struct {
 type datagramPacketConn struct {
 	client *relay.Client
 
-	mu       sync.Mutex
-	flows    map[string]relay.DatagramFlow
-	deadline time.Time
-	dlNotify chan struct{}
-	closed   bool
-	closedCh chan struct{}
-	recvCh   chan datagramPacket
+	mu        sync.Mutex
+	flows     map[string]relay.DatagramFlow
+	deadline  time.Time
+	dlNotify  chan struct{}
+	closed    bool
+	closedCh  chan struct{}
+	recvCh    chan datagramPacket
+	pumpWG    sync.WaitGroup
+	closeOnce sync.Once
 }
 
 func newDatagramPacketConn(client *relay.Client, recvQueue int) *datagramPacketConn {
@@ -1266,15 +1480,16 @@ func (c *datagramPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	key := dest.String()
 
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.client == nil {
 		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
 	flow, ok := c.flows[key]
+	client := c.client
 	c.mu.Unlock()
 
 	if !ok {
-		opened, err := c.client.OpenUDP(key)
+		opened, err := client.OpenUDP(key)
 		if err != nil {
 			return 0, err
 		}
@@ -1282,15 +1497,18 @@ func (c *datagramPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		if c.closed {
 			c.mu.Unlock()
 			_ = opened.Close()
+			_ = opened.SetReadDeadline(time.Time{})
 			return 0, net.ErrClosed
 		}
 		if existing, exists := c.flows[key]; exists {
 			c.mu.Unlock()
 			_ = opened.Close()
+			_ = opened.SetReadDeadline(time.Time{})
 			flow = existing
 		} else {
 			c.flows[key] = opened
 			flow = opened
+			c.pumpWG.Add(1)
 			c.mu.Unlock()
 			go c.pumpFlow(key, cloneRemoteAddr(addr, dest), opened)
 		}
@@ -1305,18 +1523,31 @@ func (c *datagramPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 func (c *datagramPacketConn) pumpFlow(key string, remote net.Addr, flow relay.DatagramFlow) {
 	defer func() {
 		_ = flow.Close()
+		// Clear the 2-minute deadlineTimer so closed streams cannot pin closed rstream.Conn in Go's timer heap.
+		_ = flow.SetReadDeadline(time.Time{})
 		c.mu.Lock()
 		if c.flows[key] == flow {
 			delete(c.flows, key)
 		}
 		c.mu.Unlock()
+		c.pumpWG.Done()
 	}()
 
 	for {
+		select {
+		case <-c.closedCh:
+			return
+		default:
+		}
 		_ = flow.SetReadDeadline(time.Now().Add(udpDatagramFlowTimeout))
 		data, err := flow.ReadDatagram()
 		if err != nil {
 			return
+		}
+		select {
+		case <-c.closedCh:
+			return
+		default:
 		}
 		select {
 		case c.recvCh <- datagramPacket{data: data, from: remote}:
@@ -1373,23 +1604,32 @@ func (c *datagramPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (c *datagramPacketConn) Close() error {
-	c.mu.Lock()
-	if c.closed {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.client = nil
+		close(c.closedCh)
+		flows := make([]relay.DatagramFlow, 0, len(c.flows))
+		for k, f := range c.flows {
+			flows = append(flows, f)
+			delete(c.flows, k)
+		}
 		c.mu.Unlock()
-		return nil
-	}
-	c.closed = true
-	close(c.closedCh)
-	flows := make([]relay.DatagramFlow, 0, len(c.flows))
-	for k, f := range c.flows {
-		flows = append(flows, f)
-		delete(c.flows, k)
-	}
-	c.mu.Unlock()
 
-	for _, f := range flows {
-		_ = f.Close()
-	}
+		for _, f := range flows {
+			_ = f.Close()
+			_ = f.SetReadDeadline(time.Time{})
+		}
+		// Wait for all pumpFlow goroutines to exit and clear their deadline timers before draining recvCh.
+		c.pumpWG.Wait()
+		for {
+			select {
+			case <-c.recvCh:
+			default:
+				return
+			}
+		}
+	})
 	return nil
 }
 

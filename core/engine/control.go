@@ -49,6 +49,8 @@ type StatusMemory struct {
 	AvailableMemory  uint64 `json:"available_memory"`
 	HeapAlloc        uint64 `json:"heap_alloc"`
 	HeapInuse        uint64 `json:"heap_inuse"`
+	HeapIdle         uint64 `json:"heap_idle"`
+	HeapReleased     uint64 `json:"heap_released"`
 	NumGoroutine     int    `json:"num_goroutine"`
 }
 
@@ -207,6 +209,8 @@ func (i *Instance) StatusSnapshot() (StatusSnapshot, error) {
 			AvailableMemory:  memory.Available(),
 			HeapAlloc:        ms.HeapAlloc,
 			HeapInuse:        ms.HeapInuse,
+			HeapIdle:         ms.HeapIdle,
+			HeapReleased:     ms.HeapReleased,
 			NumGoroutine:     runtime.NumGoroutine(),
 		},
 	}

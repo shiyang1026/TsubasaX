@@ -75,6 +75,8 @@ public final class LiveLiboroRuntime: CoreRuntimeProvider, @unchecked Sendable {
             availableMemory: UInt64(max(0, raw.availableMemory)),
             heapAlloc: UInt64(max(0, raw.heapAlloc)),
             heapInuse: UInt64(max(0, raw.heapInuse)),
+            heapIdle: UInt64(max(0, raw.heapIdle)),
+            heapReleased: UInt64(max(0, raw.heapReleased)),
             numGoroutine: Int(raw.numGoroutine)
         )
     }

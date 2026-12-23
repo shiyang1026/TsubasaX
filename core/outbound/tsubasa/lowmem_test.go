@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -517,23 +518,37 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	assert.Zero(t, cdUnbounded)
 	assert.InDelta(t, float64(8<<20)/0.4, rateUnbounded, 1.0)
 
-	// With 26 MiB GOMEMLIMIT (50 MiB iOS NE), watermarks are 36/40/44 MiB so post-download
-	// footprint (<=36 MiB) stays at full speed and scales smoothly under real pressure.
+	// With 26 MiB GOMEMLIMIT (50 MiB iOS NE), watermarks are 32/36/40 MiB so normal traffic
+	// stays at full speed while two-stage linear taper leaves 5 MiB headroom below oom-killer (45 MiB).
 	rateClean, cdClean := pacer.rateBytesPerSec(200*time.Millisecond, 20<<20, 26<<20)
 	assert.Zero(t, cdClean)
 	assert.InDelta(t, float64(8<<20)/0.4, rateClean, 1.0)
-	ratePostDownload, cdPostDownload := pacer.rateBytesPerSec(200*time.Millisecond, 36<<20, 26<<20)
-	assert.Zero(t, cdPostDownload)
-	assert.InDelta(t, rateClean, ratePostDownload, 1.0)
-	rateTaper, cdTaper := pacer.rateBytesPerSec(200*time.Millisecond, 38<<20, 26<<20)
-	assert.Zero(t, cdTaper)
-	assert.InDelta(t, rateClean*(1.0-(1.0-uploadPacerMidScale)*0.5), rateTaper, 1.0)
-	rateMid, cdMid := pacer.rateBytesPerSec(200*time.Millisecond, 40<<20, 26<<20)
+	rateSoftEdge, cdSoftEdge := pacer.rateBytesPerSec(200*time.Millisecond, 32<<20, 26<<20)
+	assert.Zero(t, cdSoftEdge)
+	assert.InDelta(t, rateClean, rateSoftEdge, 1.0)
+	rateSoftMidTaper, cdSoftMidTaper := pacer.rateBytesPerSec(200*time.Millisecond, 34<<20, 26<<20)
+	assert.Zero(t, cdSoftMidTaper)
+	assert.InDelta(t, rateClean*0.625, rateSoftMidTaper, 1.0)
+	rateMid, cdMid := pacer.rateBytesPerSec(200*time.Millisecond, 36<<20, 26<<20)
 	assert.Equal(t, uploadPacerMidReclaimCooldown, cdMid)
-	assert.InDelta(t, rateClean*uploadPacerMidScale, rateMid, 1.0)
-	rateHigh, cdHigh := pacer.rateBytesPerSec(200*time.Millisecond, 44<<20, 26<<20)
+	assert.InDelta(t, rateClean*0.25, rateMid, 1.0)
+	rateMidHighTaper, cdMidHighTaper := pacer.rateBytesPerSec(200*time.Millisecond, 38<<20, 26<<20)
+	assert.Equal(t, uploadPacerMidReclaimCooldown, cdMidHighTaper)
+	assert.InDelta(t, rateClean*0.145, rateMidHighTaper, 1.0)
+	rateHigh, cdHigh := pacer.rateBytesPerSec(200*time.Millisecond, 40<<20, 26<<20)
 	assert.Equal(t, uploadPacerHighReclaimCooldown, cdHigh)
-	assert.InDelta(t, rateClean*uploadPacerHighScale, rateHigh, 1.0)
+	assert.InDelta(t, rateClean*0.04, rateHigh, 1.0)
+
+	// Equal mid and high watermarks must select high scale cleanly without dividing by zero.
+	equalMidHigh := newUploadPacer(uploadPacerConfig{
+		nominalBudgetBytes: 8 << 20,
+		softMemBytes:       32 << 20,
+		midMemBytes:        36 << 20,
+		highMemBytes:       36 << 20,
+	})
+	rateEqualHigh, cdEqualHigh := equalMidHigh.rateBytesPerSec(200*time.Millisecond, 36<<20, 26<<20)
+	assert.Equal(t, uploadPacerHighReclaimCooldown, cdEqualHigh)
+	assert.InDelta(t, rateClean*uploadPacerHighScale, rateEqualHigh, 1.0)
 
 	// Extreme RTT values are clamped cleanly.
 	rMin, _ := pacer.rateBytesPerSec(uploadPacerMinRTT, 20<<20, 26<<20)
@@ -584,7 +599,7 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 			<-reclaimGate
 		},
 	})
-	memBytes.Store(40 << 20)
+	memBytes.Store(36 << 20)
 	require.NoError(t, gatedPacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
 	<-reclaimStarted
 	// Concurrent re-entry while reclaim is in flight must be suppressed even past cooldown.
@@ -595,7 +610,7 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	require.Eventually(t, func() bool { return !gatedPacer.reclaiming.Load() }, time.Second, 5*time.Millisecond)
 
 	// Within mid 5s cooldown, no second reclaim fires; crossing high (1s cooldown) allows earlier reclaim.
-	memBytes.Store(40 << 20)
+	memBytes.Store(36 << 20)
 	gatedPacer.mu.Lock()
 	gatedPacer.lastReclaim = nowFn()
 	gatedPacer.mu.Unlock()
@@ -603,7 +618,7 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	require.NoError(t, gatedPacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
 	assert.Equal(t, int32(1), gatedCalls.Load())
 
-	memBytes.Store(44 << 20)
+	memBytes.Store(40 << 20)
 	advanceClock(100 * time.Millisecond)
 	require.NoError(t, gatedPacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
 	require.Eventually(t, func() bool { return gatedCalls.Load() == 2 }, time.Second, 5*time.Millisecond)
@@ -649,10 +664,13 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 
 type stubChunkConn struct {
 	net.Conn
-	mu          sync.Mutex
-	chunks      []int
-	shortOnCall int
-	calls       int
+	mu                sync.Mutex
+	chunks            []int
+	shortOnCall       int
+	calls             int
+	closes            int
+	lastReadDeadline  time.Time
+	readDeadlineCalls int
 }
 
 func (s *stubChunkConn) Write(p []byte) (int, error) {
@@ -666,9 +684,266 @@ func (s *stubChunkConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *stubChunkConn) Close() error                     { return nil }
-func (s *stubChunkConn) SetDeadline(time.Time) error      { return nil }
-func (s *stubChunkConn) SetWriteDeadline(time.Time) error { return nil }
+func (s *stubChunkConn) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (s *stubChunkConn) Close() error {
+	s.mu.Lock()
+	s.closes++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *stubChunkConn) CloseWrite() error           { return nil }
+func (s *stubChunkConn) LocalAddr() net.Addr         { return datagramAddr("127.0.0.1:1000") }
+func (s *stubChunkConn) RemoteAddr() net.Addr        { return datagramAddr("198.51.100.1:443") }
+func (s *stubChunkConn) SetDeadline(time.Time) error { return nil }
+func (s *stubChunkConn) SetReadDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.lastReadDeadline = t
+	s.readDeadlineCalls++
+	s.mu.Unlock()
+	return nil
+}
+func (s *stubChunkConn) SetWriteDeadline(time.Time) error {
+	return nil
+}
+
+type stubPacketConn struct {
+	mu                sync.Mutex
+	closes            int
+	lastReadDeadline  time.Time
+	readDeadlineCalls int
+}
+
+func (p *stubPacketConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, io.EOF }
+func (p *stubPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	return len(b), nil
+}
+func (p *stubPacketConn) Close() error {
+	p.mu.Lock()
+	p.closes++
+	p.mu.Unlock()
+	return nil
+}
+func (p *stubPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5353}
+}
+func (p *stubPacketConn) SetDeadline(time.Time) error { return nil }
+func (p *stubPacketConn) SetReadDeadline(t time.Time) error {
+	p.mu.Lock()
+	p.lastReadDeadline = t
+	p.readDeadlineCalls++
+	p.mu.Unlock()
+	return nil
+}
+func (p *stubPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+type stubDatagramFlow struct {
+	mu                sync.Mutex
+	closes            atomic.Int32
+	closedCh          chan struct{}
+	closeOnce         sync.Once
+	pending           [][]byte
+	lastReadDeadline  time.Time
+	readDeadlineCalls int
+}
+
+func newStubDatagramFlow(pending ...[]byte) *stubDatagramFlow {
+	return &stubDatagramFlow{
+		closedCh: make(chan struct{}),
+		pending:  pending,
+	}
+}
+
+func (f *stubDatagramFlow) SendDatagram([]byte) error { return nil }
+
+func (f *stubDatagramFlow) ReadDatagram() ([]byte, error) {
+	f.mu.Lock()
+	if len(f.pending) > 0 {
+		pkt := f.pending[0]
+		f.pending = f.pending[1:]
+		f.mu.Unlock()
+		return pkt, nil
+	}
+	f.mu.Unlock()
+	<-f.closedCh
+	return nil, net.ErrClosed
+}
+
+func (f *stubDatagramFlow) SetReadDeadline(t time.Time) error {
+	f.mu.Lock()
+	f.lastReadDeadline = t
+	f.readDeadlineCalls++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *stubDatagramFlow) Close() error {
+	f.closes.Add(1)
+	f.closeOnce.Do(func() { close(f.closedCh) })
+	return nil
+}
+
+type captureBoxLogger struct {
+	boxlog.ContextLogger
+	mu       sync.Mutex
+	messages []string
+}
+
+func (l *captureBoxLogger) Info(args ...any) {
+	l.mu.Lock()
+	l.messages = append(l.messages, "INFO "+fmt.Sprint(args...))
+	l.mu.Unlock()
+}
+
+func (l *captureBoxLogger) Warn(args ...any) {
+	l.mu.Lock()
+	l.messages = append(l.messages, "WARN "+fmt.Sprint(args...))
+	l.mu.Unlock()
+}
+
+func TestClosedWrappersReleaseReferencesAndBridgeBoxLogger(t *testing.T) {
+	ob := &Outbound{}
+	raw := &stubChunkConn{}
+	wrapped := ob.wrapConn(raw, nil, nil)
+	wc, ok := wrapped.(*trackedWriteCloserConn)
+	require.True(t, ok)
+
+	require.NoError(t, wrapped.SetReadDeadline(time.Now().Add(time.Minute)))
+	require.NoError(t, wrapped.Close())
+	require.NoError(t, wrapped.Close())
+	assert.Equal(t, 1, raw.closes)
+	assert.True(t, raw.lastReadDeadline.IsZero(), "Close must clear upstream read deadline timer")
+	assert.Nil(t, wc.conn.Load(), "Close must release underlying net.Conn pointer")
+	assert.Equal(t, int64(0), ob.activeConns.Load())
+	assert.Equal(t, "127.0.0.1:1000", wrapped.LocalAddr().String())
+	assert.Equal(t, "198.51.100.1:443", wrapped.RemoteAddr().String())
+	_, err := wrapped.Read(make([]byte, 8))
+	require.ErrorIs(t, err, net.ErrClosed)
+	_, err = wrapped.Write([]byte("x"))
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.ErrorIs(t, wc.CloseWrite(), net.ErrClosed)
+	require.ErrorIs(t, wrapped.SetDeadline(time.Now()), net.ErrClosed)
+	require.ErrorIs(t, wrapped.SetReadDeadline(time.Now()), net.ErrClosed)
+	require.ErrorIs(t, wrapped.SetWriteDeadline(time.Now()), net.ErrClosed)
+
+	rawPC := &stubPacketConn{}
+	wrappedPC := ob.wrapPacketConn(rawPC)
+	tpc, ok := wrappedPC.(*trackedPacketConn)
+	require.True(t, ok)
+	require.NoError(t, wrappedPC.SetReadDeadline(time.Now().Add(time.Minute)))
+	require.NoError(t, wrappedPC.Close())
+	require.NoError(t, wrappedPC.Close())
+	assert.Equal(t, 1, rawPC.closes)
+	assert.True(t, rawPC.lastReadDeadline.IsZero())
+	assert.Nil(t, tpc.pc.Load())
+	assert.Equal(t, int64(0), ob.activeConns.Load())
+	assert.Equal(t, "127.0.0.1:5353", wrappedPC.LocalAddr().String())
+	_, _, err = wrappedPC.ReadFrom(make([]byte, 8))
+	require.ErrorIs(t, err, net.ErrClosed)
+	_, err = wrappedPC.WriteTo([]byte("x"), &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 53})
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.ErrorIs(t, wrappedPC.SetDeadline(time.Now()), net.ErrClosed)
+	require.ErrorIs(t, wrappedPC.SetReadDeadline(time.Now()), net.ErrClosed)
+	require.ErrorIs(t, wrappedPC.SetWriteDeadline(time.Now()), net.ErrClosed)
+
+	flow := newStubDatagramFlow()
+	dc := newDatagramConn(flow, "198.51.100.1:53")
+	require.NoError(t, dc.SetReadDeadline(time.Now().Add(time.Minute)))
+	require.NoError(t, dc.Close())
+	require.NoError(t, dc.Close())
+	assert.Equal(t, int32(1), flow.closes.Load())
+	assert.True(t, flow.lastReadDeadline.IsZero(), "datagramConn.Close must clear upstream deadline timer")
+	assert.Nil(t, dc.flow.Load())
+	_, err = dc.Write([]byte("dns"))
+	require.ErrorIs(t, err, net.ErrClosed)
+
+	// Verify datagramPacketConn.Close waits for active pumpFlow goroutines, clears their
+	// 2-minute deadline timers, and leaves recvCh completely drained without post-close writes.
+	dpc := newDatagramPacketConn(&relay.Client{}, 4)
+	pumpedFlow := newStubDatagramFlow([]byte("pkt-1"), []byte("pkt-2"), []byte("pkt-3"))
+	dpc.mu.Lock()
+	dpc.flows["198.51.100.1:53"] = pumpedFlow
+	dpc.pumpWG.Add(1)
+	dpc.mu.Unlock()
+	go dpc.pumpFlow("198.51.100.1:53", &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 53}, pumpedFlow)
+	require.Eventually(t, func() bool {
+		pumpedFlow.mu.Lock()
+		defer pumpedFlow.mu.Unlock()
+		return pumpedFlow.readDeadlineCalls > 0
+	}, time.Second, 2*time.Millisecond)
+
+	var closeWG sync.WaitGroup
+	for range 3 {
+		closeWG.Go(func() {
+			assert.NoError(t, dpc.Close())
+		})
+	}
+	closeWG.Wait()
+
+	assert.Nil(t, dpc.client)
+	assert.Empty(t, dpc.recvCh)
+	pumpedFlow.mu.Lock()
+	assert.True(t, pumpedFlow.lastReadDeadline.IsZero(), "pumpFlow teardown must clear deadline timer")
+	pumpedFlow.mu.Unlock()
+	_, err = dpc.WriteTo([]byte("x"), &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 53})
+	require.ErrorIs(t, err, net.ErrClosed)
+
+	// Verify formatBoxLogMessage redacts sensitive keys and embedded URI credentials.
+	formatted := formatBoxLogMessage("dial failed for https://user:topsecret@example.com/sub?token=abc", []any{
+		"psk", "deadbeef",
+		"password", "hunter2",
+		"err", "connect tsubasa://secretpass@198.51.100.1:8443?pin=1234",
+		"btlbw_mbps", 95.6789,
+	})
+	assert.NotContains(t, formatted, "topsecret")
+	assert.NotContains(t, formatted, "deadbeef")
+	assert.NotContains(t, formatted, "hunter2")
+	assert.NotContains(t, formatted, "secretpass")
+	assert.Contains(t, formatted, "psk=[REDACTED]")
+	assert.Contains(t, formatted, "password=[REDACTED]")
+	assert.Contains(t, formatted, "btlbw_mbps=95.68")
+
+	// Verify session lifecycle logs are forwarded to boxLogger for iOS OSLog/ring-buffer visibility.
+	withLowMemoryOverride(t, true)
+	pskBytes, pskHex := makeTestPSK(0x88)
+	relayAddr, echoAddr, stop := startLocalRelayAndEcho(t, pskBytes)
+	defer stop()
+
+	capture := &captureBoxLogger{ContextLogger: boxlog.NewNOPFactory().NewLogger("cap")}
+	fecOff := false
+	calibOff := false
+	pmtuOff := false
+	rawOb, err := NewOutbound(context.Background(), nil, capture, "ts-log-bridge", Options{
+		Server:      relayAddr,
+		PSK:         pskHex,
+		FEC:         &fecOff,
+		Calibrate:   &calibOff,
+		PMTU:        &pmtuOff,
+		IdleTimeout: badoption.Duration(20 * time.Second),
+	})
+	require.NoError(t, err)
+	logOb := rawOb.(*Outbound)
+	scope := adapter.NewScope(context.Background(), boxlog.NewNOPFactory().NewLogger("scope"))
+	require.NoError(t, logOb.Start(adapter.StartStateInitialize, scope))
+	require.NoError(t, logOb.Start(adapter.StartStateStart, scope))
+	conn, err := logOb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr(echoAddr))
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	require.NoError(t, logOb.Close())
+
+	capture.mu.Lock()
+	joined := bytes.Join(func() [][]byte {
+		out := make([][]byte, 0, len(capture.messages))
+		for _, m := range capture.messages {
+			out = append(out, []byte(m))
+		}
+		return out
+	}(), []byte("\n"))
+	capture.mu.Unlock()
+	assert.Contains(t, string(joined), "session_started")
+	assert.Contains(t, string(joined), "session_stopped")
+}
 
 func TestTrackedConnChunkingDynamicDeadlineAndShortWriteGuard(t *testing.T) {
 	ob := &Outbound{}

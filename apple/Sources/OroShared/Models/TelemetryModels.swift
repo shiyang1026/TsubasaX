@@ -29,6 +29,8 @@ public struct MemoryStatsSnapshot: Codable, Sendable, Equatable {
     public let availableMemory: UInt64
     public let heapAlloc: UInt64
     public let heapInuse: UInt64
+    public let heapIdle: UInt64
+    public let heapReleased: UInt64
     public let numGoroutine: Int
 
     enum CodingKeys: String, CodingKey {
@@ -36,6 +38,8 @@ public struct MemoryStatsSnapshot: Codable, Sendable, Equatable {
         case availableMemory = "available_memory"
         case heapAlloc = "heap_alloc"
         case heapInuse = "heap_inuse"
+        case heapIdle = "heap_idle"
+        case heapReleased = "heap_released"
         case numGoroutine = "num_goroutine"
     }
 
@@ -44,13 +48,28 @@ public struct MemoryStatsSnapshot: Codable, Sendable, Equatable {
         availableMemory: UInt64 = 0,
         heapAlloc: UInt64 = 0,
         heapInuse: UInt64 = 0,
+        heapIdle: UInt64 = 0,
+        heapReleased: UInt64 = 0,
         numGoroutine: Int = 0
     ) {
         self.processFootprint = processFootprint
         self.availableMemory = availableMemory
         self.heapAlloc = heapAlloc
         self.heapInuse = heapInuse
+        self.heapIdle = heapIdle
+        self.heapReleased = heapReleased
         self.numGoroutine = numGoroutine
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        processFootprint = try container.decodeIfPresent(UInt64.self, forKey: .processFootprint) ?? 0
+        availableMemory = try container.decodeIfPresent(UInt64.self, forKey: .availableMemory) ?? 0
+        heapAlloc = try container.decodeIfPresent(UInt64.self, forKey: .heapAlloc) ?? 0
+        heapInuse = try container.decodeIfPresent(UInt64.self, forKey: .heapInuse) ?? 0
+        heapIdle = try container.decodeIfPresent(UInt64.self, forKey: .heapIdle) ?? 0
+        heapReleased = try container.decodeIfPresent(UInt64.self, forKey: .heapReleased) ?? 0
+        numGoroutine = try container.decodeIfPresent(Int.self, forKey: .numGoroutine) ?? 0
     }
 }
 

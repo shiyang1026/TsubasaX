@@ -204,8 +204,14 @@ extension PacketTunnelProvider {
 
             startMemoryPressureMonitor()
             startMemorySampler()
-            publishStatusSnapshot(state: .connected)
-            recordLog(level: "info", event: "tunnel_started", message: "PacketTunnel 已就绪")
+            let startStats = currentMemoryStats()
+            publishStatusSnapshot(state: .connected, footprintBytes: startStats.processFootprint)
+            recordLog(
+                level: "info",
+                event: "tunnel_started",
+                message: "PacketTunnel 已就绪",
+                context: memoryContext(from: startStats)
+            )
             completionHandler(nil)
         } catch {
             let desc = OroLogging.redactText(error.localizedDescription)
@@ -272,12 +278,15 @@ extension PacketTunnelProvider {
             try? handle.close()
         }
 
-        let footprint = currentFootprint()
+        let stopStats = currentMemoryStats()
+        for (key, value) in memoryContext(from: stopStats) {
+            stopContext[key] = value
+        }
         stateCoordinator.markExtensionCleanStop(
             stopReason: reason.rawValue,
-            lastFootprintBytes: footprint
+            lastFootprintBytes: stopStats.processFootprint
         )
-        publishStatusSnapshot(state: .disconnected)
+        publishStatusSnapshot(state: .disconnected, footprintBytes: stopStats.processFootprint)
         recordLog(
             level: "info",
             event: "tunnel_stopped",
@@ -322,16 +331,29 @@ extension PacketTunnelProvider {
     }
 
     private func sampleMemoryFootprint() {
-        let footprint = currentFootprint()
+        let stats = currentMemoryStats()
+        let footprint = stats.processFootprint
         stateCoordinator.updateRunningFootprint(footprint)
         if footprint >= UInt64(OroConstants.extensionMemoryCriticalBytes) {
-            triggerMemoryReclaim(level: .critical, origin: "footprint_threshold_critical")
+            triggerMemoryReclaim(
+                level: .critical,
+                origin: "footprint_threshold_critical",
+                preSampledStats: stats
+            )
         } else if footprint >= UInt64(OroConstants.extensionMemoryWarningBytes) {
-            triggerMemoryReclaim(level: .warning, origin: "footprint_threshold_warning")
+            triggerMemoryReclaim(
+                level: .warning,
+                origin: "footprint_threshold_warning",
+                preSampledStats: stats
+            )
         }
     }
 
-    private func triggerMemoryReclaim(level: CoreMemoryPressureLevel, origin: String) {
+    private func triggerMemoryReclaim(
+        level: CoreMemoryPressureLevel,
+        origin: String,
+        preSampledStats: MemoryStatsSnapshot? = nil
+    ) {
         let now = Date()
         switch level {
         case .critical:
@@ -344,38 +366,61 @@ extension PacketTunnelProvider {
             return
         }
 
-        let before = currentFootprint()
+        let beforeStats = preSampledStats ?? currentMemoryStats()
         currentServiceHandle()?.handleMemoryPressure(level)
-        let after = currentFootprint()
-        stateCoordinator.updateRunningFootprint(after)
+        let afterStats = currentMemoryStats()
+        stateCoordinator.updateRunningFootprint(afterStats.processFootprint)
+        var context = memoryContext(from: afterStats)
+        context["origin"] = origin
+        context["level"] = "\(level.rawValue)"
+        context["before"] = ByteRateFormatter.formatBytes(beforeStats.processFootprint)
+        context["after"] = ByteRateFormatter.formatBytes(afterStats.processFootprint)
+        context["before_inuse"] = ByteRateFormatter.formatBytes(beforeStats.heapInuse)
+        context["before_idle"] = ByteRateFormatter.formatBytes(beforeStats.heapIdle)
+        context.removeValue(forKey: "footprint")
         recordLog(
             level: level == .critical ? "error" : "warn",
             event: "memory_pressure_reclaim",
             message: "执行内存压力回收",
-            context: [
-                "origin": origin,
-                "level": "\(level.rawValue)",
-                "before": ByteRateFormatter.formatBytes(before),
-                "after": ByteRateFormatter.formatBytes(after),
-            ]
+            context: context
         )
     }
 
-    private func currentFootprint() -> UInt64 {
+    private func currentMemoryStats() -> MemoryStatsSnapshot {
         #if canImport(Liboro)
-        return runtime.readMemoryStats().processFootprint
+        return runtime.readMemoryStats()
         #else
-        return 0
+        return MemoryStatsSnapshot()
         #endif
     }
 
-    private func publishStatusSnapshot(state: ConnectionLifecycleState, lastError: String? = nil) {
+    private func memoryContext(from stats: MemoryStatsSnapshot) -> [String: String] {
+        [
+            "footprint": ByteRateFormatter.formatBytes(stats.processFootprint),
+            "heap_alloc": ByteRateFormatter.formatBytes(stats.heapAlloc),
+            "heap_inuse": ByteRateFormatter.formatBytes(stats.heapInuse),
+            "heap_idle": ByteRateFormatter.formatBytes(stats.heapIdle),
+            "heap_rel": ByteRateFormatter.formatBytes(stats.heapReleased),
+            "avail": ByteRateFormatter.formatBytes(stats.availableMemory),
+            "goroutines": "\(stats.numGoroutine)",
+        ]
+    }
+
+    private func currentFootprint() -> UInt64 {
+        currentMemoryStats().processFootprint
+    }
+
+    private func publishStatusSnapshot(
+        state: ConnectionLifecycleState,
+        lastError: String? = nil,
+        footprintBytes: UInt64? = nil
+    ) {
         stateCoordinator.writeStatusSnapshot(
             TunnelSharedStatusSnapshot(
                 state: state,
                 outboundMode: readOutboundMode(),
                 selectedDefault: readSelectedDefault(),
-                processFootprintBytes: currentFootprint(),
+                processFootprintBytes: footprintBytes ?? currentFootprint(),
                 lastError: lastError
             )
         )

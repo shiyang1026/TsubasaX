@@ -133,6 +133,20 @@ final class AppMessageRouterTests: XCTestCase {
         let snap = try AtomicFileStore.makeDefaultDecoder().decode(CoreStatusSnapshot.self, from: Data(json.utf8))
         XCTAssertEqual(snap.selectedDefault, "Tokyo")
         XCTAssertEqual(snap.tsubasa?.outbounds.count, 0)
+        XCTAssertEqual(snap.memory.heapIdle, 0)
+        XCTAssertEqual(snap.memory.heapReleased, 0)
+
+        let fullMemoryJSON = """
+        {"process_footprint":4096,"available_memory":8192,"heap_alloc":1024,\
+        "heap_inuse":2048,"heap_idle":512,"heap_released":256,"num_goroutine":14}
+        """
+        let mem = try AtomicFileStore.makeDefaultDecoder().decode(
+            MemoryStatsSnapshot.self,
+            from: Data(fullMemoryJSON.utf8)
+        )
+        XCTAssertEqual(mem.heapIdle, 512)
+        XCTAssertEqual(mem.heapReleased, 256)
+        XCTAssertEqual(mem.numGoroutine, 14)
     }
 
     private struct StopSnapshotFixture {

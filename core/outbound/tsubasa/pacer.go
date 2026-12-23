@@ -19,20 +19,21 @@ const (
 	uploadPacerMaxRTT              = 2 * time.Second
 	uploadPacerBurstBytes          = 256 << 10
 	uploadPacerWriteChunk          = 32 << 10
-	uploadPacerSampleInterval      = 50 * time.Millisecond
+	uploadPacerSampleInterval      = 25 * time.Millisecond
 	uploadPacerMaxDebtWait         = 100 * time.Millisecond
 	uploadPacerBackoffSlice        = 20 * time.Millisecond
 	uploadPacerMidReclaimCooldown  = 5 * time.Second
 	uploadPacerHighReclaimCooldown = time.Second
 
 	// Offsets above GOMEMLIMIT (26 MiB on 50 MiB iOS NE) target total process phys_footprint:
-	// 36 MiB soft (full rate), 40 MiB mid (0.40x + async reclaim), 44 MiB high (0.10x floor).
-	uploadPacerSoftOffsetBytes uint64 = 10 << 20
-	uploadPacerMidOffsetBytes  uint64 = 14 << 20
-	uploadPacerHighOffsetBytes uint64 = 18 << 20
+	// 32 MiB soft (full rate), 36 MiB mid (0.25x + async reclaim), 40 MiB high (0.04x brake,
+	// leaving 5 MiB headroom below sing-box oom-killer's 45 MiB ResetNetwork cliff).
+	uploadPacerSoftOffsetBytes uint64 = 6 << 20
+	uploadPacerMidOffsetBytes  uint64 = 10 << 20
+	uploadPacerHighOffsetBytes uint64 = 14 << 20
 
-	uploadPacerMidScale  = 0.40
-	uploadPacerHighScale = 0.10
+	uploadPacerMidScale  = 0.25
+	uploadPacerHighScale = 0.04
 )
 
 type uploadPacerConfig struct {
@@ -137,7 +138,8 @@ func (p *uploadPacer) rateBytesPerSec(rtt time.Duration, memBytes uint64, memLim
 			scale = uploadPacerHighScale
 			reclaimCooldown = uploadPacerHighReclaimCooldown
 		case memBytes >= mid:
-			scale = uploadPacerMidScale
+			frac := float64(memBytes-mid) / float64(high-mid)
+			scale = uploadPacerMidScale - (uploadPacerMidScale-uploadPacerHighScale)*frac
 			reclaimCooldown = uploadPacerMidReclaimCooldown
 		case memBytes > soft:
 			frac := float64(memBytes-soft) / float64(mid-soft)
