@@ -45,10 +45,13 @@ const (
 	TransportFakeTCP     = "faketcp"
 	TransportFakeTCPAuto = "faketcp-auto"
 
-	lowMemDefaultStreamWindow     uint64        = 2 << 20
-	lowMemMaxStreamWindow         uint64        = 4 << 20
-	lowMemDefaultConnWindow       uint64        = 5 << 20
-	lowMemMaxConnWindow           uint64        = 8 << 20
+	// Upstream stripe.go bounds receive store at recvCap = 2*ConnWindow + 4 MiB; capping ConnWindow
+	// at 10 MiB keeps recvCap (24 MiB) below the 26 MiB GOMEMLIMIT while covering 15-20% loss repair
+	// gaps at ~190 ms RTT, and 4 MiB default StreamWindow (40%) preserves multi-stream isolation.
+	lowMemDefaultStreamWindow     uint64        = 4 << 20
+	lowMemMaxStreamWindow         uint64        = 5 << 20
+	lowMemDefaultConnWindow       uint64        = 10 << 20
+	lowMemMaxConnWindow           uint64        = 10 << 20
 	lowMemDefaultStreamSendBuffer int           = 64 << 10
 	lowMemMaxStreamSendBuffer     int           = 128 << 10
 	lowMemMaxPaths                int           = 4
