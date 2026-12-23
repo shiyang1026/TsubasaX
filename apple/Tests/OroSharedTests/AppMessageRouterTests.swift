@@ -135,19 +135,21 @@ final class AppMessageRouterTests: XCTestCase {
         XCTAssertEqual(snap.tsubasa?.outbounds.count, 0)
     }
 
-    private func makeStopSnapshotJSON(
-        uploadTotal: Int,
-        downloadTotal: Int,
-        bytesUp: Int,
-        bytesDown: Int,
-        lossRate: Double,
-        pathJSON: String
-    ) -> String {
+    private struct StopSnapshotFixture {
+        let uploadTotal: Int
+        let downloadTotal: Int
+        let bytesUp: Int
+        let bytesDown: Int
+        let lossRate: Double
+        let pathJSON: String
+    }
+
+    private func makeStopSnapshotJSON(_ fixture: StopSnapshotFixture) -> String {
         """
         {
             "mode": "Rule",
-            "upload_total": \(uploadTotal),
-            "download_total": \(downloadTotal),
+            "upload_total": \(fixture.uploadTotal),
+            "download_total": \(fixture.downloadTotal),
             "active_connections": 2,
             "selected_default": "Leaseweb-US",
             "memory": {
@@ -172,20 +174,20 @@ final class AppMessageRouterTests: XCTestCase {
                         "rtt_ms": 148.4,
                         "min_rtt_ms": 141.2,
                         "btlbw_mbps": 124.56,
-                        "loss_rate": \(lossRate),
+                        "loss_rate": \(fixture.lossRate),
                         "fec_enabled": false,
                         "harq_enabled": false,
                         "fec_delivered": 0,
                         "fec_recovered": 0,
                         "fec_repair_rate": 0,
                         "max_wire": 1452,
-                        "bytes_up": \(bytesUp),
-                        "bytes_down": \(bytesDown),
+                        "bytes_up": \(fixture.bytesUp),
+                        "bytes_down": \(fixture.bytesDown),
                         "secured": true,
                         "active_server": "23.80.91.63:443",
                         "quiesce_count": 0,
                         "fallback_count": 0,
-                        "paths": [\(pathJSON)]
+                        "paths": [\(fixture.pathJSON)]
                     }]
                 }
             }
@@ -198,14 +200,14 @@ final class AppMessageRouterTests: XCTestCase {
         {"id":0,"active":true,"dead":false,"rtt_ms":141.2,"loss_rate":0.032,\
         "known":true,"loss_in_rate":0.008,"in_known":true,"pressed":true,"sent":1500,"received":1488}
         """
-        let json = makeStopSnapshotJSON(
+        let json = makeStopSnapshotJSON(StopSnapshotFixture(
             uploadTotal: 1_000_000,
             downloadTotal: 2_000_000,
             bytesUp: 2_110_000,
             bytesDown: 2_180_000,
             lossRate: 0.032,
             pathJSON: pathJSON
-        )
+        ))
         let snap = try AtomicFileStore.makeDefaultDecoder().decode(CoreStatusSnapshot.self, from: Data(json.utf8))
         let ctx = snap.tunnelStopLogContext(stopReason: 2)
         XCTAssertEqual(ctx["reason"], "2")
@@ -234,14 +236,14 @@ final class AppMessageRouterTests: XCTestCase {
         {"id":0,"active":true,"dead":false,"rtt_ms":138.0,\
         "known":true,"in_known":true,"pressed":false,"sent":400,"received":400}
         """
-        let json = makeStopSnapshotJSON(
+        let json = makeStopSnapshotJSON(StopSnapshotFixture(
             uploadTotal: 500_000,
             downloadTotal: 500_000,
             bytesUp: 520_000,
             bytesDown: 510_000,
             lossRate: 0,
             pathJSON: zeroPathJSON
-        )
+        ))
         let snap = try AtomicFileStore.makeDefaultDecoder().decode(CoreStatusSnapshot.self, from: Data(json.utf8))
         let ctx = snap.tunnelStopLogContext(stopReason: 1)
         XCTAssertEqual(ctx["path_loss_out_pct"], "0.00%")
