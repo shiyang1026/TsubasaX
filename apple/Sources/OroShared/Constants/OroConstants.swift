@@ -43,8 +43,8 @@ public enum OroConstants {
     public static let extensionMemoryHardLimitMiB = 50
     public static let extensionMemorySafetyMarginMiB = 5
     public static let extensionMemoryHardLimitBytes = Int64(extensionMemoryHardLimitMiB) * 1024 * 1024
-    public static let extensionMemoryWarningBytes: Int64 = 36 * 1024 * 1024
-    public static let extensionMemoryCriticalBytes: Int64 = 41 * 1024 * 1024
+    public static let extensionMemoryWarningBytes: Int64 = 38 * 1024 * 1024
+    public static let extensionMemoryCriticalBytes: Int64 = 43 * 1024 * 1024
 
     public static let reservedOutboundTags: Set<String> = [
         outboundDirect,

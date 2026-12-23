@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -435,4 +436,10 @@ func TestSlogPlatformWriterRedactsSecrets(t *testing.T) {
 	assert.NotContains(t, raw, "secret-psk")
 	assert.NotContains(t, raw, "relay-pass")
 	assert.Contains(t, record["msg"], "[REDACTED]@198.51.100.10:15300?via=[REDACTED]")
+}
+
+func TestReclaimOSMemoryEnforcesCooldownAndAllowsZeroCooldown(t *testing.T) {
+	assert.True(t, engine.ReclaimOSMemory(0))
+	assert.False(t, engine.ReclaimOSMemory(time.Hour), "reclaim within active cooldown must be suppressed")
+	assert.True(t, engine.ReclaimOSMemory(0), "explicit zero-cooldown reclaim must execute")
 }

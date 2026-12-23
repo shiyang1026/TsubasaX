@@ -33,11 +33,16 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
     private let monitorQueue = DispatchQueue(label: "ai.allreal.oroproxy.path-monitor", qos: .utility)
 
     private let stateLock = NSLock()
+    private let listenerLock = NSLock()
     private var nwMonitor: NWPathMonitor?
     private var activeListener: (any LiboroInterfaceUpdateListenerProtocol)?
     private var debounceWorkItem: DispatchWorkItem?
-    private var lastPathSignature = ""
+    private var debounceGeneration: UInt64 = 0
+    private var planner = NetworkPathTransitionPlanner(debounceMilliseconds: 400)
     private var currentExpensiveInterfaceName: String?
+    private var startupCompleted = true
+    private var latestStartupResolved: ResolvedDefaultInterface?
+    private var startupSemaphore: DispatchSemaphore?
 
     init(
         provider: NEPacketTunnelProvider,
@@ -107,7 +112,7 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
             throw makeAdapterError(code: 2002, message: "TUN 配置参数为空")
         }
 
-        let settings = try buildTunnelSettings(options: options)
+        let settings = try TunnelNetworkSettingsBuilder.build(options: options, metadata: metadata)
         let semaphore = DispatchSemaphore(value: 0)
         let errorBox = SendableErrorBox()
 
@@ -151,21 +156,37 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
     }
 
     func startDefaultInterfaceMonitor(_ listener: (any LiboroInterfaceUpdateListenerProtocol)?) throws {
-        stateLock.lock()
-        activeListener = listener
-        stateLock.unlock()
+        guard let listener else { return }
 
         // Exclude .other interfaces so the tunnel's own utun interface does not shadow physical path changes.
         let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
+        let semaphore = DispatchSemaphore(value: 0)
+
+        stateLock.lock()
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+        debounceGeneration &+= 1
+        nwMonitor?.cancel()
+        let previousSemaphore = startupSemaphore
+        nwMonitor = monitor
+        activeListener = listener
+        planner.reset()
+        currentExpensiveInterfaceName = nil
+        startupCompleted = false
+        latestStartupResolved = nil
+        startupSemaphore = semaphore
+        stateLock.unlock()
+        previousSemaphore?.signal()
+
         monitor.pathUpdateHandler = { [weak self] path in
-            self?.schedulePathEvaluation(path: path)
+            self?.handleMonitorPathUpdate(path, monitor: monitor)
         }
         monitor.start(queue: monitorQueue)
 
-        stateLock.lock()
-        nwMonitor?.cancel()
-        nwMonitor = monitor
-        stateLock.unlock()
+        // Synchronously await an initial usable physical interface before sing-box enters StartStatePostStart,
+        // absorbing transient Wi-Fi -> Cellular handoffs without stalling Airplane Mode indefinitely.
+        _ = semaphore.wait(timeout: .now() + .milliseconds(1200))
+        commitStartupInterface(for: monitor)
     }
 
     func closeDefaultInterfaceMonitor(_: (any LiboroInterfaceUpdateListenerProtocol)?) throws {
@@ -178,282 +199,214 @@ extension PlatformInterfaceAdapter {
         stateLock.lock()
         debounceWorkItem?.cancel()
         debounceWorkItem = nil
+        debounceGeneration &+= 1
         nwMonitor?.cancel()
         nwMonitor = nil
         activeListener = nil
-        lastPathSignature = ""
+        planner.reset()
+        currentExpensiveInterfaceName = nil
+        startupCompleted = true
+        latestStartupResolved = nil
+        let pendingSemaphore = startupSemaphore
+        startupSemaphore = nil
         stateLock.unlock()
+        pendingSemaphore?.signal()
+
+        // Drain any in-flight listener.updateDefaultInterface callback before returning to stopTunnel/close.
+        listenerLock.lock()
+        listenerLock.unlock()
     }
 
     func refreshPathNow(onUnchanged: (@Sendable () -> Void)? = nil) {
         monitorQueue.async { [weak self] in
             guard let self else { return }
             stateLock.lock()
-            let current = nwMonitor?.currentPath
-            stateLock.unlock()
-            guard let current else {
+            guard startupCompleted, let monitor = nwMonitor else {
+                stateLock.unlock()
                 onUnchanged?()
                 return
             }
-            let changed = dispatchPathUpdate(path: current)
+            debounceWorkItem?.cancel()
+            debounceWorkItem = nil
+            debounceGeneration &+= 1
+            stateLock.unlock()
+
+            let changed = dispatchResolved(resolvePath(monitor.currentPath), monitor: monitor)
             if !changed {
                 onUnchanged?()
             }
         }
     }
 
-    private func schedulePathEvaluation(path: NWPath) {
+    private func handleMonitorPathUpdate(_ path: NWPath, monitor: NWPathMonitor) {
+        let resolved = resolvePath(path)
+
         stateLock.lock()
-        let isInitial = lastPathSignature.isEmpty
-        debounceWorkItem?.cancel()
-        if isInitial {
-            debounceWorkItem = nil
+        guard nwMonitor === monitor, activeListener != nil else {
             stateLock.unlock()
-            // Dispatch the first path immediately so sing-box does not stall on missing default interface at startup.
-            dispatchPathUpdate(path: path)
             return
         }
-        let item = DispatchWorkItem { [weak self] in
-            self?.dispatchPathUpdate(path: path)
+        if !startupCompleted {
+            latestStartupResolved = resolved
+            if resolved.isAvailable {
+                let pendingSemaphore = startupSemaphore
+                startupSemaphore = nil
+                stateLock.unlock()
+                pendingSemaphore?.signal()
+            } else {
+                stateLock.unlock()
+            }
+            return
         }
-        debounceWorkItem = item
+
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+        debounceGeneration &+= 1
+        let mode = planner.planDispatch(for: resolved)
+        switch mode {
+        case .ignore:
+            stateLock.unlock()
+        case .immediate:
+            stateLock.unlock()
+            dispatchResolved(resolved, monitor: monitor)
+        case let .debounced(milliseconds):
+            let generation = debounceGeneration
+            let item = DispatchWorkItem { [weak self] in
+                self?.handleDebouncedPath(monitor: monitor, generation: generation)
+            }
+            debounceWorkItem = item
+            stateLock.unlock()
+            monitorQueue.asyncAfter(deadline: .now() + .milliseconds(milliseconds), execute: item)
+        }
+    }
+
+    private func handleDebouncedPath(monitor: NWPathMonitor, generation: UInt64) {
+        stateLock.lock()
+        guard nwMonitor === monitor, startupCompleted, debounceGeneration == generation else {
+            stateLock.unlock()
+            return
+        }
+        debounceWorkItem = nil
         stateLock.unlock()
-        // 400 ms debounce collapses Wi-Fi edge flapping and prevents repeated ML-KEM handshakes.
-        monitorQueue.asyncAfter(deadline: .now() + .milliseconds(400), execute: item)
+
+        // Re-read monitor.currentPath instead of replaying a 400 ms old snapshot.
+        let fresh = resolvePath(monitor.currentPath)
+        dispatchResolved(fresh, monitor: monitor)
+    }
+
+    private func commitStartupInterface(for monitor: NWPathMonitor) {
+        listenerLock.lock()
+        defer { listenerLock.unlock() }
+
+        stateLock.lock()
+        guard nwMonitor === monitor, activeListener != nil else {
+            stateLock.unlock()
+            return
+        }
+        let cached = latestStartupResolved
+        stateLock.unlock()
+
+        // Evaluate monitor.currentPath outside stateLock so timeout fallback picks up a freshly satisfied link.
+        let sampled: ResolvedDefaultInterface? = if let cached, cached.isAvailable {
+            nil
+        } else {
+            resolvePath(monitor.currentPath)
+        }
+
+        stateLock.lock()
+        guard nwMonitor === monitor, let listener = activeListener else {
+            stateLock.unlock()
+            return
+        }
+        startupCompleted = true
+        startupSemaphore = nil
+        let initial: ResolvedDefaultInterface = if let latest = latestStartupResolved, latest.isAvailable {
+            latest
+        } else if let sampled, sampled.isAvailable {
+            sampled
+        } else {
+            latestStartupResolved ?? sampled ?? .none
+        }
+        let changed = planner.commit(initial)
+        currentExpensiveInterfaceName = initial.isExpensive ? initial.interfaceName : nil
+        stateLock.unlock()
+
+        if changed {
+            notifyInterfaceChanged(initial, listener: listener)
+        }
     }
 
     @discardableResult
-    private func dispatchPathUpdate(path: NWPath) -> Bool {
-        let linkSatisfied = path.status == .satisfied
-        let physical = path.availableInterfaces.first { iface in
-            iface.type != .loopback && iface.type != .other && !iface.name.hasPrefix("utun")
-        }
-        let ifaceName = linkSatisfied ? (physical?.name ?? "") : ""
-        let rawIndex = ifaceName.isEmpty ? UInt32(0) : if_nametoindex(ifaceName)
-        let ifaceIndex: Int32 = rawIndex == 0 ? -1 : Int32(clamping: rawIndex)
-        let effectiveName = ifaceIndex == -1 ? "" : ifaceName
-        let signature = "\(linkSatisfied)|\(effectiveName)|\(ifaceIndex)|\(path.isExpensive)|\(path.isConstrained)"
+    private func dispatchResolved(_ resolved: ResolvedDefaultInterface, monitor: NWPathMonitor) -> Bool {
+        listenerLock.lock()
+        defer { listenerLock.unlock() }
 
         stateLock.lock()
-        guard let listener = activeListener else {
+        guard nwMonitor === monitor, startupCompleted, let listener = activeListener else {
             stateLock.unlock()
             return false
         }
-        let prev = lastPathSignature
-        lastPathSignature = signature
-        currentExpensiveInterfaceName = path.isExpensive ? effectiveName : nil
+        let changed = planner.commit(resolved)
+        currentExpensiveInterfaceName = resolved.isExpensive ? resolved.interfaceName : nil
         stateLock.unlock()
 
-        guard signature != prev else { return false }
+        guard changed else { return false }
+        notifyInterfaceChanged(resolved, listener: listener)
+        return true
+    }
 
+    private func notifyInterfaceChanged(
+        _ resolved: ResolvedDefaultInterface,
+        listener: any LiboroInterfaceUpdateListenerProtocol
+    ) {
         logBuffer.append(
             level: "info",
             component: "packet-tunnel",
             event: "default_interface_changed",
             message: "底层网络路径已变更",
             context: [
-                "interface": effectiveName.isEmpty ? "none" : effectiveName,
-                "index": "\(ifaceIndex)",
-                "expensive": "\(path.isExpensive)",
-                "constrained": "\(path.isConstrained)",
+                "interface": resolved.interfaceName.isEmpty ? "none" : resolved.interfaceName,
+                "index": "\(resolved.interfaceIndex)",
+                "expensive": "\(resolved.isExpensive)",
+                "constrained": "\(resolved.isConstrained)",
             ]
         )
         listener.updateDefaultInterface(
-            effectiveName,
-            interfaceIndex: ifaceIndex,
+            resolved.interfaceName,
+            interfaceIndex: resolved.interfaceIndex,
+            isExpensive: resolved.isExpensive,
+            isConstrained: resolved.isConstrained
+        )
+    }
+
+    private func resolvePath(_ path: NWPath) -> ResolvedDefaultInterface {
+        let availability: NetworkPathAvailability = switch path.status {
+        case .satisfied:
+            .satisfied
+        case .requiresConnection:
+            .requiresConnection
+        case .unsatisfied:
+            .unsatisfied
+        @unknown default:
+            .unsatisfied
+        }
+        let candidates = path.availableInterfaces.map { iface in
+            NetworkInterfaceCandidate(
+                name: iface.name,
+                index: Int32(clamping: iface.index),
+                isPhysical: iface.type != .loopback && iface.type != .other
+            )
+        }
+        let snapshot = NetworkPathSnapshot(
+            availability: availability,
+            interfaces: candidates,
             isExpensive: path.isExpensive,
             isConstrained: path.isConstrained
         )
-        return true
-    }
-
-    private func buildTunnelSettings(options: any LiboroTunOptionsProtocol) throws -> NEPacketTunnelNetworkSettings {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-        let effectiveMTU = metadata.conservativeMTU
-            ? Int(OroConstants.conservativeTunMTU)
-            : max(Int(OroConstants.conservativeTunMTU), Int(options.getMTU()))
-        settings.mtu = NSNumber(value: effectiveMTU)
-
-        settings.ipv4Settings = buildIPv4Settings(options: options)
-        settings.ipv6Settings = buildIPv6Settings(options: options)
-
-        let rawDNSServers = try collectStrings(options.getDNSServerAddress())
-        let dnsServers = metadata.enableIPv6
-            ? rawDNSServers
-            : rawDNSServers.filter { !IPv4CIDR.isIPv6Literal($0) }
-        let dnsSettings = NEDNSSettings(
-            servers: dnsServers.isEmpty ? [fallbackTunIPv4DNS()] : dnsServers
-        )
-        dnsSettings.matchDomains = [""]
-        settings.dnsSettings = dnsSettings
-
-        if options.isHTTPProxyEnabled() {
-            let proxy = NEProxySettings()
-            let server = NEProxyServer(
-                address: options.getHTTPProxyServer(),
-                port: Int(options.getHTTPProxyServerPort())
-            )
-            proxy.httpEnabled = true
-            proxy.httpServer = server
-            proxy.httpsEnabled = true
-            proxy.httpsServer = server
-            settings.proxySettings = proxy
+        return NetworkPathTransitionPlanner.resolve(snapshot) { name in
+            let idx = if_nametoindex(name)
+            return idx == 0 ? -1 : Int32(clamping: idx)
         }
-        return settings
-    }
-
-    private func buildIPv4Settings(options: any LiboroTunOptionsProtocol) -> NEIPv4Settings {
-        let prefixes = collectPrefixes(options.getInet4Address())
-        let addresses = prefixes.map(\.address)
-        let masks = prefixes.map(\.mask)
-        let fallbackV4 = fallbackTunIPv4AddressAndMask()
-        let ipv4 = NEIPv4Settings(
-            addresses: addresses.isEmpty ? [fallbackV4.address] : addresses,
-            subnetMasks: masks.isEmpty ? [fallbackV4.mask] : masks
-        )
-
-        var tunSubnets: [IPv4CIDR] = []
-        for item in prefixes {
-            if let cidr = IPv4CIDR.parse("\(item.address)/\(item.prefix)") {
-                tunSubnets.append(cidr)
-            }
-        }
-
-        if options.getAutoRoute() {
-            let rangeRoutes = collectPrefixes(options.getInet4RouteRange()).map {
-                NEIPv4Route(destinationAddress: $0.address, subnetMask: $0.mask)
-            }
-            ipv4.includedRoutes = rangeRoutes.isEmpty ? [NEIPv4Route.default()] : rangeRoutes
-
-            var excluded: [NEIPv4Route] = []
-            if !metadata.includeAllNetworks {
-                let privateRoutes = IPv4RoutePlanner.excludedPrivateRoutes(excludingTunSubnets: tunSubnets)
-                excluded.append(contentsOf: privateRoutes.map {
-                    NEIPv4Route(destinationAddress: $0.addressString, subnetMask: $0.subnetMaskString)
-                })
-            }
-            for host in metadata.serverHosts where IPv4CIDR.isIPv4Literal(host) {
-                excluded.append(NEIPv4Route(destinationAddress: host, subnetMask: "255.255.255.255"))
-            }
-            let extraExcluded = collectPrefixes(options.getInet4RouteExcludeAddress())
-            for item in extraExcluded {
-                excluded.append(NEIPv4Route(destinationAddress: item.address, subnetMask: item.mask))
-            }
-            ipv4.excludedRoutes = excluded
-        }
-        return ipv4
-    }
-
-    private func buildIPv6Settings(options: any LiboroTunOptionsProtocol) -> NEIPv6Settings {
-        if metadata.enableIPv6 {
-            let prefixes = collectPrefixes(options.getInet6Address())
-            let addresses = prefixes.map(\.address)
-            let lengths = prefixes.map { NSNumber(value: $0.prefix) }
-            let fallbackV6 = parseIPv6AddressPrefix(metadata.tunIPv6)
-            let ipv6 = NEIPv6Settings(
-                addresses: addresses.isEmpty ? [fallbackV6.0] : addresses,
-                networkPrefixLengths: lengths.isEmpty ? [NSNumber(value: fallbackV6.1)] : lengths
-            )
-            if options.getAutoRoute() {
-                let routes = collectPrefixes(options.getInet6RouteRange()).map {
-                    NEIPv6Route(destinationAddress: $0.address, networkPrefixLength: NSNumber(value: $0.prefix))
-                }
-                ipv6.includedRoutes = routes.isEmpty ? [NEIPv6Route.default()] : routes
-                var excluded = collectPrefixes(options.getInet6RouteExcludeAddress()).map {
-                    NEIPv6Route(destinationAddress: $0.address, networkPrefixLength: NSNumber(value: $0.prefix))
-                }
-                for host in metadata.serverHosts where IPv4CIDR.isIPv6Literal(host) {
-                    excluded.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: NSNumber(value: 128)))
-                }
-                ipv6.excludedRoutes = excluded
-            }
-            return ipv6
-        }
-
-        // Claim IPv6 default route into utun when IPv6 is disabled so sing-box rejects IPv6 in <1 ms
-        // instead of leaking over physical Wi-Fi/cellular interfaces or stalling Happy Eyeballs.
-        // Do not exclude fc00::/7 because utun's own ULA address lives inside fc00::/7.
-        let (tunV6Addr, tunV6Prefix) = parseIPv6AddressPrefix(metadata.tunIPv6)
-        let ipv6 = NEIPv6Settings(
-            addresses: [tunV6Addr],
-            networkPrefixLengths: [NSNumber(value: tunV6Prefix)]
-        )
-        ipv6.includedRoutes = [NEIPv6Route.default()]
-        var excluded: [NEIPv6Route] = [
-            NEIPv6Route(destinationAddress: "::1", networkPrefixLength: NSNumber(value: 128)),
-            NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: NSNumber(value: 10)),
-        ]
-        for host in metadata.serverHosts where IPv4CIDR.isIPv6Literal(host) {
-            excluded.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: NSNumber(value: 128)))
-        }
-        ipv6.excludedRoutes = excluded
-        return ipv6
-    }
-
-    private func fallbackTunIPv4AddressAndMask() -> (address: String, mask: String) {
-        let raw = metadata.tunIPv4.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = raw.split(separator: "/")
-        if parts.count == 2,
-           IPv4CIDR.isIPv4Literal(String(parts[0])),
-           let prefix = Int(parts[1]),
-           (1...32).contains(prefix)
-        {
-            return (String(parts[0]), IPv4CIDR.prefixToMask(prefix))
-        }
-        let defaultParts = OroConstants.defaultTunIPv4.split(separator: "/")
-        let defaultIP = defaultParts.first.map(String.init) ?? "172.19.0.1"
-        let defaultPrefix = defaultParts.count == 2 ? (Int(defaultParts[1]) ?? 30) : 30
-        return (defaultIP, IPv4CIDR.prefixToMask(defaultPrefix))
-    }
-
-    private func fallbackTunIPv4DNS() -> String {
-        let (addr, _) = fallbackTunIPv4AddressAndMask()
-        if let parsed = IPv4CIDR.parseIPv4(addr), parsed < UInt32.max {
-            return IPv4CIDR.formatIPv4(parsed + 1)
-        }
-        return OroConstants.defaultTunIPv4DNS
-    }
-
-    private func parseIPv6AddressPrefix(_ cidr: String) -> (String, Int) {
-        let trimmed = cidr.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = trimmed.split(separator: "/")
-        if parts.count == 2,
-           let prefix = Int(parts[1]),
-           (1...128).contains(prefix),
-           IPv4CIDR.isIPv6Literal(String(parts[0]))
-        {
-            return (String(parts[0]), prefix)
-        }
-        let defaultParts = OroConstants.defaultTunIPv6.split(separator: "/")
-        let defaultIP = defaultParts.first.map(String.init) ?? "fdfe:dcba:9876::1"
-        let defaultPrefix = defaultParts.count == 2 ? (Int(defaultParts[1]) ?? 126) : 126
-        return (defaultIP, defaultPrefix)
-    }
-
-    private struct RouteEntry {
-        let address: String
-        let prefix: Int32
-        let mask: String
-    }
-
-    private func collectPrefixes(_ iterator: (any LiboroRoutePrefixIteratorProtocol)?) -> [RouteEntry] {
-        guard let iterator else { return [] }
-        var out: [RouteEntry] = []
-        while iterator.hasNext() {
-            if let item = iterator.next() {
-                out.append(RouteEntry(address: item.address(), prefix: item.prefix(), mask: item.mask()))
-            }
-        }
-        return out
-    }
-
-    private func collectStrings(_ iterator: (any LiboroStringIteratorProtocol)?) -> [String] {
-        guard let iterator else { return [] }
-        var out: [String] = []
-        while iterator.hasNext() {
-            out.append(iterator.next())
-        }
-        return out
     }
 
     private func mapCoreLogLevel(_ level: Int32) -> String {

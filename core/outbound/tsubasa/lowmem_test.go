@@ -127,9 +127,9 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemDefaultIdleTimeout, rc.idleTimeout)
 		assert.Equal(t, lowMemDefaultKeepalive, rc.keepalive)
 		assert.Equal(t, time.Duration(0), rc.hop)
-		assert.Equal(t, lowMemDefaultStreamWindow, rc.streamWindow)
-		assert.Equal(t, lowMemDefaultConnWindow, rc.connWindow)
-		assert.Equal(t, lowMemDefaultStreamSendBuffer, rc.streamSendBuffer)
+		assert.Equal(t, uint64(2<<20), rc.streamWindow)
+		assert.Equal(t, uint64(5<<20), rc.connWindow)
+		assert.Equal(t, 64<<10, rc.streamSendBuffer)
 	})
 
 	t.Run("explicit udp_over_stream false and paths within cap respected", func(t *testing.T) {
@@ -208,9 +208,9 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemMaxIdleTimeout, rc.idleTimeout)
 		assert.Equal(t, lowMemMinKeepalive, rc.keepalive)
 		assert.Equal(t, lowMemMinHop, rc.hop)
-		assert.Equal(t, lowMemMaxStreamWindow, rc.streamWindow)
-		assert.Equal(t, lowMemMaxConnWindow, rc.connWindow)
-		assert.Equal(t, lowMemMaxStreamSendBuffer, rc.streamSendBuffer)
+		assert.Equal(t, uint64(4<<20), rc.streamWindow)
+		assert.Equal(t, uint64(8<<20), rc.connWindow)
+		assert.Equal(t, 128<<10, rc.streamSendBuffer)
 
 		clampedFields := make(map[string]bool, len(warnings))
 		for _, w := range warnings {
@@ -222,6 +222,29 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		} {
 			assert.True(t, clampedFields[expected], "expected clamp warning for %s", expected)
 		}
+	})
+
+	t.Run("clamps stream_window to explicit smaller conn_window", func(t *testing.T) {
+		rcDefault, warningsDefault, err := resolveOptions(Options{
+			Server:     "198.51.100.10:15300",
+			PSK:        pskHex,
+			ConnWindow: 1 << 20,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, warningsDefault)
+		assert.Equal(t, uint64(1<<20), rcDefault.connWindow)
+		assert.Equal(t, uint64(1<<20), rcDefault.streamWindow)
+
+		rcExplicit, warningsExplicit, err := resolveOptions(Options{
+			Server:       "198.51.100.10:15300",
+			PSK:          pskHex,
+			ConnWindow:   1 << 20,
+			StreamWindow: 2 << 20,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, uint64(1<<20), rcExplicit.streamWindow)
+		require.Len(t, warningsExplicit, 1)
+		assert.Equal(t, "stream_window", warningsExplicit[0].Field)
 	})
 }
 
@@ -478,7 +501,6 @@ func TestLazyOriginatorActivatesOnDemandWithLowMemBounds(t *testing.T) {
 
 func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	var memBytes atomic.Uint64
-	var reclaimCalls atomic.Int32
 	memBytes.Store(20 << 20)
 
 	pacer := newUploadPacer(uploadPacerConfig{
@@ -488,25 +510,29 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 		rttProvider:        func() time.Duration { return 200 * time.Millisecond },
 		memProvider:        memBytes.Load,
 		memLimitProvider:   func() int64 { return 26 << 20 },
-		reclaimFn: func() {
-			reclaimCalls.Add(1)
-		},
 	})
 
 	// With unbounded GOMEMLIMIT, phys_footprint throttling is disabled and full RTT-derived rate applies.
-	rateUnbounded, hpUnbounded := pacer.rateBytesPerSec(200*time.Millisecond, 90<<20, math.MaxInt64)
-	assert.False(t, hpUnbounded)
+	rateUnbounded, cdUnbounded := pacer.rateBytesPerSec(200*time.Millisecond, 90<<20, math.MaxInt64)
+	assert.Zero(t, cdUnbounded)
 	assert.InDelta(t, float64(8<<20)/0.4, rateUnbounded, 1.0)
 
-	// With 26 MiB GOMEMLIMIT (50 MiB iOS NE), watermarks are 30/36/40 MiB and scale smoothly without starvation.
-	rateClean, hpClean := pacer.rateBytesPerSec(200*time.Millisecond, 20<<20, 26<<20)
-	assert.False(t, hpClean)
+	// With 26 MiB GOMEMLIMIT (50 MiB iOS NE), watermarks are 36/40/44 MiB so post-download
+	// footprint (<=36 MiB) stays at full speed and scales smoothly under real pressure.
+	rateClean, cdClean := pacer.rateBytesPerSec(200*time.Millisecond, 20<<20, 26<<20)
+	assert.Zero(t, cdClean)
 	assert.InDelta(t, float64(8<<20)/0.4, rateClean, 1.0)
-	rateMid, hpMid := pacer.rateBytesPerSec(200*time.Millisecond, 36<<20, 26<<20)
-	assert.False(t, hpMid)
+	ratePostDownload, cdPostDownload := pacer.rateBytesPerSec(200*time.Millisecond, 36<<20, 26<<20)
+	assert.Zero(t, cdPostDownload)
+	assert.InDelta(t, rateClean, ratePostDownload, 1.0)
+	rateTaper, cdTaper := pacer.rateBytesPerSec(200*time.Millisecond, 38<<20, 26<<20)
+	assert.Zero(t, cdTaper)
+	assert.InDelta(t, rateClean*(1.0-(1.0-uploadPacerMidScale)*0.5), rateTaper, 1.0)
+	rateMid, cdMid := pacer.rateBytesPerSec(200*time.Millisecond, 40<<20, 26<<20)
+	assert.Equal(t, uploadPacerMidReclaimCooldown, cdMid)
 	assert.InDelta(t, rateClean*uploadPacerMidScale, rateMid, 1.0)
-	rateHigh, hpHigh := pacer.rateBytesPerSec(200*time.Millisecond, 41<<20, 26<<20)
-	assert.True(t, hpHigh)
+	rateHigh, cdHigh := pacer.rateBytesPerSec(200*time.Millisecond, 44<<20, 26<<20)
+	assert.Equal(t, uploadPacerHighReclaimCooldown, cdHigh)
 	assert.InDelta(t, rateClean*uploadPacerHighScale, rateHigh, 1.0)
 
 	// Extreme RTT values are clamped cleanly.
@@ -528,11 +554,59 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	epochDeadline := func() time.Time { return time.Unix(0, 0) }
 	require.ErrorIs(t, pacer.acquire(1024, epochDeadline, dlNotify, closedCh, sessDone), os.ErrDeadlineExceeded)
 
-	// High memory pressure triggers reclaim callback while preserving forward progress (no deadlock).
-	memBytes.Store(41 << 20)
-	time.Sleep(10 * time.Millisecond)
-	require.NoError(t, pacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
-	require.Eventually(t, func() bool { return reclaimCalls.Load() >= 1 }, time.Second, 5*time.Millisecond)
+	// Mid/high pressure triggers async reclaim with distinct 5s/1s cooldowns and non-reentrant guard.
+	var clockMu sync.Mutex
+	fakeNow := time.Unix(1_700_000_000, 0)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		clockMu.Unlock()
+	}
+	reclaimGate := make(chan struct{})
+	reclaimStarted := make(chan struct{}, 4)
+	var gatedCalls atomic.Int32
+	gatedPacer := newUploadPacer(uploadPacerConfig{
+		nominalBudgetBytes: 8 << 20,
+		burstBytes:         256 << 10,
+		sampleInterval:     time.Millisecond,
+		now:                nowFn,
+		rttProvider:        func() time.Duration { return 200 * time.Millisecond },
+		memProvider:        memBytes.Load,
+		memLimitProvider:   func() int64 { return 26 << 20 },
+		reclaimFn: func() {
+			gatedCalls.Add(1)
+			reclaimStarted <- struct{}{}
+			<-reclaimGate
+		},
+	})
+	memBytes.Store(40 << 20)
+	require.NoError(t, gatedPacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
+	<-reclaimStarted
+	// Concurrent re-entry while reclaim is in flight must be suppressed even past cooldown.
+	advanceClock(10 * time.Second)
+	require.NoError(t, gatedPacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
+	assert.Equal(t, int32(1), gatedCalls.Load())
+	close(reclaimGate)
+	require.Eventually(t, func() bool { return !gatedPacer.reclaiming.Load() }, time.Second, 5*time.Millisecond)
+
+	// Within mid 5s cooldown, no second reclaim fires; crossing high (1s cooldown) allows earlier reclaim.
+	memBytes.Store(40 << 20)
+	gatedPacer.mu.Lock()
+	gatedPacer.lastReclaim = nowFn()
+	gatedPacer.mu.Unlock()
+	advanceClock(2 * time.Second)
+	require.NoError(t, gatedPacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
+	assert.Equal(t, int32(1), gatedCalls.Load())
+
+	memBytes.Store(44 << 20)
+	advanceClock(100 * time.Millisecond)
+	require.NoError(t, gatedPacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
+	require.Eventually(t, func() bool { return gatedCalls.Load() == 2 }, time.Second, 5*time.Millisecond)
 
 	// RTT falling back to 0 (e.g. TCP fallback) resets cached RTT instead of retaining stale high RTT.
 	var rttAtomic atomic.Int64

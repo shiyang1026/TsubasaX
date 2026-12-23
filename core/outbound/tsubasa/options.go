@@ -47,8 +47,8 @@ const (
 
 	lowMemDefaultStreamWindow     uint64        = 2 << 20
 	lowMemMaxStreamWindow         uint64        = 4 << 20
-	lowMemDefaultConnWindow       uint64        = 8 << 20
-	lowMemMaxConnWindow           uint64        = 12 << 20
+	lowMemDefaultConnWindow       uint64        = 5 << 20
+	lowMemMaxConnWindow           uint64        = 8 << 20
 	lowMemDefaultStreamSendBuffer int           = 64 << 10
 	lowMemMaxStreamSendBuffer     int           = 128 << 10
 	lowMemMaxPaths                int           = 4
@@ -674,6 +674,17 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 				Reason:    "bound stripe receiver cap (2*conn_window + 4 MiB) in low-memory mode",
 			})
 			rc.connWindow = lowMemMaxConnWindow
+		}
+		if rc.streamWindow > rc.connWindow {
+			if opts.StreamWindow > 0 {
+				warnings = append(warnings, clampWarning{
+					Field:     "stream_window",
+					Requested: rc.streamWindow,
+					Applied:   rc.connWindow,
+					Reason:    "per-stream receive window cannot exceed connection window",
+				})
+			}
+			rc.streamWindow = rc.connWindow
 		}
 		if rc.streamSendBuffer == 0 {
 			rc.streamSendBuffer = lowMemDefaultStreamSendBuffer

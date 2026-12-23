@@ -338,7 +338,7 @@ extension PacketTunnelProvider {
             guard now.timeIntervalSince(lastCriticalPressureAt) >= 2 else { return }
             lastCriticalPressureAt = now
         case .warning:
-            guard now.timeIntervalSince(lastWarningPressureAt) >= 5 else { return }
+            guard now.timeIntervalSince(lastWarningPressureAt) >= 10 else { return }
             lastWarningPressureAt = now
         case .normal:
             return

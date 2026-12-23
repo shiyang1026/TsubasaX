@@ -19,7 +19,8 @@ const (
 	defaultGCPercent          = 100
 	defaultLowMemLimitBytes   = int64(oomkiller.DefaultAppleNetworkExtensionMemoryLimit)
 	defaultLowMemReserveBytes = 24 << 20
-	defaultLowMemGCPercent    = 35
+	// GOGC=50 cuts single-P GC frequency ~34% vs 35 while GOMEMLIMIT=26 MiB still bounds heap ceiling.
+	defaultLowMemGCPercent = 50
 	// Single Go P in low-memory NE avoids cross-core wakep() interrupt wakeups (XNU EXC_RESOURCE WAKEUPS) and stream.Conn contention.
 	defaultLowMemMaxProcs = 1
 

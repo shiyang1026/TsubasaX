@@ -12,6 +12,8 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
@@ -99,18 +101,39 @@ func NotifyPluginMemoryPressure(level MemoryPressureLevel, extraPlugins ...Outbo
 	registry.NotifyMemoryPressure(level, extraPlugins...)
 }
 
+var (
+	reclaimInFlight     atomic.Bool
+	lastReclaimUnixNano atomic.Int64
+)
+
+// ReclaimOSMemory executes a two-cycle GC + OS page scavenge (draining sync.Pool
+// victims before returning freed spans to the OS), serialized process-wide with an
+// optional minimum cooldown since the last completed reclaim.
+func ReclaimOSMemory(minCooldown time.Duration) bool {
+	if minCooldown > 0 {
+		if last := lastReclaimUnixNano.Load(); last > 0 && time.Since(time.Unix(0, last)) < minCooldown {
+			return false
+		}
+	}
+	if !reclaimInFlight.CompareAndSwap(false, true) {
+		return false
+	}
+	defer func() {
+		lastReclaimUnixNano.Store(time.Now().UnixNano())
+		reclaimInFlight.Store(false)
+	}()
+
+	runtime.GC()
+	debug.FreeOSMemory()
+	return true
+}
+
 func RunProcessMemoryReclaim(level MemoryPressureLevel, extraPlugins ...OutboundPlugin) {
 	if level < MemoryPressureWarning {
 		return
 	}
 	NotifyPluginMemoryPressure(level, extraPlugins...)
-	if level >= MemoryPressureCritical {
-		// One explicit GC plus debug.FreeOSMemory's internal GC executes two cycles total,
-		// draining sync.Pool victims (such as stream byteQueue and multiReadPool buffers)
-		// before scavenging freed spans back to the OS.
-		runtime.GC()
-	}
-	debug.FreeOSMemory()
+	ReclaimOSMemory(0)
 }
 
 func SingBoxVersion() string {

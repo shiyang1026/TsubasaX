@@ -4,31 +4,35 @@ import (
 	"math"
 	"net"
 	"os"
-	"runtime"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/allrealai/oro-proxy/core/engine"
 )
 
 const (
-	uploadPacerNominalBudgetBytes = 8 << 20
-	uploadPacerMinRTT             = 20 * time.Millisecond
-	uploadPacerFallbackRTT        = 120 * time.Millisecond
-	uploadPacerMaxRTT             = 2 * time.Second
-	uploadPacerBurstBytes         = 256 << 10
-	uploadPacerWriteChunk         = 32 << 10
-	uploadPacerSampleInterval     = 50 * time.Millisecond
-	uploadPacerMaxDebtWait        = 100 * time.Millisecond
-	uploadPacerBackoffSlice       = 20 * time.Millisecond
-	uploadPacerReclaimCooldown    = time.Second
+	uploadPacerNominalBudgetBytes  = 8 << 20
+	uploadPacerMinRTT              = 20 * time.Millisecond
+	uploadPacerFallbackRTT         = 120 * time.Millisecond
+	uploadPacerMaxRTT              = 2 * time.Second
+	uploadPacerBurstBytes          = 256 << 10
+	uploadPacerWriteChunk          = 32 << 10
+	uploadPacerSampleInterval      = 50 * time.Millisecond
+	uploadPacerMaxDebtWait         = 100 * time.Millisecond
+	uploadPacerBackoffSlice        = 20 * time.Millisecond
+	uploadPacerMidReclaimCooldown  = 5 * time.Second
+	uploadPacerHighReclaimCooldown = time.Second
 
-	uploadPacerSoftOffsetBytes uint64 = 4 << 20
-	uploadPacerMidOffsetBytes  uint64 = 10 << 20
-	uploadPacerHighOffsetBytes uint64 = 14 << 20
+	// Offsets above GOMEMLIMIT (26 MiB on 50 MiB iOS NE) target total process phys_footprint:
+	// 36 MiB soft (full rate), 40 MiB mid (0.40x + async reclaim), 44 MiB high (0.10x floor).
+	uploadPacerSoftOffsetBytes uint64 = 10 << 20
+	uploadPacerMidOffsetBytes  uint64 = 14 << 20
+	uploadPacerHighOffsetBytes uint64 = 18 << 20
 
-	uploadPacerMidScale  = 0.20
-	uploadPacerHighScale = 0.05
+	uploadPacerMidScale  = 0.40
+	uploadPacerHighScale = 0.10
 )
 
 type uploadPacerConfig struct {
@@ -80,9 +84,6 @@ func newUploadPacer(cfg uploadPacerConfig) *uploadPacer {
 	if cfg.memLimitProvider == nil {
 		cfg.memLimitProvider = func() int64 { return debug.SetMemoryLimit(-1) }
 	}
-	if cfg.reclaimFn == nil {
-		cfg.reclaimFn = defaultUploadMemoryReclaim
-	}
 	now := cfg.now()
 	return &uploadPacer{
 		cfg:        cfg,
@@ -90,13 +91,6 @@ func newUploadPacer(cfg uploadPacerConfig) *uploadPacer {
 		lastRefill: now,
 		cachedRTT:  uploadPacerFallbackRTT,
 	}
-}
-
-// One explicit GC plus debug.FreeOSMemory's internal GC executes two cycles total,
-// draining sync.Pool victims before scavenging freed spans back to the OS.
-func defaultUploadMemoryReclaim() {
-	runtime.GC()
-	debug.FreeOSMemory()
 }
 
 func (p *uploadPacer) sampleLocked(now time.Time) (time.Duration, uint64, int64) {
@@ -130,7 +124,7 @@ func (p *uploadPacer) watermarks(memLimit int64) (soft, mid, high uint64, enable
 	return base + uploadPacerSoftOffsetBytes, base + uploadPacerMidOffsetBytes, base + uploadPacerHighOffsetBytes, true
 }
 
-func (p *uploadPacer) rateBytesPerSec(rtt time.Duration, memBytes uint64, memLimit int64) (rate float64, highPressure bool) {
+func (p *uploadPacer) rateBytesPerSec(rtt time.Duration, memBytes uint64, memLimit int64) (rate float64, reclaimCooldown time.Duration) {
 	if rtt <= 0 {
 		rtt = uploadPacerFallbackRTT
 	}
@@ -141,29 +135,38 @@ func (p *uploadPacer) rateBytesPerSec(rtt time.Duration, memBytes uint64, memLim
 		switch {
 		case memBytes >= high:
 			scale = uploadPacerHighScale
-			highPressure = true
+			reclaimCooldown = uploadPacerHighReclaimCooldown
 		case memBytes >= mid:
 			scale = uploadPacerMidScale
+			reclaimCooldown = uploadPacerMidReclaimCooldown
 		case memBytes > soft:
 			frac := float64(memBytes-soft) / float64(mid-soft)
 			scale = 1.0 - (1.0-uploadPacerMidScale)*frac
 		}
 	}
 	budget := p.cfg.nominalBudgetBytes * scale
-	return budget / (2.0 * rtt.Seconds()), highPressure
+	return budget / (2.0 * rtt.Seconds()), reclaimCooldown
 }
 
-func (p *uploadPacer) triggerReclaimIfDue(now time.Time) {
-	if !p.lastReclaim.IsZero() && now.Sub(p.lastReclaim) < uploadPacerReclaimCooldown {
+func (p *uploadPacer) triggerReclaimIfDue(now time.Time, cooldown time.Duration) {
+	if cooldown <= 0 {
+		return
+	}
+	if !p.lastReclaim.IsZero() && now.Sub(p.lastReclaim) < cooldown {
 		return
 	}
 	if !p.reclaiming.CompareAndSwap(false, true) {
 		return
 	}
 	p.lastReclaim = now
+	reclaimFn := p.cfg.reclaimFn
 	go func() {
 		defer p.reclaiming.Store(false)
-		p.cfg.reclaimFn()
+		if reclaimFn != nil {
+			reclaimFn()
+			return
+		}
+		engine.ReclaimOSMemory(cooldown)
 	}()
 }
 
@@ -197,9 +200,9 @@ func (p *uploadPacer) acquire(
 
 		p.mu.Lock()
 		rtt, memBytes, memLimit := p.sampleLocked(now)
-		rate, highPressure := p.rateBytesPerSec(rtt, memBytes, memLimit)
-		if highPressure {
-			p.triggerReclaimIfDue(now)
+		rate, reclaimCooldown := p.rateBytesPerSec(rtt, memBytes, memLimit)
+		if reclaimCooldown > 0 {
+			p.triggerReclaimIfDue(now, reclaimCooldown)
 		}
 		if dt := now.Sub(p.lastRefill).Seconds(); dt > 0 {
 			p.tokens = min(p.cfg.burstBytes, p.tokens+dt*rate)
