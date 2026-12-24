@@ -1,27 +1,26 @@
-name: 功能与任务（Feature）
-description: 新增产品功能、模块实现或工程任务
+name: Feature Request / 功能与任务
+description: Propose a new feature, platform enhancement, or engineering task / 提出新功能、平台适配或工程任务
 title: "[Feat] "
 labels: ["type/feat"]
 body:
   - type: textarea
     id: goal
     attributes:
-      label: 目标
-      description: 说明该任务解决的用户需求或工程问题（模块归属通过 scope/* 标签标注）
+      label: Goal & Motivation / 目标与背景
+      description: Explain the user need or engineering problem this solves. / 说明该需求解决的用户场景或工程问题。
     validations:
       required: true
   - type: textarea
     id: dod
     attributes:
-      label: 范围与验收标准（DoD）
+      label: Scope & Acceptance Criteria / 范围与验收标准
       placeholder: |
-        - [ ] 验收条件 1
-        - [ ] 验收条件 2
-        - [ ] 单元测试与 Subagent Code Review 通过
+        - [ ] Criterion 1 / 验收条件 1
+        - [ ] Criterion 2 / 验收条件 2
     validations:
       required: true
   - type: input
     id: refs
     attributes:
-      label: 关联 RFC 或前置依赖
-      placeholder: "例如：RFC-0001 / #1"
+      label: Related Issues or RFC / 关联 Issue 或 RFC
+      placeholder: "e.g. #12 / RFC-0001"

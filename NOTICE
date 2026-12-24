@@ -1,0 +1,39 @@
+TsubasaX
+Copyright (C) 2026 TsubasaX Contributors
+
+TsubasaX is an unofficial third-party cross-platform client implementation for
+the tsubasa protocol (https://github.com/AFK-in-RL/tsubasa). It is not
+affiliated with or endorsed by the upstream protocol authors.
+
+This repository is licensed under the GNU General Public License v3.0 (see
+LICENSE), subject to the following third-party component notices and
+restrictions:
+
+1. SagerNet/sing-box
+   - Source: https://github.com/SagerNet/sing-box
+   - License: GNU General Public License v3.0 or later (with upstream name
+     restriction notice)
+   - Role: Core proxy data plane, DNS/FakeIP, rule/policy engine, and TUN
+     processing inside core/.
+
+2. AFK-in-RL/tsubasa
+   - Source: https://github.com/AFK-in-RL/tsubasa
+   - License: PolyForm Noncommercial License 1.0.0
+     (https://polyformproject.org/licenses/noncommercial/1.0.0/)
+   - Role: Optional pluggable outbound adapter isolated behind core/outbound/tsubasa.
+   - Important Notice: Any build or binary distribution that includes the
+     tsubasa outbound (the default build) is subject to the PolyForm
+     Noncommercial 1.0.0 license and may only be used for noncommercial
+     purposes unless you hold a separate commercial license from the upstream
+     author. Commercial-clean builds can be produced with `-tags without_tsubasa`
+     (or the `without_tsubasa=true` release option).
+
+3. longbridge/gpui-kit & Zed GPUI
+   - Source: https://github.com/longbridge/gpui-kit
+   - License: Apache-2.0 / GPL-3.0 (per upstream crate metadata)
+   - Role: Native desktop UI framework for Windows / Linux clients.
+
+4. Sparkle
+   - Source: https://github.com/sparkle-project/Sparkle
+   - License: MIT
+   - Role: Optional in-app updater framework for signed macOS distributions.

@@ -1,40 +1,61 @@
-name: 缺陷报告（Bug）
-description: 反馈客户端、内核、特权服务或服务端缺陷
+name: Bug Report / 缺陷报告
+description: Report a bug in clients, core, helper, or server / 反馈客户端、内核、特权服务或服务端缺陷
 title: "[Bug] "
 labels: ["type/bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove passwords, subscription URLs, and private server IPs before submitting.
+        提交前请务必脱敏节点密码、订阅链接与私有服务器地址。
   - type: dropdown
     id: module
     attributes:
-      label: 所属模块
+      label: Component / 所属模块
       options:
-        - Core（oro-core / outbound）
-        - Server（oro-node / oro-control / oro-ctl）
-        - Desktop（oro-helper / Windows & Linux UI）
-        - Apple（macOS / iOS / PacketTunnel）
-        - Android（Compose UI / VpnService）
+        - Core (oro-core / outbound)
+        - Server (oro-node / oro-control / oro-ctl)
+        - Desktop (oro-helper / Windows & Linux UI)
+        - Apple (macOS / iOS / PacketTunnel)
+        - Android (Compose UI / VpnService)
         - CI/CD
     validations:
       required: true
   - type: dropdown
     id: mode
     attributes:
-      label: 运行模式（客户端相关）
+      label: Operating Mode (Client) / 运行模式（客户端相关）
       options:
-        - 不适用（服务端 / 构建）
+        - N/A (Server / Build) / 不适用
         - System Proxy + Rule
         - System Proxy + Global
         - TUN + Rule
         - TUN + Global
         - Direct
+  - type: input
+    id: environment
+    attributes:
+      label: Version & OS / 版本与系统环境
+      description: App/core version, OS version, architecture, and build variant (tsubasa or without_tsubasa) / 版本号、系统版本、架构及构建类型
+      placeholder: "e.g. TsubasaX 0.1.0 (unsigned), macOS 15.3 arm64, default build"
+    validations:
+      required: true
   - type: textarea
     id: repro
     attributes:
-      label: 复现步骤、预期行为与实际行为
+      label: Reproduction, Expected & Actual Behavior / 复现步骤、预期与实际行为
+      description: Describe how to reproduce the issue, what you expected, and what happened instead.
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: 环境信息与结构化日志
-      description: 版本号、操作系统版本、网络环境（Wi-Fi / 5G）及脱敏后的结构化日志片段
+      label: Redacted Logs or Diagnostic Excerpt / 脱敏日志或诊断片段
+      description: Paste relevant redacted log lines (or attach a redacted diagnostic bundle).
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy Check / 隐私确认
+      options:
+        - label: I have redacted passwords, subscription tokens, and private server addresses / 已确认移除密码、订阅链接与私有服务器地址
+          required: true

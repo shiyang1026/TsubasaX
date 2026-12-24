@@ -1,16 +1,16 @@
 <div align="center">
 
 <picture>
-  <img src="./assets/brand/oro-proxy-mark.svg" alt="Oro Proxy" width="104" height="104" />
+  <img src="./assets/brand/oro-proxy-mark.svg" alt="TsubasaX" width="104" height="104" />
 </picture>
 
-# Oro Proxy
+# TsubasaX
 
-**基于统一 Go 数据面与各端原生界面的全平台代理客户端与弱网传输底座。**
+**[`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) 协议的第三方跨平台客户端实现（非官方），基于统一 Go 数据面与各端原生界面构建。**
 
 [English](./README.md) · **简体中文**
 
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20iOS%20%7C%20Android%20%7C%20Linux-18191d?style=flat-square)](https://github.com/allrealai/oro-proxy)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20iOS%20%7C%20Android%20%7C%20Linux-18191d?style=flat-square)](https://github.com/shiyang1026/TsubasaX)
 [![Core](https://img.shields.io/badge/core-Go%201.27%2B%20%2F%20sing--box-00ADD8?style=flat-square)](./core)
 [![Desktop](https://img.shields.io/badge/desktop-Rust%20%2F%20gpui--kit-F59E0B?style=flat-square)](./desktop)
 [![Control Plane](https://img.shields.io/badge/server-oro--node%20%2F%20oro--control%20%2F%20oro--ctl-22C55E?style=flat-square)](./server)
@@ -21,7 +21,7 @@
 
 ---
 
-> **研发状态**：已完成 M0（架构冻结与工程底座）与 M1（统一数据面、`outbound/tsubasa`、`oro-helper`、`oro-node`、`oro-control`、`oro-ctl` 及 iOS 低内存护栏），当前处于 M2（四端客户端开发）阶段。进度追踪见 [GitHub Issues](https://github.com/allrealai/oro-proxy/issues) 与 [Milestones](https://github.com/allrealai/oro-proxy/milestones)。
+> **研发状态**：已完成 M0（架构冻结与工程底座）与 M1（统一数据面、`outbound/tsubasa`、`oro-helper`、`oro-node`、`oro-control`、`oro-ctl` 及 iOS 低内存护栏），当前处于 M2（四端客户端开发）阶段。进度追踪见 [GitHub Issues](https://github.com/shiyang1026/TsubasaX/issues) 与 [Milestones](https://github.com/shiyang1026/TsubasaX/milestones)。
 
 ## 核心特性
 
@@ -35,7 +35,7 @@
 
 ## 系统架构
 
-Oro Proxy 严格执行三层职责隔离：
+TsubasaX 严格执行三层职责隔离：
 
 | 层级 | 技术实现 | 核心职责 |
 | :--- | :--- | :--- |
@@ -82,7 +82,7 @@ make dev/control
 
 - **安装、升级与卸载**：
   - **Windows**：内置原生 `gpui-kit` 安装向导与卸载向导，支持跟随系统明暗色外观、严格安装路径与重解析点预检、同卷旁路暂存与原子切换升级（失败自动回滚）、按需 UAC 注册 `OroProxyHelper` 服务、文件占用重试、错误与清理报告保存以及“保留配置 / 彻底清除零残留”两档卸载；同时保留 Portable ZIP 与 Inno Setup 分发脚本。
-  - **macOS**：Developer ID 签名与 `notarytool` 公证 DMG，应用内通过 `SMAppService.daemon` 引导系统设置批准，并提供内置移除 Helper 与彻底卸载向导。
+  - **macOS**：面向开源分发默认提供无签名 / ad-hoc 签名的 Apple Silicon DMG（首次安装移入 `/Applications` 后执行 `xattr -dr com.apple.quarantine /Applications/TsubasaX.app` 即可运行；工作流同时支持 Developer ID 签名公证），应用内通过 `SMAppService.daemon` 按需注册并支持在设置中一键移除后台特权服务。
   - **iOS**：3 步首次引导与 VPN 权限恢复卡片；64 MiB Argon2id PSK 预派生与 `.srs` 规则集下载校验严格限定在主 App 进程执行。
   - **Android**：以 GitHub Release 签名 APK 分发（保留 `QUERY_ALL_PACKAGES` 支持完整分应用选择），提供电池无限制保活引导与快捷磁贴未授权回拉主界面流程。
 - **资源治理与异常自愈**：
@@ -106,8 +106,9 @@ make dev/control
 
 ## 许可与上游声明
 
-本仓库当前为内部研发私有仓库。核心上游依赖各自的许可证边界均通过明确的架构隔离予以遵守：
+本仓库采用 [GNU General Public License v3.0](./LICENSE) 开源，第三方依赖归属与许可边界详见 [NOTICE](./NOTICE)：
 
-- [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) — `GPL-3.0`
-- [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) — `PolyForm-Noncommercial-1.0.0`（严格隔离在可插拔 Outbound 边界内；未取得单独商业授权前仅用于非商业研发验证）
+- [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) — `GPL-3.0-or-later`
+- [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) — `PolyForm-Noncommercial-1.0.0`（严格隔离在可插拔 Outbound 边界内；包含 `tsubasa` 的默认构建仅限非商业用途，未取得上游商业授权前禁止用于商业发布；可通过 `-tags without_tsubasa` 构建洁净版本）
 - [`longbridge/gpui-kit`](https://github.com/longbridge/gpui-kit) — `Apache-2.0`
+- [`sparkle-project/Sparkle`](https://github.com/sparkle-project/Sparkle) — `MIT`

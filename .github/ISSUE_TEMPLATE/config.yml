@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: 架构文档与 RFC
-    url: https://github.com/allrealai/oro-proxy/tree/main/docs/architecture
-    about: 查看已沉淀的架构决策与 RFC 文档
+  - name: Security Vulnerability Report / 安全漏洞私密报告
+    url: https://github.com/shiyang1026/TsubasaX/security/advisories/new
+    about: Report security issues privately instead of opening a public issue / 请勿在公开 Issue 中披露安全漏洞，点击此处私密提交
+  - name: Documentation / 项目文档 (English & 简体中文)
+    url: https://github.com/shiyang1026/TsubasaX#readme
+    about: Read architecture overview, installation instructions, and license notices / 查看架构说明、安装方式与许可声明

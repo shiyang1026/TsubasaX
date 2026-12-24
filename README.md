@@ -1,16 +1,16 @@
 <div align="center">
 
 <picture>
-  <img src="./assets/brand/oro-proxy-mark.svg" alt="Oro Proxy" width="104" height="104" />
+  <img src="./assets/brand/oro-proxy-mark.svg" alt="TsubasaX" width="104" height="104" />
 </picture>
 
-# Oro Proxy
+# TsubasaX
 
-**Cross-platform proxy client and loss-resilient network transport built on a unified Go data plane and native platform UIs.**
+**Unofficial third-party cross-platform client for the [`tsubasa`](https://github.com/AFK-in-RL/tsubasa) protocol, built on a unified Go data plane and native platform UIs.**
 
 **English** · [简体中文](./README.zh-CN.md)
 
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20iOS%20%7C%20Android%20%7C%20Linux-18191d?style=flat-square)](https://github.com/allrealai/oro-proxy)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20iOS%20%7C%20Android%20%7C%20Linux-18191d?style=flat-square)](https://github.com/shiyang1026/TsubasaX)
 [![Core](https://img.shields.io/badge/core-Go%201.27%2B%20%2F%20sing--box-00ADD8?style=flat-square)](./core)
 [![Desktop](https://img.shields.io/badge/desktop-Rust%20%2F%20gpui--kit-F59E0B?style=flat-square)](./desktop)
 [![Control Plane](https://img.shields.io/badge/server-oro--node%20%2F%20oro--control%20%2F%20oro--ctl-22C55E?style=flat-square)](./server)
@@ -21,7 +21,7 @@
 
 ---
 
-> **Development Status**: M0 (Architecture & Bootstrap) and M1 (Unified Core, `outbound/tsubasa`, `oro-helper`, `oro-node`, `oro-control`, `oro-ctl`, and iOS low-memory guardrails) are complete. Active work is in M2 (Cross-Platform Clients). Track milestones in [GitHub Issues](https://github.com/allrealai/oro-proxy/issues) and [Milestones](https://github.com/allrealai/oro-proxy/milestones).
+> **Development Status**: M0 (Architecture & Bootstrap) and M1 (Unified Core, `outbound/tsubasa`, `oro-helper`, `oro-node`, `oro-control`, `oro-ctl`, and iOS low-memory guardrails) are complete. Active work is in M2 (Cross-Platform Clients). Track milestones in [GitHub Issues](https://github.com/shiyang1026/TsubasaX/issues) and [Milestones](https://github.com/shiyang1026/TsubasaX/milestones).
 
 ## Features
 
@@ -35,7 +35,7 @@
 
 ## Architecture
 
-Oro Proxy enforces strict three-layer isolation:
+TsubasaX enforces strict three-layer isolation:
 
 | Layer | Implementation | Responsibility |
 | :--- | :--- | :--- |
@@ -82,7 +82,7 @@ All clients enforce consistent lifecycle guarantees:
 
 - **Install & Uninstall**:
   - **Windows**: Native `gpui-kit` Install & Uninstall Wizards featuring system Light/Dark adaptation, strict path & symlink preflight validation, same-volume transactional stage-and-swap directory replacement with automatic rollback, optional `OroProxyHelper` service registration, locked-file retry, exportable cleanup reports, and explicit Keep-Config vs Clean-Uninstall modes; distributed alongside Portable ZIP and Inno Setup packaging.
-  - **macOS**: Developer ID signed and notarized DMG with in-app `SMAppService.daemon` registration and built-in helper removal & clean uninstall flow.
+  - **macOS**: Unsigned / ad-hoc arm64 DMG for open-source distribution (remove quarantine via `xattr -dr com.apple.quarantine /Applications/TsubasaX.app` on first launch; Developer ID notarized builds are also supported by the workflow), with in-app `SMAppService.daemon` registration and helper removal.
   - **iOS**: 3-step onboarding with VPN permission recovery; Argon2id PSK pre-derivation and `.srs` rule-set updates run strictly in the main app process.
   - **Android**: GitHub Release signed APK with full per-app selector (`QUERY_ALL_PACKAGES`), battery-unrestricted guidance, and Quick Settings Tile authorization flow.
 - **Resource Governance & Recovery**:
@@ -106,8 +106,9 @@ Additional references:
 
 ## License
 
-This repository is currently private during active development. Upstream license boundaries are enforced through explicit architectural isolation:
+This repository is licensed under the [GNU General Public License v3.0](./LICENSE). See [NOTICE](./NOTICE) for full third-party attribution and license boundaries:
 
-- [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) — `GPL-3.0`
-- [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) — `PolyForm-Noncommercial-1.0.0` (isolated behind a pluggable outbound interface; noncommercial evaluation only unless a separate commercial license is obtained)
+- [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) — `GPL-3.0-or-later`
+- [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) — `PolyForm-Noncommercial-1.0.0` (isolated behind a pluggable outbound boundary; default builds bundling `tsubasa` are restricted to noncommercial use unless you hold a separate commercial license; pass `-tags without_tsubasa` for commercial-clean builds)
 - [`longbridge/gpui-kit`](https://github.com/longbridge/gpui-kit) — `Apache-2.0`
+- [`sparkle-project/Sparkle`](https://github.com/sparkle-project/Sparkle) — `MIT`
