@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
 	<key>CFBundleDisplayName</key>
-	<string>Oro Proxy</string>
+	<string>TsubasaX</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -30,11 +30,11 @@
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleURLName</key>
-			<string>ai.allreal.oroproxy.scheme</string>
+			<string>io.github.shiyang1026.tsubasax.scheme</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>tsubasa</string>
-				<string>oroproxy</string>
+				<string>tsubasax</string>
 			</array>
 		</dict>
 	</array>

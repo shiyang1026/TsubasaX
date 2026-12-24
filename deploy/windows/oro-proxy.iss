@@ -1,4 +1,4 @@
-#define MyAppName "Oro Proxy"
+#define MyAppName "TsubasaX"
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
@@ -14,14 +14,14 @@
 #ifndef MyStagingDir
   #define MyStagingDir "..\..\dist\windows-staging"
 #endif
-#define MyAppPublisher "Oro Proxy"
+#define MyAppPublisher "TsubasaX"
 #define MyAppExeName "oro-windows-ui.exe"
 #define MyHelperExeName "oro-helper.exe"
 #define MyCoreExeName "oro-core.exe"
 
 ; Self-extracting bootstrapper that unpacks the LZMA2-compressed payload into
 ; Inno Setup's temporary directory, hides the bootstrapper window, and launches
-; Oro Proxy's native GPUI install wizard while propagating exit codes and
+; TsubasaX's native GPUI install wizard while propagating exit codes and
 ; cleaning up {tmp} on exit.
 
 [Setup]
@@ -158,7 +158,7 @@ begin
 
   WizardExitCode := 0;
   try
-    WizardForm.StatusLabel.Caption := 'Preparing Oro Proxy Setup Wizard...';
+    WizardForm.StatusLabel.Caption := 'Preparing TsubasaX Setup Wizard...';
     ExtractTemporaryFiles('*');
     TmpDir := ExpandConstant('{tmp}');
     WorkDir := ExpandConstant('{userdocs}');
@@ -168,7 +168,7 @@ begin
     begin
       WizardExitCode := 1;
       MsgBox(
-        'Failed to extract Oro Proxy installer payload (missing {#MyAppExeName}).',
+        'Failed to extract TsubasaX installer payload (missing {#MyAppExeName}).',
         mbError,
         MB_OK
       );
@@ -190,7 +190,7 @@ begin
     begin
       WizardExitCode := 1;
       MsgBox(
-        'Failed to launch Oro Proxy Setup Wizard: ' + SysErrorMessage(ResultCode),
+        'Failed to launch TsubasaX Setup Wizard: ' + SysErrorMessage(ResultCode),
         mbError,
         MB_OK
       );
@@ -199,7 +199,7 @@ begin
     begin
       WizardExitCode := ResultCode;
       MsgBox(
-        Format('Oro Proxy Setup Wizard exited with code %d.', [ResultCode]),
+        Format('TsubasaX Setup Wizard exited with code %d.', [ResultCode]),
         mbError,
         MB_OK
       );
@@ -207,7 +207,7 @@ begin
   except
     WizardExitCode := 1;
     MsgBox(
-      'Failed to prepare Oro Proxy Setup Wizard: ' + GetExceptionMessage,
+      'Failed to prepare TsubasaX Setup Wizard: ' + GetExceptionMessage,
       mbError,
       MB_OK
     );

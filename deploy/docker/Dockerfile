@@ -56,8 +56,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM debian:bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.title="oro-node-noncommercial" \
-      org.opencontainers.image.description="Oro Proxy single-node server runtime bundling precompiled tsubasa-tun (PolyForm-Noncommercial-1.0.0)" \
-      org.opencontainers.image.source="https://github.com/allrealai/oro-proxy" \
+      org.opencontainers.image.description="TsubasaX single-node server runtime bundling precompiled tsubasa-tun (PolyForm-Noncommercial-1.0.0)" \
+      org.opencontainers.image.source="https://github.com/shiyang1026/TsubasaX" \
       org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0"
 
 RUN apt-get update && \

@@ -1,5 +1,5 @@
 [Unit]
-Description=Oro Proxy Privileged Helper Service
+Description=TsubasaX Privileged Helper Service
 After=network-online.target
 Wants=network-online.target
 

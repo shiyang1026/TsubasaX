@@ -78,14 +78,14 @@ final class TunnelManagerClient {
 
         let proto = (activeManager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = tunnelBundleID
-        proto.serverAddress = "Oro Proxy"
+        proto.serverAddress = "TsubasaX"
         proto.includeAllNetworks = networkSettings.includeAllNetworks
         proto.excludeLocalNetworks = networkSettings.excludeLocalNetworks
         proto.excludeAPNs = networkSettings.excludeAPNs
         proto.excludeCellularServices = networkSettings.excludeCellularServices
 
         activeManager.protocolConfiguration = proto
-        activeManager.localizedDescription = "Oro Proxy"
+        activeManager.localizedDescription = "TsubasaX"
         activeManager.isEnabled = true
 
         if networkSettings.onDemandEnabled {

@@ -1,5 +1,5 @@
 # ==============================================================================
-# Oro Proxy — Orthogonal Monorepo Makefile
+# TsubasaX — Orthogonal Monorepo Makefile
 #
 # Axes:
 #   1. Scope      : core | desktop | apple | server | pkg | deploy | dev
@@ -44,7 +44,7 @@ ARGS          ?=
 
 IOS_PLATFORMS ?= ios,iossimulator
 IOS_DEST      ?= generic/platform=iOS Simulator
-IOS_BUNDLE_ID ?= ai.allreal.oroproxy.ios
+IOS_BUNDLE_ID ?= io.github.shiyang1026.tsubasax.ios
 DEVICE        ?=
 
 GO            ?= go
@@ -201,12 +201,12 @@ apple/build-macos: apple/gen-macos ## Build macOS Apple Silicon app (PROFILE, AR
 		-derivedDataPath '$(MAC_DERIVED_DIR)' \
 		$(ARGS)
 
-apple/dmg: ## Package built macOS OroProxy.app into Retina DMG via dmgbuild (sequential stage -> build -> dmg)
+apple/dmg: ## Package built macOS TsubasaX.app into Retina DMG via dmgbuild (sequential stage -> build -> dmg)
 	$(MAKE) apple/stage-macos
 	$(MAKE) apple/build-macos
 	python3 deploy/scripts/build-macos-dmg.py \
-		--app "$(MAC_DERIVED_DIR)/Build/Products/$(XCODE_CONFIG)/OroProxy.app" \
-		--output "apple/dist/macos-arm64/OroProxy-$(VERSION)-macos-arm64.dmg"
+		--app "$(MAC_DERIVED_DIR)/Build/Products/$(XCODE_CONFIG)/TsubasaX.app" \
+		--output "apple/dist/macos-arm64/TsubasaX-$(VERSION)-macos-arm64.dmg"
 
 apple/run: ## Install and launch built iOS .app on device (requires DEVICE=<id>)
 	@test -n "$(DEVICE)" || { echo "DEVICE is required (discover via: xcrun devicectl list devices)" >&2; exit 2; }

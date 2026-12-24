@@ -280,7 +280,7 @@ if ($WithTsubasa) {
         Copy-Item -Force $tsNotice (Join-Path $StagingDir "NOTICE.txt")
 
         $thirdParty = @(
-            "Third-party notices for Oro Proxy Windows Client v$Version (noncommercial tsubasa bundle)",
+            "Third-party notices for TsubasaX Windows Client v$Version (noncommercial tsubasa bundle)",
             "",
             "This bundle includes github.com/AFK-in-RL/tsubasa under PolyForm-Noncommercial-1.0.0.",
             "See LICENSE-TSUBASA.txt and NOTICE.txt in this directory.",
@@ -293,7 +293,7 @@ if ($WithTsubasa) {
     }
 } else {
     $NoticeContent = @"
-Oro Proxy Windows Client v$Version (Commercial-clean build without tsubasa)
+TsubasaX Windows Client v$Version (Commercial-clean build without tsubasa)
 
 This build excludes github.com/AFK-in-RL/tsubasa.
 "@

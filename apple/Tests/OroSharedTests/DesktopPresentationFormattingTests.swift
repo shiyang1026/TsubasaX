@@ -94,7 +94,7 @@ final class DesktopPresentationFormattingTests: XCTestCase {
 
     func testServerAddressStripsPortOnlyWhenUnambiguous() {
         XCTAssertEqual(DesktopServerAddress.host(of: "jp1.example.com:443"), "jp1.example.com")
-        XCTAssertEqual(DesktopServerAddress.host(of: "23.80.91.63:8443"), "23.80.91.63")
+        XCTAssertEqual(DesktopServerAddress.host(of: "203.0.113.10:8443"), "203.0.113.10")
         XCTAssertEqual(DesktopServerAddress.host(of: "[2001:db8::1]:443"), "2001:db8::1")
         XCTAssertEqual(DesktopServerAddress.host(of: "2001:db8::1"), "2001:db8::1")
         XCTAssertEqual(DesktopServerAddress.host(of: "example.com"), "example.com")

@@ -47,7 +47,7 @@ struct QRScannerSheet: View {
                     ContentUnavailableView {
                         Label("未开启相机权限", systemImage: "camera.fill")
                     } description: {
-                        Text("请在系统设置中允许 Oro Proxy 访问相机以扫描二维码。")
+                        Text("请在系统设置中允许 TsubasaX 访问相机以扫描二维码。")
                     } actions: {
                         Button("打开系统设置") {
                             if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -131,7 +131,7 @@ private struct QRCameraPreview: UIViewControllerRepresentable {
 
 private final class CaptureSessionController: @unchecked Sendable {
     let session = AVCaptureSession()
-    private let queue = DispatchQueue(label: "ai.allreal.oroproxy.qr-session")
+    private let queue = DispatchQueue(label: "io.github.shiyang1026.tsubasax.qr-session")
     private var isConfigured = false
 
     func configureAndStart(

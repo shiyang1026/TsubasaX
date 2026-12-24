@@ -61,7 +61,7 @@ struct MenuBarPopoverView: View {
         HStack(spacing: 10) {
             MacBrandIconView(size: 28, cornerRadius: 7)
             VStack(alignment: .leading, spacing: 1.5) {
-                Text("Oro Proxy")
+                Text("TsubasaX")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(MacPalette.primaryText(scheme))
                 if appState.isActive {

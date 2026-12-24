@@ -524,7 +524,7 @@ fn render_system_group(
         .disabled(snap.busy_message.is_some())
         .icon(LucideIcon::Trash)
         .label("卸载向导…")
-        .tooltip("打开 Oro Proxy 卸载向导（可选保留配置或彻底清理）")
+        .tooltip("打开 TsubasaX 卸载向导（可选保留配置或彻底清理）")
         .on_click(cx.listener(|this, _, window, cx| {
             let sandbox = this.controller.paths().portable;
             let current_dir = std::env::current_exe()
@@ -606,7 +606,7 @@ fn render_system_group(
                 .child(list_row(
                     "set-row-uninstall",
                     LucideIcon::Trash,
-                    "卸载 Oro Proxy",
+                    "卸载 TsubasaX",
                     uninstall_trailing,
                     false,
                     cx,

@@ -403,7 +403,7 @@ struct UpdateSettingsTab: View {
                         .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Oro Proxy")
+                        Text("TsubasaX")
                             .font(.system(size: 14, weight: .semibold))
                         Text("版本 \(appState.appVersionString) · Apple Silicon")
                             .font(.system(size: 11.5).monospacedDigit())

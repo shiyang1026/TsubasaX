@@ -5,7 +5,7 @@ set -euo pipefail
 # Downloads precompiled oro-node + tsubasa-tun noncommercial bundle (PolyForm-Noncommercial-1.0.0),
 # verifies SHA256SUMS, installs atomically into /usr/local/bin, and invokes `oro-node install`.
 
-REPO="${ORO_REPO:-allrealai/oro-proxy}"
+REPO="${ORO_REPO:-shiyang1026/TsubasaX}"
 VERSION="${ORO_VERSION:-latest}"
 BASE_URL="${ORO_RELEASE_BASE_URL:-}"
 WEB_URL="${ORO_GITHUB_WEB_URL:-https://github.com}"

@@ -3,7 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.control
-    image: ${ORO_CONTROL_IMAGE:-ghcr.io/allrealai/oro-control:latest}
+    image: ${ORO_CONTROL_IMAGE:-ghcr.io/shiyang1026/oro-control:latest}
     container_name: oro-control
     restart: unless-stopped
     read_only: true

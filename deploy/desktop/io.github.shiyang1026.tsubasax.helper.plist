@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.allrealai.oro-proxy.helper</string>
+    <string>io.github.shiyang1026.tsubasax.helper</string>
     <key>BundleProgram</key>
     <string>Contents/Library/HelperTools/oro-helper</string>
     <key>ProgramArguments</key>
@@ -28,7 +28,7 @@
     </dict>
     <key>AssociatedBundleIdentifiers</key>
     <array>
-        <string>com.allrealai.oro-proxy</string>
+        <string>io.github.shiyang1026.tsubasax</string>
     </array>
     <key>StandardErrorPath</key>
     <string>/Library/Logs/OroProxy/oro-helper.log</string>

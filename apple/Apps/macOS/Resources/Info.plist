@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
 	<key>CFBundleDisplayName</key>
-	<string>Oro Proxy</string>
+	<string>TsubasaX</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIconName</key>
@@ -26,11 +26,11 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>CFBundleURLName</key>
-			<string>ai.allreal.oroproxy.tsubasa</string>
+			<string>io.github.shiyang1026.tsubasax.tsubasa</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>tsubasa</string>
-				<string>oroproxy</string>
+				<string>tsubasax</string>
 			</array>
 		</dict>
 	</array>
@@ -41,9 +41,9 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>开启允许局域网连接或排查本地路由时，Oro Proxy 需访问本地网络。</string>
+	<string>开启允许局域网连接或排查本地路由时，TsubasaX 需访问本地网络。</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2026 Oro Proxy Contributors.</string>
+	<string>Copyright © 2026 TsubasaX Contributors.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>SUAllowsAutomaticUpdates</key>

@@ -103,7 +103,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
         if appState.isActive, appState.config.settings.desktopPreferences.confirmQuitWhenActive {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "代理正在运行，确认退出 Oro Proxy？"
+            alert.messageText = "代理正在运行，确认退出 TsubasaX？"
             alert.informativeText = "退出前将自动停止核心并恢复系统代理设置。"
             alert.addButton(withTitle: "停止并退出")
             alert.addButton(withTitle: "取消")

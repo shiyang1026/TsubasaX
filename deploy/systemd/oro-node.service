@@ -1,6 +1,6 @@
 [Unit]
 Description=Oro Node Server (tsubasa-tun)
-Documentation=https://github.com/allrealai/oro-proxy
+Documentation=https://github.com/shiyang1026/TsubasaX
 After=network-online.target oro-node-nft.service
 Wants=network-online.target oro-node-nft.service
 

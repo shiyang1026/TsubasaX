@@ -1,4 +1,4 @@
-package ai.allreal.oroproxy.logging
+package io.github.shiyang1026.tsubasax.logging
 
 import android.util.Log
 import timber.log.Timber

@@ -373,7 +373,7 @@ final class OroDesktopIPCAndLifecycleTests: XCTestCase {
 
         XCTAssertTrue(
             MacAppPathValidator.shouldPromptMoveToApplications(
-                bundlePath: "/Volumes/Oro Proxy/OroProxy.app",
+                bundlePath: "/Volumes/TsubasaX/OroProxy.app",
                 homeDirectory: "/Users/test"
             )
         )

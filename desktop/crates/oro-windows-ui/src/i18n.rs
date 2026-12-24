@@ -38,7 +38,7 @@ pub enum TextKey {
 #[allow(clippy::match_same_arms)]
 pub const fn t(lang: Language, key: TextKey) -> &'static str {
     match (lang, key) {
-        (_, TextKey::AppTitle) => "Oro Proxy",
+        (_, TextKey::AppTitle) => "TsubasaX",
         (Language::ZhCn, TextKey::NavDashboard) => "仪表盘",
         (Language::En, TextKey::NavDashboard) => "Dashboard",
         (Language::ZhCn, TextKey::NavNodes) => "代理",
@@ -92,8 +92,8 @@ pub const fn t(lang: Language, key: TextKey) -> &'static str {
         (Language::En, TextKey::ActionInstallHelper) => "Install Helper Service",
         (Language::ZhCn, TextKey::ActionUninstallHelper) => "卸载特权服务",
         (Language::En, TextKey::ActionUninstallHelper) => "Uninstall Helper Service",
-        (Language::ZhCn, TextKey::OnboardingTitle) => "首次配置 Oro Proxy",
-        (Language::En, TextKey::OnboardingTitle) => "Set Up Oro Proxy",
+        (Language::ZhCn, TextKey::OnboardingTitle) => "首次配置 TsubasaX",
+        (Language::En, TextKey::OnboardingTitle) => "Set Up TsubasaX",
         (Language::ZhCn, TextKey::OnboardingSubtitle) => {
             "导入订阅链接、粘贴 tsubasa:// 节点或手动填写节点，即可启用系统代理（默认无需管理员权限）。"
         }

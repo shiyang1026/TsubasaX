@@ -55,7 +55,7 @@ struct WelcomeImportView: View {
             VStack(spacing: 8) {
                 MacBrandIconView(size: 56, cornerRadius: 13)
                     .shadow(color: Color.black.opacity(0.15), radius: 8, y: 4)
-                Text("欢迎使用 Oro Proxy")
+                Text("欢迎使用 TsubasaX")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(MacPalette.primaryText(scheme))
                 Text("粘贴订阅链接或节点即可开始，默认系统代理零提权运行。")

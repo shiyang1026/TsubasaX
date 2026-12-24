@@ -1,10 +1,10 @@
 import Foundation
 
 public enum OroConstants {
-    public static let defaultAppBundleID = "ai.allreal.oroproxy.ios"
-    public static let defaultTunnelBundleID = "ai.allreal.oroproxy.ios.packet-tunnel"
-    public static let defaultAppGroupID = "group.ai.allreal.oroproxy"
-    public static let keychainService = "ai.allreal.oroproxy"
+    public static let defaultAppBundleID = "io.github.shiyang1026.tsubasax.ios"
+    public static let defaultTunnelBundleID = "io.github.shiyang1026.tsubasax.ios.packet-tunnel"
+    public static let defaultAppGroupID = "group.io.github.shiyang1026.tsubasax"
+    public static let keychainService = "io.github.shiyang1026.tsubasax"
 
     public static let groupDefault = "默认出口"
     public static let groupAI = "AI 专线"

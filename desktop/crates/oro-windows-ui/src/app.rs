@@ -224,7 +224,7 @@ pub fn run_shell_with_options(endpoint: &Endpoint, start_minimized: bool) {
         };
 
         open_window(options, cx, move |window, cx| {
-            window.set_window_title("Oro Proxy");
+            window.set_window_title("TsubasaX");
             cx.new(|cx| crate::ui::OroAppView::new(controller, start_minimized, window, cx))
         })
         .detach_and_log_err(cx);
@@ -256,8 +256,8 @@ pub fn run_setup_wizard(config: crate::ui::setup_wizard::SetupWizardLaunchConfig
         };
 
         let title = match config.mode {
-            crate::setup_engine::WizardMode::Install => "Oro Proxy 安装向导",
-            crate::setup_engine::WizardMode::Uninstall => "Oro Proxy 卸载向导",
+            crate::setup_engine::WizardMode::Install => "TsubasaX 安装向导",
+            crate::setup_engine::WizardMode::Uninstall => "TsubasaX 卸载向导",
         };
         open_window(options, cx, move |window, cx| {
             window.set_window_title(title);

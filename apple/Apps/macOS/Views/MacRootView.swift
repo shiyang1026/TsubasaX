@@ -4,7 +4,7 @@ import OroShared
 import SwiftUI
 
 extension Notification.Name {
-    static let toggleMacSidebar = Notification.Name("ai.allreal.oroproxy.toggleMacSidebar")
+    static let toggleMacSidebar = Notification.Name("io.github.shiyang1026.tsubasax.toggleMacSidebar")
 }
 
 // Shared with page headers so a collapsed sidebar can be reopened from any page.

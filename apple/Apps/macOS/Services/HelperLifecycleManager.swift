@@ -47,11 +47,11 @@ enum HelperLifecycleError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .bundledBinaryMissing(name):
-            return "应用包内缺少组件 \(name)，请重新安装 Oro Proxy"
+            return "应用包内缺少组件 \(name)，请重新安装 TsubasaX"
         case let .userHelperLaunchFailed(reason):
             return "无法启动本地代理辅助进程：\(reason)"
         case .daemonApprovalRequired:
-            return "请在「系统设置 → 通用 → 登录项与扩展」中允许 Oro Proxy 后台特权服务"
+            return "请在「系统设置 → 通用 → 登录项与扩展」中允许 TsubasaX 后台特权服务"
         case let .daemonRegistrationFailed(reason):
             return "注册系统特权服务失败：\(reason)"
         case .daemonTimeout:
@@ -68,7 +68,7 @@ struct HelperConnection {
 
 @MainActor
 final class HelperLifecycleManager {
-    static let daemonPlistName = "ai.allreal.oroproxy.helper.plist"
+    static let daemonPlistName = "io.github.shiyang1026.tsubasax.helper.plist"
     private static let activeTimeoutSeconds = 35
     private static let probeTimeoutSeconds = 3
 

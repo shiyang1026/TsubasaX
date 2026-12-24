@@ -8,8 +8,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-pub const APP_DISPLAY_NAME: &str = "Oro Proxy";
-pub const APP_PUBLISHER: &str = "Oro Proxy";
+pub const APP_DISPLAY_NAME: &str = "TsubasaX";
+pub const APP_PUBLISHER: &str = "TsubasaX";
 pub const APP_VERSION: &str = match option_env!("ORO_APP_VERSION") {
     Some(v) if !v.is_empty() => v,
     _ => env!("CARGO_PKG_VERSION"),
@@ -78,7 +78,7 @@ impl InstallError {
             .format(&Rfc3339)
             .unwrap_or_else(|_| "unknown".to_string());
         let mut out = format!(
-            "Oro Proxy 安装错误报告\n时间: {ts}\n版本: {}\n摘要: {}\n详情:\n{}\n",
+            "TsubasaX 安装错误报告\n时间: {ts}\n版本: {}\n摘要: {}\n详情:\n{}\n",
             APP_VERSION, self.summary, self.detail
         );
         if let Some(backup) = &self.backup_dir {
@@ -112,7 +112,7 @@ impl UninstallReport {
             .format(&Rfc3339)
             .unwrap_or_else(|_| "unknown".to_string());
         let mut out = format!(
-            "Oro Proxy 卸载清理报告\n时间: {ts}\n版本: {}\n目标目录: {}\n结果: {}\n\n已清理项 ({}):\n",
+            "TsubasaX 卸载清理报告\n时间: {ts}\n版本: {}\n目标目录: {}\n结果: {}\n\n已清理项 ({}):\n",
             APP_VERSION,
             self.install_dir.display(),
             if self.completed && self.blocked_files.is_empty() && self.warnings.is_empty() {
@@ -266,7 +266,7 @@ pub fn validate_install_path_and_ownership(
             let owned_by_existing_oro =
                 target.join(APP_UI_EXE).is_file() && target.join(APP_HELPER_EXE).is_file();
             if !owned_by_registration && !owned_by_existing_oro {
-                return Err("请选择空文件夹，或 Oro Proxy 原来的安装目录。".to_string());
+                return Err("请选择空文件夹，或 TsubasaX 原来的安装目录。".to_string());
             }
         }
     }
@@ -439,7 +439,7 @@ pub fn run_transactional_install(
             return Err(InstallError {
                 summary: "无法替换原安装目录，可能有程序正在占用。".to_string(),
                 detail: format!(
-                    "将原目录 {} 移至备份 {} 失败: {err}。请先退出正在运行的 Oro Proxy 后重试。",
+                    "将原目录 {} 移至备份 {} 失败: {err}。请先退出正在运行的 TsubasaX 后重试。",
                     target.display(),
                     backup_dir.display()
                 ),
@@ -733,7 +733,7 @@ pub fn launch_installed_app(app_exe: &Path) -> Result<(), String> {
     }
     cmd.spawn()
         .map(|_| ())
-        .map_err(|err| format!("无法启动 Oro Proxy ({}): {err}", app_exe.display()))
+        .map_err(|err| format!("无法启动 TsubasaX ({}): {err}", app_exe.display()))
 }
 
 #[must_use]
@@ -1209,22 +1209,22 @@ fn create_windows_shortcuts(target_dir: &Path, create_desktop: bool) -> Result<(
     let script = r"
 $ws = New-Object -ComObject WScript.Shell
 $programs = [Environment]::GetFolderPath('Programs')
-$startDir = Join-Path $programs 'Oro Proxy'
+$startDir = Join-Path $programs 'TsubasaX'
 New-Item -ItemType Directory -Force -Path $startDir | Out-Null
-$startLnk = $ws.CreateShortcut((Join-Path $startDir 'Oro Proxy.lnk'))
+$startLnk = $ws.CreateShortcut((Join-Path $startDir 'TsubasaX.lnk'))
 $startLnk.TargetPath = $env:ORO_EXE
 $startLnk.WorkingDirectory = $env:ORO_DIR
 $startLnk.IconLocation = $env:ORO_ICON
-$startLnk.Description = 'Oro Proxy'
+$startLnk.Description = 'TsubasaX'
 $startLnk.Save()
 
 if ($env:ORO_DESKTOP -eq '1') {
     $desktop = [Environment]::GetFolderPath('Desktop')
-    $deskLnk = $ws.CreateShortcut((Join-Path $desktop 'Oro Proxy.lnk'))
+    $deskLnk = $ws.CreateShortcut((Join-Path $desktop 'TsubasaX.lnk'))
     $deskLnk.TargetPath = $env:ORO_EXE
     $deskLnk.WorkingDirectory = $env:ORO_DIR
     $deskLnk.IconLocation = $env:ORO_ICON
-    $deskLnk.Description = 'Oro Proxy'
+    $deskLnk.Description = 'TsubasaX'
     $deskLnk.Save()
 }
 ";
@@ -1282,7 +1282,7 @@ fn remove_windows_shortcuts(report: &mut UninstallReport) {
     };
 
     if let Some(programs) = programs_dir {
-        let start_dir = programs.join("Oro Proxy");
+        let start_dir = programs.join("TsubasaX");
         if start_dir.exists() && remove_dir_safe(&start_dir).is_ok() {
             report
                 .removed_items
@@ -1290,7 +1290,7 @@ fn remove_windows_shortcuts(report: &mut UninstallReport) {
         }
     }
     if let Some(desktop) = desktop_dir {
-        let desktop_lnk = desktop.join("Oro Proxy.lnk");
+        let desktop_lnk = desktop.join("TsubasaX.lnk");
         if desktop_lnk.is_file() && fs::remove_file(&desktop_lnk).is_ok() {
             report
                 .removed_items

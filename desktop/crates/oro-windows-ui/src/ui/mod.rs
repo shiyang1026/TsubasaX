@@ -1203,7 +1203,7 @@ impl Render for OroAppView {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(cx.theme().muted_foreground)
-                        .child("Oro Proxy"),
+                        .child("TsubasaX"),
                 )
                 .children(busy_pill),
         );

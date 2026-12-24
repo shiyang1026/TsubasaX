@@ -67,7 +67,7 @@ public actor OroIPCClient {
         self.clientName = clientName
         self.clientVersion = clientVersion
         self.ioTimeoutSeconds = max(1, ioTimeoutSeconds)
-        networkQueue = DispatchQueue(label: "ai.allreal.oroproxy.ipc.nw", qos: .userInitiated)
+        networkQueue = DispatchQueue(label: "io.github.shiyang1026.tsubasax.ipc.nw", qos: .userInitiated)
     }
 
     deinit {

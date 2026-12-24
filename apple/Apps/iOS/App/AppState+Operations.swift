@@ -90,7 +90,7 @@ extension AppState {
               !host.isEmpty
         else {
             throw NSError(
-                domain: "ai.allreal.oroproxy",
+                domain: "io.github.shiyang1026.tsubasax",
                 code: 3001,
                 userInfo: [NSLocalizedDescriptionKey: "请输入有效的 http/https 订阅地址"]
             )

@@ -9,9 +9,12 @@ import Liboro
 #endif
 
 final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
-    private let controlQueue = DispatchQueue(label: "ai.allreal.oroproxy.tunnel-control", qos: .userInitiated)
+    private let controlQueue = DispatchQueue(
+        label: "io.github.shiyang1026.tsubasax.tunnel-control",
+        qos: .userInitiated
+    )
     private let ipcQueue = DispatchQueue(
-        label: "ai.allreal.oroproxy.tunnel-ipc",
+        label: "io.github.shiyang1026.tsubasax.tunnel-ipc",
         qos: .userInitiated,
         attributes: .concurrent
     )
@@ -463,7 +466,7 @@ extension PacketTunnelProvider {
 
     private func makeError(code: Int, message: String) -> NSError {
         NSError(
-            domain: "ai.allreal.oroproxy.packet-tunnel",
+            domain: "io.github.shiyang1026.tsubasax.packet-tunnel",
             code: code,
             userInfo: [NSLocalizedDescriptionKey: message]
         )

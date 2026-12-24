@@ -10,7 +10,7 @@ struct OroProxyMacApp: App {
     @State private var appState = MacAppState()
 
     var body: some Scene {
-        Window("Oro Proxy", id: "main") {
+        Window("TsubasaX", id: "main") {
             MacRootView(appState: appState, appDelegate: appDelegate)
                 .preferredColorScheme(appState.config.settings.theme.preferredColorScheme)
                 .background(

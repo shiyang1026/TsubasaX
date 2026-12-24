@@ -124,7 +124,7 @@ private struct RegularSplitNavigationView: View {
                 Label(tab.title, systemImage: tab.symbolName)
                     .tag(tab)
             }
-            .navigationTitle("Oro Proxy")
+            .navigationTitle("TsubasaX")
             .navigationSplitViewColumnWidth(min: 220, ideal: 250)
         } detail: {
             tabContent(for: selection)

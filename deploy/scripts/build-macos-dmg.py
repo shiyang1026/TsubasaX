@@ -176,7 +176,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build Retina DMG installer for OroProxy.app")
     parser.add_argument("--app", required=True, type=Path, help="Path to signed/unsigned OroProxy.app")
     parser.add_argument("--output", required=True, type=Path, help="Destination .dmg file path")
-    parser.add_argument("--volume-name", default="Oro Proxy", help="Mounted DMG volume name")
+    parser.add_argument("--volume-name", default="TsubasaX", help="Mounted DMG volume name")
     parser.add_argument(
         "--brand-icon",
         type=Path,

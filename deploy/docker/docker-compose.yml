@@ -1,6 +1,6 @@
 services:
   oro-node:
-    image: ${ORO_NODE_IMAGE:-ghcr.io/allrealai/oro-node-noncommercial:latest}
+    image: ${ORO_NODE_IMAGE:-ghcr.io/shiyang1026/oro-node-noncommercial:latest}
     container_name: oro-node
     restart: unless-stopped
     network_mode: host

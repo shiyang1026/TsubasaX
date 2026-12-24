@@ -264,7 +264,7 @@ impl SetupWizardView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择 Oro Proxy 安装目录".into()),
+            prompt: Some("选择 TsubasaX 安装目录".into()),
         });
         cx.spawn_in(window, async move |weak_this, cx| {
             let Ok(Ok(Some(paths))) = prompt.await else {
@@ -484,7 +484,7 @@ impl SetupWizardView {
                             .text_2xl()
                             .font_weight(FontWeight::BOLD)
                             .text_color(cx.theme().foreground)
-                            .child("Oro Proxy"),
+                            .child("TsubasaX"),
                     )
                     .child(
                         div()
@@ -713,7 +713,7 @@ impl SetupWizardView {
         bottom = bottom
             .child(
                 Checkbox::new("wizard-chk-launch")
-                    .label("立即启动 Oro Proxy")
+                    .label("立即启动 TsubasaX")
                     .checked(self.launch_after_install)
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                         this.launch_after_install = *checked;
@@ -899,7 +899,7 @@ impl SetupWizardView {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("将停止 Oro Proxy、恢复系统网络设置，并清理以下目录："),
+                    .child("将停止 TsubasaX、恢复系统网络设置，并清理以下目录："),
             )
             .child(
                 div()
@@ -1253,8 +1253,8 @@ impl Render for SetupWizardView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(cx.theme().muted_foreground)
                         .child(match self.config.mode {
-                            WizardMode::Install => "Oro Proxy 安装向导",
-                            WizardMode::Uninstall => "Oro Proxy 卸载向导",
+                            WizardMode::Install => "TsubasaX 安装向导",
+                            WizardMode::Uninstall => "TsubasaX 卸载向导",
                         }),
                 ),
         );

@@ -110,7 +110,7 @@ final class NetworkPathTransitionPlannerTests: XCTestCase {
         let loopbackHostV4 = try XCTUnwrap(IPv4CIDR.parse("127.0.0.1/32"))
         let supernetV4 = try XCTUnwrap(IPv4CIDR.parse("126.0.0.0/7"))
         let expectedCarvedV4 = try XCTUnwrap(IPv4CIDR.parse("126.0.0.0/8"))
-        let serverV4 = try XCTUnwrap(IPv4CIDR.parse("23.80.91.63/32"))
+        let serverV4 = try XCTUnwrap(IPv4CIDR.parse("203.0.113.10/32"))
         let lanV4 = try XCTUnwrap(IPv4CIDR.parse("192.168.1.5/16"))
         let lanV4Dup = try XCTUnwrap(IPv4CIDR.parse("192.168.0.0/16"))
         let sanitizedV4 = IPv4RoutePlanner.sanitizeExcludedRoutes([

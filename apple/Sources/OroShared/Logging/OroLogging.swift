@@ -3,7 +3,7 @@ import OSLog
 
 // Callers invoke os.Logger directly so OSLogMessage privacy annotations and source metadata stay intact.
 public enum OroLogging {
-    public static let subsystem = "ai.allreal.oroproxy"
+    public static let subsystem = "io.github.shiyang1026.tsubasax"
     public static let redactedPlaceholder = "[REDACTED]"
 
     public enum Field {

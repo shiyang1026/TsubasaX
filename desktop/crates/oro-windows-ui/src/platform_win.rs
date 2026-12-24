@@ -434,7 +434,7 @@ fn build_tooltip(snap: &RuntimeSnapshot) -> String {
         UiInboundMode::Tun => "TUN",
     };
     format!(
-        "Oro Proxy - {state_text} ({mode_text} / {})",
+        "TsubasaX - {state_text} ({mode_text} / {})",
         snap.config.settings.outbound_mode.as_clash_mode()
     )
 }
@@ -556,7 +556,7 @@ fn build_tray_menu(snap: &RuntimeSnapshot) -> Result<Menu, String> {
     let refresh_item = MenuItem::with_id(MenuId::new(ID_REFRESH_SUBS), "刷新全部订阅", true, None);
     let repair_item = MenuItem::with_id(MenuId::new(ID_REPAIR_NET), "一键修复网络", true, None);
     let show_item = MenuItem::with_id(MenuId::new(ID_SHOW_WINDOW), "显示主窗口", true, None);
-    let quit_item = MenuItem::with_id(MenuId::new(ID_QUIT), "退出 Oro Proxy", true, None);
+    let quit_item = MenuItem::with_id(MenuId::new(ID_QUIT), "退出 TsubasaX", true, None);
 
     menu.append_items(&[
         &status_item,

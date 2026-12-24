@@ -30,7 +30,7 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
     private let metadata: SharedRuntimeMetadata
     private let logBuffer: OroLogRingBuffer
     private let logger = OroLogging.logger(category: "PlatformInterface")
-    private let monitorQueue = DispatchQueue(label: "ai.allreal.oroproxy.path-monitor", qos: .utility)
+    private let monitorQueue = DispatchQueue(label: "io.github.shiyang1026.tsubasax.path-monitor", qos: .utility)
 
     private let stateLock = NSLock()
     private let listenerLock = NSLock()
@@ -426,7 +426,7 @@ extension PlatformInterfaceAdapter {
 
     private func makeAdapterError(code: Int, message: String) -> NSError {
         NSError(
-            domain: "ai.allreal.oroproxy.packet-tunnel",
+            domain: "io.github.shiyang1026.tsubasax.packet-tunnel",
             code: code,
             userInfo: [NSLocalizedDescriptionKey: message]
         )

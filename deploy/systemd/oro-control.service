@@ -1,6 +1,6 @@
 [Unit]
 Description=Oro Control Plane (Web / API / Subscription Server)
-Documentation=https://github.com/allrealai/oro-proxy
+Documentation=https://github.com/shiyang1026/TsubasaX
 After=network-online.target
 Wants=network-online.target
 

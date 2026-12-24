@@ -12,7 +12,7 @@ use crate::model::{ThemePreference, clamp_ui_font_size};
 /// Neutral Deep Carbon + Oro Gold (Dark) & Clean Neutral Alabaster + Deep Oro Gold (Light).
 /// Uses borderless surface elevation steps and embedded `Geist` + `JetBrains Mono` typography.
 const ORO_THEME_SET_JSON: &str = r##"{
-  "name": "Oro Proxy",
+  "name": "TsubasaX",
   "themes": [
     {
       "is_default": true,

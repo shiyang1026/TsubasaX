@@ -88,7 +88,7 @@ extension AppState {
         if lower.hasPrefix("oroproxy://"), let url = URL(string: trimmed) {
             guard let parsed = extractOroProxySubscription(from: url) else {
                 throw NSError(
-                    domain: "ai.allreal.oroproxy",
+                    domain: "io.github.shiyang1026.tsubasax",
                     code: 3003,
                     userInfo: [NSLocalizedDescriptionKey: "链接中缺少有效的订阅地址"]
                 )
@@ -230,14 +230,14 @@ extension AppState {
               !host.isEmpty
         else {
             throw NSError(
-                domain: "ai.allreal.oroproxy",
+                domain: "io.github.shiyang1026.tsubasax",
                 code: 3001,
                 userInfo: [NSLocalizedDescriptionKey: "请输入有效的 http/https 订阅地址"]
             )
         }
         if config.subscriptions.contains(where: { $0.id != id && $0.url == trimmedURL }) {
             throw NSError(
-                domain: "ai.allreal.oroproxy",
+                domain: "io.github.shiyang1026.tsubasax",
                 code: 3002,
                 userInfo: [NSLocalizedDescriptionKey: "已存在相同地址的远端订阅"]
             )

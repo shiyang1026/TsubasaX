@@ -29,8 +29,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM debian:bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.title="oro-control" \
-      org.opencontainers.image.description="Oro Proxy multi-node control plane (Web UI, REST API, health aggregation, and subscription server)" \
-      org.opencontainers.image.source="https://github.com/allrealai/oro-proxy"
+      org.opencontainers.image.description="TsubasaX multi-node control plane (Web UI, REST API, health aggregation, and subscription server)" \
+      org.opencontainers.image.source="https://github.com/shiyang1026/TsubasaX"
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \

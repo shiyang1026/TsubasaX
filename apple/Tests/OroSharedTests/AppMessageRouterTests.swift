@@ -198,7 +198,7 @@ final class AppMessageRouterTests: XCTestCase {
                         "bytes_up": \(fixture.bytesUp),
                         "bytes_down": \(fixture.bytesDown),
                         "secured": true,
-                        "active_server": "23.80.91.63:443",
+                        "active_server": "203.0.113.10:443",
                         "quiesce_count": 0,
                         "fallback_count": 0,
                         "paths": [\(fixture.pathJSON)]

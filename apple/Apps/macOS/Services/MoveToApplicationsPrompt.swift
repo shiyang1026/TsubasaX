@@ -55,7 +55,7 @@ enum MoveToApplicationsPrompt {
             let errAlert = NSAlert()
             errAlert.alertStyle = .warning
             errAlert.messageText = "无法自动移动应用"
-            errAlert.informativeText = "请手动将 OroProxy.app 拖入「应用程序」文件夹后再打开。\n\(error.localizedDescription)"
+            errAlert.informativeText = "请手动将 TsubasaX.app 拖入「应用程序」文件夹后再打开。\n\(error.localizedDescription)"
             errAlert.addButton(withTitle: "好")
             errAlert.runModal()
         }

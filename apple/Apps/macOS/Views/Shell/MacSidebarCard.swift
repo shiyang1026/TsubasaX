@@ -64,7 +64,7 @@ struct MacSidebarCard: View {
         HStack(spacing: 8) {
             MacBrandIconView(size: 26, cornerRadius: 6)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Oro Proxy")
+                Text("TsubasaX")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(MacPalette.primaryText(scheme))
                 HStack(spacing: 4) {
