@@ -365,8 +365,8 @@ public struct OroFloatingToast: View {
                 )
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.14), radius: 14, y: 6)
         } else {
-            #if compiler(>=6.2) && os(iOS)
-            if #available(iOS 26, *) {
+            #if compiler(>=6.2) && (os(iOS) || os(macOS))
+            if #available(iOS 26, macOS 26, *) {
                 pillLabel
                     .glassEffect(.regular.interactive(), in: .capsule)
             } else {

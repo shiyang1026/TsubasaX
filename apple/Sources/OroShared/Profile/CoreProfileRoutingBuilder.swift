@@ -1,7 +1,55 @@
 import Foundation
 
 enum CoreProfileRoutingBuilder {
-    static func buildLocalRuleSets(directory: String?) -> ([[String: Any]], Set<String>) {
+    static func buildInbounds(config: AppConfig, isIOS: Bool) -> [[String: Any]] {
+        if !isIOS {
+            return buildDesktopInbounds(config: config)
+        }
+        let mobile = config.settings.mobileNetwork
+        var addresses = [mobile.tunIPv4Address]
+        let ipv6Prefix = mobile.tunIPv6Address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ipv6Prefix.isEmpty {
+            addresses.append(ipv6Prefix)
+        }
+        // sing-tun rejects system/mixed stacks when includeAllNetworks is active on Apple NetworkExtension.
+        let iosStack = mobile.includeAllNetworks ? IOSTUNStack.gvisor.rawValue : mobile.tunStack.rawValue
+        let tunInbound: [String: Any] = [
+            "type": "tun",
+            "tag": "tun-in",
+            "address": addresses,
+            "dns_mode": "hijack",
+            "auto_route": true,
+            "strict_route": true,
+            "stack": iosStack,
+            "mtu": Int(mobile.effectiveMTU),
+        ]
+        return [tunInbound]
+    }
+
+    static func buildLocalRuleSets(
+        directory: String?,
+        isIOS: Bool = true
+    ) -> ([[String: Any]], Set<String>) {
+        let candidates = [
+            (OroConstants.rulesetGeositeCN, "\(OroConstants.rulesetGeositeCN).srs"),
+            (OroConstants.rulesetGeoIPCN, "\(OroConstants.rulesetGeoIPCN).srs"),
+            (OroConstants.rulesetGeositeAI, "\(OroConstants.rulesetGeositeAI).srs"),
+        ]
+        // Desktop oro-core always materializes embedded baseline .srs files into <workdir>/rulesets/.
+        if !isIOS {
+            var sets: [[String: Any]] = []
+            var tags: Set<String> = []
+            for (tag, filename) in candidates {
+                sets.append([
+                    "type": "local",
+                    "tag": tag,
+                    "format": "binary",
+                    "path": "rulesets/\(filename)",
+                ])
+                tags.insert(tag)
+            }
+            return (sets, tags)
+        }
         guard let dir = directory?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty else {
             return ([], [])
         }
@@ -9,11 +57,6 @@ enum CoreProfileRoutingBuilder {
         let baseURL = URL(fileURLWithPath: dir, isDirectory: true)
         var sets: [[String: Any]] = []
         var tags: Set<String> = []
-        let candidates = [
-            (OroConstants.rulesetGeositeCN, "\(OroConstants.rulesetGeositeCN).srs"),
-            (OroConstants.rulesetGeoIPCN, "\(OroConstants.rulesetGeoIPCN).srs"),
-            (OroConstants.rulesetGeositeAI, "\(OroConstants.rulesetGeositeAI).srs"),
-        ]
         for (tag, filename) in candidates {
             let fileURL = baseURL.appendingPathComponent(filename)
             if fm.fileExists(atPath: fileURL.path) {
@@ -205,6 +248,44 @@ enum CoreProfileRoutingBuilder {
 }
 
 extension CoreProfileRoutingBuilder {
+    private static func buildDesktopInbounds(config: AppConfig) -> [[String: Any]] {
+        let desktop = config.settings.desktopNetwork
+        let effectivePort = desktop.mixedPort > 0 ? Int(desktop.mixedPort) : 7890
+        let mixedInbound: [String: Any] = [
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": desktop.allowLAN ? "0.0.0.0" : "127.0.0.1",
+            "listen_port": effectivePort,
+            "set_system_proxy": false,
+        ]
+
+        var excludeAddresses: [String] = []
+        if desktop.excludeLocalAndContinuityInTUN {
+            excludeAddresses = DesktopNetworkSettings.defaultMacOSTUNExcludeIPv4
+            if config.settings.dns.enableIPv6 {
+                excludeAddresses.append(contentsOf: DesktopNetworkSettings.defaultMacOSTUNExcludeIPv6)
+            }
+        }
+        // oro-helper strips/re-emits tun-in based on active InboundMode while preserving
+        // route_exclude_address from this template so Settings toggles stay authoritative.
+        var tunAddresses = [OroConstants.defaultTunIPv4]
+        if config.settings.dns.enableIPv6 {
+            tunAddresses.append(OroConstants.defaultTunIPv6)
+        }
+        let tunTemplate: [String: Any] = [
+            "type": "tun",
+            "tag": "tun-in",
+            "address": tunAddresses,
+            "dns_mode": "hijack",
+            "auto_route": true,
+            "strict_route": desktop.tunStrictRoute,
+            "stack": "mixed",
+            "mtu": Int(max(576, desktop.tunMTU)),
+            "route_exclude_address": excludeAddresses,
+        ]
+        return [mixedInbound, tunTemplate]
+    }
+
     private static func resolveLocalDNSTag(
         bootstrap: String,
         directProtocol: DirectDNSProtocol,

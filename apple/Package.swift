@@ -22,6 +22,10 @@ let package = Package(
             name: "OroCoreBridge",
             targets: ["OroCoreBridge"]
         ),
+        .library(
+            name: "OroDesktopCore",
+            targets: ["OroDesktopCore"]
+        ),
     ],
     targets: [
         .target(
@@ -38,11 +42,17 @@ let package = Package(
             dependencies: ["OroShared"],
             path: "Sources/OroCoreBridge"
         ),
+        .target(
+            name: "OroDesktopCore",
+            dependencies: ["OroShared"],
+            path: "Sources/OroDesktopCore"
+        ),
         .testTarget(
             name: "OroSharedTests",
             dependencies: [
                 "OroShared",
                 "OroCoreBridge",
+                "OroDesktopCore",
             ],
             path: "Tests/OroSharedTests"
         ),

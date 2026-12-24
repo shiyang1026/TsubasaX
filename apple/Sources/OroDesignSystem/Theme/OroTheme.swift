@@ -322,6 +322,29 @@ public extension LatencyTier {
     }
 }
 
+public enum OroControlDensity: Sendable, Equatable {
+    case mobile
+    case desktop
+
+    public var cardPadding: CGFloat {
+        switch self {
+        case .mobile:
+            return OroSpacing.lg
+        case .desktop:
+            return 14
+        }
+    }
+
+    public var rowMinHeight: CGFloat {
+        switch self {
+        case .mobile:
+            return 44
+        case .desktop:
+            return 28
+        }
+    }
+}
+
 public extension View {
     @ViewBuilder
     func oroTabBarMinimizeOnScroll() -> some View {
@@ -333,6 +356,29 @@ public extension View {
         }
         #else
         self
+        #endif
+    }
+
+    @ViewBuilder
+    func oroFloatingGlassSurface(cornerRadius: CGFloat = 14, interactive: Bool = false) -> some View {
+        #if compiler(>=6.2) && (os(iOS) || os(macOS))
+        if #available(iOS 26, macOS 26, *) {
+            if interactive {
+                glassEffect(.regular.interactive(), in: .rect(cornerRadius: cornerRadius))
+            } else {
+                glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+            }
+        } else {
+            background(
+                .regularMaterial,
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+        }
+        #else
+        background(
+            .regularMaterial,
+            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        )
         #endif
     }
 }

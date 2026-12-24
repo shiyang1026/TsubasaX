@@ -198,6 +198,113 @@ public struct MobileNetworkSettings: Codable, Sendable, Equatable {
     }
 }
 
+public enum DesktopInboundMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case off
+    case systemProxy = "system_proxy"
+    case tun
+
+    public var id: String {
+        rawValue
+    }
+}
+
+public enum ShellExportFormat: String, Codable, Sendable, CaseIterable, Identifiable {
+    case zshBash = "zsh_bash"
+    case fish
+
+    public var id: String {
+        rawValue
+    }
+}
+
+public struct DesktopNetworkSettings: Codable, Sendable, Equatable {
+    public static let defaultBypassDomains: [String] = [
+        "127.0.0.1",
+        "localhost",
+        "*.local",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "<local>",
+    ]
+
+    public static let defaultMacOSTUNExcludeIPv4: [String] = [
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+    ]
+
+    public static let defaultMacOSTUNExcludeIPv6: [String] = [
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    ]
+
+    public var inboundMode: DesktopInboundMode
+    public var mixedPort: UInt16
+    public var allowLAN: Bool
+    public var systemProxyBypassDomains: [String]
+    public var excludeLocalAndContinuityInTUN: Bool
+    public var tunStrictRoute: Bool
+    public var tunMTU: UInt16
+    public var tunInterfaceName: String
+
+    public init(
+        inboundMode: DesktopInboundMode = .systemProxy,
+        mixedPort: UInt16 = 7890,
+        allowLAN: Bool = false,
+        systemProxyBypassDomains: [String] = DesktopNetworkSettings.defaultBypassDomains,
+        excludeLocalAndContinuityInTUN: Bool = true,
+        tunStrictRoute: Bool = true,
+        tunMTU: UInt16 = 1500,
+        tunInterfaceName: String = "utun"
+    ) {
+        self.inboundMode = inboundMode
+        self.mixedPort = mixedPort
+        self.allowLAN = allowLAN
+        self.systemProxyBypassDomains = systemProxyBypassDomains
+        self.excludeLocalAndContinuityInTUN = excludeLocalAndContinuityInTUN
+        self.tunStrictRoute = tunStrictRoute
+        self.tunMTU = tunMTU
+        self.tunInterfaceName = tunInterfaceName
+    }
+}
+
+public struct DesktopPreferences: Codable, Sendable, Equatable {
+    public var hideDockOnWindowClose: Bool
+    public var showMenuBarSpeed: Bool
+    public var launchAtLogin: Bool
+    public var confirmQuitWhenActive: Bool
+    public var shellExportFormat: ShellExportFormat
+    public var autoCheckUpdates: Bool
+    public var autoDownloadUpdates: Bool
+
+    public init(
+        hideDockOnWindowClose: Bool = true,
+        showMenuBarSpeed: Bool = false,
+        launchAtLogin: Bool = false,
+        confirmQuitWhenActive: Bool = false,
+        shellExportFormat: ShellExportFormat = .zshBash,
+        autoCheckUpdates: Bool = true,
+        autoDownloadUpdates: Bool = false
+    ) {
+        self.hideDockOnWindowClose = hideDockOnWindowClose
+        self.showMenuBarSpeed = showMenuBarSpeed
+        self.launchAtLogin = launchAtLogin
+        self.confirmQuitWhenActive = confirmQuitWhenActive
+        self.shellExportFormat = shellExportFormat
+        self.autoCheckUpdates = autoCheckUpdates
+        self.autoDownloadUpdates = autoDownloadUpdates
+    }
+}
+
 public struct AppSettings: Codable, Sendable, Equatable {
     public static let defaultLogLevel = "warn"
 
@@ -209,6 +316,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var logLevel: String
     public var dns: DNSSettings
     public var mobileNetwork: MobileNetworkSettings
+    public var desktopNetwork: DesktopNetworkSettings
+    public var desktopPreferences: DesktopPreferences
     public var onboardingCompleted: Bool
 
     public init(
@@ -220,6 +329,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         logLevel: String = AppSettings.defaultLogLevel,
         dns: DNSSettings = DNSSettings(),
         mobileNetwork: MobileNetworkSettings = MobileNetworkSettings(),
+        desktopNetwork: DesktopNetworkSettings = DesktopNetworkSettings(),
+        desktopPreferences: DesktopPreferences = DesktopPreferences(),
         onboardingCompleted: Bool = false
     ) {
         self.theme = theme
@@ -230,6 +341,26 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.logLevel = logLevel
         self.dns = dns
         self.mobileNetwork = mobileNetwork
+        self.desktopNetwork = desktopNetwork
+        self.desktopPreferences = desktopPreferences
         self.onboardingCompleted = onboardingCompleted
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        theme = try container.decodeIfPresent(ThemePreference.self, forKey: .theme) ?? .system
+        language = try container.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .zhCN
+        outboundMode = try container.decodeIfPresent(OutboundMode.self, forKey: .outboundMode) ?? .rule
+        rulesetCadence = try container.decodeIfPresent(RulesetCadence.self, forKey: .rulesetCadence) ?? .weekly
+        urlTestURL = try container.decodeIfPresent(String.self, forKey: .urlTestURL) ?? OroConstants.defaultURLTest
+        logLevel = try container.decodeIfPresent(String.self, forKey: .logLevel) ?? Self.defaultLogLevel
+        dns = try container.decodeIfPresent(DNSSettings.self, forKey: .dns) ?? DNSSettings()
+        mobileNetwork = try container.decodeIfPresent(MobileNetworkSettings.self, forKey: .mobileNetwork)
+            ?? MobileNetworkSettings()
+        desktopNetwork = try container.decodeIfPresent(DesktopNetworkSettings.self, forKey: .desktopNetwork)
+            ?? DesktopNetworkSettings()
+        desktopPreferences = try container.decodeIfPresent(DesktopPreferences.self, forKey: .desktopPreferences)
+            ?? DesktopPreferences()
+        onboardingCompleted = try container.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? false
     }
 }

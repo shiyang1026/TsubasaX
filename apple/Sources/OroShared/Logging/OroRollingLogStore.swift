@@ -46,6 +46,12 @@ public final class OroRollingLogStore: @unchecked Sendable {
         pruneLocked(now: now)
     }
 
+    public func totalStorageBytes() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return listLogFilesLocked().reduce(UInt64(0)) { $0 + $1.size }
+    }
+
     public func readRecentEntries(maxBytes: Int) -> [String] {
         lock.lock()
         defer { lock.unlock() }

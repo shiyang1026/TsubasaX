@@ -12,6 +12,7 @@ public struct OroRouteTopologyCard: View {
     private let telemetry: TsubasaOutboundTelemetry?
     private let linkHealth: LinkHealthStatus
     private let memoryStats: MemoryStatsSnapshot
+    private let showMemoryLimit: Bool
     private let onSpeedTest: @MainActor () -> Void
 
     public init(
@@ -21,7 +22,8 @@ public struct OroRouteTopologyCard: View {
         resolvedNodeName: String,
         telemetry: TsubasaOutboundTelemetry?,
         linkHealth: LinkHealthStatus = .healthy,
-        memoryStats: MemoryStatsSnapshot,
+        memoryStats: MemoryStatsSnapshot = MemoryStatsSnapshot(),
+        showMemoryLimit: Bool = true,
         onSpeedTest: @escaping @MainActor () -> Void
     ) {
         self.isActive = isActive
@@ -31,6 +33,7 @@ public struct OroRouteTopologyCard: View {
         self.telemetry = telemetry
         self.linkHealth = linkHealth
         self.memoryStats = memoryStats
+        self.showMemoryLimit = showMemoryLimit
         self.onSpeedTest = onSpeedTest
     }
 
@@ -146,10 +149,12 @@ public struct OroRouteTopologyCard: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
             Spacer(minLength: 4)
-            Text(memorySummary)
-                .foregroundStyle(memoryColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+            if showMemoryLimit {
+                Text(memorySummary)
+                    .foregroundStyle(memoryColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
         }
         .font(.caption2.monospacedDigit())
         .foregroundStyle(.secondary)

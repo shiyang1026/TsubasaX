@@ -29,19 +29,32 @@ public enum ProfileGeneratorError: LocalizedError, Equatable {
     }
 }
 
+public struct NodeSecretCredentials: Sendable, Equatable {
+    public let password: String
+    public let viaPassword: String
+
+    public init(password: String = "", viaPassword: String = "") {
+        self.password = password
+        self.viaPassword = viaPassword
+    }
+}
+
 public struct ProfileRenderOptions: Sendable {
     public let isIOS: Bool
     public let cacheFilePath: String?
     public let rulesetDirectory: String?
+    public let nodeSecrets: [UUID: NodeSecretCredentials]
 
     public init(
         isIOS: Bool = true,
         cacheFilePath: String? = nil,
-        rulesetDirectory: String? = nil
+        rulesetDirectory: String? = nil,
+        nodeSecrets: [UUID: NodeSecretCredentials] = [:]
     ) {
         self.isIOS = isIOS
         self.cacheFilePath = cacheFilePath
         self.rulesetDirectory = rulesetDirectory
+        self.nodeSecrets = nodeSecrets
     }
 }
 
@@ -60,9 +73,16 @@ public enum CoreProfileGenerator {
         config: AppConfig,
         options: ProfileRenderOptions
     ) throws -> RenderedCoreProfile {
-        let built = try buildOutbounds(config: config, isIOS: options.isIOS)
-        let (ruleSets, ruleSetTags) = CoreProfileRoutingBuilder.buildLocalRuleSets(directory: options.rulesetDirectory)
-        let inbounds = buildInbounds(config: config, isIOS: options.isIOS)
+        let built = try buildOutbounds(
+            config: config,
+            isIOS: options.isIOS,
+            nodeSecrets: options.nodeSecrets
+        )
+        let (ruleSets, ruleSetTags) = CoreProfileRoutingBuilder.buildLocalRuleSets(
+            directory: options.rulesetDirectory,
+            isIOS: options.isIOS
+        )
+        let inbounds = CoreProfileRoutingBuilder.buildInbounds(config: config, isIOS: options.isIOS)
         let builtDNS = try CoreProfileRoutingBuilder.buildDNS(
             config: config,
             ruleSetTags: ruleSetTags,
@@ -108,34 +128,14 @@ public enum CoreProfileGenerator {
             ]
         }
 
-        let data = try JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys])
+        let data = try JSONSerialization.data(
+            withJSONObject: doc,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
         guard let json = String(data: data, encoding: .utf8) else {
             throw ProfileGeneratorError.serializationFailed
         }
         return RenderedCoreProfile(json: json, serverHosts: built.serverHosts)
-    }
-
-    private static func buildInbounds(config: AppConfig, isIOS: Bool) -> [[String: Any]] {
-        let mobile = config.settings.mobileNetwork
-        var addresses = [mobile.tunIPv4Address]
-        let ipv6Prefix = mobile.tunIPv6Address.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !ipv6Prefix.isEmpty, isIOS || config.settings.dns.enableIPv6 {
-            addresses.append(ipv6Prefix)
-        }
-        // sing-tun rejects system/mixed stacks when includeAllNetworks is active on Apple NetworkExtension.
-        let iosStack = mobile.includeAllNetworks ? IOSTUNStack.gvisor.rawValue : mobile.tunStack.rawValue
-        let stack = isIOS ? iosStack : "mixed"
-        let tunInbound: [String: Any] = [
-            "type": "tun",
-            "tag": "tun-in",
-            "address": addresses,
-            "dns_mode": "hijack",
-            "auto_route": true,
-            "strict_route": true,
-            "stack": stack,
-            "mtu": Int(mobile.effectiveMTU),
-        ]
-        return [tunInbound]
     }
 
     private struct BuiltOutboundsResult {
@@ -146,7 +146,8 @@ public enum CoreProfileGenerator {
 
     private static func buildOutbounds(
         config: AppConfig,
-        isIOS: Bool
+        isIOS: Bool,
+        nodeSecrets: [UUID: NodeSecretCredentials]
     ) throws -> BuiltOutboundsResult {
         var outbounds: [[String: Any]] = []
         var declared: Set<String> = []
@@ -163,11 +164,25 @@ public enum CoreProfileGenerator {
                 throw ProfileGeneratorError.invalidNodeTag(tag)
             }
             let psk = node.derivedPSK.trimmingCharacters(in: .whitespacesAndNewlines)
+            let secret = nodeSecrets[node.id]
+            let password = secret?.password.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if isIOS, psk.isEmpty {
                 throw ProfileGeneratorError.missingDerivedPSK(tag)
             }
             nodeTags.append(tag)
-            outbounds.append(buildTsubasaOutbound(node: node, tag: tag, psk: psk))
+            let viaPassword = secret?.viaPassword.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            outbounds.append(
+                buildTsubasaOutbound(
+                    TsubasaOutboundBuildInput(
+                        node: node,
+                        tag: tag,
+                        psk: psk,
+                        password: password,
+                        viaPassword: viaPassword,
+                        isIOS: isIOS
+                    )
+                )
+            )
 
             let host = extractServerHost(node.server)
             if !host.isEmpty, seenHosts.insert(host).inserted {
@@ -191,24 +206,38 @@ public enum CoreProfileGenerator {
         return BuiltOutboundsResult(outbounds: outbounds, declaredTags: declared, serverHosts: hosts)
     }
 
-    private static func buildTsubasaOutbound(
-        node: TsubasaNode,
-        tag: String,
-        psk: String
-    ) -> [String: Any] {
+    private struct TsubasaOutboundBuildInput {
+        let node: TsubasaNode
+        let tag: String
+        let psk: String
+        let password: String
+        let viaPassword: String
+        let isIOS: Bool
+    }
+
+    private static func buildTsubasaOutbound(_ input: TsubasaOutboundBuildInput) -> [String: Any] {
+        let node = input.node
         var obj: [String: Any] = [
             "type": "tsubasa",
-            "tag": tag,
+            "tag": input.tag,
             "server": node.server,
-            "psk": psk,
             "obfs": node.obfs,
         ]
+        if !input.psk.isEmpty || input.isIOS {
+            obj["psk"] = input.psk
+        } else if !input.password.isEmpty {
+            obj["password"] = input.password
+        }
         if !node.transport.isEmpty { obj["transport"] = node.transport }
         if !node.obfsPrefix.isEmpty { obj["obfs_prefix"] = node.obfsPrefix }
         if !node.sni.isEmpty { obj["sni"] = node.sni }
         if !node.pin.isEmpty { obj["tls_pin"] = node.pin }
         if !node.look.isEmpty { obj["look"] = node.look }
-        if !node.derivedViaPSK.isEmpty { obj["via_psk"] = node.derivedViaPSK }
+        if !node.derivedViaPSK.isEmpty {
+            obj["via_psk"] = node.derivedViaPSK
+        } else if !input.isIOS, !input.viaPassword.isEmpty {
+            obj["via_password"] = input.viaPassword
+        }
         return obj
     }
 }
