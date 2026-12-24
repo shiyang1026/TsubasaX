@@ -26,7 +26,7 @@ struct MacActionBanner: Identifiable, Equatable {
 @MainActor
 final class MacAppState {
     let paths: MacAppPaths
-    let keychain: OroKeychainStore
+    let secretStore: DesktopSecretFileStore
     let rollingLogStore: OroRollingLogStore
     let rulesetStore: RulesetStore
     let helperManager: HelperLifecycleManager
@@ -110,10 +110,10 @@ final class MacAppState {
 
     init(
         paths: MacAppPaths = .resolve(),
-        keychain: OroKeychainStore = OroKeychainStore()
+        secretStore: DesktopSecretFileStore? = nil
     ) {
         self.paths = paths
-        self.keychain = keychain
+        self.secretStore = secretStore ?? DesktopSecretFileStore(fileURL: paths.secretsURL)
         paths.ensureDirectoriesExist()
 
         rollingLogStore = OroRollingLogStore(directory: paths.logsDirectory)
@@ -265,7 +265,7 @@ final class MacAppState {
                 await self?.handleNetworkPathSignatureChanged(signature, satisfied: path.status == .satisfied)
             }
         }
-        monitor.start(queue: DispatchQueue(label: "ai.allreal.oroproxy.pathmonitor", qos: .utility))
+        monitor.start(queue: DispatchQueue(label: "io.github.shiyang1026.tsubasax.pathmonitor", qos: .utility))
         pathMonitor = monitor
     }
 
@@ -302,12 +302,19 @@ extension MacAppState {
     func renderCoreBaseConfigFile(forPrivilegedDaemon: Bool) throws -> URL {
         paths.ensureDirectoriesExist()
         var secrets: [UUID: NodeSecretCredentials] = [:]
+        var missingSecretNodes: [String] = []
         for node in config.activeNodes {
-            let pass = keychain.getSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: node.id)) ?? ""
-            let via = keychain.getSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id)) ?? ""
+            let pass = secretStore.getSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: node.id)) ?? ""
+            let via = secretStore.getSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id)) ?? ""
+            if pass.isEmpty, node.derivedPSK.isEmpty {
+                missingSecretNodes.append(node.name)
+            }
             if !pass.isEmpty || !via.isEmpty {
                 secrets[node.id] = NodeSecretCredentials(password: pass, viaPassword: via)
             }
+        }
+        if !missingSecretNodes.isEmpty {
+            throw MacConfigValidationError.missingNodeCredentials(missingSecretNodes)
         }
         // Keep root daemon cache.db inside helper's root-owned workdir so dropping back to
         // unprivileged user-mode never encounters root-owned cache files under ~/Library/Caches.

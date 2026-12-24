@@ -173,8 +173,8 @@ extension MacAppState {
     func deleteSubscription(id: UUID) async {
         let removedNodeIDs = config.nodes.filter { $0.subscriptionID == id }.map(\.id)
         for nodeID in removedNodeIDs {
-            keychain.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: nodeID))
-            keychain.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: nodeID))
+            secretStore.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: nodeID))
+            secretStore.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: nodeID))
         }
         config.nodes.removeAll { $0.subscriptionID == id }
         config.subscriptions.removeAll { $0.id == id }
@@ -188,13 +188,16 @@ extension MacAppState {
     func saveManualNode(_ node: TsubasaNode, password: String, viaPassword: String) async {
         do {
             if !password.isEmpty {
-                try keychain.setSecret(password, account: OroKeychainStore.nodePasswordAccount(nodeID: node.id))
+                try secretStore.setSecret(password, account: OroKeychainStore.nodePasswordAccount(nodeID: node.id))
             }
             if !viaPassword.isEmpty {
-                try keychain.setSecret(viaPassword, account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id))
+                try secretStore.setSecret(
+                    viaPassword,
+                    account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id)
+                )
             }
         } catch {
-            presentError(error, context: "保存节点密钥至钥匙串失败")
+            presentError(error, context: "保存节点密钥失败")
             return
         }
 
@@ -212,8 +215,8 @@ extension MacAppState {
     }
 
     func deleteNode(id: UUID) async {
-        keychain.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: id))
-        keychain.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: id))
+        secretStore.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: id))
+        secretStore.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: id))
         config.nodes.removeAll { $0.id == id }
         config.disableOrphanedUserRules()
         persistConfig()
@@ -354,8 +357,8 @@ extension MacAppState {
                 let imported = try buildAndStoreNodes(parsed, subscriptionID: id)
                 config.replaceSubscriptionNodes(subscriptionID: id, imported: imported)
                 for oldID in oldIDs {
-                    keychain.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: oldID))
-                    keychain.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: oldID))
+                    secretStore.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: oldID))
+                    secretStore.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: oldID))
                 }
                 config.subscriptions[idx].etag = etag
                 config.subscriptions[idx].lastUpdatedAt = Date()
@@ -384,9 +387,9 @@ extension MacAppState {
         nodes.reserveCapacity(parsed.count)
         for item in parsed {
             let node = item.toNode(derivedPSK: "", derivedViaPSK: "", subscriptionID: subscriptionID)
-            try keychain.setSecret(item.password, account: OroKeychainStore.nodePasswordAccount(nodeID: node.id))
+            try secretStore.setSecret(item.password, account: OroKeychainStore.nodePasswordAccount(nodeID: node.id))
             if !item.via.isEmpty {
-                try keychain.setSecret(item.via, account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id))
+                try secretStore.setSecret(item.via, account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id))
             }
             nodes.append(node)
         }

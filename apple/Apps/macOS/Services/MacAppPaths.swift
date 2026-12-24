@@ -27,6 +27,10 @@ struct MacAppPaths {
         appSupportRoot.appendingPathComponent("config.json")
     }
 
+    var secretsURL: URL {
+        appSupportRoot.appendingPathComponent("secrets.json")
+    }
+
     var lastGoodConfigURL: URL {
         appSupportRoot.appendingPathComponent("config.last-good.json")
     }
@@ -91,6 +95,10 @@ struct MacAppPaths {
         for dir in dirs {
             try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         }
+        try? fileManager.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o700)],
+            ofItemAtPath: appSupportRoot.path
+        )
         try? fileManager.setAttributes(
             [.posixPermissions: NSNumber(value: 0o700)],
             ofItemAtPath: runtimeDirectory.path
