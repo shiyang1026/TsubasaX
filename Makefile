@@ -74,6 +74,7 @@ DEV_CLIENT_DIR   := $(DEV_DIR)/client
 DEV_CONTROL_DIR  := $(DEV_DIR)/control
 DEV_HELPER_DIR   := $(DEV_DIR)/helper
 IOS_DERIVED_DIR  := $(DEV_DIR)/ios-derived
+MAC_DERIVED_DIR  := $(DEV_DIR)/macos-derived
 
 # Include Apple targets automatically on macOS when matching tools are installed.
 ifeq ($(HOST_OS),darwin)
@@ -156,7 +157,7 @@ desktop/clean: ## Clean Rust build artifacts in desktop/
 
 ##@ Apple Clients (apple/)
 
-.PHONY: apple/fmt apple/fmt-check apple/lint apple/test apple/gen apple/build apple/run apple/clean
+.PHONY: apple/fmt apple/fmt-check apple/lint apple/test apple/gen apple/gen-macos apple/stage-macos apple/build apple/build-macos apple/dmg apple/run apple/clean
 apple/fmt: ## Format Swift sources in apple/
 	cd apple && $(SWIFTFORMAT) --config .swiftformat .
 
@@ -172,6 +173,16 @@ apple/test: ## Run SwiftPM unit tests in apple/
 apple/gen: ## Generate apple/OroProxy.xcodeproj from apple/project.yml
 	cd apple && $(XCODEGEN) generate --spec project.yml
 
+apple/gen-macos: ## Generate apple/OroProxyMac.xcodeproj from apple/project-macos.yml
+	cd apple && $(XCODEGEN) generate --spec project-macos.yml
+
+apple/stage-macos: core/build ## Stage oro-core and oro-helper binaries into apple/dist/macos-stage
+	cd desktop && ORO_HELPER_VERSION="$(VERSION)" $(CARGO) build $(CARGO_PROFILE_FLAG) -p oro-helper
+	mkdir -p apple/dist/macos-stage
+	cp -f core/dist/oro-core-darwin-arm64 apple/dist/macos-stage/oro-core
+	cp -f $(CARGO_TARGET_DIR)/oro-helper apple/dist/macos-stage/oro-helper
+	chmod 755 apple/dist/macos-stage/oro-core apple/dist/macos-stage/oro-helper
+
 apple/build: apple/gen ## Build iOS app + PacketTunnelExtension (PROFILE, IOS_DEST, ARGS)
 	$(XCODEBUILD) build \
 		-project apple/OroProxy.xcodeproj \
@@ -181,13 +192,29 @@ apple/build: apple/gen ## Build iOS app + PacketTunnelExtension (PROFILE, IOS_DE
 		-derivedDataPath '$(IOS_DERIVED_DIR)' \
 		$(ARGS)
 
+apple/build-macos: apple/gen-macos ## Build macOS Apple Silicon app (PROFILE, ARGS)
+	$(XCODEBUILD) build \
+		-project apple/OroProxyMac.xcodeproj \
+		-scheme OroProxyMac \
+		-configuration $(XCODE_CONFIG) \
+		-destination 'platform=macOS,arch=arm64' \
+		-derivedDataPath '$(MAC_DERIVED_DIR)' \
+		$(ARGS)
+
+apple/dmg: ## Package built macOS OroProxy.app into Retina DMG via dmgbuild (sequential stage -> build -> dmg)
+	$(MAKE) apple/stage-macos
+	$(MAKE) apple/build-macos
+	python3 deploy/scripts/build-macos-dmg.py \
+		--app "$(MAC_DERIVED_DIR)/Build/Products/$(XCODE_CONFIG)/OroProxy.app" \
+		--output "apple/dist/macos-arm64/OroProxy-$(VERSION)-macos-arm64.dmg"
+
 apple/run: ## Install and launch built iOS .app on device (requires DEVICE=<id>)
 	@test -n "$(DEVICE)" || { echo "DEVICE is required (discover via: xcrun devicectl list devices)" >&2; exit 2; }
 	xcrun devicectl device install app --device "$(DEVICE)" "$(IOS_DERIVED_DIR)/Build/Products/$(XCODE_CONFIG)-iphoneos/OroProxy.app"
 	xcrun devicectl device process launch --terminate-existing --console --device "$(DEVICE)" "$(IOS_BUNDLE_ID)"
 
 apple/clean: ## Remove apple SwiftPM, XcodeGen, and DerivedData outputs
-	rm -rf apple/.build apple/OroProxy.xcodeproj "$(IOS_DERIVED_DIR)"
+	rm -rf apple/.build apple/OroProxy.xcodeproj apple/OroProxyMac.xcodeproj "$(IOS_DERIVED_DIR)" "$(MAC_DERIVED_DIR)"
 
 ##@ Control Plane & Node CLI (server/)
 
@@ -231,8 +258,9 @@ pkg/lint: ## Run golangci-lint in pkg/
 pkg/test: ## Run Go tests in pkg/
 	cd pkg && $(GO) test -race ./...
 
-deploy/lint: ## Syntax-check and shellcheck deploy shell scripts
+deploy/lint: ## Syntax-check and shellcheck deploy scripts
 	bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh
+	python3 -m py_compile deploy/scripts/build-macos-dmg.py
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh; \
 	else \

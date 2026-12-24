@@ -24,6 +24,7 @@ target/
 *.xcarchive/
 apple/.build/
 apple/OroProxy.xcodeproj/
+apple/OroProxyMac.xcodeproj/
 DerivedData/
 *-sources.jar
 *.AppImage
@@ -31,10 +32,12 @@ DerivedData/
 *.rpm
 *.zip
 
-# Go / Rust / Flutter / Node
+# Go / Rust / Flutter / Node / Python
 bin/
 *.test
 *.prof
+__pycache__/
+*.pyc
 .dart_tool/
 .flutter-plugins
 .flutter-plugins-dependencies

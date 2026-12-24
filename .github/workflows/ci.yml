@@ -57,6 +57,7 @@ jobs:
               - '.github/workflows/ci.yml'
             apple:
               - 'apple/**'
+              - 'deploy/scripts/build-macos-dmg.py'
               - '.github/workflows/ci.yml'
             android:
               - 'android/**'
@@ -612,15 +613,60 @@ jobs:
             $global:LASTEXITCODE = 0
           }
 
+  rust-check-macos:
+    name: Rust check (macos-arm64 helper & ipc)
+    needs: scope
+    if: needs.scope.outputs.desktop == 'true'
+    runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+
+      - name: Configure per-runner isolated Rust caches on self-hosted macOS
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          mkdir -p "$cache_root/cargo-home/bin"
+          printf '%s\n' "$cache_root/cargo-home/bin" >> "$GITHUB_PATH"
+          printf 'CARGO_HOME=%s\n' "$cache_root/cargo-home" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+        with:
+          workspaces: desktop
+
+      - name: Run macOS Clippy on oro-logging, oro-ipc and oro-helper
+        working-directory: desktop
+        run: cargo clippy -p oro-logging -p oro-ipc -p oro-helper --all-targets -- -D warnings
+
+      - name: Run macOS Rust tests on oro-logging, oro-ipc and oro-helper
+        working-directory: desktop
+        env:
+          TMPDIR: /tmp
+        run: cargo test -p oro-logging -p oro-ipc -p oro-helper
+
   apple-check:
-    name: Apple Swift format, lint and tests
+    name: Apple Swift format, lint, tests and macOS app build
     needs: scope
     if: needs.scope.outputs.apple == 'true'
     runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       SWIFTFORMAT_VERSION: '0.64.8'
       SWIFTLINT_VERSION: '0.65.1'
+      XCODEGEN_VERSION: '2.49.1'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -705,6 +751,47 @@ jobs:
             fi
           fi
 
+      - name: Generate and build macOS arm64 SwiftUI app
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile deploy/scripts/build-macos-dmg.py
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          xg_dir="$cache_root/tools/xcodegen-${XCODEGEN_VERSION}"
+          if [ ! -x "$xg_dir/bin/xcodegen" ]; then
+            mkdir -p "$cache_root/tools"
+            tmp_dir="$(mktemp -d "${cache_root}/tools/.xg.XXXXXX")"
+            trap 'rm -rf "${tmp_dir:-}"' EXIT
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" \
+              -o "$tmp_dir/xcodegen.zip"
+            unzip -qo "$tmp_dir/xcodegen.zip" -d "$tmp_dir/out"
+            chmod +x "$tmp_dir/out/xcodegen/bin/xcodegen"
+            xattr -dr com.apple.quarantine "$tmp_dir/out/xcodegen" 2>/dev/null || true
+            rm -rf "$xg_dir"
+            mv "$tmp_dir/out/xcodegen" "$xg_dir"
+            rm -rf "$tmp_dir"
+            trap - EXIT
+          fi
+          export PATH="$xg_dir/bin:$PATH"
+          (cd apple && xcodegen generate --spec project-macos.yml)
+
+          derived_mac="${RUNNER_TEMP}/oro-macos-derived"
+          xcodebuild build \
+            -project apple/OroProxyMac.xcodeproj \
+            -scheme OroProxyMac \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$derived_mac" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          app_bundle="${derived_mac}/Build/Products/Debug/OroProxy.app"
+          test -d "$app_bundle"
+          test -f "${app_bundle}/Contents/Library/LaunchDaemons/ai.allreal.oroproxy.helper.plist"
+          test -f "${app_bundle}/Contents/Resources/PrivacyInfo.xcprivacy"
+
   android-check:
     name: Android Kotlin checks
     needs: scope
@@ -738,6 +825,7 @@ jobs:
       - core-mobile-android
       - rust-check-linux
       - rust-check-windows
+      - rust-check-macos
       - apple-check
       - android-check
     if: ${{ always() && !cancelled() }}
