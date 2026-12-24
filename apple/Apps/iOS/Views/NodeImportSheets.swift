@@ -1,9 +1,10 @@
+import OroDesignSystem
 import OroShared
 import SwiftUI
-import UIKit
 
 struct AddSubscriptionSheet: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
@@ -18,35 +19,40 @@ struct AddSubscriptionSheet: View {
             Form {
                 Section("订阅信息") {
                     TextField("名称（可选）", text: $name)
-                    TextField("订阅地址（https://.../sub/...）", text: $url)
+                    TextField("订阅地址（https://...）", text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                    Picker("刷新周期", selection: $cadence) {
+                    Picker("自动更新周期", selection: $cadence) {
                         Text("手动").tag(SubscriptionCadence.manual)
                         Text("每 6 小时").tag(SubscriptionCadence.every6Hours)
                         Text("每天").tag(SubscriptionCadence.daily)
                         Text("每周").tag(SubscriptionCadence.weekly)
                     }
-                    Button("从剪贴板粘贴") {
-                        if let raw = UIPasteboard.general.string {
-                            url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+
+                Section("快捷填充") {
+                    PasteButton(payloadType: String.self) { items in
+                        if let raw = items.first {
+                            fillScannedOrPasted(raw)
                         }
                     }
-                    Button("扫描二维码填充") {
+                    Button {
                         showScanner = true
+                    } label: {
+                        Label("扫描二维码填充", systemImage: "qrcode.viewfinder")
                     }
                 }
 
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(OroPalette.danger(for: colorScheme))
                             .font(.footnote)
                     }
                 }
             }
-            .navigationTitle("添加远端订阅")
+            .navigationTitle("添加订阅链接")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -61,19 +67,23 @@ struct AddSubscriptionSheet: View {
             }
             .sheet(isPresented: $showScanner) {
                 QRScannerSheet { payload in
-                    let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let parsedURL = URL(string: trimmed),
-                       let extracted = appState.extractOroProxySubscription(from: parsedURL)
-                    {
-                        url = extracted.url
-                        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !extracted.name.isEmpty {
-                            name = extracted.name
-                        }
-                    } else {
-                        url = trimmed
-                    }
+                    fillScannedOrPasted(payload)
                 }
             }
+        }
+    }
+
+    private func fillScannedOrPasted(_ payload: String) {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsedURL = URL(string: trimmed),
+           let extracted = appState.extractOroProxySubscription(from: parsedURL)
+        {
+            url = extracted.url
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !extracted.name.isEmpty {
+                name = extracted.name
+            }
+        } else {
+            url = trimmed
         }
     }
 
@@ -92,6 +102,7 @@ struct AddSubscriptionSheet: View {
 
 struct ImportURISheet: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     @State private var uriText = ""
@@ -108,29 +119,34 @@ struct ImportURISheet: View {
                         .frame(minHeight: 120)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Button("从剪贴板读取") {
-                        if let raw = UIPasteboard.general.string {
+                } header: {
+                    Text("节点链接或批量内容")
+                } footer: {
+                    Text("支持单条节点链接、多行批量粘贴或编码后的订阅文本。")
+                }
+
+                Section("快捷填充") {
+                    PasteButton(payloadType: String.self) { items in
+                        if let raw = items.first {
                             uriText = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                         }
                     }
-                    Button("扫描二维码填充") {
+                    Button {
                         showScanner = true
+                    } label: {
+                        Label("扫描二维码填充", systemImage: "qrcode.viewfinder")
                     }
-                } header: {
-                    Text("tsubasa:// 链接或批量内容")
-                } footer: {
-                    Text("支持单条 tsubasa:// 链接、多行批量粘贴或 Base64 编码的订阅内容。")
                 }
 
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(OroPalette.danger(for: colorScheme))
                             .font(.footnote)
                     }
                 }
             }
-            .navigationTitle("导入节点链接")
+            .navigationTitle("粘贴节点链接")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -156,10 +172,8 @@ struct ImportURISheet: View {
         errorMessage = nil
         defer { isSubmitting = false }
         do {
-            let count = try await appState.importURIsOrPayload(uriText)
-            if count > 1 {
-                appState.bannerMessage = "已批量导入 \(count) 个节点"
-            }
+            let summary = try await appState.importSmartPayload(uriText)
+            appState.bannerMessage = summary
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -169,6 +183,7 @@ struct ImportURISheet: View {
 
 struct AddManualNodeSheet: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
@@ -191,10 +206,10 @@ struct AddManualNodeSheet: View {
             Form {
                 Section("基础配置") {
                     TextField("节点名称（可选）", text: $name)
-                    TextField("服务器地址（host:port）", text: $server)
+                    TextField("服务器地址（主机:端口）", text: $server)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("节点密码", text: $password)
+                    SecureField("访问密码", text: $password)
                     Picker("传输方式", selection: $transport) {
                         ForEach(transports, id: \.self) { item in
                             Text(item.uppercased()).tag(item)
@@ -203,36 +218,36 @@ struct AddManualNodeSheet: View {
                 }
 
                 Section("高级传输与伪装（可选）") {
-                    Toggle("启用混淆（obfs）", isOn: $obfs)
+                    Toggle("启用流量混淆", isOn: $obfs)
                     if obfs {
                         Picker("混淆前缀", selection: $obfsPrefix) {
                             Text("TLS 记录头").tag("tls")
                             Text("随机负载").tag("none")
                         }
                     }
-                    TextField("SNI（用于 TCP/TLS 或 look）", text: $sni)
+                    TextField("SNI 域名", text: $sni)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     TextField("TLS 证书 SHA-256 指纹", text: $pin)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Picker("外层伪装（look）", selection: $look) {
+                    Picker("外层伪装", selection: $look) {
                         Text("关闭").tag("")
                         Text("QUIC").tag("quic")
                         Text("TLS").tag("tls")
                     }
-                    SecureField("中继跳密码（via，可选）", text: $via)
+                    SecureField("中继跳密码（可选）", text: $via)
                 }
 
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(OroPalette.danger(for: colorScheme))
                             .font(.footnote)
                     }
                 }
             }
-            .navigationTitle("手动添加节点")
+            .navigationTitle("手动填写节点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

@@ -1,84 +1,50 @@
 import OroShared
 import SwiftUI
 
-public struct StatusPillView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isPulsing = false
-    private let state: ConnectionLifecycleState
-    private let isTCPFallback: Bool
-
-    public init(state: ConnectionLifecycleState, isTCPFallback: Bool = false) {
-        self.state = state
-        self.isTCPFallback = isTCPFallback
-    }
-
-    public var body: some View {
-        let tint = OroPalette.statusColor(for: state, colorScheme: colorScheme)
-        let isBusy = state == .connecting || state == .authorizing || state == .recovering
-        HStack(spacing: 6) {
-            Circle()
-                .fill(tint)
-                .frame(width: 8, height: 8)
-                .opacity(isPulsing ? 0.35 : 1)
-                .onChange(of: isBusy, initial: true) { _, busy in
-                    if busy, !reduceMotion {
-                        withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                            isPulsing = true
-                        }
-                    } else {
-                        withAnimation(reduceMotion ? nil : .default) {
-                            isPulsing = false
-                        }
-                    }
-                }
-            Text(state.displayTitle(isTCPFallback: isTCPFallback))
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.primary)
-                .contentTransition(.numericText())
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(tint.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
-        .accessibilityElement(children: .combine)
-    }
-}
-
 public struct LatencyBadgeView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let delayMS: Int?
     private let isTesting: Bool
+    private let isDisabled: Bool
 
-    public init(delayMS: Int?, isTesting: Bool = false) {
+    public init(delayMS: Int?, isTesting: Bool = false, isDisabled: Bool = false) {
         self.delayMS = delayMS
         self.isTesting = isTesting
+        self.isDisabled = isDisabled
     }
 
     public var body: some View {
         if isTesting {
             ProgressView()
                 .controlSize(.small)
-                .frame(minWidth: 48, alignment: .center)
+                .frame(minWidth: 56, alignment: .center)
+                .accessibilityLabel("正在测速")
         } else if let ms = delayMS {
             let tier = LatencyTier.classify(ms)
             let tint = OroPalette.latencyColor(for: tier, colorScheme: colorScheme)
             let label = ms > 0 ? "\(ms) ms" : "超时"
-            Text(label)
-                .font(.caption.monospacedDigit().weight(.medium))
-                .foregroundStyle(tint)
-                .contentTransition(.numericText())
-                .frame(minWidth: 44, alignment: .center)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(tint.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
+            HStack(spacing: 3) {
+                Image(systemName: tier.symbolName)
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
+                Text(label)
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .contentTransition(.numericText())
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(ms > 0 ? "\(ms) 毫秒，\(tier.accessibilityDescription)" : tier.accessibilityDescription)
         } else {
-            Text("测速")
+            Text(isDisabled ? "连接后测速" : "测速")
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 44, alignment: .center)
+                .foregroundStyle(isDisabled ? .tertiary : .secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(Color.secondary.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
+                .background(OroPalette.subtleFill, in: Capsule())
+                .accessibilityLabel(isDisabled ? "连接代理后可测速" : "测试延迟")
         }
     }
 }
@@ -116,28 +82,35 @@ public struct OroNoticeBanner: View {
     private let message: String
     private let actionTitle: String?
     private let action: (@MainActor () -> Void)?
+    private let secondaryActionTitle: String?
+    private let secondaryAction: (@MainActor () -> Void)?
 
     public init(
         style: NoticeBannerStyle,
         title: String,
         message: String,
         actionTitle: String? = nil,
-        action: (@MainActor () -> Void)? = nil
+        action: (@MainActor () -> Void)? = nil,
+        secondaryActionTitle: String? = nil,
+        secondaryAction: (@MainActor () -> Void)? = nil
     ) {
         self.style = style
         self.title = title
         self.message = message
         self.actionTitle = actionTitle
         self.action = action
+        self.secondaryActionTitle = secondaryActionTitle
+        self.secondaryAction = secondaryAction
     }
 
     public var body: some View {
         let tint = tintColor
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: OroSpacing.sm) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: iconName)
                     .foregroundStyle(tint)
                     .font(.body.weight(.semibold))
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
@@ -149,17 +122,40 @@ public struct OroNoticeBanner: View {
                 }
                 Spacer(minLength: 0)
             }
-            if let actionTitle, let action {
-                Button(actionTitle) {
-                    action()
+
+            if actionTitle != nil || secondaryActionTitle != nil {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: OroSpacing.sm) {
+                        actionButtons(tint: tint)
+                    }
+                    VStack(alignment: .leading, spacing: OroSpacing.sm) {
+                        actionButtons(tint: tint)
+                    }
                 }
-                .font(.footnote.weight(.semibold))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(tint)
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func actionButtons(tint: Color) -> some View {
+        if let actionTitle, let action {
+            Button(actionTitle) {
+                action()
+            }
+            .font(.footnote.weight(.semibold))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .tint(tint)
+        }
+        if let secondaryActionTitle, let secondaryAction {
+            Button(secondaryActionTitle) {
+                secondaryAction()
+            }
+            .font(.footnote.weight(.medium))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
     }
 
     private var iconName: String {
@@ -176,11 +172,11 @@ public struct OroNoticeBanner: View {
     private var tintColor: Color {
         switch style {
         case .info:
-            return OroPalette.uploadChart(for: colorScheme)
+            return OroPalette.transitioning(for: colorScheme)
         case .warning:
-            return OroPalette.accent(for: colorScheme)
+            return OroPalette.warning(for: colorScheme)
         case .error:
-            return OroPalette.errorColor(for: colorScheme)
+            return OroPalette.danger(for: colorScheme)
         }
     }
 }

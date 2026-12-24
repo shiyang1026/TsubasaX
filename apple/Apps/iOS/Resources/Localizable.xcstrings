@@ -1,0 +1,9 @@
+{
+  "sourceLanguage" : "zh-Hans",
+  "strings" : {
+    "Oro Proxy" : {
+      "comment" : "App brand title"
+    }
+  },
+  "version" : "1.0"
+}

@@ -1,8 +1,15 @@
 import OroShared
 import SwiftUI
 
-public struct TsubasaQualityCard: View {
+public struct LinkQualityCard: View {
+    private struct ChannelDescriptor {
+        let title: String
+        let symbol: String
+        let color: Color
+    }
+
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let telemetry: TsubasaOutboundTelemetry?
     private let memoryStats: MemoryStatsSnapshot
 
@@ -12,24 +19,21 @@ public struct TsubasaQualityCard: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let columnCount = dynamicTypeSize.isAccessibilitySize ? 1 : 2
+        let columns = Array(repeating: GridItem(.flexible(), alignment: .leading), count: columnCount)
+
+        VStack(alignment: .leading, spacing: OroSpacing.md) {
             HStack {
-                Label("tsubasa 链路质量", systemImage: "bolt.shield.fill")
+                Label("链路质量", systemImage: "bolt.shield.fill")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 channelBadge
             }
 
             if let telemetry {
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), alignment: .leading),
-                        GridItem(.flexible(), alignment: .leading),
-                    ],
-                    spacing: 8
-                ) {
+                LazyVGrid(columns: columns, spacing: OroSpacing.sm) {
                     metricCell(
-                        label: "实时 / 最小 RTT",
+                        label: "延迟（实时 / 最低）",
                         value: formatRTT(telemetry.rttMS, minRTT: telemetry.minRTTMS),
                         symbol: "timer"
                     )
@@ -39,29 +43,29 @@ public struct TsubasaQualityCard: View {
                         symbol: "waveform.path.ecg"
                     )
                     metricCell(
-                        label: "FEC 修复率",
+                        label: "纠错修复",
                         value: telemetry.fecEnabled
                             ? String(format: "%.2f%%", telemetry.fecRepairRate * 100)
                             : "已关闭",
                         symbol: "checkmark.shield"
                     )
                     metricCell(
-                        label: "后量子握手",
-                        value: telemetry.secured ? "X25519 + ML-KEM" : "待握手",
+                        label: "安全握手",
+                        value: telemetry.secured ? "已加密" : "待建立",
                         symbol: "lock.shield.fill"
                     )
                 }
 
                 if telemetry.isDegraded {
                     Label(
-                        "当前处于 TCP/TLS 回落或高丢包状态，建议检查运营商 UDP 限速或切换节点",
+                        "当前链路出现波动或已切换为兼容模式，如访问变慢可尝试切换其他节点。",
                         systemImage: "exclamationmark.triangle.fill"
                     )
                     .font(.caption)
-                    .foregroundStyle(OroPalette.accent(for: colorScheme))
+                    .foregroundStyle(OroPalette.warning(for: colorScheme))
                 }
             } else {
-                Text("连接代理并产生流量后展示实时链路 RTT、丢包与 FEC 修复统计")
+                Text("连接代理并产生流量后展示实时延迟、丢包与链路质量统计")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -70,7 +74,7 @@ public struct TsubasaQualityCard: View {
 
             memoryHealthRow
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, OroSpacing.xs)
     }
 
     private var memoryHealthRow: some View {
@@ -88,7 +92,6 @@ public struct TsubasaQualityCard: View {
 
             ProgressView(value: memoryUsageRatio)
                 .tint(memoryBarColor)
-                .scaleEffect(x: 1, y: 0.75, anchor: .center)
                 .accessibilityLabel("扩展内存使用比例")
                 .accessibilityValue(memoryFootprintSummary)
         }
@@ -96,38 +99,60 @@ public struct TsubasaQualityCard: View {
 
     @ViewBuilder
     private var channelBadge: some View {
-        let (title, color) = channelDescription
-        Text(title)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(color.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
+        let info = channelDescriptor
+        HStack(spacing: 4) {
+            Image(systemName: info.symbol)
+                .font(.caption2.weight(.semibold))
+                .accessibilityHidden(true)
+            Text(info.title)
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(info.color)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(info.color.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
     }
 
-    private var channelDescription: (String, Color) {
+    private var channelDescriptor: ChannelDescriptor {
         guard let telemetry else {
-            return ("未激活", .secondary)
+            return ChannelDescriptor(title: "未激活", symbol: "minus.circle", color: .secondary)
         }
         if telemetry.quiesced {
-            return ("空闲休眠", .secondary)
+            return ChannelDescriptor(title: "空闲节能", symbol: "moon.zzz.fill", color: .secondary)
+        }
+        if telemetry.activeTransport == "faketcp" {
+            return ChannelDescriptor(
+                title: "伪装通道",
+                symbol: "shield.lefthalf.filled",
+                color: OroPalette.transitioning(for: colorScheme)
+            )
         }
         switch telemetry.channelMode {
-        case "udp_streams_bbr":
-            return ("UDP · BBR", OroPalette.statusColor(for: .connected, colorScheme: colorScheme))
-        case "udp_packet":
-            return ("UDP · Packet", OroPalette.statusColor(for: .connected, colorScheme: colorScheme))
+        case "idle":
+            return ChannelDescriptor(title: "待机空闲", symbol: "moon.zzz.fill", color: .secondary)
+        case "udp_streams_bbr", "udp_packet":
+            return ChannelDescriptor(
+                title: "高速通道",
+                symbol: "bolt.fill",
+                color: OroPalette.connected(for: colorScheme)
+            )
         case "tcp_tls", "tcp":
-            return ("TCP 回落", OroPalette.accent(for: colorScheme))
-        case "faketcp":
-            return ("FakeTCP", OroPalette.uploadChart(for: colorScheme))
+            return ChannelDescriptor(
+                title: "兼容模式",
+                symbol: "exclamationmark.triangle.fill",
+                color: OroPalette.warning(for: colorScheme)
+            )
         default:
-            return (telemetry.channelMode.uppercased(), OroPalette.uploadChart(for: colorScheme))
+            return ChannelDescriptor(
+                title: "已建立",
+                symbol: "checkmark.circle.fill",
+                color: OroPalette.transitioning(for: colorScheme)
+            )
         }
     }
 }
 
-extension TsubasaQualityCard {
+extension LinkQualityCard {
     private var memoryUsageRatio: Double {
         let limit = Double(OroConstants.extensionMemoryHardLimitBytes)
         guard limit > 0, memoryStats.processFootprint > 0 else { return 0 }
@@ -137,15 +162,15 @@ extension TsubasaQualityCard {
     private var memoryFootprintSummary: String {
         guard memoryStats.processFootprint > 0 else { return "—" }
         let used = ByteRateFormatter.formatBytes(memoryStats.processFootprint)
-        return "\(used) / \(OroConstants.extensionMemoryHardLimitMiB) MiB（\(memoryStats.numGoroutine) 协程）"
+        return "\(used) / \(OroConstants.extensionMemoryHardLimitMiB) MiB"
     }
 
     private var memoryTint: Color {
         if memoryStats.processFootprint >= UInt64(OroConstants.extensionMemoryCriticalBytes) {
-            return OroPalette.errorColor(for: colorScheme)
+            return OroPalette.danger(for: colorScheme)
         }
         if memoryStats.processFootprint >= UInt64(OroConstants.extensionMemoryWarningBytes) {
-            return OroPalette.accent(for: colorScheme)
+            return OroPalette.warning(for: colorScheme)
         }
         return .secondary
     }
@@ -153,16 +178,16 @@ extension TsubasaQualityCard {
     private var memoryBarColor: Color {
         let targetBudget: UInt64 = 30 * 1024 * 1024
         if memoryStats.processFootprint >= UInt64(OroConstants.extensionMemoryCriticalBytes) {
-            return OroPalette.errorColor(for: colorScheme)
+            return OroPalette.danger(for: colorScheme)
         }
         if memoryStats.processFootprint >= targetBudget {
-            return OroPalette.accent(for: colorScheme)
+            return OroPalette.warning(for: colorScheme)
         }
-        return OroPalette.statusColor(for: .connected, colorScheme: colorScheme)
+        return OroPalette.connected(for: colorScheme)
     }
 
     private func metricCell(label: String, value: String, symbol: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: OroSpacing.xs) {
             Label(label, systemImage: symbol)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -176,8 +201,9 @@ extension TsubasaQualityCard {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.vertical, OroSpacing.sm)
+        .background(OroPalette.subtleFill, in: RoundedRectangle(cornerRadius: OroRadius.sm))
+        .accessibilityElement(children: .combine)
     }
 
     private func formatRTT(_ rtt: Double, minRTT: Double) -> String {

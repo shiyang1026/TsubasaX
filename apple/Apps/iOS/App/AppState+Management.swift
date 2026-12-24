@@ -39,6 +39,7 @@ struct PendingExternalImport: Identifiable {
 
 extension AppState {
     func addNode(from parsed: ParsedTsubasaURI, subscriptionID: UUID?) async throws {
+        let hadActiveNodes = config.hasActiveNodes
         let derived = try await deriveNodesOffMainActor([parsed], subscriptionID: subscriptionID)
         guard let first = derived.first else { return }
         storeDerivedSecrets([first])
@@ -47,6 +48,9 @@ extension AppState {
         config.settings.onboardingCompleted = true
         syncSelectedDefaultMember()
         saveConfig(requiresReconnect: true)
+        if !hadActiveNodes, config.hasActiveNodes, !hasConfiguredVPNProfile {
+            pendingVPNAuthorizationPrompt = true
+        }
     }
 
     @discardableResult
@@ -54,6 +58,7 @@ extension AppState {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw TsubasaURIError.emptyInput }
 
+        let hadActiveNodes = config.hasActiveNodes
         let parsedList = try parseURIsOrPayload(trimmed)
 
         let derived = try await deriveNodesOffMainActor(parsedList, subscriptionID: nil)
@@ -63,6 +68,9 @@ extension AppState {
         config.settings.onboardingCompleted = true
         syncSelectedDefaultMember()
         saveConfig(requiresReconnect: true)
+        if !hadActiveNodes, config.hasActiveNodes, !hasConfiguredVPNProfile {
+            pendingVPNAuthorizationPrompt = true
+        }
         recordAppLog(
             level: "info",
             event: "nodes_imported",
@@ -70,6 +78,30 @@ extension AppState {
             context: ["count": "\(derived.count)"]
         )
         return derived.count
+    }
+
+    @discardableResult
+    func importSmartPayload(_ raw: String) async throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TsubasaURIError.emptyInput }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("oroproxy://"), let url = URL(string: trimmed) {
+            guard let parsed = extractOroProxySubscription(from: url) else {
+                throw NSError(
+                    domain: "ai.allreal.oroproxy",
+                    code: 3003,
+                    userInfo: [NSLocalizedDescriptionKey: "链接中缺少有效的订阅地址"]
+                )
+            }
+            try await addSubscription(name: parsed.name, urlString: parsed.url, cadence: .daily)
+            return "已导入订阅链接"
+        }
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://"), !trimmed.contains("\n") {
+            try await addSubscription(name: "", urlString: trimmed, cadence: .daily)
+            return "已导入订阅链接"
+        }
+        let count = try await importURIsOrPayload(trimmed)
+        return "已导入 \(count) 个节点"
     }
 
     func updateManualNode(id: UUID, draft: ManualNodeDraft) async throws {
@@ -146,7 +178,16 @@ extension AppState {
 
     func toggleNodeEnabled(id: UUID) {
         guard let idx = config.nodes.firstIndex(where: { $0.id == id }) else { return }
-        config.nodes[idx].enabled.toggle()
+        setNodeEnabled(id: id, enabled: !config.nodes[idx].enabled)
+    }
+
+    func setNodeEnabled(id: UUID, enabled: Bool) {
+        guard let idx = config.nodes.firstIndex(where: { $0.id == id }),
+              config.nodes[idx].enabled != enabled
+        else {
+            return
+        }
+        config.nodes[idx].enabled = enabled
         config.disableOrphanedUserRules()
         syncSelectedDefaultMember()
         saveConfig(requiresReconnect: true)
@@ -184,7 +225,9 @@ extension AppState {
         let trimmedURL = draft.urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmedURL),
               let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http"
+              scheme == "https" || scheme == "http",
+              let host = url.host,
+              !host.isEmpty
         else {
             throw NSError(
                 domain: "ai.allreal.oroproxy",
@@ -199,18 +242,29 @@ extension AppState {
                 userInfo: [NSLocalizedDescriptionKey: "已存在相同地址的远端订阅"]
             )
         }
-        let urlChanged = config.subscriptions[idx].url != trimmedURL
+        let previous = config.subscriptions[idx]
+        let urlChanged = previous.url != trimmedURL
         let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        config.subscriptions[idx].name = trimmedName.isEmpty ? (url.host ?? "远端订阅") : trimmedName
+        config.subscriptions[idx].name = trimmedName.isEmpty ? host : trimmedName
         config.subscriptions[idx].url = trimmedURL
         config.subscriptions[idx].cadence = draft.cadence
         config.subscriptions[idx].enabled = draft.enabled
         if urlChanged {
             config.subscriptions[idx].etag = nil
         }
-        saveConfig()
+
         if forceRefresh || (urlChanged && draft.enabled) {
-            try await refreshSubscription(id: id)
+            do {
+                try await refreshSubscription(id: id)
+            } catch {
+                if let curIdx = config.subscriptions.firstIndex(where: { $0.id == id }) {
+                    config.subscriptions[curIdx] = previous
+                    saveConfig()
+                }
+                throw error
+            }
+        } else {
+            saveConfig()
         }
     }
 
@@ -258,10 +312,12 @@ extension AppState {
                !subURL.isEmpty,
                let parsedURL = URL(string: subURL),
                let subScheme = parsedURL.scheme?.lowercased(),
-               subScheme == "https" || subScheme == "http"
+               subScheme == "https" || subScheme == "http",
+               let host = parsedURL.host,
+               !host.isEmpty
             {
                 let subName = components?.queryItems?.first(where: { $0.name == "name" })?.value ?? ""
-                let summary = subName.isEmpty ? (parsedURL.host ?? OroLogging.redactText(subURL)) : subName
+                let summary = subName.isEmpty ? host : subName
                 pendingExternalImport = PendingExternalImport(
                     kind: .subscription(url: subURL, name: subName, summary: summary)
                 )
@@ -271,15 +327,17 @@ extension AppState {
         }
     }
 
-    func confirmPendingExternalImport() async {
-        guard let pending = pendingExternalImport else { return }
-        pendingExternalImport = nil
+    func confirmExternalImport(_ pending: PendingExternalImport) async {
+        if pendingExternalImport?.id == pending.id {
+            pendingExternalImport = nil
+        }
         switch pending.kind {
         case let .nodeURI(rawURI, _):
             do {
                 let count = try await importURIsOrPayload(rawURI)
                 selectedTab = .nodes
                 bannerMessage = "已导入 \(count) 个节点"
+                presentPendingVPNAuthorizationIfNeeded()
             } catch {
                 lastErrorMessage = "外部链接导入失败：\(error.localizedDescription)"
             }
@@ -287,7 +345,8 @@ extension AppState {
             do {
                 try await addSubscription(name: name, urlString: url, cadence: .daily)
                 selectedTab = .nodes
-                bannerMessage = "已导入远端订阅"
+                bannerMessage = "已导入订阅链接"
+                presentPendingVPNAuthorizationIfNeeded()
             } catch {
                 lastErrorMessage = "外部订阅导入失败：\(error.localizedDescription)"
             }
@@ -295,36 +354,11 @@ extension AppState {
     }
 
     func importScannedPayload(_ raw: String) async {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("oroproxy://"), let url = URL(string: trimmed) {
-            if let parsed = extractOroProxySubscription(from: url) {
-                do {
-                    try await addSubscription(name: parsed.name, urlString: parsed.url, cadence: .daily)
-                    bannerMessage = "已通过二维码导入远端订阅"
-                } catch {
-                    lastErrorMessage = "二维码订阅导入失败：\(error.localizedDescription)"
-                }
-            } else {
-                lastErrorMessage = "二维码中的 oroproxy:// 链接缺少有效订阅地址"
-            }
-            return
-        }
-        if lower.hasPrefix("https://") || lower.hasPrefix("http://") {
-            do {
-                try await addSubscription(name: "", urlString: trimmed, cadence: .daily)
-                bannerMessage = "已通过二维码导入远端订阅"
-            } catch {
-                lastErrorMessage = "二维码订阅导入失败：\(error.localizedDescription)"
-            }
-            return
-        }
         do {
-            let count = try await importURIsOrPayload(trimmed)
-            bannerMessage = "已通过二维码导入 \(count) 个节点"
+            let summary = try await importSmartPayload(raw)
+            bannerMessage = summary
         } catch {
-            lastErrorMessage = "二维码内容无法识别：\(error.localizedDescription)"
+            lastErrorMessage = "导入失败：\(error.localizedDescription)"
         }
     }
 

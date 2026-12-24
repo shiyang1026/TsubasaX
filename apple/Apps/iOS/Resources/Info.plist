@@ -15,7 +15,6 @@
 	<key>CFBundleLocalizations</key>
 	<array>
 		<string>zh-Hans</string>
-		<string>en</string>
 	</array>
 	<key>CFBundleName</key>
 	<string>$(PRODUCT_NAME)</string>
@@ -49,7 +48,7 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>用于扫描 tsubasa:// 节点或远端订阅二维码以快速导入配置</string>
+	<string>用于扫描节点或订阅二维码以快速导入配置</string>
 	<key>OROAppGroupID</key>
 	<string>$(ORO_APP_GROUP_ID)</string>
 	<key>OROTunnelBundleID</key>

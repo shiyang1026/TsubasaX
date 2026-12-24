@@ -1,7 +1,6 @@
 import Foundation
 import OroCoreBridge
 import OroShared
-import UIKit
 
 struct ManualNodeDraft {
     let name: String
@@ -58,11 +57,6 @@ extension AppState {
         try AtomicFileStore.encodeAndWriteAtomic(meta, to: paths.sharedRuntimeMetaURL)
     }
 
-    func importSingleURI(_ rawURI: String) async throws {
-        let parsed = try TsubasaURIParser.parseURI(rawURI)
-        try await addNode(from: parsed, subscriptionID: nil)
-    }
-
     func addManualNode(_ draft: ManualNodeDraft) async throws {
         let normalizedServer = try TsubasaURIParser.normalizeHostPortStrict(draft.server)
         let normalizedPin = try TsubasaURIParser.normalizeTLSPin(draft.pin)
@@ -91,7 +85,9 @@ extension AppState {
         let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmedURL),
               let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http"
+              scheme == "https" || scheme == "http",
+              let host = url.host,
+              !host.isEmpty
         else {
             throw NSError(
                 domain: "ai.allreal.oroproxy",
@@ -120,6 +116,7 @@ extension AppState {
             try await refreshSubscription(id: existing.id)
             return
         }
+        let hadActiveNodes = config.hasActiveNodes
         storeDerivedSecrets(derivedNodes)
         source.etag = fetched.etag
         source.lastUpdatedAt = Date()
@@ -130,10 +127,13 @@ extension AppState {
         config.settings.onboardingCompleted = true
         syncSelectedDefaultMember()
         saveConfig(requiresReconnect: true)
+        if !hadActiveNodes, config.hasActiveNodes, !hasConfiguredVPNProfile {
+            pendingVPNAuthorizationPrompt = true
+        }
         recordAppLog(
             level: "info",
             event: "subscription_added",
-            message: "已导入远端订阅",
+            message: "已导入订阅链接",
             context: ["nodes": "\(derivedNodes.count)"]
         )
     }
@@ -240,9 +240,9 @@ extension AppState {
     }
 
     func testNodeDelay(tag: String) async {
-        guard isTunnelActive, !testingNodeTags.contains(tag) else { return }
-        testingNodeTags.insert(tag)
-        defer { testingNodeTags.remove(tag) }
+        guard isTunnelActive, !telemetry.testingNodeTags.contains(tag) else { return }
+        telemetry.testingNodeTags.insert(tag)
+        defer { telemetry.testingNodeTags.remove(tag) }
         do {
             let reply = try await tunnelClient.sendMessage(
                 AppMessageRequest(
@@ -253,22 +253,22 @@ extension AppState {
                 )
             )
             if let delay = reply.delayMS {
-                nodeDelays[tag] = Int(delay)
+                telemetry.nodeDelays[tag] = Int(delay)
             }
         } catch {
-            nodeDelays[tag] = 0
+            telemetry.nodeDelays[tag] = 0
         }
     }
 
     func testGroupDelay(groupTag: String) async {
         guard isTunnelActive else { return }
-        let members = groups.first(where: { $0.tag == groupTag })?.all ?? []
+        let members = telemetry.groups.first(where: { $0.tag == groupTag })?.all ?? []
         for member in members {
-            testingNodeTags.insert(member)
+            telemetry.testingNodeTags.insert(member)
         }
         defer {
             for member in members {
-                testingNodeTags.remove(member)
+                telemetry.testingNodeTags.remove(member)
             }
         }
         do {
@@ -286,7 +286,7 @@ extension AppState {
                let parsed = try? JSONDecoder().decode([String: UInt16].self, from: data)
             {
                 for (tag, ms) in parsed {
-                    nodeDelays[tag] = Int(ms)
+                    telemetry.nodeDelays[tag] = Int(ms)
                 }
             }
             await refreshGroups()

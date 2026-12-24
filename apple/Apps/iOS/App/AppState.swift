@@ -6,16 +6,47 @@ import OroShared
 import SwiftUI
 import UIKit
 
-enum RootTab: Hashable {
+enum RootTab: String, CaseIterable, Hashable, Identifiable {
     case home
     case nodes
     case observability
     case settings
+
+    var id: String {
+        rawValue
+    }
+
+    var title: String {
+        switch self {
+        case .home:
+            return "首页"
+        case .nodes:
+            return "节点"
+        case .observability:
+            return "观测"
+        case .settings:
+            return "设置"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .home:
+            return "house"
+        case .nodes:
+            return "server.rack"
+        case .observability:
+            return "waveform.path.ecg"
+        case .settings:
+            return "gearshape"
+        }
+    }
 }
 
 enum ObservabilitySegment: String, CaseIterable, Identifiable {
-    case connections = "活跃连接"
-    case logs = "实时日志"
+    case overview = "概览"
+    case connections = "连接"
+    case logs = "日志"
 
     var id: String {
         rawValue
@@ -26,27 +57,21 @@ enum ObservabilitySegment: String, CaseIterable, Identifiable {
 @Observable
 final class AppState {
     var selectedTab: RootTab = .home
-    var observabilitySegment: ObservabilitySegment = .connections
+    var observabilitySegment: ObservabilitySegment = .overview
 
     var config = AppConfig()
     var lifecycleState: ConnectionLifecycleState = .disconnected
     var connectedSince: Date?
     var vpnPermissionDenied = false
-    var showOnboarding = false
+    var showVPNAuthorizationSheet = false
+    var pendingVPNAuthorizationPrompt = false
+    var hasConfiguredVPNProfile = false
 
-    var coreStatus = CoreStatusSnapshot()
     var selectedDefaultMember = OroConstants.groupAuto
-    var resolvedDefaultNode = ""
-    var groups: [GroupSnapshotInfo] = []
-    var connections = ConnectionsSnapshotEnvelope()
-    var logs: [OroLogEntry] = []
-    var trafficSamples: [TrafficSample] = []
     var rulesets: [RulesetRecord] = []
     var rulesetCachedBytes: UInt64 = 0
     var rulesetBackupTags: Set<String> = []
 
-    var nodeDelays: [String: Int] = [:]
-    var testingNodeTags: Set<String> = []
     var refreshingSubscriptionIDs: Set<UUID> = []
     var isUpdatingSubscriptions = false
     var isUpdatingRulesets = false
@@ -55,11 +80,12 @@ final class AppState {
     var hasPendingConfigChanges = false
 
     var pendingExternalImport: PendingExternalImport?
+    var crashHistory = CrashHistoryRecord()
     var bannerMessage: String?
-    var crashWarningSummary: String?
     var lastErrorMessage: String?
     var exportedDiagnosticURL: URL?
 
+    let telemetry = TunnelTelemetryStore()
     let paths: OroContainerPaths
     let configStore: AppConfigStore
     let keychain: OroKeychainStore
@@ -70,13 +96,9 @@ final class AppState {
     let coreRuntime: any CoreRuntimeProvider
 
     let logger = OroLogging.logger(category: "AppState")
-    private let decoder = AtomicFileStore.makeDefaultDecoder()
+    let decoder = AtomicFileStore.makeDefaultDecoder()
     private var pollingTask: Task<Void, Never>?
     private var isForeground = true
-    private var lastUploadBytes: Int64?
-    private var lastDownloadBytes: Int64?
-    private var lastSampleTime: Date?
-    private var lastLogSeq: UInt64 = 0
     private var didBootstrap = false
     var lastDueRefreshCheckAt = Date.distantPast
     private var backgroundSaveTask: UIBackgroundTaskIdentifier = .invalid
@@ -102,22 +124,14 @@ final class AppState {
         let loaded = configStore.load()
         config = loaded.config
         bannerMessage = loaded.warningMessage
-        showOnboarding = !config.settings.onboardingCompleted && !config.hasActiveNodes
 
         // Wait for NETunnelProviderManager.loadAllFromPreferences() before marking tunnel connected,
         // preventing a stale App Group snapshot from flashing an active state after an ungraceful exit.
         selectedDefaultMember = config.selectedMembers[OroConstants.groupDefault] ?? OroConstants.groupAuto
-        if let sharedSnap = stateCoordinator.readStatusSnapshot(), sharedSnap.processFootprintBytes > 0 {
-            coreStatus = CoreStatusSnapshot(
-                mode: sharedSnap.outboundMode.clashModeName,
-                selectedDefault: sharedSnap.selectedDefault.isEmpty ? nil : sharedSnap.selectedDefault,
-                memory: MemoryStatsSnapshot(processFootprint: sharedSnap.processFootprintBytes)
-            )
-            if !sharedSnap.selectedDefault.isEmpty {
-                resolvedDefaultNode = sharedSnap.selectedDefault
-            }
+        if let sharedSnap = stateCoordinator.readStatusSnapshot() {
+            telemetry.seedFromSharedSnapshot(sharedSnap)
         }
-        refreshCrashWarning()
+        refreshCrashHistory()
         rulesets = rulesetStore.loadRecords()
 
         tunnelClient.onStatusChange = { [weak self] neStatus in
@@ -136,16 +150,39 @@ final class AppState {
             || lifecycleState == .recovering
     }
 
-    var isTCPFallbackActive: Bool {
-        guard let primary = coreStatus.primaryTsubasaTelemetry else { return false }
-        return primary.activeTransport == "tcp" || primary.activeTransport == "tcp_tls"
-    }
-
     var currentSelectedDefaultOutbound: String {
-        if isTunnelActive, !resolvedDefaultNode.isEmpty {
-            return resolvedDefaultNode
+        if isTunnelActive, !telemetry.resolvedDefaultNode.isEmpty {
+            return telemetry.resolvedDefaultNode
         }
         return selectedDefaultMember
+    }
+
+    var isCircuitTripped: Bool {
+        HomeBannerResolver.remainingCircuitCooldownSeconds(crashHistory: crashHistory) != nil
+    }
+
+    func presentPendingVPNAuthorizationIfNeeded() {
+        guard pendingVPNAuthorizationPrompt else { return }
+        pendingVPNAuthorizationPrompt = false
+        guard config.hasActiveNodes, !hasConfiguredVPNProfile, !isTunnelActive else { return }
+        showVPNAuthorizationSheet = true
+    }
+
+    func activeHomeBanner(at now: Date = Date()) -> HomeBannerKind? {
+        HomeBannerResolver.resolve(
+            HomeBannerInput(
+                crashHistory: crashHistory,
+                now: now,
+                vpnPermissionDenied: vpnPermissionDenied,
+                lastErrorMessage: lastErrorMessage,
+                hasPendingConfigChanges: hasPendingConfigChanges,
+                isTunnelActive: isTunnelActive,
+                lifecycleState: lifecycleState,
+                isTCPFallback: telemetry.isTCPFallbackActive,
+                isIPCStale: telemetry.isIPCStale,
+                bannerMessage: bannerMessage
+            )
+        )
     }
 
     func bootstrapIfNeeded() async {
@@ -153,8 +190,8 @@ final class AppState {
         didBootstrap = true
         appLogStore.pruneExpiredAndExcess()
 
-        let status = try? await tunnelClient.loadExistingManager()
-        if let status {
+        if let status = try? await tunnelClient.loadExistingManager() {
+            hasConfiguredVPNProfile = tunnelClient.hasInstalledManager
             handleNEStatusChange(status)
         }
 
@@ -171,14 +208,16 @@ final class AppState {
         switch phase {
         case .active:
             isForeground = true
-            refreshCrashWarning()
+            refreshCrashHistory()
             Task {
                 if let status = try? await tunnelClient.loadExistingManager() {
+                    hasConfiguredVPNProfile = tunnelClient.hasInstalledManager
                     handleNEStatusChange(status)
                 }
                 if isTunnelActive {
                     connectedSince = tunnelClient.connectedDate ?? connectedSince
                     startPollingIfNeeded()
+                    await refreshGroups()
                 }
                 await refreshDueSubscriptionsAndRulesetsIfNeeded()
             }
@@ -209,7 +248,7 @@ extension AppState {
     func connect() async {
         guard !isTransitioning else { return }
         guard config.hasActiveNodes else {
-            lastErrorMessage = "请先在“节点”页导入订阅或添加 tsubasa:// 节点"
+            lastErrorMessage = "请先导入订阅或添加至少一个可用节点"
             selectedTab = .nodes
             return
         }
@@ -221,12 +260,12 @@ extension AppState {
             try await prepareRuntimeFilesForTunnel()
             lifecycleState = .authorizing
             try await tunnelClient.configureAndStart(networkSettings: config.settings.mobileNetwork)
+            hasConfiguredVPNProfile = true
             let currentStatus = tunnelClient.currentStatus
             let effectiveStatus: NEVPNStatus =
                 (currentStatus == .invalid || currentStatus == .disconnected) ? .connecting : currentStatus
             handleNEStatusChange(effectiveStatus)
             hasPendingConfigChanges = false
-            try? configStore.markLastGood(config)
             recordAppLog(level: "info", event: "connect_requested", message: "已提交隧道启动请求")
         } catch TunnelManagerError.permissionDenied {
             vpnPermissionDenied = true
@@ -240,14 +279,14 @@ extension AppState {
         }
     }
 
-    func disconnect() async {
+    func disconnect(clearPendingChanges: Bool = true) async {
         lifecycleState = .disconnecting
         stopPolling()
         await tunnelClient.stopAndWait()
-        resetTrafficTrackers()
-        lastLogSeq = 0
-        resolvedDefaultNode = ""
-        hasPendingConfigChanges = false
+        telemetry.resetForDisconnect()
+        if clearPendingChanges {
+            hasPendingConfigChanges = false
+        }
         lifecycleState = .disconnected
         recordAppLog(level: "info", event: "disconnect_requested", message: "用户主动断开隧道")
     }
@@ -255,7 +294,8 @@ extension AppState {
     func reconnectToApplyChanges() async {
         guard !isTransitioning else { return }
         if isTunnelActive {
-            await disconnect()
+            // Keep pending-change flag until connect() succeeds so failed reconnects still warn the user.
+            await disconnect(clearPendingChanges: false)
         }
         await connect()
     }
@@ -322,8 +362,12 @@ extension AppState {
         switch neStatus {
         case .connected:
             vpnPermissionDenied = false
+            lastErrorMessage = nil
+            hasConfiguredVPNProfile = true
+            refreshCrashHistory()
+            try? configStore.markLastGood(config)
             connectedSince = tunnelClient.connectedDate ?? connectedSince ?? Date()
-            lifecycleState = coreStatus.primaryTsubasaTelemetry?.isDegraded == true ? .degraded : .connected
+            lifecycleState = telemetry.coreStatus.primaryTsubasaTelemetry?.isDegraded == true ? .degraded : .connected
             if isForeground {
                 startPollingIfNeeded()
                 Task { await refreshGroups() }
@@ -338,12 +382,10 @@ extension AppState {
         case .disconnected, .invalid:
             lifecycleState = .disconnected
             connectedSince = nil
-            resolvedDefaultNode = ""
             stopPolling()
-            resetTrafficTrackers()
-            lastLogSeq = 0
+            telemetry.resetForDisconnect()
             syncSelectedDefaultMember()
-            refreshCrashWarning()
+            refreshCrashHistory()
             if wasActiveOrConnecting,
                let snapErr = stateCoordinator.readStatusSnapshot()?.lastError,
                !snapErr.isEmpty
@@ -366,7 +408,7 @@ extension AppState {
                 if selectedTab == .observability {
                     if observabilitySegment == .connections {
                         await refreshConnections()
-                    } else {
+                    } else if observabilitySegment == .logs {
                         await refreshLogsIncremental()
                     }
                 }
@@ -380,32 +422,22 @@ extension AppState {
         pollingTask = nil
     }
 
-    func resetTrafficTrackers() {
-        lastUploadBytes = nil
-        lastDownloadBytes = nil
-        lastSampleTime = nil
-    }
-
     func pollStatusOnce() async {
         guard isTunnelActive else { return }
         do {
             let reply = try await tunnelClient.sendMessage(.status)
             guard let json = reply.payloadJSON, let data = json.data(using: .utf8) else { return }
             let snapshot = try decoder.decode(CoreStatusSnapshot.self, from: data)
-            if coreStatus != snapshot {
-                coreStatus = snapshot
-            }
+            telemetry.applyStatusSnapshot(snapshot)
             let nextState: ConnectionLifecycleState =
                 snapshot.primaryTsubasaTelemetry?.isDegraded == true ? .degraded : .connected
             if lifecycleState != nextState {
                 lifecycleState = nextState
             }
-            if let selected = snapshot.selectedDefault, !selected.isEmpty, resolvedDefaultNode != selected {
-                resolvedDefaultNode = selected
-            }
-            recordTrafficSample(uploadTotal: snapshot.uploadTotal, downloadTotal: snapshot.downloadTotal)
         } catch {
-            // Transient IPC timeouts during interface handoff are tolerated without tearing down state.
+            if telemetry.recordPollFailure() {
+                recordAppLog(level: "warn", event: "ipc_status_stale", message: "扩展状态轮询连续超时")
+            }
         }
     }
 
@@ -415,21 +447,8 @@ extension AppState {
             let reply = try await tunnelClient.sendMessage(.groups)
             guard let json = reply.payloadJSON, let data = json.data(using: .utf8) else { return }
             let envelope = try decoder.decode(GroupsSnapshotEnvelope.self, from: data)
-            if groups != envelope.groups {
-                groups = envelope.groups
-            }
-            if let defNow = envelope.groups.first(where: { $0.tag == OroConstants.groupDefault })?.now,
-               !defNow.isEmpty,
-               selectedDefaultMember != defNow
-            {
+            if let defNow = telemetry.applyGroups(envelope.groups), selectedDefaultMember != defNow {
                 selectedDefaultMember = defNow
-            }
-            for grp in envelope.groups {
-                if let delays = grp.delays {
-                    for (tag, ms) in delays where nodeDelays[tag] != Int(ms) {
-                        nodeDelays[tag] = Int(ms)
-                    }
-                }
             }
         } catch {
             recordAppLog(level: "warn", event: "refresh_groups_failed", message: error.localizedDescription)
@@ -442,9 +461,7 @@ extension AppState {
             let reply = try await tunnelClient.sendMessage(.connections(limit: 200))
             guard let json = reply.payloadJSON, let data = json.data(using: .utf8) else { return }
             let parsed = try decoder.decode(ConnectionsSnapshotEnvelope.self, from: data)
-            if connections != parsed {
-                connections = parsed
-            }
+            telemetry.applyConnections(parsed)
         } catch {
             recordAppLog(level: "warn", event: "refresh_connections_failed", message: error.localizedDescription)
         }
@@ -453,36 +470,12 @@ extension AppState {
     func refreshLogsIncremental() async {
         guard isTunnelActive else { return }
         do {
-            let reply = try await tunnelClient.sendMessage(.logs(sinceSeq: lastLogSeq, limit: 150))
-            if let incoming = reply.logs, !incoming.isEmpty {
-                if let newest = incoming.last?.seq {
-                    lastLogSeq = max(lastLogSeq, newest)
-                }
-                logs.append(contentsOf: incoming)
-                if logs.count > 500 {
-                    logs.removeFirst(logs.count - 500)
-                }
+            let reply = try await tunnelClient.sendMessage(.logs(sinceSeq: telemetry.lastLogSeq, limit: 150))
+            if let incoming = reply.logs {
+                telemetry.appendLiveLogs(incoming)
             }
         } catch {
             recordAppLog(level: "warn", event: "refresh_logs_failed", message: error.localizedDescription)
         }
-    }
-
-    private func recordTrafficSample(uploadTotal: Int64, downloadTotal: Int64) {
-        let now = Date()
-        if let prevUp = lastUploadBytes, let prevDn = lastDownloadBytes, let prevTime = lastSampleTime {
-            let dt = max(0.2, now.timeIntervalSince(prevTime))
-            let upRate = Double(max(0, uploadTotal - prevUp)) / dt
-            let dnRate = Double(max(0, downloadTotal - prevDn)) / dt
-            trafficSamples.append(
-                TrafficSample(timestamp: now, uploadBytesPerSec: upRate, downloadBytesPerSec: dnRate)
-            )
-            if trafficSamples.count > 60 {
-                trafficSamples.removeFirst(trafficSamples.count - 60)
-            }
-        }
-        lastUploadBytes = uploadTotal
-        lastDownloadBytes = downloadTotal
-        lastSampleTime = now
     }
 }

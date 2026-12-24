@@ -46,7 +46,7 @@ public enum RulesetStoreError: LocalizedError {
         case let .downloadFailed(code):
             return "规则集下载失败（HTTP \(code)）"
         case let .exceedsBudget(limit):
-            return "规则集缓存超过 \(ByteRateFormatter.formatBytes(limit)) 上限"
+            return "规则集缓存超过 \(ByteRateFormatter.formatDecimalBytes(limit)) 上限"
         case let .validationFailed(reason):
             return "规则集二进制校验失败：\(reason)"
         }
@@ -164,9 +164,9 @@ public final class RulesetStore: @unchecked Sendable {
     }
 }
 
-extension RulesetStore {
+public extension RulesetStore {
     @discardableResult
-    public func rollbackToPrevious(tag: String) -> Bool {
+    func rollbackToPrevious(tag: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let backup = backupURL(for: tag)
@@ -201,7 +201,7 @@ extension RulesetStore {
         }
     }
 
-    public func markChecked(tag: String) {
+    func markChecked(tag: String) {
         lock.lock()
         defer { lock.unlock() }
         var records = loadRecordsLocked()
@@ -227,7 +227,7 @@ extension RulesetStore {
         )
     }
 
-    public func recordFailure(tag: String, url: String, errorMessage: String) {
+    func recordFailure(tag: String, url: String, errorMessage: String) {
         lock.lock()
         defer { lock.unlock() }
         var records = loadRecordsLocked()
@@ -268,7 +268,22 @@ extension RulesetStore {
         )
     }
 
-    public func removeAll() {
+    func removeBackups() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for url in urls where url.lastPathComponent.hasSuffix(".srs.prev") {
+            try? fileManager.removeItem(at: url)
+        }
+    }
+
+    func removeAll() {
         lock.lock()
         defer { lock.unlock() }
         try? fileManager.removeItem(at: directory)

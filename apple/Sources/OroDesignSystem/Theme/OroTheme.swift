@@ -1,36 +1,83 @@
 import OroShared
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+public enum OroSpacing {
+    public static let xs: CGFloat = 4
+    public static let sm: CGFloat = 8
+    public static let md: CGFloat = 12
+    public static let lg: CGFloat = 16
+    public static let xl: CGFloat = 20
+    public static let xxl: CGFloat = 24
+}
+
+public enum OroRadius {
+    public static let sm: CGFloat = 10
+    public static let md: CGFloat = 14
+    public static let lg: CGFloat = 22
+    public static let pill: CGFloat = 999
+}
+
+public enum OroLayout {
+    public static let compactReadableMaxWidth: CGFloat = 680
+    public static let telemetryReadableMaxWidth: CGFloat = 860
+}
 
 public enum OroPalette {
-    // Brand Oro Gold aligned with Windows Oro Alabaster (#A16207) / Oro Carbon (#F59E0B).
-    public static func accent(for colorScheme: ColorScheme) -> Color {
+    // Brand Oro Gold aligned with Oro Alabaster (#A16207) / Oro Carbon (#F59E0B), reserved for brand emphasis.
+    public static func brand(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
             ? Color(red: 0.961, green: 0.620, blue: 0.043)
             : Color(red: 0.631, green: 0.384, blue: 0.027)
     }
 
-    public static func downloadChart(for colorScheme: ColorScheme) -> Color {
+    public static func connected(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
-            ? Color(red: 0.961, green: 0.620, blue: 0.043)
-            : Color(red: 0.761, green: 0.471, blue: 0.012)
+            ? Color(red: 0.133, green: 0.773, blue: 0.369)
+            : Color(red: 0.082, green: 0.502, blue: 0.239)
     }
 
-    public static func uploadChart(for colorScheme: ColorScheme) -> Color {
+    public static func transitioning(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
             ? Color(red: 0.220, green: 0.741, blue: 0.973)
             : Color(red: 0.008, green: 0.518, blue: 0.780)
     }
 
+    // Distinct warm amber-orange decoupled from brand gold so warnings never look like primary controls.
+    public static func warning(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 0.984, green: 0.573, blue: 0.235)
+            : Color(red: 0.761, green: 0.255, blue: 0.047)
+    }
+
+    public static func danger(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 0.973, green: 0.443, blue: 0.443)
+            : Color(red: 0.725, green: 0.110, blue: 0.110)
+    }
+
+    public static func downloadChart(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 0.961, green: 0.620, blue: 0.043)
+            : Color(red: 0.706, green: 0.325, blue: 0.035)
+    }
+
+    public static func uploadChart(for colorScheme: ColorScheme) -> Color {
+        transitioning(for: colorScheme)
+    }
+
     public static func statusColor(for state: ConnectionLifecycleState, colorScheme: ColorScheme) -> Color {
         switch state {
         case .connected:
-            return colorScheme == .dark
-                ? Color(red: 0.133, green: 0.773, blue: 0.369)
-                : Color(red: 0.082, green: 0.502, blue: 0.239)
+            return connected(for: colorScheme)
         case .degraded:
-            return accent(for: colorScheme)
+            return warning(for: colorScheme)
         case .connecting, .authorizing, .recovering, .disconnecting:
-            return uploadChart(for: colorScheme)
+            return transitioning(for: colorScheme)
         case .disconnected:
             return .secondary
         }
@@ -39,18 +86,52 @@ public enum OroPalette {
     public static func latencyColor(for tier: LatencyTier, colorScheme: ColorScheme) -> Color {
         switch tier {
         case .good:
-            return statusColor(for: .connected, colorScheme: colorScheme)
+            return connected(for: colorScheme)
         case .fair:
-            return accent(for: colorScheme)
+            return warning(for: colorScheme)
         case .poor, .timeout:
-            return colorScheme == .dark
-                ? Color(red: 0.973, green: 0.443, blue: 0.443)
-                : Color(red: 0.725, green: 0.110, blue: 0.110)
+            return danger(for: colorScheme)
         }
     }
 
-    public static func errorColor(for colorScheme: ColorScheme) -> Color {
-        latencyColor(for: .poor, colorScheme: colorScheme)
+    public static var groupedBackground: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .systemGroupedBackground)
+        #elseif canImport(AppKit)
+        Color(nsColor: .windowBackgroundColor)
+        #else
+        Color.clear
+        #endif
+    }
+
+    public static var cardBackground: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #elseif canImport(AppKit)
+        Color(nsColor: .controlBackgroundColor)
+        #else
+        Color.clear
+        #endif
+    }
+
+    public static var subtleFill: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .tertiarySystemFill)
+        #elseif canImport(AppKit)
+        Color(nsColor: .quaternaryLabelColor).opacity(0.25)
+        #else
+        Color.secondary.opacity(0.12)
+        #endif
+    }
+
+    public static var hairlineSeparator: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .separator)
+        #elseif canImport(AppKit)
+        Color(nsColor: .separatorColor)
+        #else
+        Color.secondary.opacity(0.25)
+        #endif
     }
 }
 
@@ -110,15 +191,56 @@ public extension ConnectionLifecycleState {
         case .authorizing:
             return "正在请求 VPN 权限…"
         case .connecting:
-            return "连接中…"
+            return "正在连接…"
         case .connected:
-            return isTCPFallback ? "已连接 · TCP 回落" : "已连接 · UDP"
+            return isTCPFallback ? "已连接 · 兼容模式" : "已连接"
         case .degraded:
-            return isTCPFallback ? "已连接 · TCP 回落" : "链路降级"
+            return isTCPFallback ? "已连接 · 兼容模式" : "网络波动"
         case .disconnecting:
             return "正在断开…"
         case .recovering:
             return "正在恢复网络…"
+        }
+    }
+
+    func symbolName(isTCPFallback: Bool = false) -> String {
+        switch self {
+        case .disconnected:
+            return "power"
+        case .authorizing, .connecting, .disconnecting, .recovering:
+            return "arrow.triangle.2.circlepath"
+        case .connected:
+            return isTCPFallback ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+        case .degraded:
+            return "exclamationmark.triangle.fill"
+        }
+    }
+}
+
+public extension LatencyTier {
+    var symbolName: String {
+        switch self {
+        case .good:
+            return "bolt.fill"
+        case .fair:
+            return "gauge.medium"
+        case .poor:
+            return "tortoise.fill"
+        case .timeout:
+            return "xmark.circle"
+        }
+    }
+
+    var accessibilityDescription: String {
+        switch self {
+        case .good:
+            return "延迟低"
+        case .fair:
+            return "延迟中等"
+        case .poor:
+            return "延迟较高"
+        case .timeout:
+            return "连接超时"
         }
     }
 }
@@ -154,48 +276,6 @@ public struct OroFloatingGlassModifier: ViewModifier {
         content
             .background(.regularMaterial, in: Capsule())
             .overlay(Capsule().strokeBorder(.quaternary, lineWidth: 0.5))
-    }
-}
-
-public struct OroGlassControlGroup<Content: View>: View {
-    private let spacing: CGFloat
-    private let content: Content
-
-    public init(spacing: CGFloat = 12, @ViewBuilder content: () -> Content) {
-        self.spacing = spacing
-        self.content = content()
-    }
-
-    public var body: some View {
-        #if compiler(>=6.2) && os(iOS)
-        if #available(iOS 26, *) {
-            GlassEffectContainer(spacing: spacing) {
-                HStack(spacing: spacing) {
-                    content
-                }
-            }
-        } else {
-            HStack(spacing: spacing) {
-                content
-            }
-        }
-        #elseif compiler(>=6.2) && os(macOS)
-        if #available(macOS 26, *) {
-            GlassEffectContainer(spacing: spacing) {
-                HStack(spacing: spacing) {
-                    content
-                }
-            }
-        } else {
-            HStack(spacing: spacing) {
-                content
-            }
-        }
-        #else
-        HStack(spacing: spacing) {
-            content
-        }
-        #endif
     }
 }
 

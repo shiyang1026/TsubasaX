@@ -15,9 +15,13 @@ extension AppState {
 
     func refreshObservabilityNow() async {
         guard isTunnelActive else { return }
-        if observabilitySegment == .connections {
+        switch observabilitySegment {
+        case .overview:
+            await pollStatusOnce()
+            await refreshGroups()
+        case .connections:
             await refreshConnections()
-        } else {
+        case .logs:
             await refreshLogsIncremental()
         }
     }
@@ -48,7 +52,35 @@ extension AppState {
     }
 
     func clearVisibleLogs() {
-        logs = []
+        telemetry.clearVisibleLogs()
+    }
+
+    func clearPersistedLogs() async {
+        let logStore = appLogStore
+        let coordinator = stateCoordinator
+        await Task.detached(priority: .utility) {
+            logStore.removeAll()
+            coordinator.clearExtensionLogTail()
+        }.value
+        telemetry.clearVisibleLogs()
+        bannerMessage = "已清除历史运行日志"
+    }
+
+    func clearCacheAndLogs() async {
+        let logStore = appLogStore
+        let coordinator = stateCoordinator
+        let rulesets = rulesetStore
+        let diagDir = paths.privateCacheRoot.appendingPathComponent("diagnostics", isDirectory: true)
+        await Task.detached(priority: .utility) {
+            logStore.removeAll()
+            coordinator.clearExtensionLogTail()
+            rulesets.removeBackups()
+            try? FileManager.default.removeItem(at: diagDir)
+        }.value
+        exportedDiagnosticURL = nil
+        telemetry.clearVisibleLogs()
+        await refreshRulesetMetadataCache()
+        bannerMessage = "已清理本地日志与规则缓存"
     }
 
     func shouldCheckDueRefreshes(now: Date = Date()) -> Bool {
@@ -57,20 +89,13 @@ extension AppState {
         return true
     }
 
-    func refreshCrashWarning() {
-        let history = stateCoordinator.readCrashHistory()
-        if let until = history.circuitTrippedUntil, until > Date() {
-            crashWarningSummary = history.lastSummary
-        } else if !history.abnormalExitTimestamps.isEmpty {
-            crashWarningSummary = history.lastSummary
-        } else {
-            crashWarningSummary = nil
-        }
+    func refreshCrashHistory() {
+        crashHistory = stateCoordinator.readCrashHistory()
     }
 
     func dismissAndResetCrashWarning() {
         stateCoordinator.resetCrashHistory()
-        crashWarningSummary = nil
+        crashHistory = CrashHistoryRecord()
     }
 
     func ensureBaselineRulesetsAsync() async {
@@ -129,14 +154,14 @@ extension AppState {
             if isTunnelActive {
                 hasPendingConfigChanges = true
             }
-            bannerMessage = "已将规则集 \(tag) 回滚至上一可用版本"
+            bannerMessage = "已将规则集回滚至上一版本"
             recordAppLog(level: "info", event: "ruleset_rolled_back", message: "回滚规则集", context: ["tag": tag])
         }
         return ok
     }
 
     func loadPersistedLogsIfEmpty(forceReload: Bool = false) {
-        guard forceReload || logs.isEmpty else { return }
+        guard forceReload || telemetry.logs.isEmpty else { return }
         let dec = AtomicFileStore.makeDefaultDecoder()
         var merged: [OroLogEntry] = []
 
@@ -173,7 +198,7 @@ extension AppState {
                 )
             )
         }
-        logs = normalized
+        telemetry.replaceWithHistoricalLogs(normalized)
     }
 
     func updateAllRulesets() async {
@@ -277,30 +302,43 @@ extension AppState {
     }
 
     func clearAllLocalDataAndVPN() async {
+        guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
         await disconnect()
-        try? await tunnelClient.removePreferences()
-        keychain.deleteAllSecrets()
-        configStore.removeAll()
-        rulesetStore.removeAll()
-        appLogStore.removeAll()
-        stateCoordinator.resetCrashHistory()
-        let diagDir = paths.privateCacheRoot.appendingPathComponent("diagnostics", isDirectory: true)
-        try? FileManager.default.removeItem(at: diagDir)
-        try? FileManager.default.removeItem(at: paths.sharedRuntimeProfileURL)
-        try? FileManager.default.removeItem(at: paths.sharedRuntimeMetaURL)
-        try? FileManager.default.removeItem(at: paths.sharedStatusSnapshotURL)
-        try? FileManager.default.removeItem(at: paths.sharedExtensionLogTailURL)
+        var vpnRemoved = true
+        do {
+            try await tunnelClient.removePreferences()
+            hasConfiguredVPNProfile = false
+        } catch {
+            vpnRemoved = false
+            recordAppLog(level: "warn", event: "vpn_remove_failed", message: error.localizedDescription)
+        }
+
+        let kc = keychain
+        let cfgStore = configStore
+        let rStore = rulesetStore
+        let lStore = appLogStore
+        let coordinator = stateCoordinator
+        let containerPaths = paths
+        await Task.detached(priority: .utility) {
+            kc.deleteAllSecrets()
+            cfgStore.removeAll()
+            rStore.removeAll()
+            lStore.removeAll()
+            coordinator.resetCrashHistory()
+            let diagDir = containerPaths.privateCacheRoot.appendingPathComponent("diagnostics", isDirectory: true)
+            try? FileManager.default.removeItem(at: diagDir)
+            try? FileManager.default.removeItem(at: containerPaths.sharedRuntimeProfileURL)
+            try? FileManager.default.removeItem(at: containerPaths.sharedRuntimeMetaURL)
+            try? FileManager.default.removeItem(at: containerPaths.sharedStatusSnapshotURL)
+            try? FileManager.default.removeItem(at: containerPaths.sharedExtensionLogTailURL)
+        }.value
 
         config = AppConfig()
         selectedDefaultMember = OroConstants.groupAuto
-        resolvedDefaultNode = ""
-        groups = []
-        connections = ConnectionsSnapshotEnvelope()
-        logs = []
-        trafficSamples = []
-        nodeDelays = [:]
+        telemetry.resetAll()
+        refreshingSubscriptionIDs = []
         rulesets = []
         rulesetCachedBytes = 0
         rulesetBackupTags = []
@@ -308,10 +346,15 @@ extension AppState {
         pendingExternalImport = nil
         connectedSince = nil
         hasPendingConfigChanges = false
-        crashWarningSummary = nil
+        showVPNAuthorizationSheet = false
+        pendingVPNAuthorizationPrompt = false
+        crashHistory = CrashHistoryRecord()
         vpnPermissionDenied = false
         lastErrorMessage = nil
-        bannerMessage = "已彻底清除系统 VPN 配置、本地配置与敏感凭据"
+        selectedTab = .home
+        bannerMessage = vpnRemoved
+            ? "已清除系统 VPN 配置与全部本地数据"
+            : "已清除全部本地数据；系统 VPN 配置未能自动移除，请前往“设置 -> 通用 -> VPN 与设备管理”手动删除。"
     }
 
     private nonisolated func fetchRulesetData(url: URL, etag: String?) async throws -> BoundedDownloadResult {

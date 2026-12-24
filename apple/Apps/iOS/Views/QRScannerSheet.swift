@@ -19,7 +19,7 @@ struct QRScannerSheet: View {
                     ContentUnavailableView(
                         "当前设备无可用相机",
                         systemImage: "camera.metering.unknown",
-                        description: Text("请改用粘贴链接或导入订阅 URL")
+                        description: Text("请改用粘贴链接或导入订阅链接")
                     )
                 } else if authorizationStatus == .authorized {
                     ZStack {
@@ -98,7 +98,7 @@ struct QRScannerSheet: View {
                 .strokeBorder(.white.opacity(0.9), lineWidth: 2.5)
                 .frame(width: 240, height: 240)
                 .shadow(color: .black.opacity(0.45), radius: 12)
-            Text(scanError ?? "将 tsubasa:// 节点或订阅二维码置于框内")
+            Text(scanError ?? "将节点或订阅二维码置于框内")
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 14)
@@ -132,6 +132,7 @@ private struct QRCameraPreview: UIViewControllerRepresentable {
 private final class CaptureSessionController: @unchecked Sendable {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "ai.allreal.oroproxy.qr-session")
+    private var isConfigured = false
 
     func configureAndStart(
         delegate: any AVCaptureMetadataOutputObjectsDelegate & Sendable,
@@ -157,12 +158,21 @@ private final class CaptureSessionController: @unchecked Sendable {
                 output.setMetadataObjectsDelegate(delegate, queue: .main)
                 output.metadataObjectTypes = [.qr]
                 session.commitConfiguration()
+                isConfigured = true
                 Task { @MainActor in onReady() }
                 session.startRunning()
             } catch {
                 session.commitConfiguration()
                 let message = "摄像头启动失败：\(error.localizedDescription)"
                 Task { @MainActor in onError(message) }
+            }
+        }
+    }
+
+    func resumeIfNeeded() {
+        queue.async { [self] in
+            if isConfigured, !session.isRunning {
+                session.startRunning()
             }
         }
     }
@@ -227,8 +237,15 @@ private final class QRCameraViewController: UIViewController, AVCaptureMetadataO
         updatePreviewRotation()
     }
 
-    override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if !didDeliverResult {
+            controller.resumeIfNeeded()
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
         controller.setTorch(enabled: false)
         controller.stop()
     }

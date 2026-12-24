@@ -145,7 +145,7 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
             detectedCrash = true
             history.abnormalExitTimestamps.append(now)
             let footprintText = ByteRateFormatter.formatBytes(prev.lastFootprintBytes)
-            summary = "检测到扩展进程上一次异常终止（疑似 Jetsam 内存超限或崩溃，末次采样内存 \(footprintText)）"
+            summary = "检测到代理服务上一次异常退出（疑似内存占用过高或意外中断，末次采样内存 \(footprintText)）"
             history.lastSummary = summary
             // Mark the previous crash sentinel consumed so cooldown retries never double-count the same exit.
             let consumed = ExtensionSentinel(
@@ -272,6 +272,10 @@ public extension TunnelStateCoordinator {
             }
         }
         try? AtomicFileStore.writeAtomic(buffer, to: paths.sharedExtensionLogTailURL, fileManager: fileManager)
+    }
+
+    func clearExtensionLogTail() {
+        try? fileManager.removeItem(at: paths.sharedExtensionLogTailURL)
     }
 
     func readExtensionLogTail() -> String {

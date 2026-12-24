@@ -5,6 +5,7 @@ import UIKit
 
 struct NodeDetailSheet: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     let node: TsubasaNode
@@ -21,7 +22,7 @@ struct NodeDetailSheet: View {
     @State private var via = ""
     @State private var clearVia = false
     @State private var isSubmitting = false
-    @State private var copiedFeedback = false
+    @State private var copiedCounter = 0
     @State private var errorMessage: String?
 
     private let transports = ["udp", "auto", "tcp", "faketcp", "faketcp-auto"]
@@ -51,7 +52,7 @@ struct NodeDetailSheet: View {
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(OroPalette.danger(for: colorScheme))
                             .font(.footnote)
                     }
                 }
@@ -84,35 +85,37 @@ extension NodeDetailSheet {
         Section("节点状态与操作") {
             Toggle("启用该节点", isOn: enabledBinding)
 
-            if appState.isTunnelActive, currentNodeEnabled {
+            if currentNodeEnabled {
                 Button {
                     Task { await appState.testNodeDelay(tag: node.name) }
                 } label: {
                     HStack {
-                        Label("立即测试延迟", systemImage: "speedometer")
+                        Label("测试节点延迟", systemImage: "speedometer")
                         Spacer()
                         LatencyBadgeView(
-                            delayMS: appState.nodeDelays[node.name],
-                            isTesting: appState.testingNodeTags.contains(node.name)
+                            delayMS: appState.telemetry.nodeDelays[node.name],
+                            isTesting: appState.telemetry.testingNodeTags.contains(node.name),
+                            isDisabled: !appState.isTunnelActive
                         )
                     }
                 }
+                .disabled(!appState.isTunnelActive)
             }
 
             Button {
                 if let uri = appState.exportNodeURI(id: node.id) {
                     UIPasteboard.general.string = uri
-                    copiedFeedback = true
+                    copiedCounter += 1
                 } else {
-                    errorMessage = "当前节点未在 Keychain 中找到明文密码，无法导出链接"
+                    errorMessage = "当前节点未在系统钥匙串中找到密码，无法生成分享链接"
                 }
             } label: {
                 Label(
-                    copiedFeedback ? "已复制 tsubasa:// 链接" : "复制 tsubasa:// 分享链接",
-                    systemImage: copiedFeedback ? "checkmark.circle.fill" : "doc.on.doc"
+                    copiedCounter > 0 ? "已复制分享链接" : "复制节点分享链接",
+                    systemImage: copiedCounter > 0 ? "checkmark.circle.fill" : "doc.on.doc"
                 )
             }
-            .sensoryFeedback(.success, trigger: copiedFeedback)
+            .sensoryFeedback(.success, trigger: copiedCounter)
         }
     }
 
@@ -120,7 +123,7 @@ extension NodeDetailSheet {
         Section {
             TextField("节点名称", text: $name)
                 .disabled(!isEditable)
-            TextField("服务器地址（host:port）", text: $server)
+            TextField("服务器地址（主机:端口）", text: $server)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .disabled(!isEditable)
@@ -137,14 +140,14 @@ extension NodeDetailSheet {
             Text("基础配置")
         } footer: {
             if !isEditable {
-                Text("该节点由远端订阅托管，参数将在订阅刷新时自动同步。")
+                Text("该节点由订阅链接自动托管，参数将在订阅刷新时同步更新。")
             }
         }
     }
 
     private var advancedConfigSection: some View {
         Section("高级传输与伪装") {
-            Toggle("启用混淆（obfs）", isOn: $obfs)
+            Toggle("启用流量混淆", isOn: $obfs)
                 .disabled(!isEditable)
             if obfs {
                 Picker("混淆前缀", selection: $obfsPrefix) {
@@ -153,7 +156,7 @@ extension NodeDetailSheet {
                 }
                 .disabled(!isEditable)
             }
-            TextField("SNI", text: $sni)
+            TextField("SNI 域名", text: $sni)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .disabled(!isEditable)
@@ -161,14 +164,14 @@ extension NodeDetailSheet {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .disabled(!isEditable)
-            Picker("外层伪装（look）", selection: $look) {
+            Picker("外层伪装", selection: $look) {
                 Text("关闭").tag("")
                 Text("QUIC").tag("quic")
                 Text("TLS").tag("tls")
             }
             .disabled(!isEditable)
             if isEditable {
-                SecureField("中继跳密码（via，留空保持不变）", text: $via)
+                SecureField("中继跳密码（留空保持不变）", text: $via)
                     .disabled(clearVia)
                 if !node.derivedViaPSK.isEmpty {
                     Toggle("清除已保存的中继跳密码", isOn: $clearVia)
@@ -180,8 +183,8 @@ extension NodeDetailSheet {
     private var enabledBinding: Binding<Bool> {
         Binding(
             get: { appState.config.nodes.first(where: { $0.id == node.id })?.enabled ?? node.enabled },
-            set: { _ in
-                appState.toggleNodeEnabled(id: node.id)
+            set: { newValue in
+                appState.setNodeEnabled(id: node.id, enabled: newValue)
             }
         )
     }
@@ -216,6 +219,7 @@ extension NodeDetailSheet {
 
 struct SubscriptionEditSheet: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     let subscription: SubscriptionSource
@@ -240,17 +244,17 @@ struct SubscriptionEditSheet: View {
             Form {
                 Section("订阅配置") {
                     TextField("名称", text: $name)
-                    TextField("订阅地址（https://.../sub/...）", text: $url)
+                    TextField("订阅地址（https://...）", text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                    Picker("自动刷新周期", selection: $cadence) {
+                    Picker("自动更新周期", selection: $cadence) {
                         Text("手动").tag(SubscriptionCadence.manual)
                         Text("每 6 小时").tag(SubscriptionCadence.every6Hours)
                         Text("每天").tag(SubscriptionCadence.daily)
                         Text("每周").tag(SubscriptionCadence.weekly)
                     }
-                    Toggle("启用自动更新", isOn: $enabled)
+                    Toggle("启用该订阅", isOn: $enabled)
                 }
 
                 Section {
@@ -265,7 +269,7 @@ struct SubscriptionEditSheet: View {
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(OroPalette.danger(for: colorScheme))
                             .font(.footnote)
                     }
                 }
@@ -330,6 +334,7 @@ struct SubscriptionEditSheet: View {
 
 struct CustomGroupEditorSheet: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     let existing: CustomGroupConfig?
@@ -353,11 +358,11 @@ struct CustomGroupEditorSheet: View {
             Form {
                 Section("策略组定义") {
                     TextField("策略组名称（例如 流媒体 / 日本专线）", text: $tag)
-                    Picker("类型", selection: $groupType) {
-                        Text("手动选择（Selector）").tag(CustomGroupType.selector)
-                        Text("自动测速（URLTest）").tag(CustomGroupType.urltest)
-                        Text("故障转移（Fallback）").tag(CustomGroupType.fallback)
-                        Text("负载均衡（LoadBalance）").tag(CustomGroupType.loadbalance)
+                    Picker("策略类型", selection: $groupType) {
+                        Text("手动选择").tag(CustomGroupType.selector)
+                        Text("自动测速").tag(CustomGroupType.urltest)
+                        Text("故障转移").tag(CustomGroupType.fallback)
+                        Text("负载均衡").tag(CustomGroupType.loadbalance)
                     }
                     Toggle("切换时断开旧连接", isOn: $interruptConnections)
                 }
@@ -372,7 +377,7 @@ struct CustomGroupEditorSheet: View {
                             }
                         } label: {
                             HStack {
-                                Text(member)
+                                Text(OutboundDisplayName.displayName(for: member))
                                     .foregroundStyle(.primary)
                                 Spacer()
                                 if selectedMembers.contains(member) {
@@ -388,7 +393,7 @@ struct CustomGroupEditorSheet: View {
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(OroPalette.danger(for: colorScheme))
                             .font(.footnote)
                     }
                 }

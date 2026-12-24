@@ -14,19 +14,11 @@ struct UserRulesView: View {
 
         List {
             Section {
-                OroNoticeBanner(
-                    style: .info,
-                    title: "规则优先级与沙盒说明",
-                    message: "用户自定义规则优先于社区 .srs 规则集执行。受 iOS 系统沙盒限制，不支持 PROCESS-NAME 按进程分流。"
-                )
-            }
-
-            Section("自定义规则（\(items.count)）") {
                 if appState.config.userRules.isEmpty {
                     ContentUnavailableView(
                         "暂无自定义规则",
                         systemImage: "line.3.horizontal.decrease.circle",
-                        description: Text("点击右上角 + 添加域名或 IP CIDR 规则")
+                        description: Text("点击右上角 + 添加域名或 IP 网段规则")
                     )
                 } else if items.isEmpty {
                     ContentUnavailableView(
@@ -47,11 +39,16 @@ struct UserRulesView: View {
                         moveRules(from: from, to: to)
                     })
                 }
+            } header: {
+                Text("自定义规则（\(items.count)）")
+            } footer: {
+                Text("自定义规则优先于内置规则集执行，可点击编辑调整排序。受 iOS 沙盒限制，不支持按应用进程名分流。")
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("自定义规则")
-        .searchable(text: $searchText, prompt: "搜索域名、IP 或出站策略")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "搜索域名、IP 或目标策略")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if !isFiltering {
@@ -62,6 +59,7 @@ struct UserRulesView: View {
                 } label: {
                     Image(systemName: "plus")
                 }
+                .accessibilityLabel("新增自定义规则")
             }
         }
         .sheet(isPresented: $showAddRule) {
@@ -73,22 +71,28 @@ struct UserRulesView: View {
     }
 
     private func ruleRow(_ rule: UserRule) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(rule.pattern)
-                    .font(.subheadline.monospaced())
-                    .foregroundStyle(rule.enabled ? Color.primary : Color.secondary)
-                Text("\(rule.kind.rawValue) -> \(rule.reject ? "拒绝" : rule.outbound)")
+        HStack(spacing: OroSpacing.sm) {
+            Button {
+                editingRule = rule
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(rule.pattern)
+                        .font(.subheadline.monospaced())
+                        .foregroundStyle(rule.enabled ? Color.primary : Color.secondary)
+                    Text(
+                        "\(ruleKindDisplayName(rule.kind)) -> "
+                            + OutboundDisplayName.ruleActionTitle(reject: rule.reject, outbound: rule.outbound)
+                    )
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            Spacer()
-            Toggle("", isOn: ruleEnabledBinding(for: rule))
+            .buttonStyle(.plain)
+
+            Toggle("启用规则 \(rule.pattern)", isOn: ruleEnabledBinding(for: rule))
                 .labelsHidden()
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            editingRule = rule
         }
     }
 
@@ -99,6 +103,8 @@ struct UserRulesView: View {
             rule.pattern.localizedCaseInsensitiveContains(needle)
                 || rule.kind.rawValue.localizedCaseInsensitiveContains(needle)
                 || rule.outbound.localizedCaseInsensitiveContains(needle)
+                || OutboundDisplayName.ruleActionTitle(reject: rule.reject, outbound: rule.outbound)
+                .localizedCaseInsensitiveContains(needle)
         }
     }
 
@@ -124,10 +130,28 @@ struct UserRulesView: View {
             }
         )
     }
+
+    private func ruleKindDisplayName(_ kind: RuleMatcherKind) -> String {
+        switch kind {
+        case .domainSuffix:
+            return "域名后缀"
+        case .domain:
+            return "完整域名"
+        case .domainKeyword:
+            return "域名关键词"
+        case .domainRegex:
+            return "域名正则"
+        case .ipCIDR:
+            return "IP 网段"
+        case .processName:
+            return "进程名"
+        }
+    }
 }
 
 private struct UserRuleEditorSheet: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     let existing: UserRule?
@@ -154,7 +178,7 @@ private struct UserRuleEditorSheet: View {
                 Section("匹配条件") {
                     Picker("匹配类型", selection: $kind) {
                         ForEach(RuleMatcherKind.iosSupportedCases) { item in
-                            Text(item.rawValue).tag(item)
+                            Text(matcherTitle(item)).tag(item)
                         }
                     }
                     TextField(patternPlaceholder, text: $pattern)
@@ -162,13 +186,13 @@ private struct UserRuleEditorSheet: View {
                         .autocorrectionDisabled()
                 }
 
-                Section("动作与出站") {
+                Section("动作与出口") {
                     Toggle("启用此规则", isOn: $enabled)
-                    Toggle("拒绝连接（REJECT）", isOn: $reject)
+                    Toggle("拦截连接", isOn: $reject)
                     if !reject {
-                        Picker("目标出站", selection: $outbound) {
+                        Picker("目标出口", selection: $outbound) {
                             ForEach(availableOutbounds, id: \.self) { tag in
-                                Text(tag).tag(tag)
+                                Text(OutboundDisplayName.displayName(for: tag)).tag(tag)
                             }
                         }
                     }
@@ -177,7 +201,7 @@ private struct UserRuleEditorSheet: View {
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(OroPalette.danger(for: colorScheme))
                             .font(.footnote)
                     }
                 }
@@ -195,6 +219,23 @@ private struct UserRuleEditorSheet: View {
                     .disabled(pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+        }
+    }
+
+    private func matcherTitle(_ item: RuleMatcherKind) -> String {
+        switch item {
+        case .domainSuffix:
+            return "域名后缀（DOMAIN-SUFFIX）"
+        case .domain:
+            return "完整域名（DOMAIN）"
+        case .domainKeyword:
+            return "域名关键词（DOMAIN-KEYWORD）"
+        case .domainRegex:
+            return "域名正则（DOMAIN-REGEX）"
+        case .ipCIDR:
+            return "IP 网段（IP-CIDR）"
+        case .processName:
+            return item.rawValue
         }
     }
 
@@ -237,7 +278,7 @@ private struct UserRuleEditorSheet: View {
             return
         }
         if kind == .ipCIDR, !IPv4CIDR.isValidCIDR(trimmed) {
-            errorMessage = "请输入有效的 IPv4/IPv6 CIDR 格式（如 192.0.2.0/24）"
+            errorMessage = "请输入有效的 IPv4/IPv6 网段格式（如 192.0.2.0/24）"
             return
         }
         if kind == .domainRegex {
@@ -249,7 +290,7 @@ private struct UserRuleEditorSheet: View {
             }
         }
         if enabled, !reject, !appState.config.effectiveOutboundTags().contains(outbound) {
-            errorMessage = "所选目标出站已失效，请重新选择有效策略组或节点"
+            errorMessage = "所选目标出口已失效，请重新选择有效策略组或节点"
             return
         }
         if let existing,

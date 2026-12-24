@@ -51,6 +51,10 @@ final class TunnelManagerClient {
         manager?.connection.status ?? .invalid
     }
 
+    var hasInstalledManager: Bool {
+        manager != nil
+    }
+
     var connectedDate: Date? {
         manager?.connection.connectedDate
     }
@@ -222,7 +226,7 @@ private final class IPCResponseGate: @unchecked Sendable {
         let clamped = max(1.0, timeoutSeconds)
         source.schedule(deadline: .now() + clamped)
         source.setEventHandler { [weak self] in
-            self?.resolve(.failure(TunnelManagerError.ipcFailed("扩展 IPC 响应超时")))
+            self?.resolve(.failure(TunnelManagerError.ipcFailed("扩展服务响应超时")))
         }
         timer = source
         lock.unlock()

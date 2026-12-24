@@ -9,7 +9,7 @@ struct OroProxyiOSApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootTabView()
+            RootNavigationView()
                 .environment(appState)
                 .preferredColorScheme(appState.config.settings.theme.preferredColorScheme)
                 .task {
