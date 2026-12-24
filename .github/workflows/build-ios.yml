@@ -21,7 +21,7 @@ on:
         required: false
         default: ''
       app_group_id:
-        description: 'App Group ID override (defaults to group.ai.allreal.oroproxy)'
+        description: 'App Group ID override (defaults to group.io.github.shiyang1026.tsubasax)'
         required: false
         default: ''
       marketing_version:
@@ -140,9 +140,9 @@ jobs:
           if event_name == "push" and ref_name.startswith("ios-v"):
               dist = "app-store"
 
-          bundle_id = (os.environ.get("INPUT_BUNDLE_ID") or os.environ.get("SECRET_BUNDLE_ID") or "ai.allreal.oroproxy.ios").strip()
+          bundle_id = (os.environ.get("INPUT_BUNDLE_ID") or os.environ.get("SECRET_BUNDLE_ID") or "io.github.shiyang1026.tsubasax.ios").strip()
           ext_bundle_id = f"{bundle_id}.packet-tunnel"
-          app_group = (os.environ.get("INPUT_APP_GROUP") or os.environ.get("SECRET_APP_GROUP") or "group.ai.allreal.oroproxy").strip()
+          app_group = (os.environ.get("INPUT_APP_GROUP") or os.environ.get("SECRET_APP_GROUP") or "group.io.github.shiyang1026.tsubasax").strip()
 
           marketing = (os.environ.get("INPUT_VERSION") or "0.1.0").strip()
           if event_name == "push" and ref_name.startswith("ios-v"):

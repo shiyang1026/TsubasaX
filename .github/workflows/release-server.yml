@@ -236,7 +236,7 @@ jobs:
           set -euo pipefail
           owner_lc="${REPO_OWNER,,}"
           cat > "${RUNNER_TEMP}/server-release-notes.md" <<EOF
-          ## Oro Proxy Server (${SEMVER})
+          ## TsubasaX Server (${SEMVER})
 
           ### Release Artifacts
           - **Installer script**: \`install.sh\` (supports public releases, private repo \`GITHUB_TOKEN\`, and custom \`--base-url\` mirrors such as Cloudflare R2)
@@ -274,7 +274,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-binaries.outputs.tag_name }}
-          name: Oro Proxy Server ${{ needs.build-binaries.outputs.semver }}
+          name: TsubasaX Server ${{ needs.build-binaries.outputs.semver }}
           body_path: ${{ runner.temp }}/server-release-notes.md
           generate_release_notes: true
           prerelease: ${{ needs.build-binaries.outputs.is_prerelease == 'true' }}

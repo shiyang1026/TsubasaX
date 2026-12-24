@@ -7,17 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       distribution:
-        description: 'Packaging mode: developer-id (signed + notarized) or unsigned'
+        description: 'Packaging mode: unsigned (ad-hoc, default for open-source) or developer-id (signed + notarized)'
         required: true
-        default: 'developer-id'
+        default: 'unsigned'
         type: choice
         options:
-          - developer-id
           - unsigned
+          - developer-id
       bundle_id:
-        description: 'Main App Bundle ID override (defaults to ai.allreal.oroproxy.macos)'
+        description: 'Main App Bundle ID override (defaults to io.github.shiyang1026.tsubasax.macos)'
         required: false
-        default: 'ai.allreal.oroproxy.macos'
+        default: 'io.github.shiyang1026.tsubasax.macos'
       appcast_tag:
         description: 'GitHub Release tag hosting Sparkle appcast feeds'
         required: false
@@ -121,8 +121,10 @@ jobs:
           ref_name = os.environ["REF_NAME"]
           is_tag_release = event_name == "push" and ref_name.startswith("macos-v")
 
-          dist = "developer-id" if is_tag_release else (os.environ.get("INPUT_DIST") or "developer-id")
-          bundle_id = (os.environ.get("INPUT_BUNDLE_ID") or "ai.allreal.oroproxy.macos").strip()
+          has_devid = os.environ.get("HAS_DEVID_CERT", "").lower() == "true"
+          default_dist = "developer-id" if (is_tag_release and has_devid) else "unsigned"
+          dist = (os.environ.get("INPUT_DIST") or default_dist).strip()
+          bundle_id = (os.environ.get("INPUT_BUNDLE_ID") or "io.github.shiyang1026.tsubasax.macos").strip()
           appcast_tag = (os.environ.get("INPUT_APPCAST_TAG") or "macos-appcast").strip()
           marketing = (os.environ.get("INPUT_VERSION") or "0.1.0").strip()
           is_prerelease = False
@@ -155,7 +157,7 @@ jobs:
           publish_appcast = signed and want_appcast and os.environ["HAS_SPARKLE_PRIVATE_KEY"] == "true"
 
           variant_suffix = "-commercial" if without_tsubasa else ""
-          dmg_name = f"OroProxy-{marketing}-b{build_num}-macos-arm64{variant_suffix}.dmg"
+          dmg_name = f"TsubasaX-{marketing}-b{build_num}-macos-arm64{variant_suffix}.dmg"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"dist={dist}\n")
@@ -226,7 +228,7 @@ jobs:
           import os
           import plistlib
 
-          plist_path = "apple/Apps/macOS/Resources/LaunchDaemons/ai.allreal.oroproxy.helper.plist"
+          plist_path = "apple/Apps/macOS/Resources/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist"
           with open(plist_path, "rb") as f:
               pl = plistlib.load(f)
           team_id = os.environ["TEAM_ID"].strip()
@@ -346,7 +348,7 @@ jobs:
               fh.write(f"sign_id={matched}\n")
           PY
 
-      - name: Archive OroProxy.app and apply bottom-up Hardened Runtime codesign
+      - name: Archive TsubasaX.app and apply bottom-up Hardened Runtime codesign
         shell: bash
         env:
           SIGNED: ${{ steps.cfg.outputs.signed }}
@@ -381,12 +383,12 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
-          app_bundle="apple/dist/macos-arm64/OroProxy.app"
-          ditto "$archive_path/Products/Applications/OroProxy.app" "$app_bundle"
+          app_bundle="apple/dist/macos-arm64/TsubasaX.app"
+          ditto "$archive_path/Products/Applications/TsubasaX.app" "$app_bundle"
 
           test -x "$app_bundle/Contents/MacOS/oro-core"
           test -x "$app_bundle/Contents/MacOS/oro-helper"
-          test -f "$app_bundle/Contents/Library/LaunchDaemons/ai.allreal.oroproxy.helper.plist"
+          test -f "$app_bundle/Contents/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist"
 
           # Bundle PolyForm-Noncommercial license notice only in noncommercial builds.
           if [ "$WITHOUT_TSUBASA" != "true" ]; then
@@ -441,9 +443,9 @@ jobs:
 
           dmg_path="apple/dist/macos-arm64/${DMG_NAME}"
           "$venv_dir/bin/python" deploy/scripts/build-macos-dmg.py \
-            --app apple/dist/macos-arm64/OroProxy.app \
+            --app apple/dist/macos-arm64/TsubasaX.app \
             --output "$dmg_path" \
-            --volume-name "Oro Proxy" \
+            --volume-name "TsubasaX" \
             --brand-icon assets/brand/oro-proxy-icon-1024.png \
             --dmgbuild "$venv_dir/bin/dmgbuild"
 
@@ -484,7 +486,7 @@ jobs:
       - name: Upload macOS DMG workflow artifact
         uses: actions/upload-artifact@v5
         with:
-          name: OroProxy-macOS-${{ steps.cfg.outputs.dist }}-b${{ steps.cfg.outputs.build_number }}
+          name: TsubasaX-macOS-${{ steps.cfg.outputs.dist }}-b${{ steps.cfg.outputs.build_number }}
           path: |
             apple/dist/macos-arm64/*.dmg
             apple/dist/macos-arm64/SHA256SUMS
@@ -557,7 +559,7 @@ jobs:
         with:
           tag_name: ${{ steps.cfg.outputs.appcast_tag }}
           name: macOS Appcast Feed
-          body: Automated Sparkle 2 appcast channel for Oro Proxy macOS.
+          body: Automated Sparkle 2 appcast channel for TsubasaX macOS.
           make_latest: false
           overwrite_files: true
           fail_on_unmatched_files: true
@@ -570,7 +572,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: Oro Proxy macOS ${{ steps.cfg.outputs.marketing_version }}
+          name: TsubasaX macOS ${{ steps.cfg.outputs.marketing_version }}
           generate_release_notes: true
           prerelease: ${{ steps.cfg.outputs.is_prerelease == 'true' }}
           overwrite_files: true

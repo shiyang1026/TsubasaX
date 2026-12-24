@@ -3,16 +3,14 @@ name: CI
 on:
   push:
     branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
-  pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   scope:
@@ -787,9 +785,9 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
-          app_bundle="${derived_mac}/Build/Products/Debug/OroProxy.app"
+          app_bundle="${derived_mac}/Build/Products/Debug/TsubasaX.app"
           test -d "$app_bundle"
-          test -f "${app_bundle}/Contents/Library/LaunchDaemons/ai.allreal.oroproxy.helper.plist"
+          test -f "${app_bundle}/Contents/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist"
           test -f "${app_bundle}/Contents/Resources/PrivacyInfo.xcprivacy"
 
   android-check:

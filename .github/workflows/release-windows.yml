@@ -362,10 +362,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $notesFile = Join-Path $env:RUNNER_TEMP 'windows-release-notes.md'
           $notes = @"
-          ## Oro Proxy Windows Client ($($env:SEMVER_VERSION))
+          ## TsubasaX Windows Client ($($env:SEMVER_VERSION))
 
           ### Downloads
-          - **Installer**: ``$($env:ARTIFACT_PREFIX)-setup.exe`` (self-extracting archive launching the native Oro Proxy Setup Wizard)
+          - **Installer**: ``$($env:ARTIFACT_PREFIX)-setup.exe`` (self-extracting archive launching the native TsubasaX Setup Wizard)
           - **Portable**: ``$($env:ARTIFACT_PREFIX)-portable.zip`` (extract and run ``oro-windows-ui.exe``, data stays local)
           - **Checksums**: ``SHA256SUMS``
 
@@ -383,7 +383,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag_name }}
-          name: Oro Proxy Windows ${{ steps.meta.outputs.semver }}
+          name: TsubasaX Windows ${{ steps.meta.outputs.semver }}
           body_path: ${{ runner.temp }}/windows-release-notes.md
           generate_release_notes: true
           prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
