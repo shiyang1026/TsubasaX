@@ -1,0 +1,245 @@
+import OroDesignSystem
+import OroDesktopCore
+import OroShared
+import SwiftUI
+
+private enum PoliciesSegment: String, CaseIterable, Identifiable {
+    case groups
+    case subscriptions
+
+    var id: String {
+        rawValue
+    }
+
+    var title: String {
+        switch self {
+        case .groups: return "策略组"
+        case .subscriptions: return "订阅与节点"
+        }
+    }
+}
+
+struct PolicyGroupCardModel: Equatable {
+    let tag: String
+    let now: String
+    let members: [String]
+}
+
+struct PoliciesView: View {
+    @Environment(\.colorScheme) private var scheme
+    let appState: MacAppState
+
+    @State private var segment: PoliciesSegment = .groups
+    @State private var selectedGroupTag = OroConstants.groupDefault
+    @State private var nodeFilterText = ""
+    @State private var sortByLatency = false
+    @State private var showAddSubscription = false
+    @State private var showImportURI = false
+    @State private var editingNode: TsubasaNode?
+    @State private var showNewNodeSheet = false
+
+    private let tileColumns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 3)
+
+    var body: some View {
+        MacPageScaffold(title: MacNavigationTab.policies.title) {
+            toolbar
+        } content: {
+            ScrollView {
+                Group {
+                    switch segment {
+                    case .groups:
+                        groupsContent
+                    case .subscriptions:
+                        PoliciesSubscriptionsSection(
+                            appState: appState,
+                            onAddSubscription: { showAddSubscription = true },
+                            onNewNode: { showNewNodeSheet = true },
+                            onEditNode: { editingNode = $0 }
+                        )
+                    }
+                }
+                .padding(.horizontal, MacLayout.pageHorizontalPadding)
+                .padding(.top, 4)
+                .padding(.bottom, MacLayout.pageBottomPadding)
+            }
+        }
+        .sheet(isPresented: $showAddSubscription) {
+            AddSubscriptionSheet(appState: appState)
+        }
+        .sheet(isPresented: $showImportURI) {
+            ImportURISheet(appState: appState)
+        }
+        .sheet(isPresented: $showNewNodeSheet) {
+            ManualNodeEditorSheet(appState: appState, existingNode: nil)
+        }
+        .sheet(item: $editingNode) { node in
+            ManualNodeEditorSheet(appState: appState, existingNode: node)
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 10) {
+            MacGlassSegmented(
+                options: PoliciesSegment.allCases,
+                selection: segment,
+                metrics: .wide,
+                title: \.title,
+                onSelect: { segment = $0 }
+            )
+            MacGlassIconGroup(height: 30) {
+                MacGlassIconButton(systemImage: "arrow.clockwise", help: "刷新全部订阅 (⌘R)") {
+                    Task { await appState.refreshAllSubscriptions() }
+                }
+                .disabled(appState.isRefreshingSubscriptions)
+                MacGlassIconButton(systemImage: "speedometer", help: "全部节点测速 (⌘⇧T)") {
+                    Task { await appState.testAllNodesDelay() }
+                }
+                .disabled(!appState.isActive || appState.isTestingAllNodes)
+                addMenu
+            }
+        }
+    }
+
+    private var addMenu: some View {
+        Menu {
+            Button("添加订阅链接…") { showAddSubscription = true }
+            Button("导入 tsubasa:// 链接…") { showImportURI = true }
+            Button("从剪贴板导入") {
+                Task { await appState.importFromClipboard() }
+            }
+            Divider()
+            Button("手动新建节点…") { showNewNodeSheet = true }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(MacPalette.primaryText(scheme))
+                .frame(width: 28, height: 26)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("添加订阅或节点")
+    }
+
+    private var groupsContent: some View {
+        let cards = displayGroupCards
+        let active = cards.first(where: { $0.tag == selectedGroupTag }) ?? cards.first
+        return VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 12) {
+                ForEach(cards.prefix(3), id: \.tag) { group in
+                    groupCard(group, isSelected: group.tag == active?.tag)
+                }
+            }
+            if let active {
+                PolicyNodeGrid(
+                    appState: appState,
+                    group: active,
+                    filterText: $nodeFilterText,
+                    sortByLatency: $sortByLatency,
+                    columns: tileColumns
+                )
+            }
+        }
+    }
+
+    private var displayGroupCards: [PolicyGroupCardModel] {
+        let selectors = appState.groups.filter { $0.type.lowercased() == "selector" }
+        if !selectors.isEmpty {
+            return selectors.map {
+                PolicyGroupCardModel(tag: $0.tag, now: $0.now, members: MacOutboundNaming.deduplicated($0.all))
+            }
+        }
+        let activeNodes = appState.config.activeNodes
+        let defaultMembers = MacOutboundNaming.defaultMembers(for: OroConstants.groupDefault, activeNodes: activeNodes)
+        let selected = appState.config.selectedMembers
+        return [
+            PolicyGroupCardModel(
+                tag: OroConstants.groupDefault,
+                now: selected[OroConstants.groupDefault] ?? defaultMembers.first ?? OroConstants.outboundDirect,
+                members: defaultMembers
+            ),
+            PolicyGroupCardModel(
+                tag: OroConstants.groupAI,
+                now: selected[OroConstants.groupAI] ?? OroConstants.groupDefault,
+                members: MacOutboundNaming.defaultMembers(for: OroConstants.groupAI, activeNodes: activeNodes)
+            ),
+            PolicyGroupCardModel(
+                tag: OroConstants.groupDirectCN,
+                now: selected[OroConstants.groupDirectCN] ?? OroConstants.outboundDirect,
+                members: MacOutboundNaming.defaultMembers(for: OroConstants.groupDirectCN, activeNodes: activeNodes)
+            ),
+        ]
+    }
+
+    private func groupCard(_ group: PolicyGroupCardModel, isSelected: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let delay = MacOutboundNaming.delay(for: group.now, groupTag: group.tag, appState: appState)
+        return Button {
+            selectedGroupTag = group.tag
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(group.tag)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(MacPalette.primaryText(scheme))
+                    Spacer(minLength: 6)
+                    PolicyDelayText(member: group.now, delayMS: delay, isTesting: false, directTitle: "直连")
+                }
+                Text(MacOutboundNaming.chain(group.now, groups: appState.groups))
+                    .font(.system(size: 12))
+                    .foregroundStyle(MacPalette.secondaryText(scheme))
+                    .lineLimit(1)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isSelected ? PolicyTileStyle.selectedFill(scheme) : MacPalette.cardSurface(scheme), in: shape)
+            .overlay(
+                shape.strokeBorder(
+                    isSelected ? MacPalette.brand(scheme) : MacPalette.separator(scheme),
+                    lineWidth: isSelected ? 1.5 : 0.75
+                )
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(OroCardPressButtonStyle())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+enum PolicyTileStyle {
+    static func selectedFill(_ scheme: ColorScheme) -> Color {
+        MacPalette.brand(scheme).opacity(scheme == .dark ? 0.16 : 0.08)
+    }
+}
+
+struct PolicyDelayText: View {
+    @Environment(\.colorScheme) private var scheme
+    let member: String
+    let delayMS: Int?
+    let isTesting: Bool
+    var directTitle = "—"
+
+    var body: some View {
+        let font = Font.system(size: 11.5, weight: .semibold).monospacedDigit()
+        if isTesting {
+            ProgressView()
+                .controlSize(.mini)
+        } else if MacOutboundNaming.isDirect(member) {
+            Text(directTitle)
+                .font(directTitle == "—" ? .system(size: 11.5) : font)
+                .foregroundStyle(
+                    directTitle == "—" ? MacPalette.tertiaryText(scheme) : MacPalette.secondaryText(scheme)
+                )
+        } else if let delayMS {
+            Text(delayMS > 0 ? "\(delayMS) ms" : "超时")
+                .font(font)
+                .foregroundStyle(MacPalette.latency(delayMS, scheme))
+        } else {
+            Text("—")
+                .font(.system(size: 11.5))
+                .foregroundStyle(MacPalette.tertiaryText(scheme))
+        }
+    }
+}

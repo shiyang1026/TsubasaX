@@ -1,0 +1,385 @@
+import AppKit
+import OroDesignSystem
+import OroDesktopCore
+import OroShared
+import SwiftUI
+
+private enum ConnectionSortColumn: Equatable {
+    case process
+    case target
+    case outbound
+    case download
+
+    func comparator(ascending: Bool) -> KeyPathComparator<DesktopActiveConnection> {
+        let order: SortOrder = ascending ? .forward : .reverse
+        switch self {
+        case .process: return KeyPathComparator(\.displayProcess, order: order)
+        case .target: return KeyPathComparator(\.displayTarget, order: order)
+        case .outbound: return KeyPathComparator(\.primaryOutbound, order: order)
+        case .download: return KeyPathComparator(\.download, order: order)
+        }
+    }
+}
+
+private enum ConnectionColumns {
+    static let app: CGFloat = 82
+    static let outbound: CGFloat = 122
+    static let download: CGFloat = 68
+}
+
+struct ConnectionsView: View {
+    @Environment(\.colorScheme) private var scheme
+    let appState: MacAppState
+    @Bindable var store: MacConnectionsStore
+    @State private var sortColumn: ConnectionSortColumn = .download
+    @State private var sortAscending = false
+    @FocusState private var isSearchFocused: Bool
+    @FocusState private var isTableFocused: Bool
+
+    var body: some View {
+        MacPageScaffold(title: MacNavigationTab.connections.title) {
+            toolbar
+        } content: {
+            HStack(spacing: 0) {
+                tablePanel
+                if store.isInspectorPresented {
+                    Rectangle()
+                        .fill(MacPalette.separator(scheme))
+                        .frame(width: 0.5)
+                    ConnectionInspectorPanel(
+                        connection: store.selectedConnection,
+                        appState: appState
+                    )
+                    .frame(width: 262)
+                    .background(MacPalette.windowBackground(scheme))
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(MacPalette.separator(scheme), lineWidth: 0.75)
+            )
+            .padding(.horizontal, MacLayout.pageHorizontalPadding)
+            .padding(.bottom, MacLayout.pageBottomPadding)
+            .animation(MacMotion.sidebar, value: store.isInspectorPresented)
+        }
+        .background {
+            Button("") { isSearchFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .hidden()
+        }
+        .onAppear { store.sortOrder = [sortColumn.comparator(ascending: sortAscending)] }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 10) {
+            MacGlassSegmented(
+                options: ConnectionsFilterScope.allCases,
+                selection: store.filterScope,
+                metrics: .compact,
+                title: \.title,
+                onSelect: { store.filterScope = $0 }
+            )
+            MacSearchPill(
+                prompt: "搜索域名、进程或规则",
+                text: $store.searchText,
+                width: 196,
+                showsShortcutHint: true,
+                focus: $isSearchFocused
+            )
+            MacGlassIconGroup(height: 28) {
+                MacGlassIconButton(systemImage: "xmark.circle", help: "断开全部活跃连接 (⌘⇧X)", fontSize: 12.5) {
+                    Task { await appState.closeAllConnections() }
+                }
+                .keyboardShortcut("x", modifiers: [.command, .shift])
+                .disabled(!appState.isActive || store.connections.isEmpty)
+                MacGlassIconButton(
+                    systemImage: "sidebar.right",
+                    help: "切换连接详情检查器",
+                    fontSize: 12.5,
+                    isHighlighted: store.isInspectorPresented
+                ) {
+                    store.isInspectorPresented.toggle()
+                }
+            }
+        }
+    }
+
+    private var tablePanel: some View {
+        let rows = store.filteredConnections
+        return VStack(spacing: 0) {
+            header
+            Rectangle().fill(MacPalette.separator(scheme)).frame(height: 0.5)
+            if !appState.isActive {
+                placeholder("代理未运行", detail: "启动代理后可实时查看每个进程的活跃连接与路由决策路径")
+            } else if rows.isEmpty {
+                placeholder(
+                    "暂无活跃连接",
+                    detail: store.searchText.isEmpty ? "当前没有正在传输的网络会话" : "没有匹配当前筛选条件的连接"
+                )
+            } else {
+                rowsList(rows)
+            }
+            footer(count: rows.count)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(MacPalette.cardSurface(scheme))
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            headerCell("应用", column: .process, width: ConnectionColumns.app, alignment: .leading)
+            headerCell("目标", column: .target, width: nil, alignment: .leading)
+            headerCell("出口", column: .outbound, width: ConnectionColumns.outbound, alignment: .leading)
+            headerCell("下载", column: .download, width: ConnectionColumns.download, alignment: .trailing)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 30)
+    }
+
+    private func headerCell(
+        _ title: String,
+        column: ConnectionSortColumn,
+        width: CGFloat?,
+        alignment: Alignment
+    ) -> some View {
+        let isActive = sortColumn == column
+        return Button {
+            if isActive {
+                sortAscending.toggle()
+            } else {
+                sortColumn = column
+                sortAscending = column != .download
+            }
+            store.sortOrder = [sortColumn.comparator(ascending: sortAscending)]
+        } label: {
+            HStack(spacing: 3) {
+                Text(title)
+                if isActive {
+                    Image(systemName: sortAscending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(MacPalette.brand(scheme))
+                }
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(MacPalette.secondaryText(scheme))
+            .frame(maxWidth: width == nil ? .infinity : width, alignment: alignment)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(width: width, alignment: alignment)
+        .accessibilityLabel("按\(title)排序")
+    }
+
+    private func rowsList(_ rows: [DesktopActiveConnection]) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, conn in
+                        ConnectionRowView(
+                            connection: conn,
+                            isSelected: store.selectedConnectionID == conn.id,
+                            isStriped: !index.isMultiple(of: 2)
+                        )
+                        .id(conn.id)
+                        .onTapGesture {
+                            store.selectedConnectionID = conn.id
+                            isTableFocused = true
+                        }
+                        .contextMenu { ConnectionContextMenu(connection: conn, appState: appState) }
+                    }
+                }
+            }
+            .focusable()
+            .focused($isTableFocused)
+            .focusEffectDisabled()
+            .onKeyPress(.downArrow) { moveSelection(by: 1, rows: rows, proxy: proxy) }
+            .onKeyPress(.upArrow) { moveSelection(by: -1, rows: rows, proxy: proxy) }
+        }
+    }
+
+    private func moveSelection(by delta: Int, rows: [DesktopActiveConnection], proxy: ScrollViewProxy) -> KeyPress
+        .Result
+    {
+        guard !rows.isEmpty else { return .ignored }
+        let current = rows.firstIndex(where: { $0.id == store.selectedConnectionID }) ?? (delta > 0 ? -1 : rows.count)
+        let next = min(max(current + delta, 0), rows.count - 1)
+        store.selectedConnectionID = rows[next].id
+        proxy.scrollTo(rows[next].id)
+        return .handled
+    }
+
+    private func placeholder(_ title: String, detail: String) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: "point.3.connected.trianglepath.dotted")
+                .font(.system(size: 20))
+                .foregroundStyle(MacPalette.tertiaryText(scheme))
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MacPalette.primaryText(scheme))
+            Text(detail)
+                .font(.system(size: 11.5))
+                .foregroundStyle(MacPalette.secondaryText(scheme))
+                .multilineTextAlignment(.center)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func footer(count: Int) -> some View {
+        HStack {
+            Text("\(count) 个活跃连接")
+            Spacer()
+            Text(
+                "累计 ↓\(DesktopByteFormat.bytes(store.downloadTotal))  "
+                    + "↑\(DesktopByteFormat.bytes(store.uploadTotal))"
+            )
+        }
+        .font(.system(size: 11).monospacedDigit())
+        .foregroundStyle(MacPalette.tertiaryText(scheme))
+        .padding(.horizontal, 14)
+        .frame(height: 30)
+    }
+}
+
+private struct ConnectionRowView: View {
+    @Environment(\.colorScheme) private var scheme
+    let connection: DesktopActiveConnection
+    let isSelected: Bool
+    let isStriped: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Image(nsImage: ProcessIconCache.shared.icon(forProcessPath: connection.metadata.sanitizedProcessPath))
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 19, height: 19)
+                    .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                Text(connection.displayProcess)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MacPalette.primaryText(scheme))
+                    .lineLimit(1)
+            }
+            .frame(width: ConnectionColumns.app, alignment: .leading)
+
+            HStack(spacing: 6) {
+                Text(connection.displayTarget)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(MacPalette.primaryText(scheme))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if connection.metadata.network.lowercased() == "udp" {
+                    Text("UDP")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(MacPalette.tertiaryText(scheme))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(connection.isDirect ? MacPalette.tertiaryText(scheme) : MacPalette.brand(scheme))
+                    .frame(width: 5.5, height: 5.5)
+                Text(ConnectionChainText.label(for: connection))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(
+                        connection.isDirect ? MacPalette.secondaryText(scheme) : MacPalette.primaryText(scheme)
+                    )
+                    .lineLimit(1)
+            }
+            .frame(width: ConnectionColumns.outbound, alignment: .leading)
+
+            Text(DesktopByteFormat.bytes(connection.download))
+                .font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(MacPalette.primaryText(scheme))
+                .frame(width: ConnectionColumns.download, alignment: .trailing)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 34)
+        .background(rowFill)
+        .contentShape(Rectangle())
+    }
+
+    private var rowFill: Color {
+        if isSelected {
+            return MacPalette.brand(scheme).opacity(scheme == .dark ? 0.20 : 0.12)
+        }
+        return isStriped ? MacPalette.zebraStripe(scheme) : .clear
+    }
+}
+
+enum ConnectionChainText {
+    static func label(for connection: DesktopActiveConnection) -> String {
+        if connection.isDirect {
+            return connection.chains.last.map(MacOutboundNaming.display) ?? "直连"
+        }
+        guard connection.chains.count >= 2 else { return connection.primaryOutbound }
+        return connection.chains.prefix(2).reversed().joined(separator: " › ")
+    }
+}
+
+private struct ConnectionContextMenu: View {
+    let connection: DesktopActiveConnection
+    let appState: MacAppState
+
+    var body: some View {
+        let target = ConnectionRuleTarget.forHost(of: connection)
+        if let target {
+            Button("为「\(target.displayLabel)」创建代理规则") {
+                addRule(kind: target.kind, pattern: target.pattern, outbound: OroConstants.groupDefault)
+            }
+            Button("为「\(target.displayLabel)」创建直连规则") {
+                addRule(kind: target.kind, pattern: target.pattern, outbound: OroConstants.outboundDirect)
+            }
+        }
+        if connection.displayProcess != "—" {
+            Button("为进程「\(connection.displayProcess)」创建代理规则") {
+                addRule(kind: .processName, pattern: connection.displayProcess, outbound: OroConstants.groupDefault)
+            }
+        }
+        Divider()
+        Button("复制目标主机") {
+            appState.copyText(connection.displayTarget, toastMessage: "已复制目标主机")
+        }
+        Button("断开此连接", role: .destructive) {
+            Task { await appState.closeConnection(id: connection.id) }
+        }
+    }
+
+    private func addRule(kind: RuleMatcherKind, pattern: String, outbound: String) {
+        Task { await appState.addUserRule(UserRule(kind: kind, pattern: pattern, outbound: outbound)) }
+    }
+}
+
+struct ConnectionRuleTarget {
+    let kind: RuleMatcherKind
+    let pattern: String
+    let displayLabel: String
+    let proxyActionTitle: String
+    let directActionTitle: String
+
+    static func forHost(of connection: DesktopActiveConnection) -> ConnectionRuleTarget? {
+        let domain = connection.metadata.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !domain.isEmpty {
+            return ConnectionRuleTarget(
+                kind: .domain,
+                pattern: domain,
+                displayLabel: domain,
+                proxyActionTitle: "域名走代理",
+                directActionTitle: "域名走直连"
+            )
+        }
+        let ip = connection.metadata.destinationIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty else { return nil }
+        let cidr = ip.contains("/") ? ip : (ip.contains(":") ? "\(ip)/128" : "\(ip)/32")
+        return ConnectionRuleTarget(
+            kind: .ipCIDR,
+            pattern: cidr,
+            displayLabel: ip,
+            proxyActionTitle: "IP 走代理",
+            directActionTitle: "IP 走直连"
+        )
+    }
+}

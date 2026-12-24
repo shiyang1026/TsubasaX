@@ -1,0 +1,357 @@
+import AppKit
+import Foundation
+import Network
+import Observation
+import OroDesignSystem
+import OroDesktopCore
+import OroShared
+
+struct MacActionBanner: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case adminPrivilegeRequired
+        case daemonApprovalRequired
+        case daemonVersionMismatch
+        case generalError
+    }
+
+    let id = UUID()
+    let kind: Kind
+    let style: NoticeBannerStyle
+    let title: String
+    let detail: String
+    let actionTitle: String?
+}
+
+@Observable
+@MainActor
+final class MacAppState {
+    let paths: MacAppPaths
+    let keychain: OroKeychainStore
+    let rollingLogStore: OroRollingLogStore
+    let rulesetStore: RulesetStore
+    let helperManager: HelperLifecycleManager
+    let telemetryStore = MacTelemetryStore()
+    let connectionsStore = MacConnectionsStore()
+    let logStore = MacLogStore()
+
+    var config: AppConfig
+    var activeTab: MacNavigationTab = .overview {
+        didSet { reconcileLiveSubscriptions() }
+    }
+
+    var lifecycleState: ConnectionLifecycleState = .disconnected
+    var isTransitioning = false
+    var helperMode: HelperRunMode = .userMode
+    var daemonState: HelperDaemonState = .notRegistered
+    var helperStatus: HelperStatus?
+    var resolvedMixedAddr = "127.0.0.1:7890"
+    var connectedSince: Date?
+    var lastSession: LastSessionSummary?
+
+    var groups: [GroupSnapshotInfo] = []
+    var nodeDelays: [String: Int?] = [:]
+    var testingNodes: Set<String> = []
+    var rulesets: [CoreRulesetRecord] = []
+    var isRefreshingSubscriptions = false
+    var isUpdatingRulesets = false
+    var isTestingAllNodes = false
+
+    var toast: OroToastItem?
+    var actionBanner: MacActionBanner?
+
+    var isMainWindowVisible = true {
+        didSet {
+            if oldValue != isMainWindowVisible {
+                reconcileLiveSubscriptions()
+            }
+        }
+    }
+
+    var isMenuBarPopoverOpen = false {
+        didSet {
+            if oldValue != isMenuBarPopoverOpen {
+                reconcileLiveSubscriptions()
+            }
+        }
+    }
+
+    var isSystemAsleep = false {
+        didSet {
+            if oldValue != isSystemAsleep {
+                reconcileLiveSubscriptions()
+            }
+        }
+    }
+
+    var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled {
+        didSet {
+            if oldValue != isLowPowerMode {
+                reconcileLiveSubscriptions()
+            }
+        }
+    }
+
+    let updater: SparkleUpdaterController
+    var controlClient: ControlAPIClient?
+    var currentPlan: MacSubscriptionPlan = .idle
+
+    var trafficStreamTask: Task<Void, Never>?
+    var logStreamTask: Task<Void, Never>?
+    var connectionsPollTask: Task<Void, Never>?
+    var telemetryPollTask: Task<Void, Never>?
+    var groupsPollTask: Task<Void, Never>?
+    var approvalPollTask: Task<Void, Never>?
+    var toastDismissTask: Task<Void, Never>?
+    var credentialRefreshTask: Task<Void, Never>?
+    var shutdownTask: Task<Void, Never>?
+    var pathMonitor: NWPathMonitor?
+    var lowPowerObserver: NSObjectProtocol?
+    var lastNetworkSignature: String?
+
+    init(
+        paths: MacAppPaths = .resolve(),
+        keychain: OroKeychainStore = OroKeychainStore()
+    ) {
+        self.paths = paths
+        self.keychain = keychain
+        paths.ensureDirectoriesExist()
+
+        rollingLogStore = OroRollingLogStore(directory: paths.logsDirectory)
+        rulesetStore = RulesetStore(directory: paths.rulesetsDirectory)
+        helperManager = HelperLifecycleManager(paths: paths)
+
+        let loaded = Self.loadConfig(from: paths)
+        config = loaded
+        resolvedMixedAddr = "127.0.0.1:\(loaded.settings.desktopNetwork.mixedPort)"
+        daemonState = helperManager.queryDaemonState()
+        logStore.diskUsageBytes = rollingLogStore.totalStorageBytes()
+
+        updater = SparkleUpdaterController(
+            autoCheck: loaded.settings.desktopPreferences.autoCheckUpdates,
+            autoDownload: loaded.settings.desktopPreferences.autoDownloadUpdates
+        )
+        updater.onBeforeInstallUpdate = { [weak self] in
+            await self?.prepareForAppUpdate()
+        }
+
+        observeLowPowerMode()
+        startNetworkPathMonitoring()
+        rollingLogStore.pruneExpiredAndExcess()
+    }
+
+    var isActive: Bool {
+        lifecycleState == .connected || lifecycleState == .degraded
+    }
+
+    var activeInboundMode: DesktopInboundMode {
+        if isActive, let status = helperStatus {
+            return status.inboundMode.desktopMode
+        }
+        return config.settings.desktopNetwork.inboundMode
+    }
+
+    var activeOutboundMode: OutboundMode {
+        config.settings.outboundMode
+    }
+
+    var resolvedDefaultNodeName: String {
+        if let defaultGroup = groups.first(where: { $0.tag == OroConstants.groupDefault }) {
+            let now = defaultGroup.now
+            if let nested = groups.first(where: { $0.tag == now }), !nested.now.isEmpty {
+                return nested.now
+            }
+            return now
+        }
+        return config.selectedMembers[OroConstants.groupDefault]
+            ?? config.activeNodes.first?.name
+            ?? OroConstants.outboundDirect
+    }
+
+    var defaultGroupSelectedLabel: String {
+        groups.first(where: { $0.tag == OroConstants.groupDefault })?.now
+            ?? config.selectedMembers[OroConstants.groupDefault]
+            ?? (config.hasActiveNodes ? OroConstants.groupAuto : OroConstants.outboundDirect)
+    }
+
+    var channelIndicator: OroChannelIndicator? {
+        OroChannelIndicator(telemetry: telemetryStore.tsubasaTelemetry)
+    }
+
+    var isTCPFallback: Bool {
+        channelIndicator == .tcpFallback
+    }
+
+    var appVersionString: String {
+        let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
+        let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
+        return "\(short) (\(build))"
+    }
+
+    func bootstrapOnLaunch() async {
+        daemonState = helperManager.queryDaemonState()
+        config.settings.desktopPreferences.launchAtLogin = helperManager.isLaunchAtLoginEnabled()
+
+        if let conn = await helperManager.probeExistingHelperIfAvailable() {
+            helperMode = conn.mode
+            if helperManager.checkDaemonVersionMismatch(handshake: conn.handshake) {
+                actionBanner = MacActionBanner(
+                    kind: .daemonVersionMismatch,
+                    style: .warning,
+                    title: "后台特权服务版本不一致",
+                    detail: "当前服务版本 \(conn.handshake.helperVersion)，建议立即更新以匹配客户端。",
+                    actionTitle: "更新服务"
+                )
+            }
+            await syncFromHelperStatus(client: conn.client)
+        }
+    }
+
+    func persistConfig() {
+        do {
+            try AtomicFileStore.encodeAndWriteAtomic(config, to: paths.configURL)
+        } catch {
+            recordAppLog(level: "error", message: "保存配置失败：\(error.localizedDescription)")
+        }
+    }
+
+    func showToast(_ message: String, style: OroToastStyle = .info) {
+        toastDismissTask?.cancel()
+        toast = OroToastItem(style: style, message: message)
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3.2))
+            guard !Task.isCancelled else { return }
+            self?.toast = nil
+        }
+    }
+
+    func dismissToast() {
+        toastDismissTask?.cancel()
+        toast = nil
+    }
+
+    func recordAppLog(level: String, message: String, event: String = "app_event") {
+        let safeMsg = OroLogging.redactText(message)
+        logStore.appendAppEvent(level: level, message: safeMsg)
+        let normalizedLevel = switch level.lowercased() {
+        case "error", "fatal": "error"
+        case "warn", "warning": "warn"
+        case "debug": "debug"
+        default: "info"
+        }
+        rollingLogStore.append(
+            OroLogEntry(level: normalizedLevel, component: "oro-macos", event: event, message: safeMsg)
+        )
+        logStore.diskUsageBytes = rollingLogStore.totalStorageBytes()
+    }
+
+    private func observeLowPowerMode() {
+        lowPowerObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+            }
+        }
+    }
+
+    private func startNetworkPathMonitoring() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let interfaces = path.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted().joined(separator: ",")
+            let signature = "\(path.status)-\(interfaces)"
+            Task { @MainActor [weak self] in
+                await self?.handleNetworkPathSignatureChanged(signature, satisfied: path.status == .satisfied)
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "ai.allreal.oroproxy.pathmonitor", qos: .utility))
+        pathMonitor = monitor
+    }
+
+    private static func loadConfig(from paths: MacAppPaths) -> AppConfig {
+        if let decoded = try? AtomicFileStore.readAndDecode(AppConfig.self, from: paths.configURL) {
+            let (migrated, didMigrate) = decoded.migrated()
+            if didMigrate {
+                try? AtomicFileStore.encodeAndWriteAtomic(migrated, to: paths.configURL)
+            }
+            return migrated
+        }
+        if let fallback = try? AtomicFileStore.readAndDecode(AppConfig.self, from: paths.lastGoodConfigURL) {
+            return fallback.migrated().config
+        }
+        return AppConfig()
+    }
+}
+
+extension MacAppState {
+    func presentError(
+        _ error: Error,
+        context: String? = nil,
+        requestedMode: DesktopInboundMode? = nil
+    ) {
+        recordAppLog(level: "error", message: error.localizedDescription)
+        switch MacErrorPresenter.classify(error, context: context, requestedMode: requestedMode) {
+        case let .toast(style, message):
+            showToast(message, style: style)
+        case let .floatingAction(banner):
+            actionBanner = banner
+        }
+    }
+
+    func renderCoreBaseConfigFile(forPrivilegedDaemon: Bool) throws -> URL {
+        paths.ensureDirectoriesExist()
+        var secrets: [UUID: NodeSecretCredentials] = [:]
+        for node in config.activeNodes {
+            let pass = keychain.getSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: node.id)) ?? ""
+            let via = keychain.getSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id)) ?? ""
+            if !pass.isEmpty || !via.isEmpty {
+                secrets[node.id] = NodeSecretCredentials(password: pass, viaPassword: via)
+            }
+        }
+        // Keep root daemon cache.db inside helper's root-owned workdir so dropping back to
+        // unprivileged user-mode never encounters root-owned cache files under ~/Library/Caches.
+        let cachePath = forPrivilegedDaemon ? "cache.db" : paths.userCacheDBURL.path
+        let rendered = try CoreProfileGenerator.generate(
+            config: config,
+            options: ProfileRenderOptions(
+                isIOS: false,
+                cacheFilePath: cachePath,
+                rulesetDirectory: nil,
+                nodeSecrets: secrets
+            )
+        )
+        try AtomicFileStore.writeAtomic(Data(rendered.json.utf8), to: paths.coreBaseConfigURL)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o600)],
+            ofItemAtPath: paths.coreBaseConfigURL.path
+        )
+        return paths.coreBaseConfigURL
+    }
+
+    func cleanupRenderedCoreBaseConfig() {
+        try? FileManager.default.removeItem(at: paths.coreBaseConfigURL)
+    }
+
+    func desiredIPCInboundMode(override: DesktopInboundMode? = nil) -> IPCInboundMode {
+        let target = override ?? config.settings.desktopNetwork.inboundMode
+        let net = config.settings.desktopNetwork
+        switch target {
+        case .off:
+            return .off
+        case .systemProxy:
+            let port = net.mixedPort > 0 ? net.mixedPort : 7890
+            return .systemProxy(
+                listenAddr: "127.0.0.1:\(port)",
+                bypassList: net.systemProxyBypassDomains
+            )
+        case .tun:
+            return .tun(
+                interfaceName: net.tunInterfaceName.isEmpty ? "utun" : net.tunInterfaceName,
+                mtu: max(576, net.tunMTU),
+                strictRoute: net.tunStrictRoute,
+                ipv6: config.settings.dns.enableIPv6
+            )
+        }
+    }
+}
