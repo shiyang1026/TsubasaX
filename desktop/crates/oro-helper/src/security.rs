@@ -12,6 +12,7 @@ pub struct PathPolicy {
     pub allowed_roots: Vec<PathBuf>,
     pub max_config_bytes: u64,
     pub require_non_empty_roots: bool,
+    pub allow_macos_peer_app_dirs: bool,
 }
 
 impl Default for PathPolicy {
@@ -20,6 +21,7 @@ impl Default for PathPolicy {
             allowed_roots: Vec::new(),
             max_config_bytes: DEFAULT_MAX_CONFIG_BYTES,
             require_non_empty_roots: false,
+            allow_macos_peer_app_dirs: false,
         }
     }
 }
@@ -31,6 +33,7 @@ impl PathPolicy {
             allowed_roots,
             max_config_bytes: DEFAULT_MAX_CONFIG_BYTES,
             require_non_empty_roots: false,
+            allow_macos_peer_app_dirs: false,
         }
     }
 
@@ -40,10 +43,25 @@ impl PathPolicy {
             allowed_roots,
             max_config_bytes: DEFAULT_MAX_CONFIG_BYTES,
             require_non_empty_roots: true,
+            allow_macos_peer_app_dirs: false,
         }
     }
 
+    #[must_use]
+    pub const fn with_macos_peer_app_dirs(mut self, enabled: bool) -> Self {
+        self.allow_macos_peer_app_dirs = enabled;
+        self
+    }
+
     pub fn validate_config_path(&self, raw: &str) -> Result<PathBuf, HelperError> {
+        self.validate_config_path_for_uid(raw, None)
+    }
+
+    pub fn validate_config_path_for_uid(
+        &self,
+        raw: &str,
+        peer_uid: Option<u32>,
+    ) -> Result<PathBuf, HelperError> {
         let candidate = parse_safe_path("config_path", raw)?;
         let meta = fs::metadata(&candidate).map_err(|err| {
             HelperError::NotFound(format!(
@@ -70,11 +88,20 @@ impl PathPolicy {
                 candidate.display()
             ))
         })?;
-        self.ensure_within_allowed_roots("config_path", &canonical)?;
+        self.ensure_within_allowed_roots("config_path", &canonical, peer_uid)?;
         Ok(canonical)
     }
 
     pub fn validate_directory_path(&self, field: &str, raw: &str) -> Result<PathBuf, HelperError> {
+        self.validate_directory_path_for_uid(field, raw, None)
+    }
+
+    pub fn validate_directory_path_for_uid(
+        &self,
+        field: &str,
+        raw: &str,
+        peer_uid: Option<u32>,
+    ) -> Result<PathBuf, HelperError> {
         let candidate = parse_safe_path(field, raw)?;
         let meta = fs::metadata(&candidate).map_err(|err| {
             HelperError::NotFound(format!(
@@ -94,7 +121,7 @@ impl PathPolicy {
                 candidate.display()
             ))
         })?;
-        self.ensure_within_allowed_roots(field, &canonical)?;
+        self.ensure_within_allowed_roots(field, &canonical, peer_uid)?;
         Ok(canonical)
     }
 
@@ -102,8 +129,9 @@ impl PathPolicy {
         &self,
         field: &str,
         canonical_target: &Path,
+        peer_uid: Option<u32>,
     ) -> Result<(), HelperError> {
-        if self.allowed_roots.is_empty() {
+        if self.allowed_roots.is_empty() && !self.allow_macos_peer_app_dirs {
             if self.require_non_empty_roots {
                 return Err(HelperError::SecurityViolation(format!(
                     "{field} rejected: strict path policy requires non-empty allowed_roots"
@@ -119,11 +147,75 @@ impl PathPolicy {
                 return Ok(());
             }
         }
+        #[cfg(target_os = "macos")]
+        if self.allow_macos_peer_app_dirs
+            && peer_uid.is_some_and(|uid| is_trusted_macos_peer_app_path(canonical_target, uid))
+        {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = peer_uid;
+
         Err(HelperError::SecurityViolation(format!(
             "{field} '{}' is outside allowed directory roots",
             canonical_target.display()
         )))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn is_trusted_macos_peer_app_path(canonical_target: &Path, peer_uid: u32) -> bool {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut comps = canonical_target.components();
+    let Some(Component::RootDir) = comps.next() else {
+        return false;
+    };
+    let Some(Component::Normal(users_dir)) = comps.next() else {
+        return false;
+    };
+    if users_dir != OsStr::new("Users") {
+        return false;
+    }
+    let Some(Component::Normal(user_name)) = comps.next() else {
+        return false;
+    };
+    let Some(Component::Normal(library_dir)) = comps.next() else {
+        return false;
+    };
+    if library_dir != OsStr::new("Library") {
+        return false;
+    }
+    let Some(Component::Normal(bucket_dir)) = comps.next() else {
+        return false;
+    };
+    if bucket_dir != OsStr::new("Application Support") && bucket_dir != OsStr::new("Caches") {
+        return false;
+    }
+    let Some(Component::Normal(app_dir)) = comps.next() else {
+        return false;
+    };
+    if app_dir != OsStr::new("OroProxy") {
+        return false;
+    }
+
+    let app_root = PathBuf::from("/Users")
+        .join(user_name)
+        .join("Library")
+        .join(bucket_dir)
+        .join("OroProxy");
+    let Ok(meta) = fs::symlink_metadata(&app_root) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    let owner = meta.uid();
+    if owner != peer_uid && owner != 0 {
+        return false;
+    }
+    (meta.mode() & 0o002) == 0
 }
 
 pub trait BinaryVerifier: Send + Sync {
@@ -136,6 +228,30 @@ pub struct DefaultBinaryVerifier;
 impl BinaryVerifier for DefaultBinaryVerifier {
     fn verify(&self, canonical_binary: &Path) -> Result<(), HelperError> {
         validate_core_binary_permissions(canonical_binary)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone)]
+pub struct MacosCodeSignBinaryVerifier {
+    requirement: String,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosCodeSignBinaryVerifier {
+    #[must_use]
+    pub fn new(requirement: impl Into<String>) -> Self {
+        Self {
+            requirement: requirement.into(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl BinaryVerifier for MacosCodeSignBinaryVerifier {
+    fn verify(&self, canonical_binary: &Path) -> Result<(), HelperError> {
+        validate_core_binary_permissions(canonical_binary)?;
+        macos_static_codesign::verify_path_requirement(canonical_binary, &self.requirement)
     }
 }
 
@@ -193,7 +309,10 @@ fn validate_core_binary_permissions(canonical_binary: &Path) -> Result<(), Helpe
         }
         let owner_uid = meta.uid();
         let current_uid = rustix::process::geteuid().as_raw();
-        if owner_uid != 0 && owner_uid != current_uid {
+        let owner_allowed = owner_uid == 0
+            || owner_uid == current_uid
+            || is_same_bundle_sibling_owner(canonical_binary, owner_uid);
+        if !owner_allowed {
             return Err(HelperError::SecurityViolation(format!(
                 "core binary '{}' has untrusted owner uid {owner_uid}",
                 canonical_binary.display()
@@ -205,6 +324,196 @@ fn validate_core_binary_permissions(canonical_binary: &Path) -> Result<(), Helpe
     validate_windows_binary_dacl(canonical_binary)?;
 
     Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const fn is_same_bundle_sibling_owner(_canonical_binary: &Path, _binary_owner_uid: u32) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn is_same_bundle_sibling_owner(canonical_binary: &Path, binary_owner_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(canonical_exe) = fs::canonicalize(&current_exe) else {
+        return false;
+    };
+    let (Some(exe_dir), Some(bin_dir)) = (canonical_exe.parent(), canonical_binary.parent()) else {
+        return false;
+    };
+    if exe_dir != bin_dir {
+        return false;
+    }
+    let Ok(exe_meta) = fs::symlink_metadata(&canonical_exe) else {
+        return false;
+    };
+    exe_meta.uid() == binary_owner_uid && (exe_meta.mode() & 0o002) == 0
+}
+
+#[cfg(target_os = "macos")]
+mod macos_static_codesign {
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+
+    use crate::error::HelperError;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_SEC_CS_DEFAULT_FLAGS: u32 = 0;
+
+    struct CfGuard(*const c_void);
+
+    impl CfGuard {
+        const fn as_ptr(&self) -> *const c_void {
+            self.0
+        }
+    }
+
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` came from a CoreFoundation / Security Create API.
+                #[allow(unsafe_code)]
+                unsafe {
+                    CFRelease(self.0);
+                }
+            }
+        }
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> *const c_void;
+        fn CFStringCreateWithBytes(
+            allocator: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn SecStaticCodeCreateWithPath(
+            path: *const c_void,
+            flags: u32,
+            static_code: *mut *const c_void,
+        ) -> i32;
+        fn SecRequirementCreateWithString(
+            text: *const c_void,
+            flags: u32,
+            requirement: *mut *const c_void,
+        ) -> i32;
+        fn SecStaticCodeCheckValidity(
+            static_code: *const c_void,
+            flags: u32,
+            requirement: *const c_void,
+        ) -> i32;
+    }
+
+    pub fn verify_path_requirement(path: &Path, requirement: &str) -> Result<(), HelperError> {
+        let raw_path = path.as_os_str().as_bytes();
+        let path_len = isize::try_from(raw_path.len()).map_err(|_| {
+            HelperError::SecurityViolation("core binary path exceeds CFIndex range".to_string())
+        })?;
+        // SAFETY: `raw_path` has valid length `path_len`.
+        #[allow(unsafe_code)]
+        let url_ref = unsafe {
+            CFURLCreateFromFileSystemRepresentation(ptr::null(), raw_path.as_ptr(), path_len, 0)
+        };
+        if url_ref.is_null() {
+            return Err(HelperError::SecurityViolation(
+                "failed to create CFURL for core binary".to_string(),
+            ));
+        }
+        let url_guard = CfGuard(url_ref);
+
+        let mut code_ref: *const c_void = ptr::null();
+        // SAFETY: `url_guard` holds a valid CFURLRef and `code_ref` receives a retained SecStaticCodeRef.
+        #[allow(unsafe_code)]
+        let create_status = unsafe {
+            SecStaticCodeCreateWithPath(
+                url_guard.as_ptr(),
+                K_SEC_CS_DEFAULT_FLAGS,
+                &raw mut code_ref,
+            )
+        };
+        if create_status != 0 || code_ref.is_null() {
+            return Err(HelperError::SecurityViolation(format!(
+                "SecStaticCodeCreateWithPath failed for '{}' (OSStatus {create_status})",
+                path.display()
+            )));
+        }
+        let code_guard = CfGuard(code_ref);
+
+        let req_len = isize::try_from(requirement.len()).map_err(|_| {
+            HelperError::SecurityViolation("macOS core requirement exceeds CFIndex".to_string())
+        })?;
+        // SAFETY: `requirement` is valid UTF-8 for `req_len` bytes.
+        #[allow(unsafe_code)]
+        let req_str = unsafe {
+            CFStringCreateWithBytes(
+                ptr::null(),
+                requirement.as_ptr(),
+                req_len,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        if req_str.is_null() {
+            return Err(HelperError::SecurityViolation(
+                "failed to create CFString for macOS core requirement".to_string(),
+            ));
+        }
+        let req_str_guard = CfGuard(req_str);
+
+        let mut req_ref: *const c_void = ptr::null();
+        // SAFETY: `req_str_guard` holds a valid CFStringRef and `req_ref` receives a retained SecRequirementRef.
+        #[allow(unsafe_code)]
+        let req_status = unsafe {
+            SecRequirementCreateWithString(
+                req_str_guard.as_ptr(),
+                K_SEC_CS_DEFAULT_FLAGS,
+                &raw mut req_ref,
+            )
+        };
+        if req_status != 0 || req_ref.is_null() {
+            return Err(HelperError::SecurityViolation(format!(
+                "SecRequirementCreateWithString failed for core binary (OSStatus {req_status})"
+            )));
+        }
+        let req_guard = CfGuard(req_ref);
+
+        // SAFETY: Both `code_guard` and `req_guard` hold valid Security framework references.
+        #[allow(unsafe_code)]
+        let check_status = unsafe {
+            SecStaticCodeCheckValidity(
+                code_guard.as_ptr(),
+                K_SEC_CS_DEFAULT_FLAGS,
+                req_guard.as_ptr(),
+            )
+        };
+        if check_status != 0 {
+            return Err(HelperError::SecurityViolation(format!(
+                "core binary '{}' failed macOS code-signing check (OSStatus {check_status})",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -462,6 +771,7 @@ mod tests {
             allowed_roots: vec![dir.path().to_path_buf()],
             max_config_bytes: 128,
             require_non_empty_roots: true,
+            ..PathPolicy::default()
         };
         assert!(matches!(
             policy.validate_config_path(&cfg.to_string_lossy()),

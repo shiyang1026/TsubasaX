@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use oro_ipc::{InboundMode, OutboundMode};
@@ -13,6 +13,21 @@ use crate::snapshot::atomic_write_private_file;
 
 const DEFAULT_TUN_IPV4: &str = "172.19.0.1/30";
 const DEFAULT_TUN_IPV6: &str = "fdfe:dcba:9876::1/126";
+
+#[cfg(any(target_os = "macos", test))]
+const DEFAULT_MACOS_TUN_EXCLUDE_IPV4: &[&str] = &[
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+];
+
+#[cfg(any(target_os = "macos", test))]
+const DEFAULT_MACOS_TUN_EXCLUDE_IPV6: &[&str] = &["fc00::/7", "fe80::/10", "ff00::/8"];
 
 #[derive(Debug, Clone)]
 pub struct RenderParams {
@@ -103,6 +118,73 @@ pub fn extract_preferred_mixed_port(base_config_path: &Path) -> Option<u16> {
     None
 }
 
+#[must_use]
+pub fn extract_preferred_mixed_listen(base_config_path: &Path) -> Option<IpAddr> {
+    let data = read_bounded_file(base_config_path, DEFAULT_MAX_CONFIG_BYTES).ok()?;
+    let doc: Value = serde_json::from_slice(&data).ok()?;
+    let inbounds = doc.get("inbounds")?.as_array()?;
+    extract_mixed_listen_from_inbounds(inbounds)
+}
+
+fn extract_mixed_listen_from_inbounds(inbounds: &[Value]) -> Option<IpAddr> {
+    for inbound in inbounds {
+        let Some(obj) = inbound.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("mixed") {
+            continue;
+        }
+        let Some(listen) = obj.get("listen").and_then(Value::as_str) else {
+            continue;
+        };
+        match listen.trim() {
+            "0.0.0.0" => return Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            "::" => return Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_tun_route_exclude_address(inbounds: &[Value]) -> Option<Vec<String>> {
+    for inbound in inbounds {
+        let Some(obj) = inbound.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("tun") {
+            continue;
+        }
+        let Some(list) = obj.get("route_exclude_address").and_then(Value::as_array) else {
+            continue;
+        };
+        let prefixes: Vec<String> = list
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        return Some(prefixes);
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn default_macos_tun_exclude_addresses(ipv6: bool) -> Vec<String> {
+    let mut list: Vec<String> = DEFAULT_MACOS_TUN_EXCLUDE_IPV4
+        .iter()
+        .map(|entry| (*entry).to_string())
+        .collect();
+    if ipv6 {
+        list.extend(
+            DEFAULT_MACOS_TUN_EXCLUDE_IPV6
+                .iter()
+                .map(|entry| (*entry).to_string()),
+        );
+    }
+    list
+}
+
 fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, HelperError> {
     let file = File::open(path).map_err(|err| {
         HelperError::Config(format!(
@@ -129,9 +211,16 @@ fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, HelperError
 }
 
 fn patch_inbounds(root: &mut Map<String, Value>, params: &RenderParams) {
-    let mut preserved: Vec<Value> = root
+    let existing_inbounds = root
         .get("inbounds")
         .and_then(Value::as_array)
+        .map(Vec::as_slice);
+    let preferred_mixed_listen = existing_inbounds
+        .and_then(extract_mixed_listen_from_inbounds)
+        .unwrap_or_else(|| params.resolved_mixed_addr.ip());
+    let base_tun_excludes = existing_inbounds.and_then(extract_tun_route_exclude_address);
+
+    let mut preserved: Vec<Value> = existing_inbounds
         .map(|items| {
             items
                 .iter()
@@ -154,7 +243,7 @@ fn patch_inbounds(root: &mut Map<String, Value>, params: &RenderParams) {
     preserved.push(json!({
         "type": "mixed",
         "tag": "mixed-in",
-        "listen": params.resolved_mixed_addr.ip().to_string(),
+        "listen": preferred_mixed_listen.to_string(),
         "listen_port": params.resolved_mixed_addr.port(),
         "set_system_proxy": false,
     }));
@@ -179,6 +268,18 @@ fn patch_inbounds(root: &mut Map<String, Value>, params: &RenderParams) {
         tun_obj.insert("strict_route".to_string(), Value::Bool(*strict_route));
         tun_obj.insert("stack".to_string(), Value::String("mixed".to_string()));
         tun_obj.insert("dns_mode".to_string(), Value::String("hijack".to_string()));
+
+        if let Some(excludes) = base_tun_excludes {
+            if !excludes.is_empty() {
+                tun_obj.insert("route_exclude_address".to_string(), json!(excludes));
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                let defaults = default_macos_tun_exclude_addresses(*ipv6);
+                tun_obj.insert("route_exclude_address".to_string(), json!(defaults));
+            }
+        }
 
         let effective_name = params
             .normalized_tun_name
@@ -296,5 +397,62 @@ mod tests {
         assert_eq!(inbounds[1]["interface_name"], "oro0");
         assert_eq!(inbounds[1]["strict_route"], true);
         assert_eq!(inbounds[1]["address"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn render_runtime_config_preserves_allow_lan_and_custom_tun_excludes() {
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("failed to create temp dir");
+        };
+        let base_path = dir.path().join("base.json");
+        let base_json = json!({
+            "inbounds": [
+                {"type": "mixed", "tag": "mixed-in", "listen": "0.0.0.0", "listen_port": 7890},
+                {"type": "tun", "tag": "tun-in", "route_exclude_address": ["10.0.0.0/8", "100.64.0.0/10"]}
+            ],
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        });
+        assert!(fs::write(&base_path, base_json.to_string()).is_ok());
+
+        assert_eq!(
+            extract_preferred_mixed_listen(&base_path),
+            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        );
+
+        let params = RenderParams {
+            base_config_path: base_path,
+            output_path: dir.path().join("runtime").join("active-core-config.json"),
+            max_config_bytes: DEFAULT_MAX_CONFIG_BYTES,
+            inbound_mode: InboundMode::Tun {
+                interface_name: "utun9".to_string(),
+                mtu: 1500,
+                strict_route: true,
+                ipv6: false,
+            },
+            normalized_tun_name: Some("utun9".to_string()),
+            outbound_mode: OutboundMode::Rule,
+            resolved_mixed_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7890),
+            control_api_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090),
+            control_api_token: Secret::new("abcdef".to_string()),
+        };
+
+        let Ok(rendered) = render_runtime_config(&params) else {
+            panic!("render_runtime_config failed");
+        };
+        let Ok(bytes) = fs::read(&rendered.rendered_path) else {
+            panic!("failed to read rendered config");
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            panic!("rendered config is not valid JSON");
+        };
+
+        assert_eq!(doc["inbounds"][0]["listen"], "0.0.0.0");
+        assert_eq!(doc["inbounds"][0]["listen_port"], 7890);
+        assert_eq!(
+            doc["inbounds"][1]["route_exclude_address"],
+            json!(["10.0.0.0/8", "100.64.0.0/10"])
+        );
+        assert!(default_macos_tun_exclude_addresses(false).contains(&"100.64.0.0/10".to_string()));
+        assert!(default_macos_tun_exclude_addresses(true).contains(&"fe80::/10".to_string()));
     }
 }

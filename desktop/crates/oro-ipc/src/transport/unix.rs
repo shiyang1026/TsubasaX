@@ -19,6 +19,8 @@ const ROOT_UID: u32 = 0;
 pub struct UnixPeerPolicy {
     allowed_uids: Vec<u32>,
     allow_all_local_users_with_audit: bool,
+    #[cfg(target_os = "macos")]
+    macos_code_requirement: Option<String>,
 }
 
 impl UnixPeerPolicy {
@@ -32,6 +34,8 @@ impl UnixPeerPolicy {
         Self {
             allowed_uids,
             allow_all_local_users_with_audit: false,
+            #[cfg(target_os = "macos")]
+            macos_code_requirement: None,
         }
     }
 
@@ -40,6 +44,8 @@ impl UnixPeerPolicy {
         Self {
             allowed_uids,
             allow_all_local_users_with_audit: false,
+            #[cfg(target_os = "macos")]
+            macos_code_requirement: None,
         }
     }
 
@@ -57,6 +63,16 @@ impl UnixPeerPolicy {
         self
     }
 
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn with_macos_code_requirement(mut self, requirement: impl Into<String>) -> Self {
+        let trimmed = requirement.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.macos_code_requirement = Some(trimmed);
+        }
+        self
+    }
+
     #[must_use]
     pub fn allowed_uids(&self) -> &[u32] {
         &self.allowed_uids
@@ -65,6 +81,26 @@ impl UnixPeerPolicy {
 
 impl PeerAuthorizer for UnixPeerPolicy {
     fn authorize(&self, peer: &PeerIdentity) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if let Some(requirement) = &self.macos_code_requirement {
+            if peer.uid == ROOT_UID && self.allowed_uids.contains(&ROOT_UID) {
+                return Ok(());
+            }
+            let Some(token) = peer.audit_token else {
+                return Err("missing macOS peer audit token for code-signing check".to_string());
+            };
+            macos_codesign::verify_audit_token_requirement(token, requirement)?;
+            if self.allowed_uids.contains(&peer.uid)
+                || (self.allow_all_local_users_with_audit && peer.pid.is_some())
+            {
+                return Ok(());
+            }
+            return Err(format!(
+                "signed peer uid {} is not permitted by unix peer policy",
+                peer.uid
+            ));
+        }
+
         if self.allowed_uids.contains(&peer.uid) {
             return Ok(());
         }
@@ -256,6 +292,200 @@ fn read_macos_peer_audit_token(stream: &UnixStream) -> Option<[u32; 8]> {
         Some(token)
     } else {
         None
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_codesign {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_SEC_CS_DEFAULT_FLAGS: u32 = 0;
+
+    #[repr(C)]
+    struct CfCallbacks {
+        _opaque: usize,
+    }
+
+    struct CfGuard(*const c_void);
+
+    impl CfGuard {
+        const fn as_ptr(&self) -> *const c_void {
+            self.0
+        }
+    }
+
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was obtained from a CoreFoundation / Security Create/Copy API.
+                #[allow(unsafe_code)]
+                unsafe {
+                    CFRelease(self.0);
+                }
+            }
+        }
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    #[allow(unsafe_code, non_upper_case_globals)]
+    unsafe extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: CfCallbacks;
+        static kCFTypeDictionaryValueCallBacks: CfCallbacks;
+        fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize)
+        -> *const c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFStringCreateWithBytes(
+            allocator: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    #[allow(unsafe_code, non_upper_case_globals)]
+    unsafe extern "C" {
+        static kSecGuestAttributeAudit: *const c_void;
+        fn SecCodeCopyGuestWithAttributes(
+            host: *const c_void,
+            attributes: *const c_void,
+            flags: u32,
+            guest: *mut *const c_void,
+        ) -> i32;
+        fn SecRequirementCreateWithString(
+            text: *const c_void,
+            flags: u32,
+            requirement: *mut *const c_void,
+        ) -> i32;
+        fn SecCodeCheckValidity(code: *const c_void, flags: u32, requirement: *const c_void)
+        -> i32;
+    }
+
+    fn copy_guest_code(audit_token: [u32; 8]) -> Result<CfGuard, String> {
+        let mut token_bytes = [0u8; 32];
+        for (idx, word) in audit_token.iter().enumerate() {
+            let start = idx * 4;
+            token_bytes[start..start + 4].copy_from_slice(&word.to_ne_bytes());
+        }
+
+        // SAFETY: `token_bytes` has length 32 and is copied by CFDataCreate.
+        #[allow(unsafe_code)]
+        let audit_data = unsafe { CFDataCreate(ptr::null(), token_bytes.as_ptr(), 32) };
+        if audit_data.is_null() {
+            return Err("failed to allocate CFData for macOS audit token".to_string());
+        }
+        let audit_guard = CfGuard(audit_data);
+
+        // SAFETY: `kSecGuestAttributeAudit` is a static Security.framework CFStringRef constant.
+        #[allow(unsafe_code)]
+        let keys = [unsafe { kSecGuestAttributeAudit }];
+        let values = [audit_guard.as_ptr()];
+        // SAFETY: `keys` and `values` each contain 1 valid CFTypeRef pointer and standard CF callbacks are passed by address.
+        #[allow(unsafe_code)]
+        let attrs = unsafe {
+            CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+                (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+            )
+        };
+        if attrs.is_null() {
+            return Err("failed to allocate CFDictionary for macOS peer attributes".to_string());
+        }
+        let attrs_guard = CfGuard(attrs);
+
+        let mut code_ref: *const c_void = ptr::null();
+        // SAFETY: `attrs_guard` holds a valid CFDictionaryRef and `code_ref` receives a retained SecCodeRef on status 0.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            SecCodeCopyGuestWithAttributes(
+                ptr::null(),
+                attrs_guard.as_ptr(),
+                K_SEC_CS_DEFAULT_FLAGS,
+                &raw mut code_ref,
+            )
+        };
+        if status != 0 || code_ref.is_null() {
+            return Err(format!(
+                "SecCodeCopyGuestWithAttributes failed with OSStatus {status}"
+            ));
+        }
+        Ok(CfGuard(code_ref))
+    }
+
+    fn compile_requirement(requirement: &str) -> Result<CfGuard, String> {
+        let req_len = isize::try_from(requirement.len())
+            .map_err(|_| "macOS code requirement exceeds CFIndex range".to_string())?;
+        // SAFETY: `requirement` is valid UTF-8 for `req_len` bytes.
+        #[allow(unsafe_code)]
+        let req_cf_str = unsafe {
+            CFStringCreateWithBytes(
+                ptr::null(),
+                requirement.as_ptr(),
+                req_len,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        if req_cf_str.is_null() {
+            return Err("failed to allocate CFString for macOS code requirement".to_string());
+        }
+        let req_str_guard = CfGuard(req_cf_str);
+
+        let mut req_ref: *const c_void = ptr::null();
+        // SAFETY: `req_str_guard` holds a valid CFStringRef and `req_ref` receives a retained SecRequirementRef on status 0.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            SecRequirementCreateWithString(
+                req_str_guard.as_ptr(),
+                K_SEC_CS_DEFAULT_FLAGS,
+                &raw mut req_ref,
+            )
+        };
+        if status != 0 || req_ref.is_null() {
+            return Err(format!(
+                "SecRequirementCreateWithString failed with OSStatus {status}"
+            ));
+        }
+        Ok(CfGuard(req_ref))
+    }
+
+    pub fn verify_audit_token_requirement(
+        audit_token: [u32; 8],
+        requirement: &str,
+    ) -> Result<(), String> {
+        let code_guard = copy_guest_code(audit_token)?;
+        let req_guard = compile_requirement(requirement)?;
+
+        // SAFETY: Both `code_guard` and `req_guard` hold valid Security framework references.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            SecCodeCheckValidity(
+                code_guard.as_ptr(),
+                K_SEC_CS_DEFAULT_FLAGS,
+                req_guard.as_ptr(),
+            )
+        };
+        if status != 0 {
+            return Err(format!(
+                "peer failed macOS code-signing requirement check (OSStatus {status})"
+            ));
+        }
+        Ok(())
     }
 }
 

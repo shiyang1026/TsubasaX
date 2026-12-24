@@ -8,6 +8,8 @@ pub enum HelperError {
     InvalidInput(String),
     #[error("security policy rejected request: {0}")]
     SecurityViolation(String),
+    #[error("administrator privilege or authorization required: {0}")]
+    Unauthorized(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("port allocation failed: {0}")]
@@ -36,7 +38,9 @@ impl HelperError {
             Self::InvalidInput(msg) | Self::Config(msg) => {
                 ProtocolError::new(ErrorCode::InvalidRequest, msg, false)
             }
-            Self::SecurityViolation(msg) => ProtocolError::new(ErrorCode::Unauthorized, msg, false),
+            Self::SecurityViolation(msg) | Self::Unauthorized(msg) => {
+                ProtocolError::new(ErrorCode::Unauthorized, msg, false)
+            }
             Self::NotFound(msg) => ProtocolError::new(ErrorCode::NotFound, msg, false),
             Self::Timeout(msg) => ProtocolError::new(ErrorCode::Timeout, msg, true),
             Self::PortUnavailable(msg)

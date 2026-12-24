@@ -61,6 +61,12 @@ impl Endpoint {
         Self::WindowsNamedPipe(name.into())
     }
 
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn default_macos_daemon() -> Self {
+        Self::UnixSocket(PathBuf::from("/var/run/oro-proxy/oro-helper.sock"))
+    }
+
     #[must_use]
     pub fn default_local() -> Self {
         #[cfg(unix)]

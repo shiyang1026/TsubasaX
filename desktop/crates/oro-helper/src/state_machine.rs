@@ -12,7 +12,10 @@ use oro_ipc::{
 use oro_logging::Secret;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::config_render::{RenderParams, extract_preferred_mixed_port, render_runtime_config};
+use crate::config_render::{
+    RenderParams, extract_preferred_mixed_listen, extract_preferred_mixed_port,
+    render_runtime_config,
+};
 use crate::core_supervisor::{
     BackoffPolicy, CoreExitStatus, CoreLaunchSpec, CoreSupervisorBackend, ManagedCoreProcess,
     ProcessCoreBackend,
@@ -30,7 +33,10 @@ use crate::snapshot::{
 };
 use crate::ui_watchdog::{UiCrashPolicy, UiWatchdog};
 
-pub const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const HELPER_VERSION: &str = match option_env!("ORO_HELPER_VERSION") {
+    Some(ver) if !ver.is_empty() => ver,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 const DEFAULT_MIXED_PORT: u16 = 7890;
 const DEFAULT_CONTROL_PORT: u16 = 9090;
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -182,6 +188,14 @@ pub struct HelperRuntime {
 impl HelperRuntime {
     #[must_use]
     pub fn new(config: RuntimeConfig) -> Arc<Self> {
+        Self::new_with_binary_verifier(config, Arc::new(DefaultBinaryVerifier))
+    }
+
+    #[must_use]
+    pub fn new_with_binary_verifier(
+        config: RuntimeConfig,
+        binary_verifier: Arc<dyn BinaryVerifier>,
+    ) -> Arc<Self> {
         let backends = PlatformBackends::native();
         let port_allocator = Arc::new(PortAllocator::new(
             Arc::clone(&backends.port_exclusions),
@@ -192,7 +206,7 @@ impl HelperRuntime {
             backends,
             Arc::new(ProcessCoreBackend),
             port_allocator,
-            Arc::new(DefaultBinaryVerifier),
+            binary_verifier,
         )
     }
 
@@ -517,10 +531,13 @@ impl HelperRuntime {
 
         let canonical_binary =
             validate_core_binary(&self.config.core_binary_path, self.binary_verifier.as_ref())?;
-        let canonical_config = self.config.path_policy.validate_config_path(&config_path)?;
-        let resolved_workdir = self.resolve_working_dir(working_dir.as_deref())?;
-        let resolved_tempdir = self.resolve_temp_dir(temp_dir.as_deref())?;
         let user_ctx = user_context_from_peer(peer);
+        let canonical_config = self
+            .config
+            .path_policy
+            .validate_config_path_for_uid(&config_path, user_ctx.uid)?;
+        let resolved_workdir = self.resolve_working_dir(working_dir.as_deref(), user_ctx.uid)?;
+        let resolved_tempdir = self.resolve_temp_dir(temp_dir.as_deref(), user_ctx.uid)?;
 
         {
             let mut state = self.state.lock().await;
@@ -625,22 +642,25 @@ impl HelperRuntime {
 
         let canonical_binary =
             validate_core_binary(&self.config.core_binary_path, self.binary_verifier.as_ref())?;
-        let canonical_config = self.config.path_policy.validate_config_path(&config_path)?;
+        let user_ctx = user_context_from_peer(peer);
+        let canonical_config = self
+            .config
+            .path_policy
+            .validate_config_path_for_uid(&config_path, user_ctx.uid)?;
         let resolved_workdir = match working_dir.as_deref() {
-            Some(dir) => self.resolve_working_dir(Some(dir))?,
+            Some(dir) => self.resolve_working_dir(Some(dir), user_ctx.uid)?,
             None => match prev_workdir {
                 Some(dir) => dir,
-                None => self.resolve_working_dir(None)?,
+                None => self.resolve_working_dir(None, user_ctx.uid)?,
             },
         };
         let resolved_tempdir = match temp_dir.as_deref() {
-            Some(dir) => self.resolve_temp_dir(Some(dir))?,
+            Some(dir) => self.resolve_temp_dir(Some(dir), user_ctx.uid)?,
             None => match prev_tempdir {
                 Some(dir) => dir,
-                None => self.resolve_temp_dir(None)?,
+                None => self.resolve_temp_dir(None, user_ctx.uid)?,
             },
         };
-        let user_ctx = user_context_from_peer(peer);
 
         // Pre-validate candidate configuration into an isolated check file before stopping active core.
         self.precheck_candidate_config(
@@ -1252,31 +1272,32 @@ impl HelperRuntime {
         inbound_mode: &InboundMode,
         outbound_mode: OutboundMode,
     ) -> Result<(SocketAddr, InboundMode, CoreLaunchSpec), HelperError> {
-        let preferred_mixed = match inbound_mode {
-            InboundMode::SystemProxy { listen_addr, .. } => listen_addr
-                .parse::<SocketAddr>()
-                .map(|addr| addr.port())
-                .ok()
-                .or_else(|| extract_preferred_mixed_port(canonical_config))
-                .unwrap_or(self.config.default_mixed_port),
-            _ => extract_preferred_mixed_port(canonical_config)
-                .unwrap_or(self.config.default_mixed_port),
-        };
+        let preferred_mixed = extract_preferred_mixed_port(canonical_config)
+            .or_else(|| match inbound_mode {
+                InboundMode::SystemProxy { listen_addr, .. } => listen_addr
+                    .parse::<SocketAddr>()
+                    .map(|addr| addr.port())
+                    .ok(),
+                _ => None,
+            })
+            .unwrap_or(self.config.default_mixed_port);
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mixed_bind_ip = extract_preferred_mixed_listen(canonical_config).unwrap_or(loopback);
         let mixed_alloc =
             self.port_allocator
-                .allocate_mixed_port(loopback, preferred_mixed, &[])?;
+                .allocate_mixed_port(mixed_bind_ip, preferred_mixed, &[])?;
+        let loopback_mixed_addr = SocketAddr::new(loopback, mixed_alloc.resolved.port());
         let ctrl_alloc = self.port_allocator.allocate_control_port(
             loopback,
             self.config.default_control_port,
-            &[mixed_alloc.resolved.port()],
+            &[loopback_mixed_addr.port()],
         )?;
         let token = Secret::new(generate_bearer_token()?);
 
         let effective_inbound = match inbound_mode {
             InboundMode::Off => InboundMode::Off,
             InboundMode::SystemProxy { bypass_list, .. } => InboundMode::SystemProxy {
-                listen_addr: mixed_alloc.resolved.to_string(),
+                listen_addr: loopback_mixed_addr.to_string(),
                 bypass_list: bypass_list.clone(),
             },
             InboundMode::Tun {
@@ -1310,7 +1331,7 @@ impl HelperRuntime {
             inbound_mode: effective_inbound.clone(),
             normalized_tun_name,
             outbound_mode,
-            resolved_mixed_addr: mixed_alloc.resolved,
+            resolved_mixed_addr: loopback_mixed_addr,
             control_api_addr: ctrl_alloc.resolved,
             control_api_token: token.clone(),
         })?;
@@ -1748,11 +1769,15 @@ impl HelperRuntime {
         }
     }
 
-    fn resolve_working_dir(&self, requested: Option<&str>) -> Result<PathBuf, HelperError> {
+    fn resolve_working_dir(
+        &self,
+        requested: Option<&str>,
+        peer_uid: Option<u32>,
+    ) -> Result<PathBuf, HelperError> {
         if let Some(raw) = requested {
             self.config
                 .path_policy
-                .validate_directory_path("working_dir", raw)
+                .validate_directory_path_for_uid("working_dir", raw, peer_uid)
         } else {
             let dir = self.config.state_dir.join("workdir");
             ensure_private_dir(&dir)?;
@@ -1760,11 +1785,15 @@ impl HelperRuntime {
         }
     }
 
-    fn resolve_temp_dir(&self, requested: Option<&str>) -> Result<PathBuf, HelperError> {
+    fn resolve_temp_dir(
+        &self,
+        requested: Option<&str>,
+        peer_uid: Option<u32>,
+    ) -> Result<PathBuf, HelperError> {
         if let Some(raw) = requested {
             self.config
                 .path_policy
-                .validate_directory_path("temp_dir", raw)
+                .validate_directory_path_for_uid("temp_dir", raw, peer_uid)
         } else {
             let dir = self.config.state_dir.join("tempdir");
             ensure_private_dir(&dir)?;

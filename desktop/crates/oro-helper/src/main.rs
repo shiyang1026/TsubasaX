@@ -25,6 +25,7 @@ enum RunMode {
 #[derive(Debug)]
 struct CliOptions {
     endpoint: Endpoint,
+    endpoint_explicit: bool,
     core_binary: PathBuf,
     state_dir: PathBuf,
     allowed_roots: Vec<PathBuf>,
@@ -34,6 +35,10 @@ struct CliOptions {
     additional_user_sids: Vec<String>,
     #[cfg(unix)]
     additional_allowed_uids: Vec<u32>,
+    #[cfg(target_os = "macos")]
+    macos_peer_requirement: Option<String>,
+    #[cfg(target_os = "macos")]
+    macos_core_requirement: Option<String>,
     log_format: LogFormat,
     log_filter: String,
 }
@@ -41,6 +46,7 @@ struct CliOptions {
 #[allow(clippy::too_many_lines)]
 fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> {
     let mut endpoint = Endpoint::default_local();
+    let mut endpoint_explicit = false;
     let mut core_binary = default_core_binary_path();
     let mut state_dir = default_state_dir();
     let mut allowed_roots = Vec::new();
@@ -50,6 +56,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
     let mut additional_user_sids = Vec::new();
     #[cfg(unix)]
     let mut additional_allowed_uids = Vec::new();
+    #[cfg(target_os = "macos")]
+    let mut macos_peer_requirement = None;
+    #[cfg(target_os = "macos")]
+    let mut macos_core_requirement = None;
     let mut log_format = LogFormat::Auto;
     let mut log_filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
 
@@ -63,6 +73,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
             "--endpoint" => {
                 let raw = next_value(&mut iter, "--endpoint")?;
                 endpoint = Endpoint::from_raw(&raw).map_err(|err| err.to_string())?;
+                endpoint_explicit = true;
             }
             "--core-binary" => {
                 let raw = next_value(&mut iter, "--core-binary")?;
@@ -103,6 +114,20 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
                     .map_err(|_| format!("invalid --allow-uid value: {raw}"))?;
                 additional_allowed_uids.push(uid);
             }
+            #[cfg(target_os = "macos")]
+            "--macos-peer-requirement" => {
+                let raw = next_value(&mut iter, "--macos-peer-requirement")?;
+                if !raw.trim().is_empty() {
+                    macos_peer_requirement = Some(raw);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            "--macos-core-requirement" => {
+                let raw = next_value(&mut iter, "--macos-core-requirement")?;
+                if !raw.trim().is_empty() {
+                    macos_core_requirement = Some(raw);
+                }
+            }
             "--log-format" => {
                 let raw = next_value(&mut iter, "--log-format")?;
                 log_format = LogFormat::from_str(&raw).map_err(|err| err.to_string())?;
@@ -116,6 +141,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
 
     Ok(CliOptions {
         endpoint,
+        endpoint_explicit,
         core_binary,
         state_dir,
         allowed_roots,
@@ -125,6 +151,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
         additional_user_sids,
         #[cfg(unix)]
         additional_allowed_uids,
+        #[cfg(target_os = "macos")]
+        macos_peer_requirement,
+        #[cfg(target_os = "macos")]
+        macos_core_requirement,
         log_format,
         log_filter,
     })
@@ -164,13 +194,30 @@ fn format_ui_crash_policy(policy: UiCrashPolicy) -> String {
 
 fn build_configs(cli: &CliOptions) -> (HelperConfig, RuntimeConfig) {
     let is_service = cli.mode == RunMode::Service;
+    let endpoint = {
+        #[cfg(target_os = "macos")]
+        {
+            if is_service && !cli.endpoint_explicit {
+                Endpoint::default_macos_daemon()
+            } else {
+                cli.endpoint.clone()
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cli.endpoint_explicit;
+            cli.endpoint.clone()
+        }
+    };
     let helper_cfg = HelperConfig {
-        endpoint: cli.endpoint.clone(),
+        endpoint,
         service_mode: is_service,
         #[cfg(windows)]
         additional_user_sids: cli.additional_user_sids.clone(),
         #[cfg(unix)]
         additional_allowed_uids: cli.additional_allowed_uids.clone(),
+        #[cfg(target_os = "macos")]
+        macos_peer_requirement: cli.macos_peer_requirement.clone(),
         ..HelperConfig::default()
     };
 
@@ -180,7 +227,15 @@ fn build_configs(cli: &CliOptions) -> (HelperConfig, RuntimeConfig) {
         allowed_roots.push(cli.state_dir.clone());
     }
     let path_policy = if is_service {
-        PathPolicy::strict_with_allowed_roots(allowed_roots)
+        let policy = PathPolicy::strict_with_allowed_roots(allowed_roots);
+        #[cfg(target_os = "macos")]
+        {
+            policy.with_macos_peer_app_dirs(true)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            policy
+        }
     } else {
         PathPolicy::with_allowed_roots(allowed_roots)
     };
@@ -195,7 +250,11 @@ fn build_configs(cli: &CliOptions) -> (HelperConfig, RuntimeConfig) {
     (helper_cfg, runtime_cfg)
 }
 
-fn run_foreground(helper_cfg: HelperConfig, runtime_cfg: RuntimeConfig) -> ExitCode {
+fn run_foreground(
+    helper_cfg: HelperConfig,
+    runtime_cfg: RuntimeConfig,
+    #[cfg(target_os = "macos")] macos_core_requirement: Option<String>,
+) -> ExitCode {
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -214,6 +273,16 @@ fn run_foreground(helper_cfg: HelperConfig, runtime_cfg: RuntimeConfig) -> ExitC
             let _ = events_tx.send(HostEvent::Stop);
         });
 
+        #[cfg(target_os = "macos")]
+        let runtime = if let Some(req) = macos_core_requirement {
+            HelperRuntime::new_with_binary_verifier(
+                runtime_cfg,
+                std::sync::Arc::new(oro_helper::MacosCodeSignBinaryVerifier::new(req)),
+            )
+        } else {
+            HelperRuntime::new(runtime_cfg)
+        };
+        #[cfg(not(target_os = "macos"))]
         let runtime = HelperRuntime::new(runtime_cfg);
         match run_server_with_host_events(helper_cfg, runtime, events_rx, None).await {
             Ok(()) => ExitCode::SUCCESS,
@@ -349,5 +418,12 @@ fn main() -> ExitCode {
         };
     }
 
-    run_foreground(helper_cfg, runtime_cfg)
+    #[cfg(target_os = "macos")]
+    {
+        run_foreground(helper_cfg, runtime_cfg, cli.macos_core_requirement)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        run_foreground(helper_cfg, runtime_cfg)
+    }
 }

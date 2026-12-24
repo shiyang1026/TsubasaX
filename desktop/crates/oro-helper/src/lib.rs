@@ -33,6 +33,8 @@ pub use port_allocator::{
     EmptyExclusionProvider, PortAllocation, PortAllocator, PortExclusionProvider, PortProbe,
     PortRange, SystemPortProbe, parse_netsh_excluded_port_ranges,
 };
+#[cfg(target_os = "macos")]
+pub use security::MacosCodeSignBinaryVerifier;
 pub use security::{BinaryVerifier, DefaultBinaryVerifier, PathPolicy};
 pub use service_host::HostEvent;
 pub use snapshot::{PersistedNetworkSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotStore};
@@ -54,6 +56,8 @@ pub struct HelperConfig {
     pub additional_allowed_uids: Vec<u32>,
     #[cfg(unix)]
     pub socket_mode: u32,
+    #[cfg(target_os = "macos")]
+    pub macos_peer_requirement: Option<String>,
 }
 
 impl Default for HelperConfig {
@@ -69,6 +73,8 @@ impl Default for HelperConfig {
             additional_allowed_uids: Vec::new(),
             #[cfg(unix)]
             socket_mode: 0o600,
+            #[cfg(target_os = "macos")]
+            macos_peer_requirement: None,
         }
     }
 }
@@ -94,16 +100,30 @@ pub fn bind_server(config: HelperConfig) -> Result<IpcServer, IpcError> {
     #[cfg(unix)]
     {
         let mut policy = UnixPeerPolicy::current_user_and_root();
+        #[cfg(target_os = "macos")]
+        let macos_req = config.macos_peer_requirement.as_deref().map(str::trim);
+        #[cfg(target_os = "macos")]
+        let has_macos_requirement = macos_req.is_some_and(|s| !s.is_empty());
+        #[cfg(target_os = "macos")]
+        if config.service_mode && has_macos_requirement && config.additional_allowed_uids.is_empty()
+        {
+            policy = policy.with_local_authenticated_users();
+        }
+        #[cfg(not(target_os = "macos"))]
         if config.service_mode && config.additional_allowed_uids.is_empty() {
             policy = policy.with_local_authenticated_users();
         }
         for uid in config.additional_allowed_uids {
             policy = policy.with_uid(uid);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(requirement) = config.macos_peer_requirement {
+            policy = policy.with_macos_code_requirement(requirement);
+        }
         let socket_mode = if config.service_mode && config.socket_mode == 0o600 {
             #[cfg(target_os = "macos")]
             {
-                0o666
+                if has_macos_requirement { 0o666 } else { 0o600 }
             }
             #[cfg(not(target_os = "macos"))]
             {
