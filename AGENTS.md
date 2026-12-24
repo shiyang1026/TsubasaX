@@ -19,6 +19,13 @@
 - 客户端进入各平台开发前，必须先与用户对齐产品功能需求与全生命周期规范（安装与首次引导、启动与权限、CPU/内存/磁盘/能耗优化、异常恢复、彻底卸载清理），并先调研业界同类产品最佳实践。
 - 涉及上游协议行为或平台限制时，必须核查源码或实测验证，禁止猜测。
 
+## 平台开发流程索引
+进入对应平台的 UI/UX 设计、功能开发、性能治理或重构前，先读取该平台的流程文档并按阶段与门禁执行（未来扩展 Android、macOS、Windows 时沿用同一目录与结构）：
+
+| 平台 | 流程文档 | 适用范围 |
+| :--- | :--- | :--- |
+| iOS | [docs/platforms/ios-development-workflow.md](docs/platforms/ios-development-workflow.md) | `apple/` 下 iOS UI/UX 重塑、设计系统演进、SwiftUI/Swift 6 工程实现、PacketTunnel 性能与内存治理及真机验收 |
+
 ## 架构
 - 严格执行三层隔离：**Proxy Core**（裁剪版 `sing-box` Go 数据面 + 可插拔 `outbound/tsubasa`）/ **Platform Helper**（Rust 桌面特权服务 + 极薄移动端原生 VPN 壳）/ **UI**（Apple SwiftUI、Windows Rust `longbridge/gpui-kit`、Android Jetpack Compose）。
 - 严禁在 UI 层或移动端原生壳中实现线协议或路由逻辑。
