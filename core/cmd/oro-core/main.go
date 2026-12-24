@@ -10,10 +10,12 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/allrealai/oro-proxy/core/engine"
+	"github.com/allrealai/oro-proxy/core/ruleset"
 	"github.com/allrealai/oro-proxy/pkg/logging"
 )
 
@@ -121,6 +123,10 @@ func checkCommand(args []string, stderr io.Writer) int {
 		return 1
 	}
 
+	if _, rsErr := initRulesetManager(context.Background(), cf.workingDir, logger); rsErr != nil {
+		logger.Warn("baseline ruleset preparation warning", logging.KeyEvent, "ruleset_prepare_warn", logging.KeyErr, rsErr)
+	}
+
 	err = engine.CheckConfig(context.Background(), engine.Options{
 		ConfigJSON: data,
 		WorkingDir: cf.workingDir,
@@ -159,11 +165,19 @@ func runCommand(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var extraRoutes []engine.ControlRouteProvider
+	if rsMgr, rsErr := initRulesetManager(ctx, cf.workingDir, logger); rsErr != nil {
+		logger.Warn("ruleset manager disabled", logging.KeyEvent, "ruleset_init_warn", logging.KeyErr, rsErr)
+	} else if rsMgr != nil {
+		extraRoutes = append(extraRoutes, rsMgr.ControlRoutes)
+	}
+
 	instance, err := engine.New(ctx, engine.Options{
-		ConfigJSON:      data,
-		WorkingDir:      cf.workingDir,
-		TempDir:         cf.tempDir,
-		AttachLogWriter: engine.NewSlogPlatformWriter(logger),
+		ConfigJSON:         data,
+		WorkingDir:         cf.workingDir,
+		TempDir:            cf.tempDir,
+		AttachLogWriter:    engine.NewSlogPlatformWriter(logger),
+		ExtraControlRoutes: extraRoutes,
 	})
 	if err != nil {
 		logger.Error("core initialization failed", logging.KeyEvent, "start_failed", logging.KeyErr, err)
@@ -184,6 +198,25 @@ func runCommand(args []string, stderr io.Writer) int {
 	}
 	logger.Info("oro-core stopped", logging.KeyEvent, "stopped")
 	return 0
+}
+
+func initRulesetManager(ctx context.Context, workingDir string, logger *slog.Logger) (*ruleset.Manager, error) {
+	trimmed := strings.TrimSpace(workingDir)
+	if trimmed == "" {
+		return nil, nil
+	}
+	mgr, err := ruleset.NewManager(ruleset.Config{
+		Dir:     filepath.Join(trimmed, "rulesets"),
+		Cadence: ruleset.CadenceManual,
+		Logger:  logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := mgr.EnsureBaseline(ctx); err != nil {
+		return nil, err
+	}
+	return mgr, nil
 }
 
 func versionCommand(args []string, stdout, stderr io.Writer) int {

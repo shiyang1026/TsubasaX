@@ -266,7 +266,13 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 	if len(bytes.TrimSpace(opts.ConfigJSON)) == 0 {
 		return nil, errors.New("config json must not be empty")
 	}
-	regCtx, err := buildContext(ctx, opts)
+	trafficHistory := newTrafficHistoryRing()
+	optsCopy := opts
+	optsCopy.ExtraControlRoutes = append(
+		append([]controlapi.RouteProvider(nil), opts.ExtraControlRoutes...),
+		trafficHistoryRouteProvider(trafficHistory),
+	)
+	regCtx, err := buildContext(ctx, optsCopy)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +314,6 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 		controlRuntime.SetHandler(extMux)
 	}
 
-	trafficHistory := newTrafficHistoryRing()
 	b.Router().AppendTracker(trafficHistory)
 
 	return &Instance{

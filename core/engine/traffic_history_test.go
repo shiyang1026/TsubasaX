@@ -2,9 +2,12 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -263,6 +266,98 @@ func (s *stubPacketConn) LocalAddr() net.Addr                            { retur
 func (s *stubPacketConn) SetDeadline(_ time.Time) error                  { return nil }
 func (s *stubPacketConn) SetReadDeadline(_ time.Time) error              { return nil }
 func (s *stubPacketConn) SetWriteDeadline(_ time.Time) error             { return nil }
+
+func TestTrafficHistoryControlAPIRoute(t *testing.T) {
+	monoSec := atomic.Int64{}
+	wallUnix := atomic.Int64{}
+	monoSec.Store(500)
+	wallUnix.Store(1_700_000_500)
+
+	ring := newTrafficHistoryRingWithClocks(monoSec.Load, wallUnix.Load)
+	ring.recordUpload(1024)
+	ring.recordDownload(4096)
+	monoSec.Store(502)
+	wallUnix.Store(1_700_000_502)
+
+	handler := trafficHistoryHandler(ring)
+
+	t.Run("GET returns snapshot JSON", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, TrafficHistoryRoutePath, nil)
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var got TrafficHistorySnapshot
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+		require.Equal(t, 1, got.IntervalSeconds)
+		require.Equal(t, int64(1_700_000_501), got.EndUnix)
+		require.Equal(t, []int64{1024, 0}, got.Up)
+		require.Equal(t, []int64{4096, 0}, got.Down)
+	})
+
+	t.Run("POST rejected with 405", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, TrafficHistoryRoutePath, nil)
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+		require.Equal(t, http.MethodGet, rec.Header().Get("Allow"))
+	})
+
+	t.Run("nil ring returns empty snapshot", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, TrafficHistoryRoutePath, nil)
+		trafficHistoryHandler(nil).ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var got TrafficHistorySnapshot
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+		require.Equal(t, 1, got.IntervalSeconds)
+		require.Empty(t, got.Up)
+		require.Empty(t, got.Down)
+	})
+}
+
+func TestTrafficHistoryRouteWiredIntoEngineGateway(t *testing.T) {
+	const secret = "test-traffic-history-token"
+	cfg := `{
+		"log": {"level": "error"},
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"experimental": {
+			"clash_api": {
+				"external_controller": "127.0.0.1:0",
+				"secret": "` + secret + `"
+			}
+		}
+	}`
+	inst, err := New(context.Background(), Options{ConfigJSON: []byte(cfg)})
+	require.NoError(t, err)
+	require.NoError(t, inst.Start())
+	defer func() { _ = inst.Close() }()
+
+	addr := inst.ControlAPIAddr()
+	require.NotEmpty(t, addr)
+
+	// Unauthenticated request must fail with 401.
+	resp, err := http.Get("http://" + addr + TrafficHistoryRoutePath)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+	// Authenticated request must return valid TrafficHistorySnapshot JSON.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+addr+TrafficHistoryRoutePath, nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	authResp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = authResp.Body.Close() }()
+	require.Equal(t, http.StatusOK, authResp.StatusCode)
+
+	var snap TrafficHistorySnapshot
+	require.NoError(t, json.NewDecoder(authResp.Body).Decode(&snap))
+	require.Equal(t, 1, snap.IntervalSeconds)
+	require.NotNil(t, snap.Up)
+	require.NotNil(t, snap.Down)
+}
 
 func BenchmarkTrafficHistoryRingRecord(b *testing.B) {
 	ring := newTrafficHistoryRing()

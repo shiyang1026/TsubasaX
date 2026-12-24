@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"net"
+	"net/http"
 	"sync/atomic"
 	"time"
 
@@ -11,10 +13,13 @@ import (
 	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/sys/cpu"
+
+	"github.com/allrealai/oro-proxy/core/internal/controlapi"
 )
 
 const (
-	trafficHistoryWindow = 60
+	TrafficHistoryRoutePath = "/oro/traffic-history"
+	trafficHistoryWindow    = 60
 	// 64 power-of-2 slots separate the 60 completed read buckets from the live
 	// in-progress second and turn slot indexing into a single bitmask operation.
 	trafficRingSlots = 64
@@ -223,3 +228,35 @@ func (t *trafficHistoryFlowTracker) CountReverse(n int) {
 func (t *trafficHistoryFlowTracker) FlowEstablished() {}
 
 func (t *trafficHistoryFlowTracker) CloseFlow(_ tun.FlowCloseReason) {}
+
+func trafficHistoryRouteProvider(ring *trafficHistoryRing) controlapi.RouteProvider {
+	return func(adapter.OutboundManager) map[string]http.Handler {
+		return map[string]http.Handler{
+			TrafficHistoryRoutePath: trafficHistoryHandler(ring),
+		}
+	}
+}
+
+func trafficHistoryHandler(ring *trafficHistoryRing) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": "method not allowed"})
+			return
+		}
+		var snap TrafficHistorySnapshot
+		if ring != nil {
+			snap = ring.Snapshot()
+		} else {
+			snap = TrafficHistorySnapshot{
+				IntervalSeconds: 1,
+				Up:              []int64{},
+				Down:            []int64{},
+			}
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(snap)
+	})
+}
