@@ -62,6 +62,7 @@ type StatusSnapshot struct {
 	SelectedDefault   string                     `json:"selected_default,omitempty"`
 	Memory            StatusMemory               `json:"memory"`
 	Plugins           map[string]json.RawMessage `json:"plugins,omitempty"`
+	TrafficHistory    *TrafficHistorySnapshot    `json:"traffic_history,omitempty"`
 }
 
 type ConnectionSnapshotItem struct {
@@ -227,6 +228,10 @@ func (i *Instance) StatusSnapshot() (StatusSnapshot, error) {
 	}
 	if plugins := i.collectPluginTelemetry(snap.SelectedDefault); len(plugins) > 0 {
 		snap.Plugins = plugins
+	}
+	if i.trafficHistory != nil {
+		history := i.trafficHistory.Snapshot()
+		snap.TrafficHistory = &history
 	}
 	return snap, nil
 }

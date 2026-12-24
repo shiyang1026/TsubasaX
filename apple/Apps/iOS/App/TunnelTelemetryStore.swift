@@ -26,6 +26,7 @@ final class TunnelTelemetryStore {
     private var peakActiveConnections = 0
     private var hasReceivedStatusInSession = false
     private var hasCapturedCurrentSession = false
+    private var lastTrafficHistory: TrafficHistorySnapshot?
     private var lastUploadBytes: Int64?
     private var lastDownloadBytes: Int64?
     private var lastSampleTime: Date?
@@ -59,8 +60,9 @@ final class TunnelTelemetryStore {
         if isIPCStale {
             isIPCStale = false
         }
-        if coreStatus != snapshot {
-            coreStatus = snapshot
+        let storedStatus = snapshot.withoutTrafficHistory()
+        if coreStatus != storedStatus {
+            coreStatus = storedStatus
         }
         if snapshot.activeConnections > peakActiveConnections {
             peakActiveConnections = snapshot.activeConnections
@@ -78,7 +80,17 @@ final class TunnelTelemetryStore {
             evaluateLinkHealth(for: primary)
             updateDisplayedHeaderMetrics(for: primary)
         }
-        recordTrafficSample(uploadTotal: snapshot.uploadTotal, downloadTotal: snapshot.downloadTotal)
+        if let history = snapshot.trafficHistory {
+            applyTrafficHistory(history)
+        } else {
+            recordTrafficSample(uploadTotal: snapshot.uploadTotal, downloadTotal: snapshot.downloadTotal)
+        }
+    }
+
+    func pauseDeltaSampling() {
+        lastUploadBytes = nil
+        lastDownloadBytes = nil
+        lastSampleTime = nil
     }
 
     func captureSessionSummaryIfNeeded(startedAt: Date?, endedAt: Date = Date()) {
@@ -219,6 +231,7 @@ final class TunnelTelemetryStore {
         peakActiveConnections = 0
         hasReceivedStatusInSession = false
         hasCapturedCurrentSession = false
+        lastTrafficHistory = nil
         lastUploadBytes = nil
         lastDownloadBytes = nil
         lastSampleTime = nil
@@ -241,6 +254,19 @@ final class TunnelTelemetryStore {
         resetForDisconnect()
         lastSessionSummary = nil
         nodeDelays = [:]
+    }
+}
+
+extension TunnelTelemetryStore {
+    private func applyTrafficHistory(_ history: TrafficHistorySnapshot) {
+        guard lastTrafficHistory != history else {
+            return
+        }
+        lastTrafficHistory = history
+        let nextSamples = TrafficSample.from(history: history)
+        if !nextSamples.isEmpty || !trafficSamples.isEmpty {
+            trafficSamples = nextSamples
+        }
     }
 
     private func recordTrafficSample(uploadTotal: Int64, downloadTotal: Int64) {

@@ -194,6 +194,7 @@ public struct CoreStatusSnapshot: Codable, Sendable, Equatable {
     public let selectedDefault: String?
     public let memory: MemoryStatsSnapshot
     public let tsubasa: TsubasaTelemetryEnvelope?
+    public let trafficHistory: TrafficHistorySnapshot?
 
     enum CodingKeys: String, CodingKey {
         case mode
@@ -204,6 +205,7 @@ public struct CoreStatusSnapshot: Codable, Sendable, Equatable {
         case memory
         case plugins
         case tsubasa
+        case trafficHistory = "traffic_history"
     }
 
     private struct DynamicCodingKey: CodingKey {
@@ -227,7 +229,8 @@ public struct CoreStatusSnapshot: Codable, Sendable, Equatable {
         activeConnections: Int = 0,
         selectedDefault: String? = nil,
         memory: MemoryStatsSnapshot = MemoryStatsSnapshot(),
-        tsubasa: TsubasaTelemetryEnvelope? = nil
+        tsubasa: TsubasaTelemetryEnvelope? = nil,
+        trafficHistory: TrafficHistorySnapshot? = nil
     ) {
         self.mode = mode
         self.uploadTotal = uploadTotal
@@ -236,6 +239,7 @@ public struct CoreStatusSnapshot: Codable, Sendable, Equatable {
         self.selectedDefault = selectedDefault
         self.memory = memory
         self.tsubasa = tsubasa
+        self.trafficHistory = trafficHistory
     }
 
     public init(from decoder: any Decoder) throws {
@@ -256,6 +260,7 @@ public struct CoreStatusSnapshot: Codable, Sendable, Equatable {
             decodedTsubasa = try? pluginsContainer.decode(TsubasaTelemetryEnvelope.self, forKey: key)
         }
         tsubasa = decodedTsubasa
+        trafficHistory = try container.decodeIfPresent(TrafficHistorySnapshot.self, forKey: .trafficHistory)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -267,6 +272,21 @@ public struct CoreStatusSnapshot: Codable, Sendable, Equatable {
         try container.encodeIfPresent(selectedDefault, forKey: .selectedDefault)
         try container.encode(memory, forKey: .memory)
         try container.encodeIfPresent(tsubasa, forKey: .tsubasa)
+        try container.encodeIfPresent(trafficHistory, forKey: .trafficHistory)
+    }
+
+    public func withoutTrafficHistory() -> CoreStatusSnapshot {
+        guard trafficHistory != nil else { return self }
+        return CoreStatusSnapshot(
+            mode: mode,
+            uploadTotal: uploadTotal,
+            downloadTotal: downloadTotal,
+            activeConnections: activeConnections,
+            selectedDefault: selectedDefault,
+            memory: memory,
+            tsubasa: tsubasa,
+            trafficHistory: nil
+        )
     }
 
     public var primaryTsubasaTelemetry: TsubasaOutboundTelemetry? {
@@ -404,25 +424,6 @@ public struct ConnectionsSnapshotEnvelope: Codable, Sendable, Equatable {
         self.totalCount = totalCount
         self.truncated = truncated
         self.connections = connections
-    }
-}
-
-public struct TrafficSample: Sendable, Equatable, Identifiable {
-    public let id: UUID
-    public let timestamp: Date
-    public let uploadBytesPerSec: Double
-    public let downloadBytesPerSec: Double
-
-    public init(
-        id: UUID = UUID(),
-        timestamp: Date = Date(),
-        uploadBytesPerSec: Double,
-        downloadBytesPerSec: Double
-    ) {
-        self.id = id
-        self.timestamp = timestamp
-        self.uploadBytesPerSec = max(0, uploadBytesPerSec)
-        self.downloadBytesPerSec = max(0, downloadBytesPerSec)
     }
 }
 

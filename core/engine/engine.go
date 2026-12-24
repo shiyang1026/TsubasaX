@@ -72,17 +72,18 @@ const (
 )
 
 type Instance struct {
-	mu           sync.Mutex
-	opWG         sync.WaitGroup
-	box          *box.Box
-	runCtx       context.Context
-	cancel       context.CancelFunc
-	controlAPI   *controlapi.Runtime
-	extraPlugins []OutboundPlugin
-	state        instanceState
-	startDone    chan struct{}
-	closeDone    chan struct{}
-	closeErr     error
+	mu             sync.Mutex
+	opWG           sync.WaitGroup
+	box            *box.Box
+	runCtx         context.Context
+	cancel         context.CancelFunc
+	controlAPI     *controlapi.Runtime
+	trafficHistory *trafficHistoryRing
+	extraPlugins   []OutboundPlugin
+	state          instanceState
+	startDone      chan struct{}
+	closeDone      chan struct{}
+	closeErr       error
 }
 
 func RegisterPlugin(plugin OutboundPlugin) error {
@@ -307,13 +308,17 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 		controlRuntime.SetHandler(extMux)
 	}
 
+	trafficHistory := newTrafficHistoryRing()
+	b.Router().AppendTracker(trafficHistory)
+
 	return &Instance{
-		box:          b,
-		runCtx:       runCtx,
-		cancel:       cancel,
-		controlAPI:   controlRuntime,
-		extraPlugins: append([]OutboundPlugin(nil), opts.ExtraOutboundPlugins...),
-		state:        stateInit,
+		box:            b,
+		runCtx:         runCtx,
+		cancel:         cancel,
+		controlAPI:     controlRuntime,
+		trafficHistory: trafficHistory,
+		extraPlugins:   append([]OutboundPlugin(nil), opts.ExtraOutboundPlugins...),
+		state:          stateInit,
 	}, nil
 }
 
@@ -325,6 +330,9 @@ func (i *Instance) Start() error {
 		i.startDone = make(chan struct{})
 		b := i.box
 		startDone := i.startDone
+		if i.trafficHistory != nil {
+			i.trafficHistory.resetStart()
+		}
 		i.mu.Unlock()
 
 		err := b.Start()

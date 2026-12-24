@@ -249,13 +249,16 @@ final class AppState {
         case .inactive:
             isForeground = false
             stopPolling()
+            telemetry.pauseDeltaSampling()
         case .background:
             isForeground = false
             stopPolling()
+            telemetry.pauseDeltaSampling()
             persistConfigSafelyInBackground()
         @unknown default:
             isForeground = false
             stopPolling()
+            telemetry.pauseDeltaSampling()
         }
     }
 }

@@ -26,6 +26,7 @@ extension AppState {
             }
         case .reasserting:
             lifecycleState = .recovering
+            telemetry.pauseDeltaSampling()
         case .disconnecting:
             telemetry.captureSessionSummaryIfNeeded(startedAt: connectedSince)
             lifecycleState = .disconnecting

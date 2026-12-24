@@ -123,4 +123,36 @@ final class SessionAndHapticsTests: XCTestCase {
         XCTAssertEqual(try OroChannelIndicator(telemetry: makeTelemetry(channelMode: "tcp_tls")), .tcpFallback)
         XCTAssertEqual(try OroChannelIndicator(telemetry: makeTelemetry(channelMode: "idle")), .idle)
     }
+
+    func testTrafficHistorySnapshotDecodingAndConversion() throws {
+        let json = """
+        {"mode":"Rule","upload_total":1000,"download_total":5000,"active_connections":3,
+        "traffic_history":{"interval_seconds":1,"end_unix":1700000010,"up":[100,0,-5],"down":[500,200,900]}}
+        """
+        let snapshot = try JSONDecoder().decode(CoreStatusSnapshot.self, from: Data(json.utf8))
+        let history = try XCTUnwrap(snapshot.trafficHistory)
+        XCTAssertEqual(history.intervalSeconds, 1)
+        XCTAssertEqual(history.endUnix, 1_700_000_010)
+
+        let samples = TrafficSample.from(history: history)
+        XCTAssertEqual(samples, TrafficSample.from(history: history))
+        XCTAssertEqual(samples.count, 3)
+        XCTAssertEqual(samples[0].timestamp, Date(timeIntervalSince1970: 1_700_000_008))
+        XCTAssertEqual(samples[0].uploadBytesPerSec, 100)
+        XCTAssertEqual(samples[0].downloadBytesPerSec, 500)
+        XCTAssertEqual(samples[2].timestamp, Date(timeIntervalSince1970: 1_700_000_010))
+        XCTAssertEqual(samples[2].uploadBytesPerSec, 0)
+        XCTAssertEqual(samples[2].downloadBytesPerSec, 900)
+        XCTAssertNil(snapshot.withoutTrafficHistory().trafficHistory)
+        XCTAssertEqual(snapshot.withoutTrafficHistory().downloadTotal, 5000)
+
+        let emptySamples = TrafficSample.from(history: TrafficHistorySnapshot(intervalSeconds: 1, endUnix: 100))
+        XCTAssertTrue(emptySamples.isEmpty)
+
+        let legacyJSON = """
+        {"mode":"Rule","upload_total":10,"download_total":20,"active_connections":1}
+        """
+        let legacy = try JSONDecoder().decode(CoreStatusSnapshot.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.trafficHistory)
+    }
 }
