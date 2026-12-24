@@ -27,12 +27,12 @@ struct VPNAuthorizationSheet: View {
                     }
 
                     if appState.vpnPermissionDenied {
-                        OroCompactAlertStrip(
+                        OroInlineNoticeRow(
                             style: .warning,
-                            title: "请在“设置 › 通用 › VPN 与设备管理”中允许"
+                            message: "请在“设置 › 通用 › VPN 与设备管理”中允许"
                         )
                     } else if let err = appState.lastErrorMessage {
-                        OroCompactAlertStrip(style: .error, title: err)
+                        OroInlineNoticeRow(style: .error, message: err)
                     }
 
                     VStack(spacing: 10) {

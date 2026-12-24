@@ -49,10 +49,8 @@ extension AppState {
         )
         config.userRules.insert(rule, at: 0)
         saveConfig(requiresReconnect: true)
-        if !isTunnelActive {
-            let actionLabel = OutboundDisplayName.ruleActionTitle(reject: reject, outbound: outbound)
-            bannerMessage = "已添加规则：\(pattern) › \(actionLabel)"
-        }
+        let actionLabel = OutboundDisplayName.ruleActionTitle(reject: reject, outbound: outbound)
+        showToast("已添加规则：\(pattern) › \(actionLabel)", style: .success)
     }
 
     func recordAppLog(
@@ -92,7 +90,7 @@ extension AppState {
             coordinator.clearExtensionLogTail()
         }.value
         telemetry.clearVisibleLogs()
-        bannerMessage = "已清除历史运行日志"
+        showToast("已清除历史日志", style: .success)
     }
 
     func clearCacheAndLogs() async {
@@ -109,7 +107,7 @@ extension AppState {
         exportedDiagnosticURL = nil
         telemetry.clearVisibleLogs()
         await refreshRulesetMetadataCache()
-        bannerMessage = "已清理本地日志与规则缓存"
+        showToast("已清理缓存与日志", style: .success)
     }
 
     func shouldCheckDueRefreshes(now: Date = Date()) -> Bool {
@@ -183,7 +181,7 @@ extension AppState {
             if isTunnelActive {
                 hasPendingConfigChanges = true
             }
-            bannerMessage = "已将规则集回滚至上一版本"
+            showToast("已回滚规则集", style: .success)
             recordAppLog(level: "info", event: "ruleset_rolled_back", message: "回滚规则集", context: ["tag": tag])
         }
         return ok
@@ -287,6 +285,7 @@ extension AppState {
     func exportDiagnosticBundleAsync() async -> URL? {
         guard !isExportingDiagnostic else { return exportedDiagnosticURL }
         isExportingDiagnostic = true
+        diagnosticExportError = nil
         defer { isExportingDiagnostic = false }
 
         let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
@@ -323,9 +322,10 @@ extension AppState {
                 )
             }.value
             exportedDiagnosticURL = url
+            diagnosticExportError = nil
             return url
         } catch {
-            lastErrorMessage = "生成诊断包失败：\(error.localizedDescription)"
+            diagnosticExportError = "生成诊断包失败：\(error.localizedDescription)"
             return nil
         }
     }
@@ -372,6 +372,7 @@ extension AppState {
         rulesetCachedBytes = 0
         rulesetBackupTags = []
         exportedDiagnosticURL = nil
+        diagnosticExportError = nil
         pendingExternalImport = nil
         connectedSince = nil
         hasPendingConfigChanges = false
@@ -381,9 +382,11 @@ extension AppState {
         vpnPermissionDenied = false
         lastErrorMessage = nil
         selectedTab = .home
-        bannerMessage = vpnRemoved
-            ? "已清除系统 VPN 配置与全部本地数据"
-            : "已清除全部本地数据；系统 VPN 配置未能自动移除，请前往“设置 › 通用 › VPN 与设备管理”手动删除。"
+        if vpnRemoved {
+            showToast("已重置全部数据与 VPN 配置", style: .success)
+        } else {
+            lastErrorMessage = "本地数据已清除，请前往“设置 › 通用 › VPN 与设备管理”手动移除系统 VPN 配置"
+        }
     }
 
     private nonisolated func fetchRulesetData(url: URL, etag: String?) async throws -> BoundedDownloadResult {

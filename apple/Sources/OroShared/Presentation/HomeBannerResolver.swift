@@ -1,5 +1,7 @@
 import Foundation
 
+// L3 actionable alerts only; transient confirmations use L2 OroToastItem
+// and passive runtime states (recovering / link fluctuation) render inline (L1).
 public enum HomeBannerKind: Sendable, Equatable {
     case circuitBreakerTripped(remainingSeconds: Int, summary: String)
     case crashDetected(summary: String)
@@ -7,9 +9,6 @@ public enum HomeBannerKind: Sendable, Equatable {
     case lastError(message: String)
     case pendingConfigChanges
     case ipcStale
-    case recovering
-    case degraded(isTCPFallback: Bool)
-    case notice(message: String)
 }
 
 public struct HomeBannerInput: Sendable, Equatable {
@@ -19,10 +18,7 @@ public struct HomeBannerInput: Sendable, Equatable {
     public let lastErrorMessage: String?
     public let hasPendingConfigChanges: Bool
     public let isTunnelActive: Bool
-    public let lifecycleState: ConnectionLifecycleState
-    public let isTCPFallback: Bool
     public let isIPCStale: Bool
-    public let bannerMessage: String?
 
     public init(
         crashHistory: CrashHistoryRecord = CrashHistoryRecord(),
@@ -31,10 +27,7 @@ public struct HomeBannerInput: Sendable, Equatable {
         lastErrorMessage: String? = nil,
         hasPendingConfigChanges: Bool = false,
         isTunnelActive: Bool = false,
-        lifecycleState: ConnectionLifecycleState = .disconnected,
-        isTCPFallback: Bool = false,
-        isIPCStale: Bool = false,
-        bannerMessage: String? = nil
+        isIPCStale: Bool = false
     ) {
         self.crashHistory = crashHistory
         self.now = now
@@ -42,10 +35,7 @@ public struct HomeBannerInput: Sendable, Equatable {
         self.lastErrorMessage = lastErrorMessage
         self.hasPendingConfigChanges = hasPendingConfigChanges
         self.isTunnelActive = isTunnelActive
-        self.lifecycleState = lifecycleState
-        self.isTCPFallback = isTCPFallback
         self.isIPCStale = isIPCStale
-        self.bannerMessage = bannerMessage
     }
 }
 
@@ -64,14 +54,14 @@ public enum HomeBannerResolver {
         if let remaining = remainingCircuitCooldownSeconds(crashHistory: input.crashHistory, now: input.now) {
             let summary = sanitizedSummary(
                 input.crashHistory.lastSummary,
-                fallback: "代理服务在短时间内多次异常中断，已暂停自动重连。"
+                fallback: "短时间内多次异常中断，已暂停自动重连"
             )
             return .circuitBreakerTripped(remainingSeconds: remaining, summary: summary)
         }
         if !input.crashHistory.abnormalExitTimestamps.isEmpty {
             let summary = sanitizedSummary(
                 input.crashHistory.lastSummary,
-                fallback: "上次代理连接异常中断，可导出诊断包协助排查。"
+                fallback: "上次连接异常中断"
             )
             return .crashDetected(summary: summary)
         }
@@ -86,15 +76,6 @@ public enum HomeBannerResolver {
         }
         if input.isIPCStale, input.isTunnelActive {
             return .ipcStale
-        }
-        if input.lifecycleState == .recovering {
-            return .recovering
-        }
-        if input.lifecycleState == .degraded || (input.isTunnelActive && input.isTCPFallback) {
-            return .degraded(isTCPFallback: input.isTCPFallback)
-        }
-        if let notice = trimmedNonEmpty(input.bannerMessage) {
-            return .notice(message: notice)
         }
         return nil
     }

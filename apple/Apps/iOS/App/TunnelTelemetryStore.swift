@@ -15,17 +15,22 @@ final class TunnelTelemetryStore {
     var trafficSamples: [TrafficSample] = []
     var nodeDelays: [String: Int] = [:]
     var testingNodeTags: Set<String> = []
+    var linkHealth: LinkHealthStatus = .healthy
     var isIPCStale = false
 
     private var lastUploadBytes: Int64?
     private var lastDownloadBytes: Int64?
     private var lastSampleTime: Date?
+    private var lastPrimaryTag: String?
+    private var lastQuiesceCount: UInt64?
+    private var lastTsubasaBytes: UInt64?
+    private var lastPathPackets: UInt64?
+    private var healthEvaluator = LinkHealthEvaluator()
     private(set) var lastLogSeq: UInt64 = 0
     private var consecutivePollFailures = 0
 
     var isTCPFallbackActive: Bool {
-        guard let primary = coreStatus.primaryTsubasaTelemetry else { return false }
-        return primary.activeTransport == "tcp" || primary.activeTransport == "tcp_tls"
+        linkHealth == .tcpFallback
     }
 
     var latestTrafficSample: TrafficSample? {
@@ -55,7 +60,59 @@ final class TunnelTelemetryStore {
         if let selected = snapshot.selectedDefault, !selected.isEmpty, resolvedDefaultNode != selected {
             resolvedDefaultNode = selected
         }
+        let isDirectSnapshot = snapshot.mode.caseInsensitiveCompare("Direct") == .orderedSame
+            || snapshot.selectedDefault == OroConstants.outboundDirect
+        if isDirectSnapshot {
+            resetLinkHealthTracking()
+        } else {
+            evaluateLinkHealth(for: snapshot.primaryTsubasaTelemetry)
+        }
         recordTrafficSample(uploadTotal: snapshot.uploadTotal, downloadTotal: snapshot.downloadTotal)
+    }
+
+    private func evaluateLinkHealth(for primary: TsubasaOutboundTelemetry?) {
+        guard let primary, !primary.quiesced else {
+            resetLinkHealthTracking()
+            return
+        }
+        let totalBytes = primary.bytesUp &+ primary.bytesDown
+        let pathPackets = primary.primaryActivePath.map { $0.sent &+ $0.received }
+        let sessionChanged = primary.tag != lastPrimaryTag
+            || primary.quiesceCount != lastQuiesceCount
+            || (lastTsubasaBytes.map { totalBytes < $0 } ?? false)
+            || (lastPathPackets.flatMap { prev in pathPackets.map { $0 < prev } } ?? false)
+        if sessionChanged {
+            healthEvaluator.reset()
+            lastPrimaryTag = primary.tag
+            lastQuiesceCount = primary.quiesceCount
+            lastTsubasaBytes = totalBytes
+            lastPathPackets = pathPackets
+            let nextHealth = healthEvaluator.evaluate(primary, hasTrafficProgress: true)
+            if linkHealth != nextHealth {
+                linkHealth = nextHealth
+            }
+            return
+        }
+
+        let bytesAdvanced = lastTsubasaBytes.map { totalBytes > $0 } ?? true
+        let packetsAdvanced = lastPathPackets.flatMap { prev in pathPackets.map { $0 > prev } } ?? false
+        lastTsubasaBytes = totalBytes
+        lastPathPackets = pathPackets
+        let nextHealth = healthEvaluator.evaluate(primary, hasTrafficProgress: bytesAdvanced || packetsAdvanced)
+        if linkHealth != nextHealth {
+            linkHealth = nextHealth
+        }
+    }
+
+    private func resetLinkHealthTracking() {
+        lastPrimaryTag = nil
+        lastQuiesceCount = nil
+        lastTsubasaBytes = nil
+        lastPathPackets = nil
+        healthEvaluator.reset()
+        if linkHealth != .healthy {
+            linkHealth = .healthy
+        }
     }
 
     @discardableResult
@@ -112,6 +169,7 @@ final class TunnelTelemetryStore {
         lastUploadBytes = nil
         lastDownloadBytes = nil
         lastSampleTime = nil
+        resetLinkHealthTracking()
         lastLogSeq = 0
         consecutivePollFailures = 0
         isIPCStale = false

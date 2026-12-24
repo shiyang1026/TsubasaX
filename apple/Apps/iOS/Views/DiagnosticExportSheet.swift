@@ -15,15 +15,9 @@ struct DiagnosticExportSheet: View {
                     LabeledContent("已剔除", value: "密码 · PSK · 令牌 · 钥匙串")
                 }
 
-                if let err = appState.lastErrorMessage, !err.isEmpty {
+                if let err = appState.diagnosticExportError, !err.isEmpty {
                     Section {
-                        OroCompactAlertStrip(
-                            style: .error,
-                            title: err,
-                            dismissAction: { appState.lastErrorMessage = nil }
-                        )
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                        OroInlineNoticeRow(style: .error, message: err)
                     }
                 }
 
@@ -76,6 +70,9 @@ struct DiagnosticExportSheet: View {
             .listStyle(.insetGrouped)
             .navigationTitle("导出诊断包")
             .navigationBarTitleDisplayMode(.inline)
+            .onDisappear {
+                appState.diagnosticExportError = nil
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }

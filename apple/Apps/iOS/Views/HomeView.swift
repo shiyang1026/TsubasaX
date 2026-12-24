@@ -38,7 +38,7 @@ struct HomeView: View {
                     colors: [
                         OroPalette.ambientTint(
                             state: appState.lifecycleState,
-                            isTCPFallback: appState.telemetry.isTCPFallbackActive,
+                            isTCPFallback: appState.effectiveIsTCPFallbackActive,
                             colorScheme: colorScheme
                         ),
                         .clear,
@@ -95,8 +95,7 @@ struct HomeView: View {
     }
 
     private var activeDashboard: some View {
-        let isDirectPath = appState.config.settings.outboundMode == .direct
-            || resolvedHopTag == OroConstants.outboundDirect
+        let isDirectPath = appState.isDirectPath
         let displaySamples = appState.isTunnelActive ? appState.telemetry.trafficSamples : []
         let displayDownload = appState.isTunnelActive
             ? UInt64(max(0, appState.telemetry.coreStatus.downloadTotal))
@@ -117,7 +116,7 @@ struct HomeView: View {
         return VStack(spacing: 14) {
             OroTunnelStatusBar(
                 state: appState.lifecycleState,
-                isTCPFallback: appState.telemetry.isTCPFallbackActive,
+                isTCPFallback: appState.effectiveIsTCPFallbackActive,
                 connectedSince: appState.connectedSince,
                 activeNodeCount: appState.config.activeNodes.count,
                 isTransitioning: appState.isTransitioning
@@ -141,8 +140,11 @@ struct HomeView: View {
                 outboundLabel: appState.config.settings.outboundMode == .direct
                     ? "直连"
                     : OutboundDisplayName.displayName(for: appState.selectedDefaultMember),
-                resolvedNodeName: isDirectPath ? "直连" : OutboundDisplayName.displayName(for: resolvedHopTag),
+                resolvedNodeName: isDirectPath
+                    ? "直连"
+                    : OutboundDisplayName.displayName(for: appState.currentSelectedDefaultOutbound),
                 telemetry: displayTelemetry,
+                linkHealth: (appState.isTunnelActive && !isDirectPath) ? appState.telemetry.linkHealth : .healthy,
                 memoryStats: displayMemory,
                 enableIPv6: appState.config.settings.dns.enableIPv6,
                 onSelectMode: { mode in
@@ -154,13 +156,6 @@ struct HomeView: View {
                 }
             )
         }
-    }
-
-    private var resolvedHopTag: String {
-        if appState.isTunnelActive, !appState.telemetry.resolvedDefaultNode.isEmpty {
-            return appState.telemetry.resolvedDefaultNode
-        }
-        return appState.selectedDefaultMember
     }
 
     @ViewBuilder
@@ -298,7 +293,7 @@ private struct HomeEmptyImportDeck: View {
         defer { isImporting = false }
         do {
             let summary = try await appState.importSmartPayload(raw)
-            appState.bannerMessage = summary
+            appState.showToast(summary, style: .success)
             appState.presentPendingVPNAuthorizationIfNeeded()
         } catch {
             appState.lastErrorMessage = error.localizedDescription

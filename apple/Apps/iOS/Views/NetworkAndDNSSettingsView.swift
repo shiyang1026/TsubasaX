@@ -4,7 +4,6 @@ import SwiftUI
 
 struct NetworkAndDNSSettingsView: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     @State private var remoteServer = ""
@@ -76,9 +75,7 @@ struct NetworkAndDNSSettingsView: View {
 
             if let errorMessage {
                 Section {
-                    Text(errorMessage)
-                        .foregroundStyle(OroPalette.danger(for: colorScheme))
-                        .font(.footnote)
+                    OroInlineNoticeRow(style: .error, message: errorMessage)
                 }
             }
 

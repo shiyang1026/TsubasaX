@@ -4,7 +4,6 @@ import SwiftUI
 
 struct AddSubscriptionSheet: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
@@ -46,9 +45,7 @@ struct AddSubscriptionSheet: View {
 
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .foregroundStyle(OroPalette.danger(for: colorScheme))
-                            .font(.footnote)
+                        OroInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -102,7 +99,6 @@ struct AddSubscriptionSheet: View {
 
 struct ImportURISheet: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     @State private var uriText = ""
@@ -136,9 +132,7 @@ struct ImportURISheet: View {
 
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .foregroundStyle(OroPalette.danger(for: colorScheme))
-                            .font(.footnote)
+                        OroInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -169,7 +163,7 @@ struct ImportURISheet: View {
         defer { isSubmitting = false }
         do {
             let summary = try await appState.importSmartPayload(uriText)
-            appState.bannerMessage = summary
+            appState.showToast(summary, style: .success)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -179,7 +173,6 @@ struct ImportURISheet: View {
 
 struct AddManualNodeSheet: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
@@ -237,9 +230,7 @@ struct AddManualNodeSheet: View {
 
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .foregroundStyle(OroPalette.danger(for: colorScheme))
-                            .font(.footnote)
+                        OroInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }

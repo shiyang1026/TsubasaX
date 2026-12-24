@@ -42,31 +42,37 @@ struct HomePriorityBannerSlot: View {
     private func bannerStrip(for banner: HomeBannerKind) -> some View {
         switch banner {
         case let .circuitBreakerTripped(remaining, _):
-            OroCompactAlertStrip(
+            OroActionBannerCard(
                 style: .error,
-                title: "已熔断 · 冷却 \(remaining)s",
+                symbol: "bolt.slash.fill",
+                title: "已暂停自动重连",
+                detail: "冷却剩余 \(remaining)s",
                 actionTitle: "重置",
                 action: onRequestResetCircuit
             )
         case .crashDetected:
-            OroCompactAlertStrip(
+            OroActionBannerCard(
                 style: .warning,
+                symbol: "exclamationmark.triangle.fill",
                 title: "上次连接异常中断",
                 actionTitle: "诊断",
                 action: onOpenDiagnostics,
                 dismissAction: { appState.dismissAndResetCrashWarning() }
             )
         case .vpnPermissionDenied:
-            OroCompactAlertStrip(
+            OroActionBannerCard(
                 style: .warning,
+                symbol: "lock.shield.fill",
                 title: "未授予系统 VPN 权限",
                 actionTitle: "授权",
                 action: { Task { await appState.connect() } }
             )
         case let .lastError(message):
-            OroCompactAlertStrip(
+            OroActionBannerCard(
                 style: .error,
-                title: message,
+                symbol: "xmark.octagon.fill",
+                title: "操作未完成",
+                detail: message,
                 actionTitle: "日志",
                 action: {
                     appState.observabilitySegment = .logs
@@ -75,34 +81,21 @@ struct HomePriorityBannerSlot: View {
                 dismissAction: { appState.lastErrorMessage = nil }
             )
         case .pendingConfigChanges:
-            OroCompactAlertStrip(
-                style: .warning,
-                title: "配置已更新，重连生效",
+            OroActionBannerCard(
+                style: .info,
+                symbol: "arrow.clockwise",
+                title: "配置已更新",
+                detail: "重连后生效",
                 actionTitle: "重连",
                 action: { Task { await appState.reconnectToApplyChanges() } }
             )
         case .ipcStale:
-            OroCompactAlertStrip(
+            OroActionBannerCard(
                 style: .warning,
+                symbol: "wifi.exclamationmark",
                 title: "状态同步超时",
                 actionTitle: "重连",
                 action: { Task { await appState.reconnectToApplyChanges() } }
-            )
-        case .recovering:
-            OroCompactAlertStrip(
-                style: .info,
-                title: "正在恢复网络连接…"
-            )
-        case let .degraded(isTCPFallback):
-            OroCompactAlertStrip(
-                style: .warning,
-                title: isTCPFallback ? "当前为兼容模式" : "链路丢包偏高"
-            )
-        case let .notice(message):
-            OroCompactAlertStrip(
-                style: .info,
-                title: message,
-                dismissAction: { appState.bannerMessage = nil }
             )
         }
     }

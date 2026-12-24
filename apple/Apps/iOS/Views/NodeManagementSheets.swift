@@ -5,7 +5,6 @@ import UIKit
 
 struct NodeDetailSheet: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     let node: TsubasaNode
@@ -51,9 +50,7 @@ struct NodeDetailSheet: View {
                 advancedConfigSection
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .foregroundStyle(OroPalette.danger(for: colorScheme))
-                            .font(.footnote)
+                        OroInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -213,7 +210,6 @@ extension NodeDetailSheet {
 
 struct SubscriptionEditSheet: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     let subscription: SubscriptionSource
@@ -262,9 +258,7 @@ struct SubscriptionEditSheet: View {
 
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .foregroundStyle(OroPalette.danger(for: colorScheme))
-                            .font(.footnote)
+                        OroInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -328,7 +322,6 @@ struct SubscriptionEditSheet: View {
 
 struct CustomGroupEditorSheet: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     let existing: CustomGroupConfig?
@@ -386,9 +379,7 @@ struct CustomGroupEditorSheet: View {
 
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .foregroundStyle(OroPalette.danger(for: colorScheme))
-                            .font(.footnote)
+                        OroInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }

@@ -336,7 +336,7 @@ extension AppState {
             do {
                 let count = try await importURIsOrPayload(rawURI)
                 selectedTab = .nodes
-                bannerMessage = "已导入 \(count) 个节点"
+                showToast("已导入 \(count) 个节点", style: .success)
                 presentPendingVPNAuthorizationIfNeeded()
             } catch {
                 lastErrorMessage = "外部链接导入失败：\(error.localizedDescription)"
@@ -345,7 +345,7 @@ extension AppState {
             do {
                 try await addSubscription(name: name, urlString: url, cadence: .daily)
                 selectedTab = .nodes
-                bannerMessage = "已导入订阅链接"
+                showToast("已导入订阅链接", style: .success)
                 presentPendingVPNAuthorizationIfNeeded()
             } catch {
                 lastErrorMessage = "外部订阅导入失败：\(error.localizedDescription)"
@@ -356,7 +356,7 @@ extension AppState {
     func importScannedPayload(_ raw: String) async {
         do {
             let summary = try await importSmartPayload(raw)
-            bannerMessage = summary
+            showToast(summary, style: .success)
         } catch {
             lastErrorMessage = "导入失败：\(error.localizedDescription)"
         }

@@ -31,9 +31,11 @@ struct ObservabilityView: View {
 
                 if appState.isTunnelActive, appState.hasPendingConfigChanges {
                     Section {
-                        OroCompactAlertStrip(
-                            style: .warning,
-                            title: "配置已更新，重连生效",
+                        OroActionBannerCard(
+                            style: .info,
+                            symbol: "arrow.clockwise",
+                            title: "配置已更新",
+                            detail: "重连后生效",
                             actionTitle: "重连",
                             action: { Task { await appState.reconnectToApplyChanges() } }
                         )
@@ -311,6 +313,7 @@ private struct LogsListSection: View {
 }
 
 private struct LogEntryRow: View {
+    @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
     let entry: OroLogEntry
 
@@ -336,6 +339,7 @@ private struct LogEntryRow: View {
         .contextMenu {
             Button("复制日志", systemImage: "doc.on.doc") {
                 UIPasteboard.general.string = "[\(entry.level.uppercased())] \(entry.event): \(entry.message)"
+                appState.showToast("已复制日志", style: .success)
             }
         }
     }

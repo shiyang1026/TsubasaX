@@ -158,11 +158,8 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
         case paths
     }
 
-    public var isDegraded: Bool {
-        if activeTransport == "tcp" || activeTransport == "tcp_tls" {
-            return true
-        }
-        return lossRate > 0.05
+    public var isBandwidthPressed: Bool {
+        primaryActivePath?.pressed == true
     }
 
     public var primaryActivePath: TsubasaPathTelemetry? {

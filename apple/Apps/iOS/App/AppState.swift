@@ -80,8 +80,9 @@ final class AppState {
 
     var pendingExternalImport: PendingExternalImport?
     var crashHistory = CrashHistoryRecord()
-    var bannerMessage: String?
+    var activeToast: OroToastItem?
     var lastErrorMessage: String?
+    var diagnosticExportError: String?
     var exportedDiagnosticURL: URL?
 
     let telemetry = TunnelTelemetryStore()
@@ -122,7 +123,9 @@ final class AppState {
 
         let loaded = configStore.load()
         config = loaded.config
-        bannerMessage = loaded.warningMessage
+        if let warning = loaded.warningMessage {
+            lastErrorMessage = warning
+        }
 
         // Wait for NETunnelProviderManager.loadAllFromPreferences() before marking tunnel connected,
         // preventing a stale App Group snapshot from flashing an active state after an ungraceful exit.
@@ -156,6 +159,15 @@ final class AppState {
         return selectedDefaultMember
     }
 
+    var isDirectPath: Bool {
+        config.settings.outboundMode == .direct
+            || currentSelectedDefaultOutbound == OroConstants.outboundDirect
+    }
+
+    var effectiveIsTCPFallbackActive: Bool {
+        isTunnelActive && !isDirectPath && telemetry.isTCPFallbackActive
+    }
+
     var isCircuitTripped: Bool {
         HomeBannerResolver.remainingCircuitCooldownSeconds(crashHistory: crashHistory) != nil
     }
@@ -167,6 +179,17 @@ final class AppState {
         showVPNAuthorizationSheet = true
     }
 
+    func showToast(_ message: String, style: OroToastStyle = .success) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        activeToast = OroToastItem(style: style, message: trimmed)
+    }
+
+    func dismissToast(id: UUID? = nil) {
+        if let id, activeToast?.id != id { return }
+        activeToast = nil
+    }
+
     func activeHomeBanner(at now: Date = Date()) -> HomeBannerKind? {
         HomeBannerResolver.resolve(
             HomeBannerInput(
@@ -176,10 +199,7 @@ final class AppState {
                 lastErrorMessage: lastErrorMessage,
                 hasPendingConfigChanges: hasPendingConfigChanges,
                 isTunnelActive: isTunnelActive,
-                lifecycleState: lifecycleState,
-                isTCPFallback: telemetry.isTCPFallbackActive,
-                isIPCStale: telemetry.isIPCStale,
-                bannerMessage: bannerMessage
+                isIPCStale: telemetry.isIPCStale
             )
         )
     }
@@ -366,7 +386,7 @@ extension AppState {
             refreshCrashHistory()
             try? configStore.markLastGood(config)
             connectedSince = tunnelClient.connectedDate ?? connectedSince ?? Date()
-            lifecycleState = telemetry.coreStatus.primaryTsubasaTelemetry?.isDegraded == true ? .degraded : .connected
+            lifecycleState = (!isDirectPath && telemetry.linkHealth.isDegraded) ? .degraded : .connected
             if isForeground {
                 startPollingIfNeeded()
                 Task { await refreshGroups() }
@@ -429,7 +449,7 @@ extension AppState {
             let snapshot = try decoder.decode(CoreStatusSnapshot.self, from: data)
             telemetry.applyStatusSnapshot(snapshot)
             let nextState: ConnectionLifecycleState =
-                snapshot.primaryTsubasaTelemetry?.isDegraded == true ? .degraded : .connected
+                (!isDirectPath && telemetry.linkHealth.isDegraded) ? .degraded : .connected
             if lifecycleState != nextState {
                 lifecycleState = nextState
             }

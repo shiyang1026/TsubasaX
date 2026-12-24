@@ -29,10 +29,7 @@ final class PresentationLogicTests: XCTestCase {
                 lastErrorMessage: "连接失败",
                 hasPendingConfigChanges: true,
                 isTunnelActive: true,
-                lifecycleState: .degraded,
-                isTCPFallback: true,
-                isIPCStale: true,
-                bannerMessage: "已导入节点"
+                isIPCStale: true
             )
         )
         XCTAssertEqual(highest, .circuitBreakerTripped(remainingSeconds: 86, summary: "连续异常重启"))
@@ -57,7 +54,7 @@ final class PresentationLogicTests: XCTestCase {
         )
     }
 
-    func testHomeBannerResolverRuntimeAndNoticePriorities() {
+    func testHomeBannerResolverRuntimePriorities() {
         XCTAssertEqual(
             HomeBannerResolver.resolve(
                 HomeBannerInput(lastErrorMessage: "配置校验失败", hasPendingConfigChanges: true, isTunnelActive: true)
@@ -77,29 +74,103 @@ final class PresentationLogicTests: XCTestCase {
         )
         XCTAssertEqual(
             HomeBannerResolver.resolve(
-                HomeBannerInput(isTunnelActive: true, lifecycleState: .recovering, isIPCStale: true)
+                HomeBannerInput(isTunnelActive: true, isIPCStale: true)
             ),
             .ipcStale
         )
-        XCTAssertEqual(
-            HomeBannerResolver.resolve(
-                HomeBannerInput(isTunnelActive: false, lifecycleState: .recovering)
-            ),
-            .recovering
-        )
-        XCTAssertEqual(
-            HomeBannerResolver.resolve(
-                HomeBannerInput(isTunnelActive: true, lifecycleState: .connected, isTCPFallback: true)
-            ),
-            .degraded(isTCPFallback: true)
-        )
-        XCTAssertEqual(
-            HomeBannerResolver.resolve(
-                HomeBannerInput(bannerMessage: "已回滚规则集")
-            ),
-            .notice(message: "已回滚规则集")
-        )
         XCTAssertNil(HomeBannerResolver.resolve(HomeBannerInput()))
+    }
+
+    func testLinkHealthEvaluatorHandlesSpeedtestSaturationIdleAndFECWindow() throws {
+        func makeTelemetry(
+            activeTransport: String = "udp",
+            quiesced: Bool = false,
+            lossRate: Double = 0,
+            fecEnabled: Bool = false,
+            fecDelivered: UInt64 = 0,
+            fecRecovered: UInt64 = 0,
+            fecRepairRate: Double = 0,
+            pressed: Bool = false,
+            activeConnections: Int = 8
+        ) throws -> TsubasaOutboundTelemetry {
+            let json = """
+            {"tag":"JP-01","channel_mode":"udp_streams_bbr","transport":"udp",
+            "active_transport":"\(activeTransport)","quiesced":\(quiesced),"active_connections":\(activeConnections),
+            "open_streams":4,"streams_available":true,"datagrams_available":true,
+            "rtt_ms":42,"min_rtt_ms":38,"btlbw_mbps":200,"loss_rate":\(lossRate),
+            "fec_enabled":\(fecEnabled),"harq_enabled":false,"fec_delivered":\(fecDelivered),
+            "fec_recovered":\(fecRecovered),"fec_repair_rate":\(fecRepairRate),"max_wire":1380,
+            "bytes_up":1000,"bytes_down":2000,"secured":true,"active_server":"203.0.113.1:443",
+            "quiesce_count":0,"fallback_count":0,
+            "paths":[{"id":0,"active":true,"dead":false,"rtt_ms":38,"loss_rate":\(lossRate),
+            "known":true,"pressed":\(pressed),"sent":1000,"received":900}]}
+            """
+            return try JSONDecoder().decode(TsubasaOutboundTelemetry.self, from: Data(json.utf8))
+        }
+
+        var evaluator = LinkHealthEvaluator()
+
+        // 1. Speedtest bandwidth saturation (pressed == true) never trips degraded.
+        let pressedSample = try makeTelemetry(lossRate: 0.20, pressed: true)
+        XCTAssertEqual(evaluator.evaluate(pressedSample), .mildLoss(rate: 0.20))
+        XCTAssertFalse(evaluator.evaluate(pressedSample).isDegraded)
+
+        // 2. Post-Speedtest idle (no packet/byte progress) with iOS keepalive sockets (activeConnections > 0)
+        // must never accumulate degraded samples from a frozen loss peak.
+        let frozenPeak = try makeTelemetry(lossRate: 0.22, pressed: false, activeConnections: 12)
+        for _ in 0..<5 {
+            XCTAssertEqual(evaluator.evaluate(frozenPeak, hasTrafficProgress: false), .healthy)
+        }
+
+        // 3. Sustained unpressed high loss (>=15%) requires 3 consecutive samples with progress, recovers < 8%.
+        let highSample = try makeTelemetry(lossRate: 0.18, pressed: false)
+        let midSample = try makeTelemetry(lossRate: 0.10, pressed: false)
+        let lowSample = try makeTelemetry(lossRate: 0.06, pressed: false)
+        XCTAssertEqual(evaluator.evaluate(highSample), .mildLoss(rate: 0.18))
+        XCTAssertEqual(evaluator.evaluate(highSample), .mildLoss(rate: 0.18))
+        XCTAssertEqual(evaluator.evaluate(highSample), .degradedLoss(rate: 0.18))
+        XCTAssertEqual(evaluator.evaluate(midSample), .degradedLoss(rate: 0.10))
+        XCTAssertEqual(evaluator.evaluate(lowSample), .mildLoss(rate: 0.06))
+
+        // 4. Quiesced or nil telemetry resets state cleanly.
+        XCTAssertEqual(evaluator.evaluate(highSample), .mildLoss(rate: 0.18))
+        let quiescedSample = try makeTelemetry(quiesced: true, lossRate: 0.30)
+        XCTAssertEqual(evaluator.evaluate(quiescedSample), .healthy)
+        XCTAssertEqual(evaluator.evaluate(nil), .healthy)
+
+        // 5. Window-scoped FEC delta masks active datagram loss, while stale cumulative FEC does NOT mask stream loss.
+        let fecBase = try makeTelemetry(
+            lossRate: 0.18,
+            fecEnabled: true,
+            fecDelivered: 100,
+            fecRecovered: 20,
+            fecRepairRate: 0.20
+        )
+        _ = evaluator.evaluate(fecBase)
+        let fecActiveRecovery = try makeTelemetry(
+            lossRate: 0.18,
+            fecEnabled: true,
+            fecDelivered: 300,
+            fecRecovered: 54,
+            fecRepairRate: 0.18
+        )
+        XCTAssertEqual(evaluator.evaluate(fecActiveRecovery), .healthy)
+
+        // Pure stream loss with no new FEC datagrams (deltaDelivered == 0) must still trip degraded.
+        let streamLossWithStaleFEC = try makeTelemetry(
+            lossRate: 0.25,
+            fecEnabled: true,
+            fecDelivered: 300,
+            fecRecovered: 54,
+            fecRepairRate: 0.18
+        )
+        XCTAssertEqual(evaluator.evaluate(streamLossWithStaleFEC), .mildLoss(rate: 0.25))
+        XCTAssertEqual(evaluator.evaluate(streamLossWithStaleFEC), .mildLoss(rate: 0.25))
+        XCTAssertEqual(evaluator.evaluate(streamLossWithStaleFEC), .degradedLoss(rate: 0.25))
+
+        // 6. TCP fallback immediately reports tcpFallback.
+        let tcpSample = try makeTelemetry(activeTransport: "tcp_tls", lossRate: 0)
+        XCTAssertEqual(evaluator.evaluate(tcpSample), .tcpFallback)
     }
 
     func testNodeQueryPlannerFiltersAndSortsDeterministically() {

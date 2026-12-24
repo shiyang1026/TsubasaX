@@ -10,6 +10,7 @@ public struct OroRouteTopologyCard: View {
     private let outboundLabel: String
     private let resolvedNodeName: String
     private let telemetry: TsubasaOutboundTelemetry?
+    private let linkHealth: LinkHealthStatus
     private let memoryStats: MemoryStatsSnapshot
     private let enableIPv6: Bool
     private let onSelectMode: @MainActor (OutboundMode) -> Void
@@ -22,6 +23,7 @@ public struct OroRouteTopologyCard: View {
         outboundLabel: String,
         resolvedNodeName: String,
         telemetry: TsubasaOutboundTelemetry?,
+        linkHealth: LinkHealthStatus = .healthy,
         memoryStats: MemoryStatsSnapshot,
         enableIPv6: Bool,
         onSelectMode: @escaping @MainActor (OutboundMode) -> Void,
@@ -33,6 +35,7 @@ public struct OroRouteTopologyCard: View {
         self.outboundLabel = outboundLabel
         self.resolvedNodeName = resolvedNodeName
         self.telemetry = telemetry
+        self.linkHealth = linkHealth
         self.memoryStats = memoryStats
         self.enableIPv6 = enableIPv6
         self.onSelectMode = onSelectMode
@@ -140,14 +143,14 @@ public struct OroRouteTopologyCard: View {
     private var topologyStrip: some View {
         let primaryTint: Color = if !isActive {
             .secondary.opacity(0.28)
-        } else if telemetry?.isDegraded == true {
+        } else if linkHealth.isDegraded {
             OroPalette.warning(for: colorScheme)
         } else {
             OroPalette.downloadChart(for: colorScheme)
         }
         let remoteTint: Color = if !isActive {
             .secondary.opacity(0.24)
-        } else if telemetry?.isDegraded == true {
+        } else if linkHealth.isDegraded {
             OroPalette.warning(for: colorScheme).opacity(0.75)
         } else if colorScheme == .dark {
             Color(red: 0.251, green: 0.541, blue: 0.996)
@@ -202,6 +205,7 @@ public struct OroRouteTopologyCard: View {
     private var compactFooterRow: some View {
         HStack(spacing: 8) {
             Text(lossSummary)
+                .foregroundStyle(lossColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
             Spacer(minLength: 4)
@@ -240,6 +244,14 @@ extension OroRouteTopologyCard {
             return "丢包 \(loss) · 纠错 \(fec)"
         }
         return "丢包 \(loss) · \(telemetry.secured ? "已加密" : "握手中")"
+    }
+
+    private var lossColor: Color {
+        guard isActive else { return .secondary }
+        if linkHealth.hasElevatedLoss {
+            return OroPalette.warning(for: colorScheme)
+        }
+        return .secondary
     }
 
     private var memorySummary: String {

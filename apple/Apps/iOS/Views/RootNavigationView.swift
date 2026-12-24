@@ -6,6 +6,7 @@ struct RootNavigationView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         @Bindable var state = appState
@@ -18,6 +19,32 @@ struct RootNavigationView: View {
             }
         }
         .tint(OroPalette.brand(for: colorScheme))
+        .overlay(alignment: .top) {
+            ZStack {
+                if let toast = appState.activeToast {
+                    OroFloatingToast(toast: toast) {
+                        appState.dismissToast(id: toast.id)
+                    }
+                    .id(toast.id)
+                    .padding(.top, 52)
+                    .padding(.horizontal, 16)
+                    .transition(toastTransition)
+                }
+            }
+            .animation(
+                reduceMotion ? .easeInOut(duration: 0.18) : .spring(duration: 0.32, bounce: 0.12),
+                value: appState.activeToast?.id
+            )
+            .zIndex(10)
+        }
+        .task(id: appState.activeToast?.id) {
+            guard let toast = appState.activeToast else { return }
+            AccessibilityNotification.Announcement(toast.message).post()
+            try? await Task.sleep(for: .milliseconds(2600))
+            if !Task.isCancelled {
+                appState.dismissToast(id: toast.id)
+            }
+        }
         .onChange(of: appState.selectedTab) { _, newTab in
             if newTab == .observability {
                 Task { await appState.refreshObservabilityNow() }
@@ -44,6 +71,16 @@ struct RootNavigationView: View {
         } message: { pending in
             Text(pending.message)
         }
+    }
+
+    private var toastTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .asymmetric(
+            insertion: .scale(scale: 0.94).combined(with: .offset(y: -12)).combined(with: .opacity),
+            removal: .scale(scale: 0.96).combined(with: .offset(y: -8)).combined(with: .opacity)
+        )
     }
 
     private var pendingImportBinding: Binding<Bool> {

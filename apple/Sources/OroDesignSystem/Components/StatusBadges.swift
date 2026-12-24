@@ -64,89 +64,159 @@ public enum NoticeBannerStyle: Sendable {
     case info
     case warning
     case error
+
+    var accessibilityPrefix: String {
+        switch self {
+        case .info:
+            return "提示"
+        case .warning:
+            return "警告"
+        case .error:
+            return "错误"
+        }
+    }
 }
 
-// Single-row compact alert strip replacing multi-paragraph banners.
-public struct OroCompactAlertStrip: View {
+// L3 unified action card: matches OroSurfaceCard elevation & hairline without loud tinted boxes.
+public struct OroActionBannerCard: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     private let style: NoticeBannerStyle
+    private let symbol: String?
     private let title: String
+    private let detail: String?
     private let actionTitle: String?
     private let action: (@MainActor () -> Void)?
     private let dismissAction: (@MainActor () -> Void)?
 
     public init(
         style: NoticeBannerStyle,
+        symbol: String? = nil,
         title: String,
+        detail: String? = nil,
         actionTitle: String? = nil,
         action: (@MainActor () -> Void)? = nil,
         dismissAction: (@MainActor () -> Void)? = nil
     ) {
         self.style = style
+        self.symbol = symbol
         self.title = title
+        self.detail = detail
         self.actionTitle = actionTitle
         self.action = action
         self.dismissAction = dismissAction
     }
 
-    public var body: some View {
-        let tint = tintColor
-        HStack(spacing: OroSpacing.sm) {
-            Image(systemName: iconName)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(tint)
-                .accessibilityHidden(true)
-
-            Text(title)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            if let actionTitle, let action {
-                Button {
-                    action()
-                } label: {
-                    Text(actionTitle)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(actionFillColor, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-
-            if let dismissAction {
-                Button {
-                    dismissAction()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .padding(.trailing, -10)
-                .accessibilityLabel("关闭提示")
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 4)
-        .background(
-            tint.opacity(colorScheme == .dark ? 0.16 : 0.10),
-            in: RoundedRectangle(cornerRadius: OroRadius.tile, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: OroRadius.tile, style: .continuous)
-                .strokeBorder(tint.opacity(0.26), lineWidth: 0.5)
-        )
+    private var hasTrailingControls: Bool {
+        (actionTitle != nil && action != nil) || dismissAction != nil
     }
 
-    private var iconName: String {
+    public var body: some View {
+        OroSurfaceCard(padding: 13) {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: OroSpacing.md) {
+                    HStack(alignment: .top, spacing: OroSpacing.md) {
+                        OroIconBadge(resolvedSymbol, tint: badgeTint, size: 30)
+                        textBlock(lineLimit: nil)
+                    }
+                    if hasTrailingControls {
+                        HStack(spacing: OroSpacing.sm) {
+                            actionButton(compact: false)
+                            Spacer(minLength: 0)
+                            dismissButton(compact: false)
+                        }
+                    }
+                }
+            } else {
+                HStack(spacing: OroSpacing.md) {
+                    OroIconBadge(resolvedSymbol, tint: badgeTint, size: 30)
+                    textBlock(lineLimit: 2)
+                    actionButton(compact: true)
+                    dismissButton(compact: true)
+                }
+            }
+        }
+    }
+
+    private func textBlock(lineLimit: Int?) -> some View {
+        let combinedLabel = if let detail, !detail.isEmpty {
+            "\(style.accessibilityPrefix)：\(title)，\(detail)"
+        } else {
+            "\(style.accessibilityPrefix)：\(title)"
+        }
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(lineLimit)
+
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(lineLimit)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(combinedLabel)
+    }
+
+    @ViewBuilder
+    private func actionButton(compact: Bool) -> some View {
+        if let actionTitle, let action {
+            Button {
+                action()
+            } label: {
+                Text(actionTitle)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.07),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            Color.primary.opacity(contrast == .increased ? 0.35 : 0),
+                            lineWidth: contrast == .increased ? 1 : 0
+                        )
+                    )
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.vertical, compact ? -8 : 0)
+        }
+    }
+
+    @ViewBuilder
+    private func dismissButton(compact: Bool) -> some View {
+        if let dismissAction {
+            Button {
+                dismissAction()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.vertical, compact ? -8 : 0)
+            .padding(.trailing, compact ? -10 : 0)
+            .accessibilityLabel("关闭提示")
+        }
+    }
+
+    private var resolvedSymbol: String {
+        if let symbol, !symbol.isEmpty {
+            return symbol
+        }
         switch style {
         case .info:
             return "info.circle.fill"
@@ -157,7 +227,59 @@ public struct OroCompactAlertStrip: View {
         }
     }
 
-    private var tintColor: Color {
+    private var badgeTint: Color {
+        switch style {
+        case .info:
+            return OroPalette.badgeBlue(for: colorScheme)
+        case .warning:
+            return OroPalette.badgeOrange(for: colorScheme)
+        case .error:
+            return OroPalette.badgeRed(for: colorScheme)
+        }
+    }
+}
+
+// Unified inline validation / status row for Forms and Sheets.
+public struct OroInlineNoticeRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let style: NoticeBannerStyle
+    private let message: String
+
+    public init(style: NoticeBannerStyle = .error, message: String) {
+        self.style = style
+        self.message = message
+    }
+
+    public var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: symbolName)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(accentColor)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(style == .error ? accentColor : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(style.accessibilityPrefix)：\(message)")
+    }
+
+    private var symbolName: String {
+        switch style {
+        case .info:
+            return "info.circle.fill"
+        case .warning:
+            return "exclamationmark.triangle.fill"
+        case .error:
+            return "exclamationmark.circle.fill"
+        }
+    }
+
+    private var accentColor: Color {
         switch style {
         case .info:
             return OroPalette.transitioning(for: colorScheme)
@@ -167,15 +289,130 @@ public struct OroCompactAlertStrip: View {
             return OroPalette.danger(for: colorScheme)
         }
     }
+}
 
-    private var actionFillColor: Color {
-        switch style {
+// L2 floating pill toast: uses native iOS 26 interactive Liquid Glass in the floating
+// functional layer with standard material and opaque reduced-transparency fallbacks.
+public struct OroFloatingToast: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private let toast: OroToastItem
+    private let onDismiss: @MainActor () -> Void
+
+    public init(toast: OroToastItem, onDismiss: @escaping @MainActor () -> Void) {
+        self.toast = toast
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        pillSurface
+            .contentShape(Capsule())
+            .onTapGesture { onDismiss() }
+            .gesture(
+                DragGesture(minimumDistance: 12)
+                    .onEnded { value in
+                        if value.translation.height < -14 {
+                            onDismiss()
+                        }
+                    }
+            )
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(toast.message)
+            .accessibilityHint("轻点或向上轻扫关闭")
+            .accessibilityAction(named: "关闭") {
+                onDismiss()
+            }
+    }
+
+    private var pillLabel: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbolName)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(iconColor)
+                .accessibilityHidden(true)
+
+            Text(toast.message)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(minHeight: 44)
+    }
+
+    @ViewBuilder
+    private var pillSurface: some View {
+        if reduceTransparency {
+            let opaqueSurface = colorScheme == .dark
+                ? Color(red: 0.118, green: 0.133, blue: 0.161)
+                : Color.white
+            let borderOpacity = contrast == .increased
+                ? (colorScheme == .dark ? 0.40 : 0.32)
+                : (colorScheme == .dark ? 0.22 : 0.14)
+            pillLabel
+                .background(opaqueSurface, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        (colorScheme == .dark ? Color.white : Color.black).opacity(borderOpacity),
+                        lineWidth: contrast == .increased ? 1.5 : 1
+                    )
+                )
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.14), radius: 14, y: 6)
+        } else {
+            #if compiler(>=6.2) && os(iOS)
+            if #available(iOS 26, *) {
+                pillLabel
+                    .glassEffect(.regular.interactive(), in: .capsule)
+            } else {
+                fallbackMaterialPill
+            }
+            #else
+            fallbackMaterialPill
+            #endif
+        }
+    }
+
+    private var fallbackMaterialPill: some View {
+        pillLabel
+            .background(.regularMaterial, in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    colorScheme == .dark
+                        ? Color.white.opacity(contrast == .increased ? 0.28 : 0.16)
+                        : Color.black.opacity(contrast == .increased ? 0.20 : 0.08),
+                    lineWidth: contrast == .increased ? 1 : 0.5
+                )
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 14, y: 6)
+    }
+
+    private var symbolName: String {
+        switch toast.style {
+        case .success:
+            return "checkmark.circle.fill"
         case .info:
-            return OroPalette.badgeBlue(for: colorScheme)
+            return "info.circle.fill"
         case .warning:
-            return OroPalette.badgeOrange(for: colorScheme)
+            return "exclamationmark.triangle.fill"
         case .error:
-            return OroPalette.badgeRed(for: colorScheme)
+            return "xmark.circle.fill"
+        }
+    }
+
+    private var iconColor: Color {
+        switch toast.style {
+        case .success:
+            return OroPalette.connected(for: colorScheme)
+        case .info:
+            return OroPalette.transitioning(for: colorScheme)
+        case .warning:
+            return OroPalette.warning(for: colorScheme)
+        case .error:
+            return OroPalette.danger(for: colorScheme)
         }
     }
 }

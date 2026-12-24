@@ -141,7 +141,6 @@ struct UserRulesView: View {
 
 private struct UserRuleEditorSheet: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     let existing: UserRule?
@@ -190,9 +189,7 @@ private struct UserRuleEditorSheet: View {
 
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .foregroundStyle(OroPalette.danger(for: colorScheme))
-                            .font(.footnote)
+                        OroInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
