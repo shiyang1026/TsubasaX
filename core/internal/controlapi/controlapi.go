@@ -19,7 +19,7 @@ import (
 	sgroup "github.com/sagernet/sing-box/protocol/group"
 	N "github.com/sagernet/sing/common/network"
 
-	orogroup "github.com/allrealai/oro-proxy/core/internal/group"
+	orogroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
 const (

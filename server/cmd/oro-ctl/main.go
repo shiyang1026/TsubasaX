@@ -10,12 +10,12 @@ import (
 	"os"
 	"strings"
 
-	"github.com/allrealai/oro-proxy/pkg/logging"
-	"github.com/allrealai/oro-proxy/server/internal/control/client"
-	"github.com/allrealai/oro-proxy/server/internal/control/inventory"
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
-	"github.com/allrealai/oro-proxy/server/internal/control/service"
-	"github.com/allrealai/oro-proxy/server/internal/control/sshops"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/client"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/inventory"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/service"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/sshops"
 )
 
 var (

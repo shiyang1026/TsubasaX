@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	nodeconfig "github.com/allrealai/oro-proxy/server/internal/node/config"
-	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
 
 const (

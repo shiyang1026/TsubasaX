@@ -20,8 +20,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/core/engine"
-	"github.com/allrealai/oro-proxy/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/core/engine"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
 
 func TestCheckConfigValidatesSupportedCoreFeatures(t *testing.T) {

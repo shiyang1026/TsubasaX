@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
 )
 
 const (

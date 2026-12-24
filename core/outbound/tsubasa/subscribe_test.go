@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/core/outbound/tsubasa"
+	"github.com/shiyang1026/TsubasaX/core/outbound/tsubasa"
 )
 
 func TestParseURIValidCasesAndRoundTrip(t *testing.T) {

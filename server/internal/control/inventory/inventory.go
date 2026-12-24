@@ -14,13 +14,13 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/allrealai/oro-proxy/server/internal/control/health"
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
-	"github.com/allrealai/oro-proxy/server/internal/control/sshops"
-	"github.com/allrealai/oro-proxy/server/internal/control/sub"
-	"github.com/allrealai/oro-proxy/server/internal/control/syncer"
-	"github.com/allrealai/oro-proxy/server/internal/node/peers"
-	"github.com/allrealai/oro-proxy/server/internal/node/system"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/health"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/sshops"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/sub"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/syncer"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/system"
 )
 
 type Defaults struct {

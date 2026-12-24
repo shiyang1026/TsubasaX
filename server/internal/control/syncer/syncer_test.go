@@ -9,10 +9,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
-	"github.com/allrealai/oro-proxy/server/internal/control/sshops"
-	nodeconfig "github.com/allrealai/oro-proxy/server/internal/node/config"
-	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/sshops"
+	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
 
 type mockOperator struct {

@@ -10,8 +10,8 @@ import (
 	"path"
 	"strings"
 
-	"github.com/allrealai/oro-proxy/pkg/logging"
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
 )
 
 const (

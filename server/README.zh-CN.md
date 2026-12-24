@@ -1,6 +1,6 @@
-# Oro Proxy Server
+# TsubasaX Server
 
-**Oro Proxy 服务端与控制面组件：单机节点守护工具（`oro-node`）、多节点集中控制面（`oro-control`）与双模运维命令行（`oro-ctl`）。**
+**TsubasaX 服务端与控制面组件：单机节点守护工具（`oro-node`）、多节点集中控制面（`oro-control`）与双模运维命令行（`oro-ctl`）。**
 
 [English](./README.md) · **简体中文**
 
@@ -27,14 +27,14 @@
 
 ```bash
 # 公开 GitHub Release 安装
-curl -fsSL https://github.com/allrealai/oro-proxy/releases/latest/download/install.sh \
+curl -fsSL https://github.com/shiyang1026/TsubasaX/releases/latest/download/install.sh \
   | sudo bash -s -- -- --name "US-Edge" --host "<PUBLIC_IP>"
 
 # 私有 GitHub Release 安装（需 Contents: Read-only PAT）
 export GITHUB_TOKEN="<readonly-pat>"
 curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" \
   -H "Accept: application/vnd.github.raw" \
-  "https://api.github.com/repos/allrealai/oro-proxy/contents/deploy/scripts/install.sh?ref=<TAG>" \
+  "https://api.github.com/repos/shiyang1026/TsubasaX/contents/deploy/scripts/install.sh?ref=<TAG>" \
   | sudo -E bash -s -- --version "<TAG>" -- --name "US-Edge" --host "<PUBLIC_IP>"
 
 # 自定义镜像源安装（例如 Cloudflare R2）

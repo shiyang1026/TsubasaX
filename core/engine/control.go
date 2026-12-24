@@ -29,9 +29,9 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 
-	"github.com/allrealai/oro-proxy/core/internal/controlapi"
-	orogroup "github.com/allrealai/oro-proxy/core/internal/group"
-	"github.com/allrealai/oro-proxy/core/internal/registry"
+	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
+	orogroup "github.com/shiyang1026/TsubasaX/core/internal/group"
+	"github.com/shiyang1026/TsubasaX/core/internal/registry"
 )
 
 const (

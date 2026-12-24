@@ -12,11 +12,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/allrealai/oro-proxy/pkg/logging"
-	"github.com/allrealai/oro-proxy/server/internal/node/app"
-	"github.com/allrealai/oro-proxy/server/internal/node/config"
-	"github.com/allrealai/oro-proxy/server/internal/node/peers"
-	"github.com/allrealai/oro-proxy/server/internal/node/supervisor"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/app"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/supervisor"
 )
 
 var (

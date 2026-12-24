@@ -33,9 +33,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/core/engine"
-	"github.com/allrealai/oro-proxy/core/profile"
-	"github.com/allrealai/oro-proxy/core/ruleset"
+	"github.com/shiyang1026/TsubasaX/core/engine"
+	"github.com/shiyang1026/TsubasaX/core/profile"
+	"github.com/shiyang1026/TsubasaX/core/ruleset"
 )
 
 type tagEchoOptions struct {

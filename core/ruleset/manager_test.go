@@ -17,7 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/core/ruleset"
+	"github.com/shiyang1026/TsubasaX/core/ruleset"
 )
 
 func compileTestSRS(t *testing.T, domains ...string) []byte {

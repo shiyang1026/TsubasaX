@@ -4,7 +4,7 @@ import (
 	"slices"
 	"time"
 
-	nodeconfig "github.com/allrealai/oro-proxy/server/internal/node/config"
+	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
 )
 
 const (

@@ -29,8 +29,8 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 
-	"github.com/allrealai/oro-proxy/core/engine"
-	"github.com/allrealai/oro-proxy/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/core/engine"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
 
 type syscallRawConn = syscall.RawConn

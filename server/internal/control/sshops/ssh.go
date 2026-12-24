@@ -19,7 +19,7 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
 )
 
 const (

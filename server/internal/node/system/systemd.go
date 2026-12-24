@@ -27,7 +27,7 @@ func RenderMainService(opts MainUnitOptions) string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
 	b.WriteString("Description=Oro Node Server (tsubasa-tun)\n")
-	b.WriteString("Documentation=https://github.com/allrealai/oro-proxy\n")
+	b.WriteString("Documentation=https://github.com/shiyang1026/TsubasaX\n")
 	b.WriteString("After=network-online.target oro-node-nft.service\n")
 	b.WriteString("Wants=network-online.target oro-node-nft.service\n\n")
 

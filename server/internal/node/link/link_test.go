@@ -8,9 +8,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/server/internal/node/config"
-	"github.com/allrealai/oro-proxy/server/internal/node/link"
-	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/link"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
 
 func TestBuildShareLinkSelfSignedAndACME(t *testing.T) {

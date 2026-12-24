@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
 )
 
 type ExecResult struct {

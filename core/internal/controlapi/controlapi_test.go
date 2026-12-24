@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/core/internal/controlapi"
+	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
 )
 
 func TestBuildExtensionMuxValidatesRoutes(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
-	nodeconfig "github.com/allrealai/oro-proxy/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
+	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
 )
 
 func TestRenderPlainBase64FilterAndETag(t *testing.T) {

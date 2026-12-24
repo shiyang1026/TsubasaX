@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/core/internal/group"
+	"github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
 type fakeOutbound struct {

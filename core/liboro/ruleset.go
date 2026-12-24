@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"runtime/debug"
 
-	"github.com/allrealai/oro-proxy/core/ruleset"
+	"github.com/shiyang1026/TsubasaX/core/ruleset"
 )
 
 func ValidateSRS(data []byte) error {

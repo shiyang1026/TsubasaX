@@ -12,7 +12,7 @@ import (
 	"github.com/sagernet/sing-box/service/oomkiller"
 	"github.com/sagernet/sing/common/memory"
 
-	"github.com/allrealai/oro-proxy/core/engine"
+	"github.com/shiyang1026/TsubasaX/core/engine"
 )
 
 const (

@@ -30,8 +30,8 @@ import (
 	"github.com/sagernet/sing-box/protocol/tun"
 	"github.com/sagernet/sing-box/service/oomkiller"
 
-	"github.com/allrealai/oro-proxy/core/internal/controlapi"
-	orogroup "github.com/allrealai/oro-proxy/core/internal/group"
+	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
+	orogroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
 type MemoryPressureLevel uint8

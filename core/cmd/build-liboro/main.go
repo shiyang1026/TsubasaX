@@ -64,7 +64,7 @@ func main() {
 	flag.BoolVar(&cfg.tsubasa, "tsubasa", true, "include optional tsubasa outbound plugin (PolyForm-Noncommercial-1.0.0)")
 	flag.IntVar(&cfg.androidAPI, "androidapi", 26, "minimum Android API level")
 	flag.StringVar(&cfg.iosVersion, "iosversion", "17.0", "minimum iOS deployment target")
-	flag.StringVar(&cfg.javaPkg, "javapkg", "ai.allreal.oroproxy", "Android Java package prefix")
+	flag.StringVar(&cfg.javaPkg, "javapkg", "io.github.shiyang1026.tsubasax", "Android Java package prefix")
 	flag.StringVar(&cfg.libName, "libname", "oro", "mobile shared/framework library name")
 	flag.StringVar(&cfg.gomobile, "gomobile", "", "explicit path to gomobile executable")
 	flag.Parse()
@@ -100,7 +100,7 @@ func linkerFlags(version string, debug bool) string {
 	flags := []string{
 		"-X runtime.godebugDefault=multipathtcp=0,tlssha1=1",
 		"-checklinkname=0",
-		"-X github.com/allrealai/oro-proxy/core/engine.Version=" + version,
+		"-X github.com/shiyang1026/TsubasaX/core/engine.Version=" + version,
 	}
 	if sbVer := resolveSingBoxVersion(); sbVer != "" {
 		flags = append(flags, "-X github.com/sagernet/sing-box/constant.Version="+sbVer)

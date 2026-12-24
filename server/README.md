@@ -1,6 +1,6 @@
-# Oro Proxy Server
+# TsubasaX Server
 
-**Single-node runtime wrapper (`oro-node`), multi-node control plane (`oro-control`), and dual-mode ops CLI (`oro-ctl`) for Oro Proxy.**
+**Single-node runtime wrapper (`oro-node`), multi-node control plane (`oro-control`), and dual-mode ops CLI (`oro-ctl`) for TsubasaX.**
 
 **English** · [简体中文](./README.zh-CN.md)
 
@@ -27,14 +27,14 @@ The installer verifies `SHA256SUMS`, atomically installs `/usr/local/bin/oro-nod
 
 ```bash
 # Public GitHub Release
-curl -fsSL https://github.com/allrealai/oro-proxy/releases/latest/download/install.sh \
+curl -fsSL https://github.com/shiyang1026/TsubasaX/releases/latest/download/install.sh \
   | sudo bash -s -- -- --name "US-Edge" --host "<PUBLIC_IP>"
 
 # Private GitHub Release (requires a read-only Contents PAT)
 export GITHUB_TOKEN="<readonly-pat>"
 curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" \
   -H "Accept: application/vnd.github.raw" \
-  "https://api.github.com/repos/allrealai/oro-proxy/contents/deploy/scripts/install.sh?ref=<TAG>" \
+  "https://api.github.com/repos/shiyang1026/TsubasaX/contents/deploy/scripts/install.sh?ref=<TAG>" \
   | sudo -E bash -s -- --version "<TAG>" -- --name "US-Edge" --host "<PUBLIC_IP>"
 
 # Custom mirror (e.g. Cloudflare R2)

@@ -13,7 +13,7 @@ formatters:
       simplify: true
     goimports:
       local-prefixes:
-        - github.com/allrealai/oro-proxy
+        - github.com/shiyang1026/TsubasaX
   exclusions:
     generated: lax
 

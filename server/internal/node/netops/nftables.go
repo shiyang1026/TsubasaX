@@ -6,8 +6,8 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/allrealai/oro-proxy/server/internal/node/config"
-	"github.com/allrealai/oro-proxy/server/internal/node/system"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/system"
 )
 
 const NFTTableName = "oro_node"

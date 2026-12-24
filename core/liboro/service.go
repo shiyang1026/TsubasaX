@@ -20,7 +20,7 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 
-	"github.com/allrealai/oro-proxy/core/engine"
+	"github.com/shiyang1026/TsubasaX/core/engine"
 )
 
 type BoxService struct {

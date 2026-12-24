@@ -9,8 +9,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/core/engine"
-	"github.com/allrealai/oro-proxy/core/outbound/tsubasa"
+	"github.com/shiyang1026/TsubasaX/core/engine"
+	"github.com/shiyang1026/TsubasaX/core/outbound/tsubasa"
 )
 
 func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {

@@ -24,7 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/acme"
 
-	"github.com/allrealai/oro-proxy/server/internal/node/tlsutil"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/tlsutil"
 )
 
 func TestGenerateAndInspectSelfSignedCert(t *testing.T) {

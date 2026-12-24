@@ -1,4 +1,4 @@
-module github.com/allrealai/oro-proxy/pkg/logging
+module github.com/shiyang1026/TsubasaX/pkg/logging
 
 go 1.24
 

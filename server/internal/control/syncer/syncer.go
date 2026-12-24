@@ -15,11 +15,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/allrealai/oro-proxy/pkg/logging"
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
-	"github.com/allrealai/oro-proxy/server/internal/control/sshops"
-	nodeconfig "github.com/allrealai/oro-proxy/server/internal/node/config"
-	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/sshops"
+	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
 
 const (

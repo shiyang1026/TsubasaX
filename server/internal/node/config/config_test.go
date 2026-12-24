@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
 )
 
 func TestNodeConfigValidationAndPersistence(t *testing.T) {

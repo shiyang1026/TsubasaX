@@ -17,15 +17,15 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/pkg/logging"
-	"github.com/allrealai/oro-proxy/server/internal/control/health"
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
-	"github.com/allrealai/oro-proxy/server/internal/control/service"
-	"github.com/allrealai/oro-proxy/server/internal/control/sshops"
-	"github.com/allrealai/oro-proxy/server/internal/control/store"
-	"github.com/allrealai/oro-proxy/server/internal/control/syncer"
-	nodeconfig "github.com/allrealai/oro-proxy/server/internal/node/config"
-	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/health"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/service"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/sshops"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/store"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/syncer"
+	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
 
 type stubSyncOperator struct {

@@ -10,9 +10,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/server/internal/control/api"
-	"github.com/allrealai/oro-proxy/server/internal/control/service"
-	"github.com/allrealai/oro-proxy/server/internal/control/store"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/api"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/service"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/store"
 )
 
 func TestOroCtlAPIModeAndOfflineSubRender(t *testing.T) {

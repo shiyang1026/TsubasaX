@@ -7,7 +7,7 @@ import (
 	// Ensure upstream clashapi init runs before overriding with the Oro gateway.
 	_ "github.com/sagernet/sing-box/experimental/clashapi"
 
-	"github.com/allrealai/oro-proxy/core/internal/controlapi"
+	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
 )
 
 const clashAPIEnabled = true

@@ -14,9 +14,9 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/allrealai/oro-proxy/core/engine"
-	"github.com/allrealai/oro-proxy/core/ruleset"
-	"github.com/allrealai/oro-proxy/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/core/engine"
+	"github.com/shiyang1026/TsubasaX/core/ruleset"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
 
 func main() {

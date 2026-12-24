@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/allrealai/oro-proxy/server/internal/node/config"
-	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
 
 type ShareLink struct {

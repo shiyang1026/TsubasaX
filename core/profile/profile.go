@@ -11,8 +11,8 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 
-	orogroup "github.com/allrealai/oro-proxy/core/internal/group"
-	"github.com/allrealai/oro-proxy/core/ruleset"
+	orogroup "github.com/shiyang1026/TsubasaX/core/internal/group"
+	"github.com/shiyang1026/TsubasaX/core/ruleset"
 )
 
 type (

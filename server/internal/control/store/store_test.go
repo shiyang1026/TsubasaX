@@ -6,7 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
 )
 
 func TestJSONStoreReloadsExternalProcessMutationsWithoutClobber(t *testing.T) {

@@ -26,9 +26,9 @@ import (
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 
-	"github.com/allrealai/oro-proxy/core/internal/controlapi"
-	"github.com/allrealai/oro-proxy/core/internal/registry"
-	"github.com/allrealai/oro-proxy/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
+	"github.com/shiyang1026/TsubasaX/core/internal/registry"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
 
 var Version = "dev"

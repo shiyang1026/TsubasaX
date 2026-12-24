@@ -8,7 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/allrealai/oro-proxy/server/internal/control/service"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/service"
 )
 
 func TestControlCLITokenAndVersion(t *testing.T) {

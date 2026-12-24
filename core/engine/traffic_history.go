@@ -14,7 +14,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/sys/cpu"
 
-	"github.com/allrealai/oro-proxy/core/internal/controlapi"
+	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
 )
 
 const (

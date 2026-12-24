@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/allrealai/oro-proxy/server/internal/node/system"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/system"
 )
 
 const (

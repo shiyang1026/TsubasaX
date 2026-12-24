@@ -5,7 +5,7 @@ package liboro
 import (
 	"runtime/debug"
 
-	"github.com/allrealai/oro-proxy/core/outbound/tsubasa"
+	"github.com/shiyang1026/TsubasaX/core/outbound/tsubasa"
 )
 
 func DeriveTsubasaPSK(password string) (string, error) {

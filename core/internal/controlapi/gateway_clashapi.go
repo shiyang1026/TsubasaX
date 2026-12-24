@@ -25,7 +25,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/service"
 
-	orogroup "github.com/allrealai/oro-proxy/core/internal/group"
+	orogroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
 const (

@@ -11,10 +11,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/allrealai/oro-proxy/server/internal/control/model"
-	nodeconfig "github.com/allrealai/oro-proxy/server/internal/node/config"
-	"github.com/allrealai/oro-proxy/server/internal/node/link"
-	"github.com/allrealai/oro-proxy/server/internal/node/peers"
+	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
+	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/link"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
 
 type RenderOptions struct {

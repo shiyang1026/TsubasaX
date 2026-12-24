@@ -6,7 +6,7 @@ import (
 	"log/slog"
 	"slices"
 
-	"github.com/allrealai/oro-proxy/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
 
 type rollbackEntry struct {

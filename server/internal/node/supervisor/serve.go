@@ -13,11 +13,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/allrealai/oro-proxy/pkg/logging"
-	"github.com/allrealai/oro-proxy/server/internal/node/config"
-	"github.com/allrealai/oro-proxy/server/internal/node/netops"
-	"github.com/allrealai/oro-proxy/server/internal/node/system"
-	"github.com/allrealai/oro-proxy/server/internal/node/tlsutil"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/netops"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/system"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/tlsutil"
 )
 
 const (
