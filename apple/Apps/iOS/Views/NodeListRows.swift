@@ -142,6 +142,7 @@ struct NodePoolRowView: View {
 struct PolicyGroupDetailView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
+    @State private var selectionCounter = 0
     let group: GroupSnapshotInfo
 
     private let columns = [
@@ -172,6 +173,7 @@ struct PolicyGroupDetailView: View {
                     ForEach(liveGroup.all, id: \.self) { member in
                         Button {
                             guard canSelect else { return }
+                            selectionCounter += 1
                             Task { await appState.selectOutbound(group: liveGroup.tag, outbound: member) }
                         } label: {
                             OroNodeGridTile(
@@ -183,7 +185,7 @@ struct PolicyGroupDetailView: View {
                                 isDisabled: !appState.isTunnelActive
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OroCardPressButtonStyle())
                         .disabled(!canSelect)
                     }
                 }
@@ -194,7 +196,7 @@ struct PolicyGroupDetailView: View {
         .background(OroPalette.canvasBackground(for: colorScheme))
         .navigationTitle(liveGroup.tag)
         .navigationBarTitleDisplayMode(.inline)
-        .sensoryFeedback(.selection, trigger: selectedMember)
+        .sensoryFeedback(.selection, trigger: selectionCounter)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {

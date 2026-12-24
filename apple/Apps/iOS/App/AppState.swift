@@ -21,7 +21,7 @@ enum RootTab: String, CaseIterable, Hashable, Identifiable {
         case .home:
             return "首页"
         case .nodes:
-            return "节点"
+            return "策略"
         case .observability:
             return "活动"
         case .settings:
@@ -34,7 +34,7 @@ enum RootTab: String, CaseIterable, Hashable, Identifiable {
         case .home:
             return "house"
         case .nodes:
-            return "server.rack"
+            return "square.stack.3d.up"
         case .observability:
             return "waveform.path.ecg"
         case .settings:
@@ -81,6 +81,8 @@ final class AppState {
     var pendingExternalImport: PendingExternalImport?
     var crashHistory = CrashHistoryRecord()
     var activeToast: OroToastItem?
+    var lastHapticEvent: TunnelHapticEvent?
+    var lastForegroundDate = Date()
     var lastErrorMessage: String?
     var diagnosticExportError: String?
     var exportedDiagnosticURL: URL?
@@ -97,8 +99,11 @@ final class AppState {
 
     let logger = OroLogging.logger(category: "AppState")
     let decoder = AtomicFileStore.makeDefaultDecoder()
-    private var pollingTask: Task<Void, Never>?
-    private var isForeground = true
+    var outcomeTracker = TunnelOutcomeTracker()
+    var isConfiguringVPNPreferences = false
+    var pollingGeneration: UInt64 = 0
+    var pollingTask: Task<Void, Never>?
+    var isForeground = true
     private var didBootstrap = false
     var lastDueRefreshCheckAt = Date.distantPast
     private var backgroundSaveTask: UIBackgroundTaskIdentifier = .invalid
@@ -227,6 +232,7 @@ final class AppState {
         switch phase {
         case .active:
             isForeground = true
+            lastForegroundDate = Date()
             refreshCrashHistory()
             Task {
                 if let status = try? await tunnelClient.loadExistingManager() {
@@ -273,13 +279,26 @@ extension AppState {
         }
         lastErrorMessage = nil
         vpnPermissionDenied = false
-        lifecycleState = .connecting
+        outcomeTracker.markUserConnectRequested()
+        isConfiguringVPNPreferences = true
+        defer { isConfiguringVPNPreferences = false }
+        // Only display authorizing on first-time VPN profile installation to avoid status flicker.
+        lifecycleState = hasConfiguredVPNProfile ? .connecting : .authorizing
 
         do {
             try await prepareRuntimeFilesForTunnel()
-            lifecycleState = .authorizing
-            try await tunnelClient.configureAndStart(networkSettings: config.settings.mobileNetwork)
+            try await tunnelClient.configureAndStart(
+                networkSettings: config.settings.mobileNetwork
+            ) { [weak self] in
+                guard let self else { return }
+                // Release preferences guard before startVPNTunnel() so rapid failures are never dropped.
+                isConfiguringVPNPreferences = false
+                if lifecycleState == .authorizing {
+                    lifecycleState = .connecting
+                }
+            }
             hasConfiguredVPNProfile = true
+            guard lifecycleState != .disconnected else { return }
             let currentStatus = tunnelClient.currentStatus
             let effectiveStatus: NEVPNStatus =
                 (currentStatus == .invalid || currentStatus == .disconnected) ? .connecting : currentStatus
@@ -289,16 +308,24 @@ extension AppState {
         } catch TunnelManagerError.permissionDenied {
             vpnPermissionDenied = true
             lifecycleState = .disconnected
+            emitHapticIfNeeded(lifecycleState: .disconnected, didFail: true)
             lastErrorMessage = TunnelManagerError.permissionDenied.localizedDescription
             recordAppLog(level: "warn", event: "vpn_permission_denied", message: "用户拒绝 VPN 配置权限")
         } catch {
             lifecycleState = .disconnected
+            emitHapticIfNeeded(lifecycleState: .disconnected, didFail: true)
             lastErrorMessage = error.localizedDescription
             recordAppLog(level: "error", event: "connect_failed", message: error.localizedDescription)
         }
     }
 
-    func disconnect(clearPendingChanges: Bool = true) async {
+    func disconnect(clearPendingChanges: Bool = true, userInitiated: Bool = true) async {
+        if userInitiated {
+            outcomeTracker.markUserDisconnectRequested()
+        } else {
+            outcomeTracker.clearPending()
+        }
+        telemetry.captureSessionSummaryIfNeeded(startedAt: connectedSince)
         lifecycleState = .disconnecting
         stopPolling()
         await tunnelClient.stopAndWait()
@@ -307,6 +334,8 @@ extension AppState {
             hasPendingConfigChanges = false
         }
         lifecycleState = .disconnected
+        connectedSince = nil
+        emitHapticIfNeeded(lifecycleState: .disconnected, didFail: false)
         recordAppLog(level: "info", event: "disconnect_requested", message: "用户主动断开隧道")
     }
 
@@ -314,9 +343,21 @@ extension AppState {
         guard !isTransitioning else { return }
         if isTunnelActive {
             // Keep pending-change flag until connect() succeeds so failed reconnects still warn the user.
-            await disconnect(clearPendingChanges: false)
+            await disconnect(clearPendingChanges: false, userInitiated: false)
         }
         await connect()
+    }
+
+    func handleSelectedTabChange(to newTab: RootTab) {
+        if isForeground, isTunnelActive {
+            if newTab == .home || newTab == .observability {
+                restartPollingImmediately()
+            }
+            return
+        }
+        if newTab == .observability {
+            Task { await refreshObservabilityNow() }
+        }
     }
 
     func setOutboundMode(_ mode: OutboundMode) async {
@@ -371,130 +412,5 @@ extension AppState {
         guard backgroundSaveTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundSaveTask)
         backgroundSaveTask = .invalid
-    }
-}
-
-extension AppState {
-    func handleNEStatusChange(_ neStatus: NEVPNStatus) {
-        let wasActiveOrConnecting = isTunnelActive || lifecycleState == .connecting
-            || lifecycleState == .authorizing || lifecycleState == .recovering
-        switch neStatus {
-        case .connected:
-            vpnPermissionDenied = false
-            lastErrorMessage = nil
-            hasConfiguredVPNProfile = true
-            refreshCrashHistory()
-            try? configStore.markLastGood(config)
-            connectedSince = tunnelClient.connectedDate ?? connectedSince ?? Date()
-            lifecycleState = (!isDirectPath && telemetry.linkHealth.isDegraded) ? .degraded : .connected
-            if isForeground {
-                startPollingIfNeeded()
-                Task { await refreshGroups() }
-            }
-        case .connecting:
-            lifecycleState = .connecting
-        case .reasserting:
-            lifecycleState = .recovering
-        case .disconnecting:
-            lifecycleState = .disconnecting
-            stopPolling()
-        case .disconnected, .invalid:
-            lifecycleState = .disconnected
-            connectedSince = nil
-            stopPolling()
-            telemetry.resetForDisconnect()
-            syncSelectedDefaultMember()
-            refreshCrashHistory()
-            if wasActiveOrConnecting,
-               let snapErr = stateCoordinator.readStatusSnapshot()?.lastError,
-               !snapErr.isEmpty
-            {
-                lastErrorMessage = snapErr
-            }
-            loadPersistedLogsIfEmpty(forceReload: true)
-        @unknown default:
-            lifecycleState = .disconnected
-            connectedSince = nil
-            stopPolling()
-        }
-    }
-
-    func startPollingIfNeeded() {
-        guard isForeground, isTunnelActive, pollingTask == nil else { return }
-        pollingTask = Task { [weak self] in
-            while let self, !Task.isCancelled, isForeground, isTunnelActive {
-                await pollStatusOnce()
-                if selectedTab == .observability {
-                    if observabilitySegment == .connections {
-                        await refreshConnections()
-                    } else if observabilitySegment == .logs {
-                        await refreshLogsIncremental()
-                    }
-                }
-                try? await Task.sleep(for: .milliseconds(1500))
-            }
-        }
-    }
-
-    func stopPolling() {
-        pollingTask?.cancel()
-        pollingTask = nil
-    }
-
-    func pollStatusOnce() async {
-        guard isTunnelActive else { return }
-        do {
-            let reply = try await tunnelClient.sendMessage(.status)
-            guard let json = reply.payloadJSON, let data = json.data(using: .utf8) else { return }
-            let snapshot = try decoder.decode(CoreStatusSnapshot.self, from: data)
-            telemetry.applyStatusSnapshot(snapshot)
-            let nextState: ConnectionLifecycleState =
-                (!isDirectPath && telemetry.linkHealth.isDegraded) ? .degraded : .connected
-            if lifecycleState != nextState {
-                lifecycleState = nextState
-            }
-        } catch {
-            if telemetry.recordPollFailure() {
-                recordAppLog(level: "warn", event: "ipc_status_stale", message: "扩展状态轮询连续超时")
-            }
-        }
-    }
-
-    func refreshGroups() async {
-        guard isTunnelActive else { return }
-        do {
-            let reply = try await tunnelClient.sendMessage(.groups)
-            guard let json = reply.payloadJSON, let data = json.data(using: .utf8) else { return }
-            let envelope = try decoder.decode(GroupsSnapshotEnvelope.self, from: data)
-            if let defNow = telemetry.applyGroups(envelope.groups), selectedDefaultMember != defNow {
-                selectedDefaultMember = defNow
-            }
-        } catch {
-            recordAppLog(level: "warn", event: "refresh_groups_failed", message: error.localizedDescription)
-        }
-    }
-
-    func refreshConnections() async {
-        guard isTunnelActive else { return }
-        do {
-            let reply = try await tunnelClient.sendMessage(.connections(limit: 200))
-            guard let json = reply.payloadJSON, let data = json.data(using: .utf8) else { return }
-            let parsed = try decoder.decode(ConnectionsSnapshotEnvelope.self, from: data)
-            telemetry.applyConnections(parsed)
-        } catch {
-            recordAppLog(level: "warn", event: "refresh_connections_failed", message: error.localizedDescription)
-        }
-    }
-
-    func refreshLogsIncremental() async {
-        guard isTunnelActive else { return }
-        do {
-            let reply = try await tunnelClient.sendMessage(.logs(sinceSeq: telemetry.lastLogSeq, limit: 150))
-            if let incoming = reply.logs {
-                telemetry.appendLiveLogs(incoming)
-            }
-        } catch {
-            recordAppLog(level: "warn", event: "refresh_logs_failed", message: error.localizedDescription)
-        }
     }
 }

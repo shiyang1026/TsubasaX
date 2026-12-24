@@ -2,8 +2,8 @@ import Foundation
 import Observation
 import OroShared
 
-// Isolates high-frequency 1.5s polling telemetry from configuration and navigation state
-// so views reading static config never invalidate when traffic samples tick.
+// Isolates high-frequency polling telemetry from configuration and navigation state
+// and separates slowly-changing display fields so top/control bars skip redraws on traffic ticks.
 @MainActor
 @Observable
 final class TunnelTelemetryStore {
@@ -16,8 +16,16 @@ final class TunnelTelemetryStore {
     var nodeDelays: [String: Int] = [:]
     var testingNodeTags: Set<String> = []
     var linkHealth: LinkHealthStatus = .healthy
+    var isTCPFallbackActive = false
+    var hasElevatedLoss = false
+    var displayedRTTMS: Int?
+    var channelIndicator: OroChannelIndicator?
+    var lastSessionSummary: LastSessionSummary?
     var isIPCStale = false
 
+    private var peakActiveConnections = 0
+    private var hasReceivedStatusInSession = false
+    private var hasCapturedCurrentSession = false
     private var lastUploadBytes: Int64?
     private var lastDownloadBytes: Int64?
     private var lastSampleTime: Date?
@@ -28,10 +36,6 @@ final class TunnelTelemetryStore {
     private var healthEvaluator = LinkHealthEvaluator()
     private(set) var lastLogSeq: UInt64 = 0
     private var consecutivePollFailures = 0
-
-    var isTCPFallbackActive: Bool {
-        linkHealth == .tcpFallback
-    }
 
     var latestTrafficSample: TrafficSample? {
         trafficSamples.last
@@ -51,11 +55,15 @@ final class TunnelTelemetryStore {
 
     func applyStatusSnapshot(_ snapshot: CoreStatusSnapshot) {
         consecutivePollFailures = 0
+        hasReceivedStatusInSession = true
         if isIPCStale {
             isIPCStale = false
         }
         if coreStatus != snapshot {
             coreStatus = snapshot
+        }
+        if snapshot.activeConnections > peakActiveConnections {
+            peakActiveConnections = snapshot.activeConnections
         }
         if let selected = snapshot.selectedDefault, !selected.isEmpty, resolvedDefaultNode != selected {
             resolvedDefaultNode = selected
@@ -64,10 +72,46 @@ final class TunnelTelemetryStore {
             || snapshot.selectedDefault == OroConstants.outboundDirect
         if isDirectSnapshot {
             resetLinkHealthTracking()
+            updateDisplayedHeaderMetrics(for: nil)
         } else {
-            evaluateLinkHealth(for: snapshot.primaryTsubasaTelemetry)
+            let primary = snapshot.primaryTsubasaTelemetry
+            evaluateLinkHealth(for: primary)
+            updateDisplayedHeaderMetrics(for: primary)
         }
         recordTrafficSample(uploadTotal: snapshot.uploadTotal, downloadTotal: snapshot.downloadTotal)
+    }
+
+    func captureSessionSummaryIfNeeded(startedAt: Date?, endedAt: Date = Date()) {
+        guard !hasCapturedCurrentSession else { return }
+        let down = UInt64(max(0, coreStatus.downloadTotal))
+        let up = UInt64(max(0, coreStatus.uploadTotal))
+        let peak = max(peakActiveConnections, coreStatus.activeConnections)
+        let hasTrafficOrConn = down > 0 || up > 0 || peak > 0
+        // Preserve any prior valid summary if the tunnel disconnected before the first status poll returned.
+        guard hasTrafficOrConn || (hasReceivedStatusInSession && startedAt != nil) else { return }
+        hasCapturedCurrentSession = true
+        lastSessionSummary = LastSessionSummary(
+            startedAt: startedAt ?? endedAt,
+            endedAt: endedAt,
+            downloadBytes: down,
+            uploadBytes: up,
+            peakConnections: peak
+        )
+    }
+
+    private func updateDisplayedHeaderMetrics(for primary: TsubasaOutboundTelemetry?) {
+        let nextRTT: Int? = if let rtt = primary?.rttMS, rtt > 0 {
+            Int(rtt.rounded())
+        } else {
+            nil
+        }
+        if displayedRTTMS != nextRTT {
+            displayedRTTMS = nextRTT
+        }
+        let nextChannel = OroChannelIndicator(telemetry: primary)
+        if channelIndicator != nextChannel {
+            channelIndicator = nextChannel
+        }
     }
 
     private func evaluateLinkHealth(for primary: TsubasaOutboundTelemetry?) {
@@ -87,10 +131,7 @@ final class TunnelTelemetryStore {
             lastQuiesceCount = primary.quiesceCount
             lastTsubasaBytes = totalBytes
             lastPathPackets = pathPackets
-            let nextHealth = healthEvaluator.evaluate(primary, hasTrafficProgress: true)
-            if linkHealth != nextHealth {
-                linkHealth = nextHealth
-            }
+            applyLinkHealth(healthEvaluator.evaluate(primary, hasTrafficProgress: true))
             return
         }
 
@@ -98,9 +139,20 @@ final class TunnelTelemetryStore {
         let packetsAdvanced = lastPathPackets.flatMap { prev in pathPackets.map { $0 > prev } } ?? false
         lastTsubasaBytes = totalBytes
         lastPathPackets = pathPackets
-        let nextHealth = healthEvaluator.evaluate(primary, hasTrafficProgress: bytesAdvanced || packetsAdvanced)
+        applyLinkHealth(healthEvaluator.evaluate(primary, hasTrafficProgress: bytesAdvanced || packetsAdvanced))
+    }
+
+    private func applyLinkHealth(_ nextHealth: LinkHealthStatus) {
         if linkHealth != nextHealth {
             linkHealth = nextHealth
+        }
+        let nextFallback = nextHealth == .tcpFallback
+        if isTCPFallbackActive != nextFallback {
+            isTCPFallbackActive = nextFallback
+        }
+        let nextElevated = nextHealth.hasElevatedLoss
+        if hasElevatedLoss != nextElevated {
+            hasElevatedLoss = nextElevated
         }
     }
 
@@ -110,9 +162,7 @@ final class TunnelTelemetryStore {
         lastTsubasaBytes = nil
         lastPathPackets = nil
         healthEvaluator.reset()
-        if linkHealth != .healthy {
-            linkHealth = .healthy
-        }
+        applyLinkHealth(.healthy)
     }
 
     @discardableResult
@@ -166,10 +216,15 @@ final class TunnelTelemetryStore {
     }
 
     func resetForDisconnect() {
+        peakActiveConnections = 0
+        hasReceivedStatusInSession = false
+        hasCapturedCurrentSession = false
         lastUploadBytes = nil
         lastDownloadBytes = nil
         lastSampleTime = nil
         resetLinkHealthTracking()
+        displayedRTTMS = nil
+        channelIndicator = nil
         lastLogSeq = 0
         consecutivePollFailures = 0
         isIPCStale = false
@@ -184,6 +239,7 @@ final class TunnelTelemetryStore {
 
     func resetAll() {
         resetForDisconnect()
+        lastSessionSummary = nil
         nodeDelays = [:]
     }
 

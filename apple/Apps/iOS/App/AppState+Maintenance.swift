@@ -334,7 +334,12 @@ extension AppState {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
-        await disconnect()
+        if isTunnelActive || isTransitioning {
+            await disconnect(userInitiated: false)
+        } else {
+            outcomeTracker.clearPending()
+            stopPolling()
+        }
         var vpnRemoved = true
         do {
             try await tunnelClient.removePreferences()

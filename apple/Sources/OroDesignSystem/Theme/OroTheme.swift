@@ -28,15 +28,15 @@ public enum OroLayout {
 }
 
 public enum OroPalette {
-    // Brand Oro Gold (#A16207 light / #F59E0B dark) reserved strictly for brand emphasis & selection.
+    // Glacier Blue (#006BD9 light / #419DFF dark) reserved for brand emphasis, focus & selection.
     public static func prominentBrandFill(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
-            ? Color(red: 0.706, green: 0.325, blue: 0.035)
-            : Color(red: 0.631, green: 0.384, blue: 0.027)
+            ? Color(red: 0.000, green: 0.440, blue: 0.880)
+            : Color(red: 0.000, green: 0.420, blue: 0.850)
     }
 
     public static func badgeBlue(for _: ColorScheme) -> Color {
-        Color(red: 0.008, green: 0.518, blue: 0.780)
+        Color(red: 0.000, green: 0.440, blue: 0.880)
     }
 
     public static func badgeGreen(for _: ColorScheme) -> Color {
@@ -57,8 +57,12 @@ public enum OroPalette {
 
     public static func brand(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
-            ? Color(red: 0.961, green: 0.620, blue: 0.043)
-            : Color(red: 0.631, green: 0.384, blue: 0.027)
+            ? Color(red: 0.255, green: 0.616, blue: 1.000)
+            : Color(red: 0.000, green: 0.420, blue: 0.850)
+    }
+
+    public static func powerIconOnWhite() -> Color {
+        Color(red: 0.000, green: 0.420, blue: 0.850)
     }
 
     public static func connected(for colorScheme: ColorScheme) -> Color {
@@ -68,9 +72,7 @@ public enum OroPalette {
     }
 
     public static func transitioning(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.220, green: 0.741, blue: 0.973)
-            : Color(red: 0.008, green: 0.518, blue: 0.780)
+        brand(for: colorScheme)
     }
 
     public static func warning(for colorScheme: ColorScheme) -> Color {
@@ -87,14 +89,14 @@ public enum OroPalette {
 
     public static func downloadChart(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
-            ? Color(red: 0.220, green: 0.741, blue: 0.973)
-            : Color(red: 0.008, green: 0.518, blue: 0.780)
+            ? Color(red: 0.240, green: 0.750, blue: 0.985)
+            : Color(red: 0.008, green: 0.455, blue: 0.740)
     }
 
     public static func uploadChart(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
-            ? Color(red: 0.961, green: 0.620, blue: 0.043)
-            : Color(red: 0.816, green: 0.451, blue: 0.024)
+            ? Color(red: 0.520, green: 0.640, blue: 0.990)
+            : Color(red: 0.310, green: 0.410, blue: 0.820)
     }
 
     public static func statusColor(for state: ConnectionLifecycleState, colorScheme: ColorScheme) -> Color {
@@ -123,13 +125,19 @@ public enum OroPalette {
 
     public static func canvasBackground(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
-            ? Color(red: 0.039, green: 0.047, blue: 0.063)
-            : Color(red: 0.949, green: 0.953, blue: 0.969)
+            ? Color(red: 0.035, green: 0.043, blue: 0.059)
+            : Color(red: 0.949, green: 0.955, blue: 0.972)
     }
 
     public static func cardSurface(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
-            ? Color(red: 0.118, green: 0.133, blue: 0.161).opacity(0.84)
+            ? Color(red: 0.112, green: 0.126, blue: 0.155).opacity(0.84)
+            : Color.white
+    }
+
+    public static func elevatedCardSurface(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 0.135, green: 0.153, blue: 0.188).opacity(0.86)
             : Color.white
     }
 
@@ -139,23 +147,38 @@ public enum OroPalette {
             : Color(red: 0.945, green: 0.949, blue: 0.965)
     }
 
+    public static func ambientGradientColors(
+        state: ConnectionLifecycleState,
+        isTCPFallback: Bool,
+        colorScheme: ColorScheme
+    ) -> [Color] {
+        let isDark = colorScheme == .dark
+        switch state {
+        case .connected where !isTCPFallback:
+            if isDark {
+                return [
+                    Color(red: 0.14, green: 0.48, blue: 0.88).opacity(0.28),
+                    Color(red: 0.08, green: 0.72, blue: 0.78).opacity(0.12),
+                    .clear,
+                ]
+            }
+            return [Color(red: 0.05, green: 0.48, blue: 0.88).opacity(0.11), .clear]
+        case .connected, .degraded:
+            return [warning(for: colorScheme).opacity(isDark ? 0.24 : 0.10), .clear]
+        case .connecting, .authorizing, .recovering, .disconnecting:
+            return [brand(for: colorScheme).opacity(isDark ? 0.24 : 0.10), .clear]
+        case .disconnected:
+            return [brand(for: colorScheme).opacity(isDark ? 0.12 : 0.06), .clear]
+        }
+    }
+
     public static func ambientTint(
         state: ConnectionLifecycleState,
         isTCPFallback: Bool,
         colorScheme: ColorScheme
     ) -> Color {
-        switch state {
-        case .connected:
-            return isTCPFallback
-                ? warning(for: colorScheme).opacity(colorScheme == .dark ? 0.22 : 0.10)
-                : downloadChart(for: colorScheme).opacity(colorScheme == .dark ? 0.28 : 0.11)
-        case .degraded:
-            return warning(for: colorScheme).opacity(colorScheme == .dark ? 0.24 : 0.10)
-        case .connecting, .authorizing, .recovering, .disconnecting:
-            return transitioning(for: colorScheme).opacity(colorScheme == .dark ? 0.24 : 0.10)
-        case .disconnected:
-            return brand(for: colorScheme).opacity(colorScheme == .dark ? 0.12 : 0.05)
-        }
+        ambientGradientColors(state: state, isTCPFallback: isTCPFallback, colorScheme: colorScheme)
+            .first ?? .clear
     }
 
     public static var groupedBackground: Color {

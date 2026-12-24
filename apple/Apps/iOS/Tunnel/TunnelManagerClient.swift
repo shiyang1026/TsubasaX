@@ -69,7 +69,10 @@ final class TunnelManagerClient {
         return .disconnected
     }
 
-    func configureAndStart(networkSettings: MobileNetworkSettings) async throws {
+    func configureAndStart(
+        networkSettings: MobileNetworkSettings,
+        onWillStartTunnel: (@MainActor () -> Void)? = nil
+    ) async throws {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         let activeManager = managers.first(where: { isMatchingManager($0) }) ?? NETunnelProviderManager()
 
@@ -106,6 +109,7 @@ final class TunnelManagerClient {
         }
 
         manager = activeManager
+        onWillStartTunnel?()
         try activeManager.connection.startVPNTunnel()
     }
 
@@ -197,12 +201,13 @@ final class TunnelManagerClient {
             guard let connection = notification.object as? NEVPNConnection else { return }
             let status = connection.status
             let connID = ObjectIdentifier(connection)
-            Task { @MainActor [weak self] in
+            // Observer queue is .main, so dispatch synchronously on MainActor to preserve NE event ordering.
+            MainActor.assumeIsolated {
                 guard let self else { return }
-                if let currentConn = manager?.connection, ObjectIdentifier(currentConn) != connID {
+                if let currentConn = self.manager?.connection, ObjectIdentifier(currentConn) != connID {
                     return
                 }
-                onStatusChange?(status)
+                self.onStatusChange?(status)
             }
         }
     }

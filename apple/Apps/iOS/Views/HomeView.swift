@@ -25,8 +25,26 @@ struct HomeView: View {
 
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeSheet: ActiveSheet?
     @State private var showCircuitResetConfirmation = false
+
+    private struct AmbientVisualKey: Equatable {
+        let state: ConnectionLifecycleState
+        let isTCPFallback: Bool
+    }
+
+    private var hasConfiguredDashboard: Bool {
+        appState.config.hasActiveNodes || appState.isTunnelActive || appState.isTransitioning
+    }
+
+    private var ambientKey: AmbientVisualKey {
+        AmbientVisualKey(
+            state: appState.lifecycleState,
+            isTCPFallback: appState.effectiveIsTCPFallbackActive
+        )
+    }
 
     var body: some View {
         NavigationStack {
@@ -34,30 +52,42 @@ struct HomeView: View {
                 OroPalette.canvasBackground(for: colorScheme)
                     .ignoresSafeArea()
 
-                LinearGradient(
-                    colors: [
-                        OroPalette.ambientTint(
-                            state: appState.lifecycleState,
-                            isTCPFallback: appState.effectiveIsTCPFallbackActive,
-                            colorScheme: colorScheme
-                        ),
-                        .clear,
-                    ],
-                    startPoint: .top,
-                    endPoint: .center
+                RadialGradient(
+                    colors: OroPalette.ambientGradientColors(
+                        state: appState.lifecycleState,
+                        isTCPFallback: appState.effectiveIsTCPFallbackActive,
+                        colorScheme: colorScheme
+                    ),
+                    center: UnitPoint(x: 0.5, y: -0.05),
+                    startRadius: 20,
+                    endRadius: colorScheme == .dark ? 420 : 360
                 )
-                .ignoresSafeArea()
+                .frame(height: colorScheme == .dark ? 440 : 360)
+                .ignoresSafeArea(edges: .top)
                 .allowsHitTesting(false)
+                .animation(
+                    reduceMotion ? .easeInOut(duration: 0.2) : .easeInOut(duration: 0.45),
+                    value: ambientKey
+                )
 
                 ScrollView {
                     VStack(spacing: 14) {
+                        if hasConfiguredDashboard {
+                            HomeTopBarSection(
+                                onOpenOutboundPicker: { activeSheet = .outboundPicker }
+                            )
+                        }
+
                         HomePriorityBannerSlot(
                             onOpenDiagnostics: { activeSheet = .diagnosticExport },
                             onRequestResetCircuit: { showCircuitResetConfirmation = true }
                         )
 
-                        if appState.config.hasActiveNodes || appState.isTunnelActive || appState.isTransitioning {
-                            activeDashboard
+                        if hasConfiguredDashboard {
+                            HomeControlBarSection()
+                            HomeDashboardBodySection(
+                                onOpenOutboundPicker: { activeSheet = .outboundPicker }
+                            )
                         } else {
                             HomeEmptyImportDeck(
                                 onScanQR: { activeSheet = .qrScanner },
@@ -68,12 +98,13 @@ struct HomeView: View {
                         }
                     }
                     .padding(.horizontal, OroSpacing.lg)
-                    .padding(.top, OroSpacing.sm)
+                    .padding(.top, OroSpacing.xs)
                     .padding(.bottom, OroSpacing.xxl)
                     .oroReadableWidth(OroLayout.compactReadableMaxWidth)
                 }
             }
-            .navigationTitle("Oro Proxy")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(horizontalSizeClass == .regular ? .visible : .hidden, for: .navigationBar)
             .sheet(
                 item: $activeSheet,
                 onDismiss: { appState.presentPendingVPNAuthorizationIfNeeded() },
@@ -91,70 +122,6 @@ struct HomeView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
-        }
-    }
-
-    private var activeDashboard: some View {
-        let isDirectPath = appState.isDirectPath
-        let displaySamples = appState.isTunnelActive ? appState.telemetry.trafficSamples : []
-        let displayDownload = appState.isTunnelActive
-            ? UInt64(max(0, appState.telemetry.coreStatus.downloadTotal))
-            : 0
-        let displayUpload = appState.isTunnelActive
-            ? UInt64(max(0, appState.telemetry.coreStatus.uploadTotal))
-            : 0
-        let displayConnections = appState.isTunnelActive
-            ? appState.telemetry.coreStatus.activeConnections
-            : 0
-        let displayTelemetry = (appState.isTunnelActive && !isDirectPath)
-            ? appState.telemetry.coreStatus.primaryTsubasaTelemetry
-            : nil
-        let displayMemory = appState.isTunnelActive
-            ? appState.telemetry.coreStatus.memory
-            : MemoryStatsSnapshot()
-
-        return VStack(spacing: 14) {
-            OroTunnelStatusBar(
-                state: appState.lifecycleState,
-                isTCPFallback: appState.effectiveIsTCPFallbackActive,
-                connectedSince: appState.connectedSince,
-                activeNodeCount: appState.config.activeNodes.count,
-                isTransitioning: appState.isTransitioning
-            ) {
-                Task { await appState.toggleConnection() }
-            }
-
-            OroActivityPulseCard(
-                samples: displaySamples,
-                downloadTotal: displayDownload,
-                uploadTotal: displayUpload,
-                activeConnections: displayConnections
-            ) {
-                appState.observabilitySegment = .connections
-                appState.selectedTab = .observability
-            }
-
-            OroRouteTopologyCard(
-                isActive: appState.isTunnelActive,
-                outboundMode: appState.config.settings.outboundMode,
-                outboundLabel: appState.config.settings.outboundMode == .direct
-                    ? "直连"
-                    : OutboundDisplayName.displayName(for: appState.selectedDefaultMember),
-                resolvedNodeName: isDirectPath
-                    ? "直连"
-                    : OutboundDisplayName.displayName(for: appState.currentSelectedDefaultOutbound),
-                telemetry: displayTelemetry,
-                linkHealth: (appState.isTunnelActive && !isDirectPath) ? appState.telemetry.linkHealth : .healthy,
-                memoryStats: displayMemory,
-                enableIPv6: appState.config.settings.dns.enableIPv6,
-                onSelectMode: { mode in
-                    Task { await appState.setOutboundMode(mode) }
-                },
-                onOpenOutboundPicker: { activeSheet = .outboundPicker },
-                onSpeedTest: {
-                    Task { await appState.testGroupDelay(groupTag: OroConstants.groupDefault) }
-                }
-            )
         }
     }
 
@@ -184,6 +151,163 @@ struct HomeView: View {
                     appState.presentPendingVPNAuthorizationIfNeeded()
                 }
             }
+        }
+    }
+}
+
+// Isolated Observation subviews below ensure 1.5s traffic polling only invalidates the activity
+// and topology cards while keeping top bar, control bar, and scroll chrome idle.
+private struct HomeTopBarSection: View {
+    @Environment(AppState.self) private var appState
+    let onOpenOutboundPicker: @MainActor () -> Void
+
+    var body: some View {
+        let hasNodes = appState.config.hasActiveNodes || appState.isTunnelActive
+        let title: String = if !hasNodes {
+            "未配置"
+        } else if appState.isDirectPath {
+            "直连"
+        } else {
+            OutboundDisplayName.displayName(for: appState.currentSelectedDefaultOutbound)
+        }
+        let rtt: Int? = (appState.isTunnelActive && !appState.isDirectPath)
+            ? appState.telemetry.displayedRTTMS
+            : nil
+
+        OroHomeTopBar(
+            state: appState.lifecycleState,
+            isTCPFallback: appState.effectiveIsTCPFallbackActive,
+            outboundTitle: title,
+            rttMS: rtt,
+            outboundMode: appState.config.settings.outboundMode,
+            canPickOutbound: hasNodes,
+            showModeControl: hasNodes,
+            onOpenOutboundPicker: onOpenOutboundPicker,
+            onSelectMode: { mode in
+                Task { await appState.setOutboundMode(mode) }
+            }
+        )
+    }
+}
+
+private struct HomeControlBarSection: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        let isDirectPath = appState.isDirectPath
+        let indicator: OroChannelIndicator? = (appState.isTunnelActive && !isDirectPath)
+            ? appState.telemetry.channelIndicator
+            : nil
+        let elevatedLoss = appState.isTunnelActive
+            && !isDirectPath
+            && appState.telemetry.hasElevatedLoss
+
+        OroTunnelStatusBar(
+            state: appState.lifecycleState,
+            isTCPFallback: appState.effectiveIsTCPFallbackActive,
+            connectedSince: appState.connectedSince,
+            activeNodeCount: appState.config.activeNodes.count,
+            isTransitioning: appState.isTransitioning,
+            channelIndicator: indicator,
+            enableIPv6: appState.config.settings.dns.enableIPv6,
+            hasElevatedLoss: elevatedLoss
+        ) {
+            Task { await appState.toggleConnection() }
+        }
+    }
+}
+
+private struct HomeDashboardBodySection: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let onOpenOutboundPicker: @MainActor () -> Void
+
+    private var contentTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .opacity.combined(with: .scale(scale: 0.98))
+    }
+
+    var body: some View {
+        Group {
+            if appState.isTunnelActive {
+                VStack(spacing: 14) {
+                    HomeActivitySection()
+                    HomeTopologySection()
+                }
+                .transition(contentTransition)
+            } else {
+                HomeStoppedSection(onOpenOutboundPicker: onOpenOutboundPicker)
+                    .opacity(appState.isTransitioning ? 0.62 : 1.0)
+                    .transition(contentTransition)
+            }
+        }
+        .animation(
+            reduceMotion ? .easeInOut(duration: 0.18) : .spring(duration: 0.34, bounce: 0.06),
+            value: appState.isTunnelActive
+        )
+    }
+}
+
+private struct HomeActivitySection: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        OroActivityPulseCard(
+            samples: appState.telemetry.trafficSamples,
+            downloadTotal: UInt64(max(0, appState.telemetry.coreStatus.downloadTotal)),
+            uploadTotal: UInt64(max(0, appState.telemetry.coreStatus.uploadTotal)),
+            activeConnections: appState.telemetry.coreStatus.activeConnections
+        ) {
+            appState.observabilitySegment = .connections
+            appState.selectedTab = .observability
+        }
+    }
+}
+
+private struct HomeTopologySection: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        let isDirectPath = appState.isDirectPath
+        let displayTelemetry = isDirectPath ? nil : appState.telemetry.coreStatus.primaryTsubasaTelemetry
+
+        OroRouteTopologyCard(
+            isActive: appState.isTunnelActive,
+            outboundMode: appState.config.settings.outboundMode,
+            outboundLabel: appState.config.settings.outboundMode == .direct
+                ? "直连"
+                : OutboundDisplayName.displayName(for: appState.selectedDefaultMember),
+            resolvedNodeName: isDirectPath
+                ? "直连"
+                : OutboundDisplayName.displayName(for: appState.currentSelectedDefaultOutbound),
+            telemetry: displayTelemetry,
+            linkHealth: isDirectPath ? .healthy : appState.telemetry.linkHealth,
+            memoryStats: appState.telemetry.coreStatus.memory
+        ) {
+            Task { await appState.testGroupDelay(groupTag: OroConstants.groupDefault) }
+        }
+    }
+}
+
+private struct HomeStoppedSection: View {
+    @Environment(AppState.self) private var appState
+    let onOpenOutboundPicker: @MainActor () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            if let summary = appState.telemetry.lastSessionSummary {
+                OroLastSessionCard(summary: summary, relativeReference: appState.lastForegroundDate)
+            }
+
+            OroDefaultOutboundRowCard(
+                outboundLabel: appState.config.settings.outboundMode == .direct
+                    ? "直连"
+                    : OutboundDisplayName.displayName(for: appState.selectedDefaultMember),
+                activeNodeCount: appState.config.activeNodes.count,
+                onTap: onOpenOutboundPicker
+            )
         }
     }
 }
@@ -221,7 +345,7 @@ private struct HomeEmptyImportDeck: View {
                     importRow(
                         title: "添加订阅链接",
                         symbol: "icloud.and.arrow.down.fill",
-                        tint: OroPalette.badgeGold(for: colorScheme),
+                        tint: OroPalette.prominentBrandFill(for: colorScheme),
                         action: onAddSubscription
                     )
                     Divider().padding(.leading, 54)
@@ -243,7 +367,7 @@ private struct HomeEmptyImportDeck: View {
 
             OroSurfaceCard(padding: 12) {
                 HStack {
-                    OroIconBadge("doc.on.clipboard.fill", tint: OroPalette.badgeGold(for: colorScheme))
+                    OroIconBadge("doc.on.clipboard.fill", tint: OroPalette.badgeBlue(for: colorScheme))
                     Text("剪贴板导入")
                         .font(.subheadline.weight(.medium))
                     Spacer()
@@ -285,7 +409,7 @@ private struct HomeEmptyImportDeck: View {
             .padding(.vertical, 12)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OroCardPressButtonStyle())
     }
 
     private func handleClipboardImport(_ raw: String) async {

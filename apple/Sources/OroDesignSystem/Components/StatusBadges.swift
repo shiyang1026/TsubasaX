@@ -51,6 +51,8 @@ public struct OroCapabilityBadge: View {
         Text(title)
             .font(.caption2.weight(.semibold))
             .foregroundStyle(tint)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(

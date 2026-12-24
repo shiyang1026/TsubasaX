@@ -19,6 +19,17 @@ struct RootNavigationView: View {
             }
         }
         .tint(OroPalette.brand(for: colorScheme))
+        .sensoryFeedback(trigger: appState.lastHapticEvent) { _, newValue in
+            guard let outcome = newValue?.outcome else { return nil }
+            switch outcome {
+            case .connected:
+                return .success
+            case .disconnected:
+                return .impact(flexibility: .soft, intensity: 0.50)
+            case .failed:
+                return .error
+            }
+        }
         .overlay(alignment: .top) {
             ZStack {
                 if let toast = appState.activeToast {
@@ -46,9 +57,7 @@ struct RootNavigationView: View {
             }
         }
         .onChange(of: appState.selectedTab) { _, newTab in
-            if newTab == .observability {
-                Task { await appState.refreshObservabilityNow() }
-            }
+            appState.handleSelectedTabChange(to: newTab)
         }
         .sheet(isPresented: $state.showVPNAuthorizationSheet) {
             VPNAuthorizationSheet()

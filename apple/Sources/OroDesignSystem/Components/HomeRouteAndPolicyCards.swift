@@ -1,7 +1,7 @@
 import OroShared
 import SwiftUI
 
-// Surge 6 inspired Route & Link card: mode menu, outbound picker, 3-node topology bar, and compact link stats.
+// Streamlined link topology card: semantic RTT center halo ring, speedtest trigger, and L1 link stats.
 public struct OroRouteTopologyCard: View {
     @Environment(\.colorScheme) private var colorScheme
 
@@ -12,9 +12,6 @@ public struct OroRouteTopologyCard: View {
     private let telemetry: TsubasaOutboundTelemetry?
     private let linkHealth: LinkHealthStatus
     private let memoryStats: MemoryStatsSnapshot
-    private let enableIPv6: Bool
-    private let onSelectMode: @MainActor (OutboundMode) -> Void
-    private let onOpenOutboundPicker: @MainActor () -> Void
     private let onSpeedTest: @MainActor () -> Void
 
     public init(
@@ -25,9 +22,6 @@ public struct OroRouteTopologyCard: View {
         telemetry: TsubasaOutboundTelemetry?,
         linkHealth: LinkHealthStatus = .healthy,
         memoryStats: MemoryStatsSnapshot,
-        enableIPv6: Bool,
-        onSelectMode: @escaping @MainActor (OutboundMode) -> Void,
-        onOpenOutboundPicker: @escaping @MainActor () -> Void,
         onSpeedTest: @escaping @MainActor () -> Void
     ) {
         self.isActive = isActive
@@ -37,9 +31,6 @@ public struct OroRouteTopologyCard: View {
         self.telemetry = telemetry
         self.linkHealth = linkHealth
         self.memoryStats = memoryStats
-        self.enableIPv6 = enableIPv6
-        self.onSelectMode = onSelectMode
-        self.onOpenOutboundPicker = onOpenOutboundPicker
         self.onSpeedTest = onSpeedTest
     }
 
@@ -47,7 +38,6 @@ public struct OroRouteTopologyCard: View {
         OroSurfaceCard {
             VStack(alignment: .leading, spacing: OroSpacing.md) {
                 headerRow
-                selectorRow
                 topologyStrip
                 compactFooterRow
             }
@@ -56,27 +46,20 @@ public struct OroRouteTopologyCard: View {
 
     private var headerRow: some View {
         HStack(spacing: OroSpacing.sm) {
-            Text("网络与路由")
+            Text("链路拓扑")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
-
-            if let badge = channelTag {
-                OroCapabilityBadge(badge.title, tint: badge.color)
-            }
-            if enableIPv6 {
-                OroCapabilityBadge("IPv6")
-            }
 
             Spacer()
 
             Button(action: onSpeedTest) {
                 Image(systemName: "speedometer")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(isActive ? OroPalette.downloadChart(for: colorScheme) : .secondary)
+                    .foregroundStyle(isActive ? OroPalette.brand(for: colorScheme) : .secondary)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OroCardPressButtonStyle())
             .padding(.vertical, -10)
             .padding(.trailing, -8)
             .disabled(!isActive)
@@ -84,64 +67,8 @@ public struct OroRouteTopologyCard: View {
         }
     }
 
-    private var selectorRow: some View {
-        HStack(alignment: .top, spacing: OroSpacing.lg) {
-            Menu {
-                ForEach(OutboundMode.allCases) { mode in
-                    Button {
-                        onSelectMode(mode)
-                    } label: {
-                        if mode == outboundMode {
-                            Label(mode.displayTitle, systemImage: "checkmark")
-                        } else {
-                            Text(mode.displayTitle)
-                        }
-                    }
-                }
-            } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("出站模式")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 4) {
-                        Text(outboundMode.displayTitle)
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            Button(action: onOpenOutboundPicker) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("默认出口")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 4) {
-                        Text(outboundLabel)
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
     private var topologyStrip: some View {
-        let primaryTint: Color = if !isActive {
+        let localTint: Color = if !isActive {
             .secondary.opacity(0.28)
         } else if linkHealth.isDegraded {
             OroPalette.warning(for: colorScheme)
@@ -152,25 +79,31 @@ public struct OroRouteTopologyCard: View {
             .secondary.opacity(0.24)
         } else if linkHealth.isDegraded {
             OroPalette.warning(for: colorScheme).opacity(0.75)
-        } else if colorScheme == .dark {
-            Color(red: 0.251, green: 0.541, blue: 0.996)
         } else {
-            Color(red: 0.145, green: 0.388, blue: 0.922)
+            OroPalette.brand(for: colorScheme)
         }
-        let rttLabel = formattedRTT
+        let centerTint = centerNodeTint
 
-        return VStack(spacing: 7) {
+        return VStack(spacing: 8) {
             HStack(spacing: 0) {
                 Circle()
                     .fill(isActive ? Color.primary : .secondary.opacity(0.45))
                     .frame(width: 8, height: 8)
                 Rectangle()
-                    .fill(primaryTint)
+                    .fill(localTint)
                     .frame(height: 2)
-                Circle()
-                    .strokeBorder(primaryTint, lineWidth: 2)
-                    .background(Circle().fill(OroPalette.cardSurface(for: colorScheme)))
-                    .frame(width: 10, height: 10)
+                ZStack {
+                    if isActive {
+                        Circle()
+                            .fill(centerTint.opacity(0.22))
+                            .frame(width: 18, height: 18)
+                    }
+                    Circle()
+                        .strokeBorder(centerTint, lineWidth: 2)
+                        .background(Circle().fill(OroPalette.cardSurface(for: colorScheme)))
+                        .frame(width: 10, height: 10)
+                }
+                .frame(width: 18, height: 18)
                 Rectangle()
                     .fill(remoteTint)
                     .frame(height: 2)
@@ -182,23 +115,27 @@ public struct OroRouteTopologyCard: View {
 
             HStack(spacing: 6) {
                 Text("本机")
-                    .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 4)
-                Text(midHopLabel(rtt: rttLabel))
-                    .font(.caption2.monospacedDigit().weight(.medium))
-                    .foregroundStyle(isActive ? .primary : .secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                HStack(spacing: 4) {
+                    Text(midHopChainLabel)
+                        .foregroundStyle(isActive ? .primary : .secondary)
+                    if let rtt = formattedRTT {
+                        Text("· \(rtt)")
+                            .foregroundStyle(centerTint)
+                    }
+                }
+                .fontWeight(.medium)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 Spacer(minLength: 4)
                 Text("互联网")
-                    .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: true, vertical: false)
             }
+            .font(.caption2.monospacedDigit())
         }
-        .padding(.top, 2)
         .accessibilityElement(children: .combine)
     }
 
@@ -220,17 +157,29 @@ public struct OroRouteTopologyCard: View {
 }
 
 extension OroRouteTopologyCard {
+    private var centerNodeTint: Color {
+        guard isActive else { return .secondary.opacity(0.32) }
+        if linkHealth.isDegraded {
+            return OroPalette.warning(for: colorScheme)
+        }
+        if let rtt = telemetry?.rttMS, rtt > 0 {
+            let tier = LatencyTier.classify(Int(rtt.rounded()))
+            return OroPalette.latencyColor(for: tier, colorScheme: colorScheme)
+        }
+        return OroPalette.connected(for: colorScheme)
+    }
+
     private var formattedRTT: String? {
         guard isActive, let rtt = telemetry?.rttMS, rtt > 0 else { return nil }
         return String(format: "%.0f ms", rtt)
     }
 
-    private func midHopLabel(rtt: String?) -> String {
-        let node = resolvedNodeName.isEmpty ? outboundLabel : resolvedNodeName
-        if let rtt {
-            return "\(node) · \(rtt)"
+    private var midHopChainLabel: String {
+        let resolved = resolvedNodeName.isEmpty ? outboundLabel : resolvedNodeName
+        if !outboundLabel.isEmpty, resolved != outboundLabel {
+            return "\(outboundLabel) › \(resolved)"
         }
-        return node
+        return resolved
     }
 
     private var lossSummary: String {
@@ -270,25 +219,49 @@ extension OroRouteTopologyCard {
         }
         return .secondary
     }
+}
 
-    private var channelTag: (title: String, color: Color)? {
-        guard isActive, let telemetry else { return nil }
-        if telemetry.quiesced {
-            return ("休眠", .secondary)
+// Stopped-state single-row default outbound selector card.
+public struct OroDefaultOutboundRowCard: View {
+    private let outboundLabel: String
+    private let activeNodeCount: Int
+    private let onTap: @MainActor () -> Void
+
+    public init(
+        outboundLabel: String,
+        activeNodeCount: Int,
+        onTap: @escaping @MainActor () -> Void
+    ) {
+        self.outboundLabel = outboundLabel
+        self.activeNodeCount = activeNodeCount
+        self.onTap = onTap
+    }
+
+    public var body: some View {
+        Button(action: onTap) {
+            OroSurfaceCard {
+                HStack(spacing: OroSpacing.sm) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("默认出口")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(outboundLabel)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: OroSpacing.sm)
+                    Text("\(activeNodeCount) 个节点")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
         }
-        if telemetry.activeTransport == "faketcp" {
-            return ("伪装", OroPalette.transitioning(for: colorScheme))
-        }
-        switch telemetry.channelMode {
-        case "idle":
-            return ("空闲", .secondary)
-        case "udp_streams_bbr", "udp_packet":
-            return ("UDP", OroPalette.connected(for: colorScheme))
-        case "tcp_tls", "tcp":
-            return ("兼容", OroPalette.warning(for: colorScheme))
-        default:
-            return nil
-        }
+        .buttonStyle(OroCardPressButtonStyle())
     }
 }
 
@@ -418,8 +391,8 @@ public struct OroNodeGridTile: View {
                 .strokeBorder(
                     isSelected
                         ? brand
-                        : (colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.05)),
-                    lineWidth: isSelected ? 1.5 : 0.5
+                        : (colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)),
+                    lineWidth: isSelected ? 1.5 : 0.6
                 )
         )
         .accessibilityElement(children: .combine)

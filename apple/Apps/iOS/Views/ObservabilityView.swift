@@ -26,7 +26,6 @@ struct ObservabilityView: View {
                     .pickerStyle(.segmented)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
-                    .sensoryFeedback(.selection, trigger: appState.observabilitySegment)
                 }
 
                 if appState.isTunnelActive, appState.hasPendingConfigChanges {
@@ -275,7 +274,7 @@ private struct SurgeConnectionRow: View {
         case OroConstants.outboundBlock:
             return OroPalette.badgeRed(for: colorScheme)
         default:
-            return OroPalette.badgeGold(for: colorScheme)
+            return OroPalette.badgeBlue(for: colorScheme)
         }
     }
 }

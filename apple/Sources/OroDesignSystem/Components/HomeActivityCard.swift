@@ -1,154 +1,7 @@
 import OroShared
 import SwiftUI
 
-// Surge-grade horizontal control bar: live tabular uptime on the left, crisp tactile power button on the right.
-public struct OroTunnelStatusBar: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ScaledMetric(relativeTo: .title3) private var headlineSize: CGFloat = 22
-    @State private var tapCounter = 0
-
-    private let state: ConnectionLifecycleState
-    private let isTCPFallback: Bool
-    private let connectedSince: Date?
-    private let activeNodeCount: Int
-    private let isTransitioning: Bool
-    private let onToggle: @MainActor () -> Void
-
-    public init(
-        state: ConnectionLifecycleState,
-        isTCPFallback: Bool,
-        connectedSince: Date?,
-        activeNodeCount: Int,
-        isTransitioning: Bool,
-        onToggle: @escaping @MainActor () -> Void
-    ) {
-        self.state = state
-        self.isTCPFallback = isTCPFallback
-        self.connectedSince = connectedSince
-        self.activeNodeCount = activeNodeCount
-        self.isTransitioning = isTransitioning
-        self.onToggle = onToggle
-    }
-
-    private var isActive: Bool {
-        state == .connected || state == .degraded
-    }
-
-    private var dotColor: Color {
-        if state == .connected, isTCPFallback {
-            return OroPalette.warning(for: colorScheme)
-        }
-        return OroPalette.statusColor(for: state, colorScheme: colorScheme)
-    }
-
-    public var body: some View {
-        OroSurfaceCard(padding: 15) {
-            HStack(spacing: OroSpacing.md) {
-                HStack(spacing: 12) {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 8, height: 8)
-                        .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        primaryHeadline
-                            .font(.system(size: headlineSize, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.primary)
-                            .contentTransition(.numericText())
-
-                        Text(subtitleText)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .accessibilityElement(children: .combine)
-
-                Spacer(minLength: OroSpacing.sm)
-
-                powerButton
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var primaryHeadline: some View {
-        if isActive {
-            if let since = connectedSince {
-                Text(since, style: .timer)
-            } else {
-                Text(state.displayTitle(isTCPFallback: isTCPFallback))
-            }
-        } else if isTransitioning {
-            Text(state.displayTitle(isTCPFallback: isTCPFallback))
-        } else if activeNodeCount == 0 {
-            Text("未配置")
-        } else {
-            Text("未连接")
-        }
-    }
-
-    private var subtitleText: String {
-        if isActive {
-            return state.displayTitle(isTCPFallback: isTCPFallback)
-        }
-        if isTransitioning {
-            return "正在处理"
-        }
-        if activeNodeCount == 0 {
-            return "导入节点后即可连接"
-        }
-        return "\(activeNodeCount) 个可用节点"
-    }
-
-    private var powerButton: some View {
-        let isDisabled = isTransitioning || (!isActive && activeNodeCount == 0)
-        let buttonFill: Color = if isActive {
-            colorScheme == .dark ? .white : OroPalette.connected(for: colorScheme)
-        } else if isTransitioning {
-            OroPalette.badgeBlue(for: colorScheme)
-        } else if activeNodeCount == 0 {
-            OroPalette.tileSurface(for: colorScheme)
-        } else {
-            OroPalette.brand(for: colorScheme)
-        }
-        let iconColor: Color = if isActive, colorScheme == .dark {
-            OroPalette.badgeBlue(for: colorScheme)
-        } else if !isActive, activeNodeCount == 0 {
-            .secondary
-        } else if !isActive, !isTransitioning, colorScheme == .dark {
-            .black
-        } else {
-            .white
-        }
-
-        return Button {
-            tapCounter += 1
-            onToggle()
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(buttonFill)
-                    .frame(width: 44, height: 44)
-
-                if isTransitioning {
-                    ProgressView()
-                        .tint(.white)
-                        .controlSize(.small)
-                } else {
-                    Image(systemName: "power")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(iconColor)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .disabled(isDisabled)
-        .sensoryFeedback(.impact(weight: .medium), trigger: tapCounter)
-        .accessibilityLabel(isActive ? "停止代理" : "启动代理")
-    }
-}
-
-// Surge 6 inspired Activity card: dual headline rates, bi-directional mirror pulse bar chart, and 3-column summary.
+// Activity pulse card: dual headline rates, vertical-gradient 60-bar oscilloscope, and 3-column totals.
 public struct OroActivityPulseCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .title2) private var rateNumberSize: CGFloat = 26
@@ -211,9 +64,11 @@ public struct OroActivityPulseCard: View {
                         .foregroundStyle(.tertiary)
                     Spacer()
                 }
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OroCardPressButtonStyle())
+            .padding(.vertical, -10)
         } else {
             Text("活动")
                 .font(.subheadline.weight(.medium))
@@ -249,13 +104,13 @@ public struct OroActivityPulseCard: View {
             }
             .foregroundStyle(color)
 
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(parts.number)
                     .font(.system(size: rateNumberSize, weight: .bold).monospacedDigit())
                     .foregroundStyle(.primary)
                     .contentTransition(.numericText())
                 Text(parts.unit)
-                    .font(.footnote.weight(.semibold))
+                    .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
             }
             .lineLimit(1)
@@ -272,8 +127,8 @@ public struct OroActivityPulseCard: View {
             Spacer(minLength: 4)
             if peakDown > 0 || peakUp > 0 {
                 Text(
-                    "峰值 ↓\(ByteRateFormatter.formatDecimalRate(peakDown)) "
-                        + "↑\(ByteRateFormatter.formatDecimalRate(peakUp))"
+                    "峰值 ↓\(ByteRateFormatter.formatDecimalRate(peakDown).uppercased()) "
+                        + "↑\(ByteRateFormatter.formatDecimalRate(peakUp).uppercased())"
                 )
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
@@ -316,9 +171,59 @@ public struct OroActivityPulseCard: View {
         let formatted = ByteRateFormatter.formatDecimalRate(bytesPerSec)
         let pieces = formatted.split(separator: " ", maxSplits: 1)
         if pieces.count == 2 {
-            return (String(pieces[0]), String(pieces[1]))
+            return (String(pieces[0]), String(pieces[1]).uppercased())
         }
         return (formatted, "")
+    }
+}
+
+public struct OroLastSessionCard: View {
+    private let summary: LastSessionSummary
+    private let relativeReference: Date
+
+    public init(summary: LastSessionSummary, relativeReference: Date = Date()) {
+        self.summary = summary
+        self.relativeReference = relativeReference
+    }
+
+    public var body: some View {
+        OroSurfaceCard {
+            VStack(alignment: .leading, spacing: OroSpacing.md) {
+                HStack {
+                    Text("上次会话")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(summary.formattedEndedAgo(relativeTo: relativeReference))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
+                HStack(spacing: OroSpacing.md) {
+                    metric(title: "时长", value: summary.formattedDuration)
+                    metric(
+                        title: "总流量",
+                        value: ByteRateFormatter.formatDecimalBytes(summary.totalBytes)
+                    )
+                    metric(title: "连接峰值", value: "\(summary.peakConnections)")
+                }
+            }
+        }
+    }
+
+    private func metric(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.headline.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -331,6 +236,7 @@ private struct BidirectionalPulseGraph: View {
 
     var body: some View {
         Canvas { context, size in
+            guard size.width > 0, size.height > 0 else { return }
             let midY = size.height * 0.56
             let topSpan = max(8, midY - 3)
             let bottomSpan = max(8, size.height - midY - 3)
@@ -340,35 +246,78 @@ private struct BidirectionalPulseGraph: View {
             let maxUp = max(4096.0, visible.reduce(0.0) { max($0, $1.uploadBytesPerSec) })
             let slotWidth = size.width / CGFloat(slotCount)
             let barWidth = max(1.8, slotWidth * 0.54)
+            let barRadius = min(1.0, barWidth * 0.5)
+            let barCorner = CGSize(width: barRadius, height: barRadius)
+            let dotRadius = min(0.9, barWidth * 0.5)
+            let dotCorner = CGSize(width: dotRadius, height: dotRadius)
             let offset = slotCount - visible.count
+
+            let downGradient = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [downloadColor, downloadColor.opacity(0.45)]),
+                startPoint: CGPoint(x: 0, y: 0),
+                endPoint: CGPoint(x: 0, y: midY)
+            )
+            let upGradient = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [uploadColor.opacity(0.55), uploadColor]),
+                startPoint: CGPoint(x: 0, y: midY),
+                endPoint: CGPoint(x: 0, y: size.height)
+            )
+
+            var placeholderPath = Path()
+            var activeDownPath = Path()
+            var idleDownPath = Path()
+            var activeUpPath = Path()
+            var idleUpPath = Path()
 
             for slot in 0..<slotCount {
                 let x = CGFloat(slot) * slotWidth + (slotWidth - barWidth) * 0.5
                 if slot < offset {
-                    let dotRect = CGRect(x: x, y: midY - 1.0, width: barWidth, height: 2.0)
-                    context.fill(
-                        Path(roundedRect: dotRect, cornerRadius: 0.9),
-                        with: .color(.secondary.opacity(0.18))
+                    placeholderPath.addRoundedRect(
+                        in: CGRect(x: x, y: midY - 1.0, width: barWidth, height: 2.0),
+                        cornerSize: dotCorner
                     )
                     continue
                 }
                 let sample = visible[slot - offset]
+                let isNewest = slot == slotCount - 1
                 let dnRatio = min(1.0, sample.downloadBytesPerSec / maxDown)
                 let upRatio = min(1.0, sample.uploadBytesPerSec / maxUp)
 
                 let dnHeight = max(2.2, CGFloat(dnRatio) * topSpan)
-                let dnRect = CGRect(x: x, y: midY - 1.0 - dnHeight, width: barWidth, height: dnHeight)
-                context.fill(
-                    Path(roundedRect: dnRect, cornerRadius: 1.0),
-                    with: .color(downloadColor.opacity(dnRatio > 0.01 ? 0.94 : 0.24))
-                )
+                let dnRect = CGRect(x: x, y: midY - 1.2 - dnHeight, width: barWidth, height: dnHeight)
+                if isNewest, dnRatio > 0.01 {
+                    context.fill(Path(roundedRect: dnRect, cornerRadius: barRadius), with: .color(downloadColor))
+                } else if dnRatio > 0.01 {
+                    activeDownPath.addRoundedRect(in: dnRect, cornerSize: barCorner)
+                } else {
+                    idleDownPath.addRoundedRect(in: dnRect, cornerSize: barCorner)
+                }
 
                 let upHeight = max(2.0, CGFloat(upRatio) * bottomSpan)
-                let upRect = CGRect(x: x, y: midY + 1.0, width: barWidth, height: upHeight)
-                context.fill(
-                    Path(roundedRect: upRect, cornerRadius: 1.0),
-                    with: .color(uploadColor.opacity(upRatio > 0.01 ? 0.90 : 0.22))
-                )
+                let upRect = CGRect(x: x, y: midY + 1.2, width: barWidth, height: upHeight)
+                if isNewest, upRatio > 0.01 {
+                    context.fill(Path(roundedRect: upRect, cornerRadius: barRadius), with: .color(uploadColor))
+                } else if upRatio > 0.01 {
+                    activeUpPath.addRoundedRect(in: upRect, cornerSize: barCorner)
+                } else {
+                    idleUpPath.addRoundedRect(in: upRect, cornerSize: barCorner)
+                }
+            }
+
+            if !placeholderPath.isEmpty {
+                context.fill(placeholderPath, with: .color(.secondary.opacity(0.18)))
+            }
+            if !idleDownPath.isEmpty {
+                context.fill(idleDownPath, with: .color(downloadColor.opacity(0.24)))
+            }
+            if !idleUpPath.isEmpty {
+                context.fill(idleUpPath, with: .color(uploadColor.opacity(0.22)))
+            }
+            if !activeDownPath.isEmpty {
+                context.fill(activeDownPath, with: downGradient)
+            }
+            if !activeUpPath.isEmpty {
+                context.fill(activeUpPath, with: upGradient)
             }
         }
         .accessibilityLabel("近 60 秒双向实时速率脉动图")

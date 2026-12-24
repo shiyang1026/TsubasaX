@@ -133,7 +133,7 @@ struct QuickOutboundPickerSheet: View {
                                 isDisabled: !appState.isTunnelActive
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OroCardPressButtonStyle())
                     }
                 }
                 .padding(OroSpacing.lg)

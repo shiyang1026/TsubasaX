@@ -13,7 +13,7 @@ struct VPNAuthorizationSheet: View {
                 VStack(spacing: OroSpacing.xl) {
                     OroIconBadge(
                         "lock.shield.fill",
-                        tint: OroPalette.badgeGold(for: colorScheme),
+                        tint: OroPalette.badgeBlue(for: colorScheme),
                         size: 56
                     )
                     .padding(.top, OroSpacing.lg)

@@ -1,6 +1,6 @@
 import Foundation
 
-public enum ConnectionLifecycleState: String, Codable, Sendable, Equatable {
+public enum ConnectionLifecycleState: String, Codable, Sendable, Equatable, Hashable {
     case disconnected
     case authorizing
     case connecting

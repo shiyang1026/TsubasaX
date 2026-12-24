@@ -176,7 +176,7 @@ struct ConnectionDetailSheet: View {
             )
             .opacity(isDisabled ? 0.5 : 1)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OroCardPressButtonStyle())
         .disabled(isDisabled)
     }
 

@@ -141,7 +141,7 @@ extension NodesView {
                                 isCustom: custom != nil
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OroCardPressButtonStyle())
                         .contextMenu {
                             if appState.isTunnelActive {
                                 Button("测速该组", systemImage: "speedometer") {
@@ -223,7 +223,6 @@ extension NodesView {
             }
         }
         .pickerStyle(.segmented)
-        .sensoryFeedback(.selection, trigger: tabMode)
     }
 
     @ToolbarContentBuilder

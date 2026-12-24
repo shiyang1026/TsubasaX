@@ -82,7 +82,7 @@ struct SettingsView: View {
         Section("网络") {
             Toggle(isOn: onDemandBinding) {
                 HStack(spacing: 12) {
-                    OroIconBadge("bolt.fill", tint: OroPalette.badgeGold(for: colorScheme))
+                    OroIconBadge("bolt.fill", tint: OroPalette.badgeBlue(for: colorScheme))
                     Text("按需连接")
                 }
             }
