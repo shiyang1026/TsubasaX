@@ -115,18 +115,17 @@ final class TunnelTelemetryStore {
         lastLogSeq = 0
         consecutivePollFailures = 0
         isIPCStale = false
+        coreStatus = CoreStatusSnapshot()
         resolvedDefaultNode = ""
+        groups = []
+        connections = ConnectionsSnapshotEnvelope()
+        trafficSamples = []
         testingNodeTags = []
         logs = []
     }
 
     func resetAll() {
         resetForDisconnect()
-        coreStatus = CoreStatusSnapshot()
-        groups = []
-        connections = ConnectionsSnapshotEnvelope()
-        logs = []
-        trafficSamples = []
         nodeDelays = [:]
     }
 

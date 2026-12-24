@@ -16,13 +16,42 @@ extension AppState {
     func refreshObservabilityNow() async {
         guard isTunnelActive else { return }
         switch observabilitySegment {
-        case .overview:
-            await pollStatusOnce()
-            await refreshGroups()
         case .connections:
             await refreshConnections()
         case .logs:
             await refreshLogsIncremental()
+        }
+    }
+
+    func addQuickDomainRule(host: String, outbound: String, reject: Bool) {
+        var cleaned = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("["), cleaned.hasSuffix("]"), cleaned.count >= 2 {
+            cleaned = String(cleaned.dropFirst().dropLast())
+        }
+        if let zoneIdx = cleaned.firstIndex(of: "%") {
+            cleaned = String(cleaned[..<zoneIdx])
+        }
+        guard !cleaned.isEmpty else { return }
+        let isIP = IPv4CIDR.isIPv4Literal(cleaned) || IPv4CIDR.isIPv6Literal(cleaned)
+        let kind: RuleMatcherKind = isIP ? .ipCIDR : .domain
+        let normalizedDomain = cleaned.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard isIP || !normalizedDomain.isEmpty else { return }
+        let pattern = isIP
+            ? (cleaned.contains(":") ? "\(cleaned)/128" : "\(cleaned)/32")
+            : normalizedDomain
+        config.userRules.removeAll { $0.kind == kind && $0.pattern.caseInsensitiveCompare(pattern) == .orderedSame }
+        let rule = UserRule(
+            kind: kind,
+            pattern: pattern,
+            outbound: outbound,
+            reject: reject,
+            enabled: true
+        )
+        config.userRules.insert(rule, at: 0)
+        saveConfig(requiresReconnect: true)
+        if !isTunnelActive {
+            let actionLabel = OutboundDisplayName.ruleActionTitle(reject: reject, outbound: outbound)
+            bannerMessage = "已添加规则：\(pattern) › \(actionLabel)"
         }
     }
 
@@ -354,7 +383,7 @@ extension AppState {
         selectedTab = .home
         bannerMessage = vpnRemoved
             ? "已清除系统 VPN 配置与全部本地数据"
-            : "已清除全部本地数据；系统 VPN 配置未能自动移除，请前往“设置 -> 通用 -> VPN 与设备管理”手动删除。"
+            : "已清除全部本地数据；系统 VPN 配置未能自动移除，请前往“设置 › 通用 › VPN 与设备管理”手动删除。"
     }
 
     private nonisolated func fetchRulesetData(url: URL, etag: String?) async throws -> BoundedDownloadResult {

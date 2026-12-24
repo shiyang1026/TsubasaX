@@ -1,6 +1,7 @@
 import SwiftUI
 
 public struct OroSurfaceCard<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     private let padding: CGFloat
     private let content: Content
@@ -14,14 +15,40 @@ public struct OroSurfaceCard<Content: View>: View {
         content
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(OroPalette.cardBackground, in: RoundedRectangle(cornerRadius: OroRadius.md, style: .continuous))
+            .background(
+                OroPalette.cardSurface(for: colorScheme),
+                in: RoundedRectangle(cornerRadius: OroRadius.card, style: .continuous)
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: OroRadius.md, style: .continuous)
+                RoundedRectangle(cornerRadius: OroRadius.card, style: .continuous)
                     .strokeBorder(
-                        OroPalette.hairlineSeparator.opacity(contrast == .increased ? 0.65 : 0.28),
+                        colorScheme == .dark
+                            ? Color.white.opacity(contrast == .increased ? 0.24 : 0.09)
+                            : Color.black.opacity(contrast == .increased ? 0.16 : 0.04),
                         lineWidth: contrast == .increased ? 1 : 0.5
                     )
             )
+    }
+}
+
+public struct OroIconBadge: View {
+    private let symbol: String
+    private let tint: Color
+    private let size: CGFloat
+
+    public init(_ symbol: String, tint: Color, size: CGFloat = 28) {
+        self.symbol = symbol
+        self.tint = tint
+        self.size = size
+    }
+
+    public var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.5, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(tint, in: RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
+            .accessibilityHidden(true)
     }
 }
 

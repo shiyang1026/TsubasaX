@@ -11,7 +11,6 @@ struct NetworkAndDNSSettingsView: View {
     @State private var directServer = ""
     @State private var bootstrapServer = ""
     @State private var urlTestURL = ""
-    @State private var logLevel = AppSettings.defaultLogLevel
     @State private var didLoad = false
     @State private var errorMessage: String?
 
@@ -19,10 +18,61 @@ struct NetworkAndDNSSettingsView: View {
 
     var body: some View {
         Form {
-            dnsProtocolSection
-            dnsAddressSection
-            compatibilitySection
-            diagnosticsSection
+            Section("DNS") {
+                Toggle("FakeIP", isOn: fakeIPBinding)
+                Toggle("IPv6", isOn: ipv6Binding)
+
+                Picker("远程协议", selection: remoteProtocolBinding) {
+                    Text("DoH").tag(RemoteDNSProtocol.doh)
+                    Text("DoT").tag(RemoteDNSProtocol.dot)
+                    Text("DoQ").tag(RemoteDNSProtocol.doq)
+                }
+
+                Picker("直连协议", selection: directProtocolBinding) {
+                    Text("DoH").tag(DirectDNSProtocol.doh)
+                    Text("DoT").tag(DirectDNSProtocol.dot)
+                    Text("UDP").tag(DirectDNSProtocol.udp)
+                    Text("系统").tag(DirectDNSProtocol.local)
+                }
+
+                TextField("远程服务器", text: $remoteServer)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("直连服务器", text: $directServer)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("Bootstrap IP（可选）", text: $bootstrapServer)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+
+            Section("虚拟网卡") {
+                Picker("协议栈", selection: tunStackBinding) {
+                    Text("System").tag(IOSTUNStack.system)
+                    Text("gVisor").tag(IOSTUNStack.gvisor)
+                }
+
+                Toggle("保守 MTU（1280）", isOn: conservativeMTUBinding)
+                Toggle("接管全部流量", isOn: includeAllNetworksBinding)
+
+                if appState.config.settings.mobileNetwork.includeAllNetworks {
+                    Toggle("放行局域网", isOn: excludeLocalNetworksBinding)
+                    Toggle("放行 APNs", isOn: excludeAPNsBinding)
+                }
+            }
+
+            Section("测速与日志") {
+                TextField("测速地址", text: $urlTestURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+
+                Picker("日志级别", selection: logLevelBinding) {
+                    ForEach(logLevels, id: \.self) { lvl in
+                        Text(lvl.uppercased()).tag(lvl)
+                    }
+                }
+            }
 
             if let errorMessage {
                 Section {
@@ -33,19 +83,17 @@ struct NetworkAndDNSSettingsView: View {
             }
 
             Section {
-                Button("恢复默认 DNS 与测速参数") {
-                    let defaultRemote = appState.config.settings.dns.remoteProtocol == .doq
-                        ? "dns.adguard-dns.com"
-                        : "1.1.1.1"
-                    remoteServer = defaultRemote
-                    directServer = "223.5.5.5"
-                    bootstrapServer = ""
+                Button("恢复默认参数") {
+                    let defaultDNS = DNSSettings()
+                    var defaultMobile = MobileNetworkSettings()
+                    defaultMobile.onDemandEnabled = appState.config.settings.mobileNetwork.onDemandEnabled
+                    remoteServer = defaultDNS.remoteServer
+                    directServer = defaultDNS.directServer
+                    bootstrapServer = defaultDNS.bootstrapServer
                     urlTestURL = OroConstants.defaultURLTest
-                    logLevel = AppSettings.defaultLogLevel
                     errorMessage = nil
-                    appState.config.settings.dns.remoteServer = defaultRemote
-                    appState.config.settings.dns.directServer = "223.5.5.5"
-                    appState.config.settings.dns.bootstrapServer = ""
+                    appState.config.settings.dns = defaultDNS
+                    appState.config.settings.mobileNetwork = defaultMobile
                     appState.config.settings.urlTestURL = OroConstants.defaultURLTest
                     appState.config.settings.logLevel = AppSettings.defaultLogLevel
                     appState.saveConfig(requiresReconnect: true)
@@ -61,7 +109,6 @@ struct NetworkAndDNSSettingsView: View {
             directServer = appState.config.settings.dns.directServer
             bootstrapServer = appState.config.settings.dns.bootstrapServer
             urlTestURL = appState.config.settings.urlTestURL
-            logLevel = appState.config.settings.logLevel
         }
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
@@ -70,96 +117,15 @@ struct NetworkAndDNSSettingsView: View {
         }
     }
 
-    private var dnsProtocolSection: some View {
-        Section {
-            Toggle("虚拟 IP 加速（FakeIP）", isOn: fakeIPBinding)
-            Toggle("启用 IPv6 代理", isOn: ipv6Binding)
-
-            Picker("远程 DNS 协议", selection: remoteProtocolBinding) {
-                Text("DoH").tag(RemoteDNSProtocol.doh)
-                Text("DoT").tag(RemoteDNSProtocol.dot)
-                Text("DoQ").tag(RemoteDNSProtocol.doq)
-            }
-
-            Picker("直连 DNS 协议", selection: directProtocolBinding) {
-                Text("DoH").tag(DirectDNSProtocol.doh)
-                Text("DoT").tag(DirectDNSProtocol.dot)
-                Text("UDP").tag(DirectDNSProtocol.udp)
-                Text("系统本地").tag(DirectDNSProtocol.local)
-            }
-        } header: {
-            Text("DNS 与 IPv6")
-        } footer: {
-            Text("关闭 IPv6 代理时，系统仍会接管默认 IPv6 路由并即时拦截，避免经物理网卡泄漏。")
-        }
-    }
-
-    private var dnsAddressSection: some View {
-        Section {
-            TextField("远程 DNS 主机（如 1.1.1.1）", text: $remoteServer)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            TextField("直连 DNS 主机（如 223.5.5.5）", text: $directServer)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            TextField("引导 DNS IP（留空使用系统本地）", text: $bootstrapServer)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-        } header: {
-            Text("DNS 服务器地址")
-        } footer: {
-            Text("仅填写主机名或 IP，无需协议前缀；使用 DoQ 时请填写支持 QUIC 的主机，引导 DNS 必须为纯 IP 地址。")
-        }
-    }
-
-    private var compatibilitySection: some View {
-        Section {
-            Picker("虚拟网卡协议栈", selection: tunStackBinding) {
-                Text("系统原生（推荐）").tag(IOSTUNStack.system)
-                Text("用户态兼容（gVisor）").tag(IOSTUNStack.gvisor)
-            }
-
-            Toggle("弱网保守 MTU（1280）", isOn: conservativeMTUBinding)
-            Toggle("接管全部系统流量", isOn: includeAllNetworksBinding)
-
-            if appState.config.settings.mobileNetwork.includeAllNetworks {
-                Toggle("放行局域网（隔空投送 / 投屏）", isOn: excludeLocalNetworksBinding)
-                Toggle("放行系统推送（APNs）", isOn: excludeAPNsBinding)
-            }
-        } header: {
-            Text("系统网络兼容")
-        } footer: {
-            Text(
-                "修改以上参数后需重新连接生效；开启“接管全部系统流量”时协议栈会自动切换为兼容模式。"
-                    + "如 Safari 出现分流冲突，请在系统网络设置中关闭“限制 IP 地址跟踪”或 iCloud 专用代理。"
-            )
-        }
-    }
-
-    private var diagnosticsSection: some View {
-        Section("测速与日志级别") {
-            TextField("测速地址（HTTP/HTTPS）", text: $urlTestURL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-
-            Picker("核心日志级别", selection: $logLevel) {
-                ForEach(logLevels, id: \.self) { lvl in
-                    Text(lvl.uppercased()).tag(lvl)
-                }
-            }
-        }
-    }
-
     private func save() {
         let trimmedRemote = remoteServer.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedRemote.isEmpty, !isValidHostOrIP(trimmedRemote) {
-            errorMessage = "远程 DNS 仅填写主机名或 IP，无需协议前缀或路径"
+            errorMessage = "远程 DNS 格式无效"
             return
         }
         let trimmedDirect = directServer.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedDirect.isEmpty, !isValidHostOrIP(trimmedDirect) {
-            errorMessage = "直连 DNS 仅填写主机名或 IP，无需协议前缀或路径"
+            errorMessage = "直连 DNS 格式无效"
             return
         }
         let trimmedBootstrap = bootstrapServer.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -167,7 +133,7 @@ struct NetworkAndDNSSettingsView: View {
            !IPv4CIDR.isIPv4Literal(trimmedBootstrap),
            !IPv4CIDR.isIPv6Literal(trimmedBootstrap)
         {
-            errorMessage = "引导 DNS 必须为有效的 IPv4 或 IPv6 地址"
+            errorMessage = "Bootstrap DNS 必须为纯 IP 地址"
             return
         }
         let trimmedTestURL = urlTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -186,7 +152,6 @@ struct NetworkAndDNSSettingsView: View {
         appState.config.settings.dns.directServer = trimmedDirect
         appState.config.settings.dns.bootstrapServer = trimmedBootstrap
         appState.config.settings.urlTestURL = trimmedTestURL.isEmpty ? OroConstants.defaultURLTest : trimmedTestURL
-        appState.config.settings.logLevel = logLevel
         appState.saveConfig(requiresReconnect: true)
         dismiss()
     }
@@ -308,6 +273,16 @@ extension NetworkAndDNSSettingsView {
             get: { appState.config.settings.mobileNetwork.excludeAPNs },
             set: { val in
                 appState.config.settings.mobileNetwork.excludeAPNs = val
+                appState.saveConfig(requiresReconnect: true)
+            }
+        )
+    }
+
+    private var logLevelBinding: Binding<String> {
+        Binding(
+            get: { appState.config.settings.logLevel },
+            set: { val in
+                appState.config.settings.logLevel = val
                 appState.saveConfig(requiresReconnect: true)
             }
         )

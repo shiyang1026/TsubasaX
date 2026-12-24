@@ -23,7 +23,7 @@ enum RootTab: String, CaseIterable, Hashable, Identifiable {
         case .nodes:
             return "节点"
         case .observability:
-            return "观测"
+            return "活动"
         case .settings:
             return "设置"
         }
@@ -44,7 +44,6 @@ enum RootTab: String, CaseIterable, Hashable, Identifiable {
 }
 
 enum ObservabilitySegment: String, CaseIterable, Identifiable {
-    case overview = "概览"
     case connections = "连接"
     case logs = "日志"
 
@@ -57,7 +56,7 @@ enum ObservabilitySegment: String, CaseIterable, Identifiable {
 @Observable
 final class AppState {
     var selectedTab: RootTab = .home
-    var observabilitySegment: ObservabilitySegment = .overview
+    var observabilitySegment: ObservabilitySegment = .connections
 
     var config = AppConfig()
     var lifecycleState: ConnectionLifecycleState = .disconnected

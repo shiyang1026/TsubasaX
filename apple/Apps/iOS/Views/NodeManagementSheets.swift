@@ -120,7 +120,7 @@ extension NodeDetailSheet {
     }
 
     private var baseConfigSection: some View {
-        Section {
+        Section(isEditable ? "基础配置" : "基础配置 · 订阅只读") {
             TextField("节点名称", text: $name)
                 .disabled(!isEditable)
             TextField("服务器地址（主机:端口）", text: $server)
@@ -136,12 +136,6 @@ extension NodeDetailSheet {
                 }
             }
             .disabled(!isEditable)
-        } header: {
-            Text("基础配置")
-        } footer: {
-            if !isEditable {
-                Text("该节点由订阅链接自动托管，参数将在订阅刷新时同步更新。")
-            }
         }
     }
 

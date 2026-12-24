@@ -11,42 +11,31 @@ struct VPNAuthorizationSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: OroSpacing.xl) {
-                    Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 48, weight: .medium))
-                        .foregroundStyle(OroPalette.brand(for: colorScheme))
-                        .padding(.top, OroSpacing.lg)
-                        .accessibilityHidden(true)
+                    OroIconBadge(
+                        "lock.shield.fill",
+                        tint: OroPalette.badgeGold(for: colorScheme),
+                        size: 56
+                    )
+                    .padding(.top, OroSpacing.lg)
 
-                    VStack(spacing: OroSpacing.sm) {
-                        Text("允许添加 VPN 配置")
-                            .font(.title2.weight(.semibold))
-                            .multilineTextAlignment(.center)
-
-                        Text("节点已准备就绪。点击下方按钮后，系统将弹出 VPN 授权提示，请选择“允许”并完成面容或密码验证。")
+                    VStack(spacing: 6) {
+                        Text("启用 VPN 配置")
+                            .font(.title3.weight(.semibold))
+                        Text("请在系统弹窗中点击“允许”")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
                     }
 
                     if appState.vpnPermissionDenied {
-                        OroSurfaceCard {
-                            OroNoticeBanner(
-                                style: .warning,
-                                title: "尚未获得系统 VPN 权限",
-                                message: "请再次点击下方按钮发起授权，或前往系统“设置 -> 通用 -> VPN 与设备管理”检查配置状态。"
-                            )
-                        }
+                        OroCompactAlertStrip(
+                            style: .warning,
+                            title: "请在“设置 › 通用 › VPN 与设备管理”中允许"
+                        )
                     } else if let err = appState.lastErrorMessage {
-                        OroSurfaceCard {
-                            OroNoticeBanner(
-                                style: .error,
-                                title: "连接未能完成",
-                                message: err
-                            )
-                        }
+                        OroCompactAlertStrip(style: .error, title: err)
                     }
 
-                    VStack(spacing: OroSpacing.md) {
+                    VStack(spacing: 10) {
                         Button {
                             Task { await appState.connect() }
                         } label: {
@@ -55,28 +44,28 @@ struct VPNAuthorizationSheet: View {
                                     ProgressView()
                                         .tint(.white)
                                 }
-                                Text(appState.isTransitioning ? "正在建立连接…" : "授权并立即连接")
+                                Text(appState.isTransitioning ? "连接中…" : "允许并连接")
                                     .fontWeight(.semibold)
                             }
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
+                        .tint(OroPalette.prominentBrandFill(for: colorScheme))
                         .disabled(appState.isTransitioning)
 
-                        Button("暂不连接，进入主页") {
+                        Button("稍后") {
                             dismiss()
                         }
-                        .buttonStyle(.bordered)
-                        .frame(maxWidth: .infinity)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
                     }
                 }
                 .padding(.horizontal, OroSpacing.xl)
                 .padding(.bottom, OroSpacing.xl)
-                .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
-            .navigationTitle("启用代理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

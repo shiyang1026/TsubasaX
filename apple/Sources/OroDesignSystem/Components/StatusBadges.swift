@@ -17,34 +17,22 @@ public struct LatencyBadgeView: View {
         if isTesting {
             ProgressView()
                 .controlSize(.small)
-                .frame(minWidth: 56, alignment: .center)
-                .accessibilityLabel("正在测速")
+                .frame(minWidth: 44, alignment: .trailing)
+                .accessibilityLabel("测速中")
         } else if let ms = delayMS {
             let tier = LatencyTier.classify(ms)
             let tint = OroPalette.latencyColor(for: tier, colorScheme: colorScheme)
             let label = ms > 0 ? "\(ms) ms" : "超时"
-            HStack(spacing: 3) {
-                Image(systemName: tier.symbolName)
-                    .font(.caption2.weight(.semibold))
-                    .accessibilityHidden(true)
-                Text(label)
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .contentTransition(.numericText())
-            }
-            .foregroundStyle(tint)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(tint.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(ms > 0 ? "\(ms) 毫秒，\(tier.accessibilityDescription)" : tier.accessibilityDescription)
+            Text(label)
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(tint)
+                .contentTransition(.numericText())
+                .accessibilityLabel(ms > 0 ? "\(ms) 毫秒，\(tier.accessibilityDescription)" : "超时")
         } else {
-            Text(isDisabled ? "连接后测速" : "测速")
+            Text(isDisabled ? "—" : "测速")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(isDisabled ? .tertiary : .secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(OroPalette.subtleFill, in: Capsule())
-                .accessibilityLabel(isDisabled ? "连接代理后可测速" : "测试延迟")
+                .accessibilityLabel(isDisabled ? "未测速" : "测试延迟")
         }
     }
 }
@@ -65,7 +53,10 @@ public struct OroCapabilityBadge: View {
             .foregroundStyle(tint)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(tint.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
+            .background(
+                tint.opacity(colorScheme == .dark ? 0.20 : 0.12),
+                in: RoundedRectangle(cornerRadius: OroRadius.badge, style: .continuous)
+            )
     }
 }
 
@@ -75,87 +66,84 @@ public enum NoticeBannerStyle: Sendable {
     case error
 }
 
-public struct OroNoticeBanner: View {
+// Single-row compact alert strip replacing multi-paragraph banners.
+public struct OroCompactAlertStrip: View {
     @Environment(\.colorScheme) private var colorScheme
     private let style: NoticeBannerStyle
     private let title: String
-    private let message: String
     private let actionTitle: String?
     private let action: (@MainActor () -> Void)?
-    private let secondaryActionTitle: String?
-    private let secondaryAction: (@MainActor () -> Void)?
+    private let dismissAction: (@MainActor () -> Void)?
 
     public init(
         style: NoticeBannerStyle,
         title: String,
-        message: String,
         actionTitle: String? = nil,
         action: (@MainActor () -> Void)? = nil,
-        secondaryActionTitle: String? = nil,
-        secondaryAction: (@MainActor () -> Void)? = nil
+        dismissAction: (@MainActor () -> Void)? = nil
     ) {
         self.style = style
         self.title = title
-        self.message = message
         self.actionTitle = actionTitle
         self.action = action
-        self.secondaryActionTitle = secondaryActionTitle
-        self.secondaryAction = secondaryAction
+        self.dismissAction = dismissAction
     }
 
     public var body: some View {
         let tint = tintColor
-        VStack(alignment: .leading, spacing: OroSpacing.sm) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: iconName)
-                    .foregroundStyle(tint)
-                    .font(.body.weight(.semibold))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text(message)
-                        .font(.footnote)
+        HStack(spacing: OroSpacing.sm) {
+            Image(systemName: iconName)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+
+            Text(title)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let actionTitle, let action {
+                Button {
+                    action()
+                } label: {
+                    Text(actionTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(actionFillColor, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let dismissAction {
+                Button {
+                    dismissAction()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                Spacer(minLength: 0)
-            }
-
-            if actionTitle != nil || secondaryActionTitle != nil {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: OroSpacing.sm) {
-                        actionButtons(tint: tint)
-                    }
-                    VStack(alignment: .leading, spacing: OroSpacing.sm) {
-                        actionButtons(tint: tint)
-                    }
-                }
+                .buttonStyle(.plain)
+                .padding(.trailing, -10)
+                .accessibilityLabel("关闭提示")
             }
         }
-        .padding(.vertical, 2)
-    }
-
-    @ViewBuilder
-    private func actionButtons(tint: Color) -> some View {
-        if let actionTitle, let action {
-            Button(actionTitle) {
-                action()
-            }
-            .font(.footnote.weight(.semibold))
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .tint(tint)
-        }
-        if let secondaryActionTitle, let secondaryAction {
-            Button(secondaryActionTitle) {
-                secondaryAction()
-            }
-            .font(.footnote.weight(.medium))
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 4)
+        .background(
+            tint.opacity(colorScheme == .dark ? 0.16 : 0.10),
+            in: RoundedRectangle(cornerRadius: OroRadius.tile, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: OroRadius.tile, style: .continuous)
+                .strokeBorder(tint.opacity(0.26), lineWidth: 0.5)
+        )
     }
 
     private var iconName: String {
@@ -177,6 +165,17 @@ public struct OroNoticeBanner: View {
             return OroPalette.warning(for: colorScheme)
         case .error:
             return OroPalette.danger(for: colorScheme)
+        }
+    }
+
+    private var actionFillColor: Color {
+        switch style {
+        case .info:
+            return OroPalette.badgeBlue(for: colorScheme)
+        case .warning:
+            return OroPalette.badgeOrange(for: colorScheme)
+        case .error:
+            return OroPalette.badgeRed(for: colorScheme)
         }
     }
 }

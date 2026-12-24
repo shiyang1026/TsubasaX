@@ -10,28 +10,21 @@ struct DiagnosticExportSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("将包含以下信息") {
-                    checklistRow(
-                        symbol: "checkmark.circle.fill",
-                        tint: OroPalette.connected(for: colorScheme),
-                        title: "脱敏后的配置摘要",
-                        detail: "节点名称、服务器地址、网络与分流开关（订阅路径与凭据已自动隐藏）。"
-                    )
-                    checklistRow(
-                        symbol: "checkmark.circle.fill",
-                        tint: OroPalette.connected(for: colorScheme),
-                        title: "近期运行与异常日志",
-                        detail: "主应用与网络扩展的近期脱敏日志、崩溃记录与系统版本信息。"
-                    )
+                Section("诊断包范围") {
+                    LabeledContent("包含", value: "脱敏配置 · 运行日志 · 版本")
+                    LabeledContent("已剔除", value: "密码 · PSK · 令牌 · 钥匙串")
                 }
 
-                Section("不会包含以下敏感数据") {
-                    checklistRow(
-                        symbol: "lock.shield.fill",
-                        tint: OroPalette.brand(for: colorScheme),
-                        title: "节点密码与密钥",
-                        detail: "所有节点明文密码、派生密钥（PSK）、订阅令牌与系统钥匙串凭据均被严格剔除。"
-                    )
+                if let err = appState.lastErrorMessage, !err.isEmpty {
+                    Section {
+                        OroCompactAlertStrip(
+                            style: .error,
+                            title: err,
+                            dismissAction: { appState.lastErrorMessage = nil }
+                        )
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                    }
                 }
 
                 Section {
@@ -41,17 +34,15 @@ struct DiagnosticExportSheet: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(OroPalette.prominentBrandFill(for: colorScheme))
                         .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
 
                         Button {
                             Task { await appState.exportDiagnosticBundleAsync() }
                         } label: {
                             HStack {
-                                Label(
-                                    appState.isExportingDiagnostic ? "正在重新生成…" : "重新生成最新诊断包",
-                                    systemImage: "arrow.clockwise"
-                                )
+                                Text(appState.isExportingDiagnostic ? "生成中…" : "重新生成")
                                 Spacer()
                                 if appState.isExportingDiagnostic {
                                     ProgressView()
@@ -68,19 +59,18 @@ struct DiagnosticExportSheet: View {
                                     ProgressView()
                                         .tint(.white)
                                 }
-                                Text(appState.isExportingDiagnostic ? "正在生成脱敏诊断包…" : "生成脱敏诊断包")
+                                Text(appState.isExportingDiagnostic ? "生成中…" : "生成诊断包")
                                     .fontWeight(.semibold)
                             }
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
+                        .tint(OroPalette.prominentBrandFill(for: colorScheme))
                         .disabled(appState.isExportingDiagnostic)
                         .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     }
-                } footer: {
-                    Text("诊断包单次体积上限为 20 MB，仅存储在本地缓存中，不会自动上传。")
                 }
             }
             .listStyle(.insetGrouped)
@@ -92,28 +82,5 @@ struct DiagnosticExportSheet: View {
                 }
             }
         }
-    }
-
-    private func checklistRow(
-        symbol: String,
-        tint: Color,
-        title: String,
-        detail: String
-    ) -> some View {
-        HStack(alignment: .top, spacing: OroSpacing.md) {
-            Image(systemName: symbol)
-                .foregroundStyle(tint)
-                .font(.body.weight(.semibold))
-                .padding(.top, 2)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                Text(detail)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.vertical, 2)
     }
 }

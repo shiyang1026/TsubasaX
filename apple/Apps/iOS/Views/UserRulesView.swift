@@ -15,17 +15,9 @@ struct UserRulesView: View {
         List {
             Section {
                 if appState.config.userRules.isEmpty {
-                    ContentUnavailableView(
-                        "暂无自定义规则",
-                        systemImage: "line.3.horizontal.decrease.circle",
-                        description: Text("点击右上角 + 添加域名或 IP 网段规则")
-                    )
+                    ContentUnavailableView("暂无自定义规则", systemImage: "line.3.horizontal.decrease.circle")
                 } else if items.isEmpty {
-                    ContentUnavailableView(
-                        "无匹配规则",
-                        systemImage: "magnifyingglass",
-                        description: Text("尝试调整搜索关键词")
-                    )
+                    ContentUnavailableView("无匹配规则", systemImage: "magnifyingglass")
                 } else {
                     ForEach(items) { rule in
                         ruleRow(rule)
@@ -40,9 +32,7 @@ struct UserRulesView: View {
                     })
                 }
             } header: {
-                Text("自定义规则（\(items.count)）")
-            } footer: {
-                Text("自定义规则优先于内置规则集执行，可点击编辑调整排序。受 iOS 沙盒限制，不支持按应用进程名分流。")
+                Text("规则 · \(items.count)")
             }
         }
         .listStyle(.insetGrouped)
@@ -80,7 +70,7 @@ struct UserRulesView: View {
                         .font(.subheadline.monospaced())
                         .foregroundStyle(rule.enabled ? Color.primary : Color.secondary)
                     Text(
-                        "\(ruleKindDisplayName(rule.kind)) -> "
+                        "\(ruleKindDisplayName(rule.kind)) › "
                             + OutboundDisplayName.ruleActionTitle(reject: rule.reject, outbound: rule.outbound)
                     )
                     .font(.caption)

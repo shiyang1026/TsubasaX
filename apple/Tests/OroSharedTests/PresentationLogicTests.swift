@@ -151,7 +151,9 @@ final class PresentationLogicTests: XCTestCase {
         XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(999), "999 B")
         XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(1000), "1.0 KB")
         XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(1_500_000), "1.5 MB")
+        XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(186_000_000), "186 MB")
         XCTAssertEqual(ByteRateFormatter.formatDecimalRate(2_500_000), "2.5 MB/s")
+        XCTAssertEqual(ByteRateFormatter.formatDecimalRate(65000), "65 KB/s")
     }
 
     func testRulesetStoreRemoveBackupsKeepsActiveFiles() throws {

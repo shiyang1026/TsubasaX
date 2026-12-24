@@ -4,6 +4,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showDiagnosticSheet = false
     @State private var showClearCacheConfirmation = false
     @State private var showClearAllConfirmation = false
@@ -13,8 +14,9 @@ struct SettingsView: View {
             Form {
                 routingSection
                 networkSection
-                appearanceAndDiagnosticsSection
-                aboutAndDataSection
+                generalSection
+                dataSection
+                aboutSection
             }
             .navigationTitle("设置")
             .sheet(isPresented: $showDiagnosticSheet) {
@@ -24,41 +26,38 @@ struct SettingsView: View {
                     .presentationDragIndicator(.visible)
             }
             .confirmationDialog(
-                "确认清理本地缓存与日志？",
+                "清理缓存与日志？",
                 isPresented: $showClearCacheConfirmation,
                 titleVisibility: .visible
             ) {
-                Button("清理缓存与日志", role: .destructive) {
+                Button("清理", role: .destructive) {
                     Task { await appState.clearCacheAndLogs() }
                 }
                 Button("取消", role: .cancel) {}
-            } message: {
-                Text("将清除本地日志、历史诊断包与规则集回滚备份，保留全部节点、订阅、规则及系统 VPN 配置。")
             }
             .confirmationDialog(
-                "确认清除 VPN 配置与全部本地数据？",
+                "重置所有数据与 VPN 配置？",
                 isPresented: $showClearAllConfirmation,
                 titleVisibility: .visible
             ) {
-                Button("彻底清除并重置", role: .destructive) {
+                Button("重置全部", role: .destructive) {
                     Task { await appState.clearAllLocalDataAndVPN() }
                 }
                 Button("取消", role: .cancel) {}
-            } message: {
-                Text("将移除系统“设置 -> 通用 -> VPN 与设备管理”中的 Oro Proxy 配置，并删除全部节点、订阅、规则缓存与系统钥匙串凭据。")
             }
         }
     }
 
     private var routingSection: some View {
-        Section("分流与规则") {
+        Section("分流") {
             NavigationLink {
                 UserRulesView()
             } label: {
-                HStack {
-                    Label("自定义规则", systemImage: "list.bullet.rectangle")
+                HStack(spacing: 12) {
+                    OroIconBadge("list.bullet.rectangle.fill", tint: OroPalette.badgeBlue(for: colorScheme))
+                    Text("自定义规则")
                     Spacer()
-                    Text("\(appState.config.userRules.count) 条")
+                    Text("\(appState.config.userRules.count)")
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
@@ -67,8 +66,9 @@ struct SettingsView: View {
             NavigationLink {
                 RulesetsSettingsView()
             } label: {
-                HStack {
-                    Label("内置规则集", systemImage: "square.stack.3d.down.right")
+                HStack(spacing: 12) {
+                    OroIconBadge("square.stack.3d.up.fill", tint: OroPalette.badgeGreen(for: colorScheme))
+                    Text("规则集")
                     Spacer()
                     Text(ByteRateFormatter.formatDecimalBytes(appState.rulesetCachedBytes))
                         .foregroundStyle(.secondary)
@@ -79,67 +79,93 @@ struct SettingsView: View {
     }
 
     private var networkSection: some View {
-        Section {
-            Toggle("按需自动连接", isOn: onDemandBinding)
+        Section("网络") {
+            Toggle(isOn: onDemandBinding) {
+                HStack(spacing: 12) {
+                    OroIconBadge("bolt.fill", tint: OroPalette.badgeGold(for: colorScheme))
+                    Text("按需连接")
+                }
+            }
 
             NavigationLink {
                 NetworkAndDNSSettingsView()
             } label: {
-                LabeledContent("DNS 与高级网络") {
+                HStack(spacing: 12) {
+                    OroIconBadge("globe", tint: OroPalette.badgeOrange(for: colorScheme))
+                    Text("DNS 与高级网络")
+                        .layoutPriority(1)
+                    Spacer()
                     Text(appState.config.settings.dns.remoteServer)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
-        } header: {
-            Text("网络与连接")
-        } footer: {
-            Text("开启“按需自动连接”后，系统在切换网络或唤醒时会自动恢复代理；连接酒店或校园认证 Wi-Fi 时建议先关闭。")
         }
     }
 
-    private var appearanceAndDiagnosticsSection: some View {
-        Section("外观与诊断") {
-            Picker("外观主题", selection: themeBinding) {
+    private var generalSection: some View {
+        Section("通用") {
+            Picker(selection: themeBinding) {
                 ForEach(ThemePreference.allCases) { item in
                     Text(item.displayTitle).tag(item)
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    OroIconBadge("circle.lefthalf.filled", tint: .indigo)
+                    Text("外观")
                 }
             }
 
             Button {
                 showDiagnosticSheet = true
             } label: {
-                Label("导出脱敏诊断包", systemImage: "doc.zipper")
+                HStack(spacing: 12) {
+                    OroIconBadge("doc.zipper", tint: .teal)
+                    Text("导出诊断包")
+                        .foregroundStyle(.primary)
+                }
             }
         }
     }
 
-    private var aboutAndDataSection: some View {
-        Section("数据与关于") {
-            LabeledContent("应用版本") {
-                Text(appVersionDisplay)
-                    .monospacedDigit()
-            }
-            LabeledContent("核心引擎") {
-                Text(appState.coreRuntime.version())
-                    .font(.caption.monospaced())
-                    .lineLimit(2)
-            }
-
+    private var dataSection: some View {
+        Section("数据") {
             Button {
                 showClearCacheConfirmation = true
             } label: {
-                Label("清理缓存与日志", systemImage: "eraser")
+                HStack(spacing: 12) {
+                    OroIconBadge("eraser.fill", tint: .gray)
+                    Text("清理缓存与日志")
+                        .foregroundStyle(.primary)
+                }
             }
             .disabled(appState.isBusy)
 
             Button(role: .destructive) {
                 showClearAllConfirmation = true
             } label: {
-                Label("清除 VPN 配置及全部数据", systemImage: "trash")
+                HStack(spacing: 12) {
+                    OroIconBadge("trash.fill", tint: OroPalette.badgeRed(for: colorScheme))
+                    Text("重置全部数据")
+                }
             }
             .disabled(appState.isBusy)
+        }
+    }
+
+    private var aboutSection: some View {
+        Section("关于") {
+            LabeledContent("版本") {
+                Text(appVersionDisplay)
+                    .monospacedDigit()
+            }
+            LabeledContent("核心") {
+                Text(appState.coreRuntime.version())
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+            }
         }
     }
 

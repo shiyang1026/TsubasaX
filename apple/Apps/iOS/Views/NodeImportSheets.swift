@@ -113,16 +113,12 @@ struct ImportURISheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
+                Section("节点链接或订阅文本") {
                     TextEditor(text: $uriText)
                         .font(.footnote.monospaced())
                         .frame(minHeight: 120)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                } header: {
-                    Text("节点链接或批量内容")
-                } footer: {
-                    Text("支持单条节点链接、多行批量粘贴或编码后的订阅文本。")
                 }
 
                 Section("快捷填充") {

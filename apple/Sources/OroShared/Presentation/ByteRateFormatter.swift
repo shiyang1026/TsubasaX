@@ -42,7 +42,7 @@ public enum ByteRateFormatter {
         if idx == 0 {
             return "\(Int(value)) \(units[idx])"
         }
-        return String(format: "%.1f %@", value, units[idx])
+        return value >= 10 ? String(format: "%.0f %@", value, units[idx]) : String(format: "%.1f %@", value, units[idx])
     }
 
     public static func formatDecimalBytes(_ bytes: UInt64) -> String {
@@ -56,6 +56,6 @@ public enum ByteRateFormatter {
         if idx == 0 {
             return "\(bytes) B"
         }
-        return String(format: "%.1f %@", value, units[idx])
+        return value >= 10 ? String(format: "%.0f %@", value, units[idx]) : String(format: "%.1f %@", value, units[idx])
     }
 }
