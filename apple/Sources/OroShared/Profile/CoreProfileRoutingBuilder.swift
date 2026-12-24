@@ -33,7 +33,7 @@ enum CoreProfileRoutingBuilder {
         config: AppConfig,
         ruleSetTags: Set<String>,
         isIOS: Bool
-    ) throws -> [String: Any] {
+    ) throws -> (document: [String: Any], localDNSTag: String) {
         let dns = config.settings.dns
         var servers: [[String: Any]] = []
 
@@ -48,6 +48,11 @@ enum CoreProfileRoutingBuilder {
         }
 
         servers.append(buildDirectDNSServer(dns: dns))
+        let localDNSTag = resolveLocalDNSTag(
+            bootstrap: bootstrap,
+            directProtocol: dns.directProtocol,
+            servers: &servers
+        )
         servers.append(buildRemoteDNSServer(dns: dns))
 
         let fakeIPEnabled = !dns.disableFakeIP
@@ -63,7 +68,12 @@ enum CoreProfileRoutingBuilder {
             servers.append(fakeIP)
         }
 
-        let rules = buildDNSRules(config: config, ruleSetTags: ruleSetTags, fakeIPEnabled: fakeIPEnabled)
+        let rules = buildDNSRules(
+            config: config,
+            ruleSetTags: ruleSetTags,
+            fakeIPEnabled: fakeIPEnabled,
+            localDNSTag: localDNSTag
+        )
         var doc: [String: Any] = [
             "servers": servers,
             "rules": rules,
@@ -74,33 +84,56 @@ enum CoreProfileRoutingBuilder {
         if isIOS {
             doc["cache_capacity"] = OroConstants.defaultIOSDNSCacheCapacity
         }
-        return doc
+        return (doc, localDNSTag)
+    }
+
+    struct RouteBuildContext {
+        let declaredOutbounds: Set<String>
+        let ruleSets: [[String: Any]]
+        let ruleSetTags: Set<String>
+        let localDNSTag: String
+        let isIOS: Bool
     }
 
     static func buildRoute(
         config: AppConfig,
-        declaredOutbounds: Set<String>,
-        ruleSets: [[String: Any]],
-        ruleSetTags: Set<String>,
-        isIOS: Bool
+        context: RouteBuildContext
     ) throws -> [String: Any] {
         var rules: [[String: Any]] = []
 
         // Place IPv6 reject before sniff so sing-box PreMatch rejects IPv6 at L3 (SYN -> RST+ACK,
         // UDP -> ICMPv6 Port Unreachable) without completing a local TCP handshake on system stack.
-        if isIOS, !config.settings.dns.enableIPv6 {
+        if context.isIOS, !config.settings.dns.enableIPv6 {
             rules.append(["ip_version": 6, "action": "reject"])
         }
 
         rules.append(contentsOf: [
             ["action": "sniff", "sniffer": ["tls", "http", "quic", "dns"]],
             ["protocol": "dns", "action": "hijack-dns"],
+            [
+                "clash_mode": "Direct",
+                "domain_suffix": OroConstants.localDomainSuffixes,
+                "action": "resolve",
+                "server": context.localDNSTag,
+            ],
             ["clash_mode": "Direct", "outbound": OroConstants.outboundDirect],
+            ["clash_mode": "Global", "ip_is_private": true, "outbound": OroConstants.outboundDirect],
+            [
+                "clash_mode": "Global",
+                "domain_suffix": OroConstants.localDomainSuffixes,
+                "action": "resolve",
+                "server": context.localDNSTag,
+            ],
+            [
+                "clash_mode": "Global",
+                "domain_suffix": OroConstants.localDomainSuffixes,
+                "outbound": OroConstants.outboundDirect,
+            ],
             ["clash_mode": "Global", "outbound": OroConstants.groupDefault],
         ])
 
         for rule in config.userRules where rule.enabled {
-            if isIOS, rule.kind == .processName {
+            if context.isIOS, rule.kind == .processName {
                 throw ProfileGeneratorError.unsupportedProcessRuleOnIOS
             }
             let pattern = rule.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -112,7 +145,7 @@ enum CoreProfileRoutingBuilder {
                 entry["action"] = "reject"
             } else {
                 let target = rule.outbound.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !target.isEmpty, declaredOutbounds.contains(target) else {
+                guard !target.isEmpty, context.declaredOutbounds.contains(target) else {
                     throw ProfileGeneratorError.invalidUserRule("未知出站策略：\(target)")
                 }
                 entry["outbound"] = target
@@ -121,14 +154,20 @@ enum CoreProfileRoutingBuilder {
         }
 
         rules.append(["ip_is_private": true, "outbound": OroConstants.outboundDirect])
+        rules.append([
+            "domain_suffix": OroConstants.localDomainSuffixes,
+            "action": "resolve",
+            "server": context.localDNSTag,
+        ])
+        rules.append(["domain_suffix": OroConstants.localDomainSuffixes, "outbound": OroConstants.outboundDirect])
 
-        if ruleSetTags.contains(OroConstants.rulesetGeositeAI) {
+        if context.ruleSetTags.contains(OroConstants.rulesetGeositeAI) {
             rules.append(["rule_set": [OroConstants.rulesetGeositeAI], "outbound": OroConstants.groupAI])
         }
 
         var cnSets: [String] = []
-        if ruleSetTags.contains(OroConstants.rulesetGeositeCN) { cnSets.append(OroConstants.rulesetGeositeCN) }
-        if ruleSetTags.contains(OroConstants.rulesetGeoIPCN) { cnSets.append(OroConstants.rulesetGeoIPCN) }
+        if context.ruleSetTags.contains(OroConstants.rulesetGeositeCN) { cnSets.append(OroConstants.rulesetGeositeCN) }
+        if context.ruleSetTags.contains(OroConstants.rulesetGeoIPCN) { cnSets.append(OroConstants.rulesetGeoIPCN) }
         if !cnSets.isEmpty {
             rules.append(["rule_set": cnSets, "outbound": OroConstants.groupDirectCN])
         }
@@ -138,12 +177,12 @@ enum CoreProfileRoutingBuilder {
             "final": OroConstants.groupDefault,
             "default_domain_resolver": OroConstants.dnsBootstrap,
         ]
-        if !isIOS {
+        if !context.isIOS {
             route["find_process"] = true
             route["auto_detect_interface"] = true
         }
-        if !ruleSets.isEmpty {
-            route["rule_set"] = ruleSets
+        if !context.ruleSets.isEmpty {
+            route["rule_set"] = context.ruleSets
         }
         return route
     }
@@ -166,17 +205,51 @@ enum CoreProfileRoutingBuilder {
 }
 
 extension CoreProfileRoutingBuilder {
+    private static func resolveLocalDNSTag(
+        bootstrap: String,
+        directProtocol: DirectDNSProtocol,
+        servers: inout [[String: Any]]
+    ) -> String {
+        if bootstrap.isEmpty {
+            return OroConstants.dnsBootstrap
+        }
+        if directProtocol == .local {
+            return OroConstants.dnsDirect
+        }
+        // Ensure LAN/mDNS domains still resolve via the OS/local resolver when bootstrap is an explicit IP.
+        servers.append(["type": "local", "tag": OroConstants.dnsLocal])
+        return OroConstants.dnsLocal
+    }
+
     private static func buildDNSRules(
         config: AppConfig,
         ruleSetTags: Set<String>,
-        fakeIPEnabled: Bool
+        fakeIPEnabled: Bool,
+        localDNSTag: String
     ) -> [[String: Any]] {
         let queryTypes = config.settings.dns.enableIPv6 ? ["A", "AAAA"] : ["A"]
-        var rules: [[String: Any]] = [
-            ["clash_mode": "Direct", "server": OroConstants.dnsDirect],
-        ]
+        var rules: [[String: Any]] = []
+        if localDNSTag != OroConstants.dnsDirect {
+            rules.append([
+                "clash_mode": "Direct",
+                "domain_suffix": OroConstants.localDomainSuffixes,
+                "server": localDNSTag,
+            ])
+        }
+        rules.append(["clash_mode": "Direct", "server": OroConstants.dnsDirect])
+        // Keep localhost and LAN/mDNS domains local even in Global mode so they never hit remote DNS or FakeIP.
+        rules.append([
+            "clash_mode": "Global",
+            "domain_suffix": OroConstants.localDomainSuffixes,
+            "server": localDNSTag,
+        ])
         if fakeIPEnabled {
-            rules.append(["clash_mode": "Global", "query_type": queryTypes, "server": OroConstants.dnsFakeIP])
+            rules.append([
+                "clash_mode": "Global",
+                "query_type": queryTypes,
+                "server": OroConstants.dnsFakeIP,
+                "rewrite_ttl": OroConstants.defaultFakeIPTTL,
+            ])
         }
         rules.append(["clash_mode": "Global", "server": OroConstants.dnsRemote])
 
@@ -194,6 +267,7 @@ extension CoreProfileRoutingBuilder {
                 var fakeMatcher = matcher
                 fakeMatcher["query_type"] = queryTypes
                 fakeMatcher["server"] = OroConstants.dnsFakeIP
+                fakeMatcher["rewrite_ttl"] = OroConstants.defaultFakeIPTTL
                 matcher["server"] = OroConstants.dnsRemote
                 rules.append(fakeMatcher)
                 rules.append(matcher)
@@ -203,11 +277,18 @@ extension CoreProfileRoutingBuilder {
             }
         }
 
+        // Resolve LAN/mDNS domains via OS/local DNS so they never receive FakeIPs or leak to public resolvers.
+        rules.append(["domain_suffix": OroConstants.localDomainSuffixes, "server": localDNSTag])
+
         if ruleSetTags.contains(OroConstants.rulesetGeositeCN) {
             rules.append(["rule_set": [OroConstants.rulesetGeositeCN], "server": OroConstants.dnsDirect])
         }
         if fakeIPEnabled {
-            rules.append(["query_type": queryTypes, "server": OroConstants.dnsFakeIP])
+            rules.append([
+                "query_type": queryTypes,
+                "server": OroConstants.dnsFakeIP,
+                "rewrite_ttl": OroConstants.defaultFakeIPTTL,
+            ])
         }
         return rules
     }

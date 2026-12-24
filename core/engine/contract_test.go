@@ -755,6 +755,9 @@ func TestContractFakeIPSniffAndDesktopProcessMatch(t *testing.T) {
 			{Tag: "node-default", Raw: json.RawMessage(`{"type":"tag-echo","label":"node-default"}`)},
 			{Tag: "node-ai", Raw: json.RawMessage(`{"type":"tag-echo","label":"node-ai"}`)},
 		},
+		UserRules: []profile.UserRule{
+			{DomainSuffix: []string{"vpn.internal"}, Outbound: profile.GroupAI},
+		},
 		RuleSets: rsMgr.RuleSetOptions(),
 		DNS: profile.DNSConfig{
 			DisableFakeIP:  false,
@@ -788,22 +791,96 @@ func TestContractFakeIPSniffAndDesktopProcessMatch(t *testing.T) {
 	code, _ = authedJSONRequest(t, client, http.MethodPut, baseURL+"/proxies/"+url.PathEscape(profile.GroupAI), token, []byte(`{"name":"node-ai"}`))
 	require.Equal(t, http.StatusNoContent, code)
 
-	// Query FakeIP DNS via Clash API /dns/query for non-CN domain: must return an address in 198.18.0.0/15.
-	code, dnsBody := authedJSONRequest(t, client, http.MethodGet, baseURL+"/dns/query?name=openai.com&type=A", token, nil)
-	require.Equal(t, http.StatusOK, code, "dns query response: %s", string(dnsBody))
-	var dnsResp struct {
-		Answer []struct {
-			Data string `json:"data"`
-		} `json:"Answer"`
+	// Query FakeIP DNS via Clash API /dns/query for non-CN domain: must return an address in 198.18.0.0/15 with short TTL.
+	queryDNS := func(name string) (netip.Addr, uint32) {
+		t.Helper()
+		qCode, qBody := authedJSONRequest(t, client, http.MethodGet, baseURL+"/dns/query?name="+url.QueryEscape(name)+"&type=A", token, nil)
+		require.Equal(t, http.StatusOK, qCode, "dns query response for %s: %s", name, string(qBody))
+		var dnsResp struct {
+			Answer []struct {
+				TTL  uint32 `json:"TTL"`
+				Data string `json:"data"`
+			} `json:"Answer"`
+		}
+		require.NoError(t, json.Unmarshal(qBody, &dnsResp))
+		require.NotEmpty(t, dnsResp.Answer, "expected non-empty DNS answer for %s: %s", name, string(qBody))
+		addr, parseErr := netip.ParseAddr(dnsResp.Answer[0].Data)
+		require.NoError(t, parseErr)
+		return addr, dnsResp.Answer[0].TTL
 	}
-	require.NoError(t, json.Unmarshal(dnsBody, &dnsResp))
-	require.NotEmpty(t, dnsResp.Answer)
-	fakeIP, err := netip.ParseAddr(dnsResp.Answer[0].Data)
-	require.NoError(t, err)
+
 	fakePrefix := netip.MustParsePrefix(profile.DefaultFakeIPv4)
+	fakeIP, fakeTTL := queryDNS("openai.com")
 	assert.True(t, fakePrefix.Contains(fakeIP), "expected FakeIP in %s, got %s", fakePrefix, fakeIP)
+	assert.Equal(t, profile.DefaultFakeIPTTL, fakeTTL, "FakeIP response TTL must be rewritten to %d", profile.DefaultFakeIPTTL)
+
+	// User custom rule for vpn.internal must take precedence over built-in local domain bypass.
+	vpnFakeIP, vpnTTL := queryDNS("vpn.internal")
+	assert.True(t, fakePrefix.Contains(vpnFakeIP), "expected FakeIP for user-overridden vpn.internal, got %s", vpnFakeIP)
+	assert.Equal(t, profile.DefaultFakeIPTTL, vpnTTL)
+
+	// Built-in local domain must bypass FakeIP and resolve via local DNS (not 198.18.0.0/15).
+	if runtime.GOOS != "windows" {
+		localIP, _ := queryDNS("localhost")
+		assert.False(t, fakePrefix.Contains(localIP), "localhost must bypass FakeIP, got %s", localIP)
+		assert.True(t, localIP.IsLoopback(), "localhost must resolve to loopback, got %s", localIP)
+	}
 
 	proxyAddr := fmt.Sprintf("127.0.0.1:%d", mixedPort)
+	assert.Equal(t, "VIA:node-ai", proxyConnectAndReadBanner(t, proxyAddr, "vpn.internal:443", nil))
+
+	// Explicit unreachable bootstrap IP must not hijack mixed-in direct resolution of local domains (resolved via dns-local).
+	if runtime.GOOS != "windows" {
+		localEchoLn, lnErr := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, lnErr)
+		defer localEchoLn.Close()
+		go func() {
+			for {
+				c, acceptErr := localEchoLn.Accept()
+				if acceptErr != nil {
+					return
+				}
+				_, _ = fmt.Fprintln(c, "VIA:direct-local")
+				_ = c.Close()
+			}
+		}()
+		_, localEchoPort, splitErr := net.SplitHostPort(localEchoLn.Addr().String())
+		require.NoError(t, splitErr)
+
+		explicitBootstrapPort := reserveTCPPort(t)
+		cfgExplicit, explicitErr := profile.Build(profile.Config{
+			Platform:     profile.PlatformDesktop,
+			InboundMode:  profile.InboundSystemProxy,
+			OutboundMode: profile.ModeRule,
+			Mixed: profile.MixedConfig{
+				Listen:     "127.0.0.1",
+				ListenPort: explicitBootstrapPort,
+			},
+			Nodes: []profile.NodeOutbound{
+				{Tag: "node-default", Raw: json.RawMessage(`{"type":"tag-echo","label":"node-default"}`)},
+			},
+			DNS: profile.DNSConfig{
+				BootstrapServer: "198.51.100.1",
+				RemoteProtocol:  profile.DNSProtocolDoH,
+				DirectProtocol:  profile.DirectDNSDoH,
+			},
+			LogDisabled: true,
+		})
+		require.NoError(t, explicitErr)
+
+		explicitInst, newErr := engine.New(context.Background(), engine.Options{
+			ConfigJSON:           cfgExplicit,
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{newTagEchoPlugin()},
+		})
+		require.NoError(t, newErr)
+		require.NoError(t, explicitInst.Start())
+		defer func() { assert.NoError(t, explicitInst.Close()) }()
+
+		explicitProxyAddr := fmt.Sprintf("127.0.0.1:%d", explicitBootstrapPort)
+		assert.Equal(t, "VIA:direct-local", proxyConnectAndReadBanner(t, explicitProxyAddr, "localhost:"+localEchoPort, nil))
+	}
 
 	// HTTP Host sniffing: raw IP destination + HTTP Host: openai.com -> sniffed to AI 专线.
 	httpPayload := []byte("GET / HTTP/1.1\r\nHost: openai.com\r\n\r\n")

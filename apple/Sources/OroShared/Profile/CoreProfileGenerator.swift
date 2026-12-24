@@ -63,17 +63,20 @@ public enum CoreProfileGenerator {
         let built = try buildOutbounds(config: config, isIOS: options.isIOS)
         let (ruleSets, ruleSetTags) = CoreProfileRoutingBuilder.buildLocalRuleSets(directory: options.rulesetDirectory)
         let inbounds = buildInbounds(config: config, isIOS: options.isIOS)
-        let dns = try CoreProfileRoutingBuilder.buildDNS(
+        let builtDNS = try CoreProfileRoutingBuilder.buildDNS(
             config: config,
             ruleSetTags: ruleSetTags,
             isIOS: options.isIOS
         )
         let route = try CoreProfileRoutingBuilder.buildRoute(
             config: config,
-            declaredOutbounds: built.declaredTags,
-            ruleSets: ruleSets,
-            ruleSetTags: ruleSetTags,
-            isIOS: options.isIOS
+            context: CoreProfileRoutingBuilder.RouteBuildContext(
+                declaredOutbounds: built.declaredTags,
+                ruleSets: ruleSets,
+                ruleSetTags: ruleSetTags,
+                localDNSTag: builtDNS.localDNSTag,
+                isIOS: options.isIOS
+            )
         )
         let experimental = CoreProfileRoutingBuilder.buildExperimental(
             config: config,
@@ -88,7 +91,7 @@ public enum CoreProfileGenerator {
                 "level": logLevel.isEmpty ? AppSettings.defaultLogLevel : logLevel,
                 "timestamp": true,
             ],
-            "dns": dns,
+            "dns": builtDNS.document,
             "inbounds": inbounds,
             "outbounds": built.outbounds,
             "route": route,

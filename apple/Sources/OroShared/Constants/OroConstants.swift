@@ -15,6 +15,7 @@ public enum OroConstants {
     public static let outboundBlock = "block"
 
     public static let dnsBootstrap = "dns-bootstrap"
+    public static let dnsLocal = "dns-local"
     public static let dnsDirect = "dns-direct"
     public static let dnsRemote = "dns-remote"
     public static let dnsFakeIP = "dns-fakeip"
@@ -26,6 +27,19 @@ public enum OroConstants {
     public static let defaultURLTest = "https://www.gstatic.com/generate_204"
     public static let defaultFakeIPv4 = "198.18.0.0/15"
     public static let defaultFakeIPv6 = "fc00::/18"
+    public static let defaultFakeIPTTL = 1
+    public static let localDomainSuffixes: [String] = [
+        "localhost",
+        "local",
+        "lan",
+        "home.arpa",
+        "internal",
+        "localdomain",
+        "home",
+        "corp",
+        "intranet",
+        "private",
+    ]
     public static let defaultTunIPv4 = "172.19.0.1/30"
     public static let defaultTunIPv4DNS = "172.19.0.2"
     public static let defaultTunIPv6 = "fdfe:dcba:9876::1/126"

@@ -127,7 +127,191 @@ final class CoreProfileGeneratorTests: XCTestCase {
         let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
 
         let customIdx = try XCTUnwrap(rules.firstIndex { ($0["domain_suffix"] as? [String]) == ["custom.example"] })
-        let privateIdx = try XCTUnwrap(rules.firstIndex { ($0["ip_is_private"] as? Bool) == true })
+        let privateIdx = try XCTUnwrap(rules.firstIndex {
+            $0["clash_mode"] == nil && ($0["ip_is_private"] as? Bool) == true
+        })
         XCTAssertLessThan(customIdx, privateIdx)
+    }
+}
+
+final class CoreProfileFakeIPTests: XCTestCase {
+    private let samplePSK = String(repeating: "ab", count: 32)
+
+    func testFakeIPTTLAndLocalDomainBypass() throws {
+        let rulesetDir = try makeTempRulesetDir(tags: [OroConstants.rulesetGeositeCN])
+        defer { try? FileManager.default.removeItem(at: rulesetDir) }
+
+        var config = AppConfig()
+        config.nodes = [TsubasaNode(name: "JP", server: "198.51.100.30:15300", derivedPSK: samplePSK)]
+        config.userRules = [
+            UserRule(kind: .domainSuffix, pattern: "vpn.internal", outbound: OroConstants.groupAI),
+        ]
+        config.settings.dns.bootstrapServer = "223.5.5.5"
+        config.settings.dns.directProtocol = .doh
+        config.settings.dns.enableIPv6 = true
+
+        let root = try renderRoot(config: config, rulesetDirectory: rulesetDir.path)
+        let dns = try XCTUnwrap(root["dns"] as? [String: Any])
+        let servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+        XCTAssertTrue(servers.contains {
+            ($0["tag"] as? String) == OroConstants.dnsLocal && ($0["type"] as? String) == "local"
+        })
+
+        let dnsRules = try XCTUnwrap(dns["rules"] as? [[String: Any]])
+        let fakeIPRules = dnsRules.filter { ($0["server"] as? String) == OroConstants.dnsFakeIP }
+        XCTAssertEqual(fakeIPRules.count, 3)
+        for rule in fakeIPRules {
+            XCTAssertEqual(rule["rewrite_ttl"] as? Int, OroConstants.defaultFakeIPTTL)
+            XCTAssertEqual(rule["query_type"] as? [String], ["A", "AAAA"])
+        }
+
+        try assertLocalDNSRuleOrder(dnsRules: dnsRules, localTag: OroConstants.dnsLocal, hasDirectLocal: true)
+        let route = try XCTUnwrap(root["route"] as? [String: Any])
+        let routeRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        try assertLocalRouteRuleOrder(routeRules: routeRules, localTag: OroConstants.dnsLocal)
+    }
+
+    func testLocalDNSServerSelectionAndDisableFakeIP() throws {
+        var config = AppConfig()
+        config.nodes = [TsubasaNode(name: "JP", server: "198.51.100.30:15300", derivedPSK: samplePSK)]
+
+        // Empty bootstrap reuses dns-bootstrap without creating a duplicate dns-local transport.
+        let defaultRoot = try renderRoot(config: config)
+        let defaultDNS = try XCTUnwrap(defaultRoot["dns"] as? [String: Any])
+        let defaultServers = try XCTUnwrap(defaultDNS["servers"] as? [[String: Any]])
+        XCTAssertFalse(defaultServers.contains { ($0["tag"] as? String) == OroConstants.dnsLocal })
+        let defaultRules = try XCTUnwrap(defaultDNS["rules"] as? [[String: Any]])
+        XCTAssertTrue(defaultRules.contains {
+            $0["clash_mode"] == nil
+                && ($0["server"] as? String) == OroConstants.dnsBootstrap
+                && ($0["domain_suffix"] as? [String]) == OroConstants.localDomainSuffixes
+        })
+
+        // Explicit bootstrap + directProtocol == .local reuses dns-direct and omits duplicate Direct-mode rule.
+        config.settings.dns.bootstrapServer = "223.5.5.5"
+        config.settings.dns.directProtocol = .local
+        config.settings.dns.disableFakeIP = true
+        let localDirectRoot = try renderRoot(config: config)
+        let localDirectDNS = try XCTUnwrap(localDirectRoot["dns"] as? [String: Any])
+        let localDirectServers = try XCTUnwrap(localDirectDNS["servers"] as? [[String: Any]])
+        XCTAssertFalse(localDirectServers.contains { ($0["tag"] as? String) == OroConstants.dnsLocal })
+        let localDirectRules = try XCTUnwrap(localDirectDNS["rules"] as? [[String: Any]])
+        XCTAssertFalse(localDirectRules.contains { ($0["server"] as? String) == OroConstants.dnsFakeIP })
+        XCTAssertFalse(localDirectRules.contains {
+            ($0["clash_mode"] as? String) == "Direct"
+                && ($0["domain_suffix"] as? [String]) == OroConstants.localDomainSuffixes
+        })
+        XCTAssertTrue(localDirectRules.contains {
+            $0["clash_mode"] == nil
+                && ($0["server"] as? String) == OroConstants.dnsDirect
+                && ($0["domain_suffix"] as? [String]) == OroConstants.localDomainSuffixes
+        })
+    }
+
+    private func renderRoot(config: AppConfig, rulesetDirectory: String? = nil) throws -> [String: Any] {
+        let rendered = try CoreProfileGenerator.generate(
+            config: config,
+            options: ProfileRenderOptions(isIOS: true, rulesetDirectory: rulesetDirectory)
+        )
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rendered.json.utf8)) as? [String: Any])
+    }
+
+    private func makeTempRulesetDir(tags: [String]) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for tag in tags {
+            try Data("SRS".utf8).write(to: dir.appendingPathComponent("\(tag).srs"))
+        }
+        return dir
+    }
+
+    private func assertLocalDNSRuleOrder(
+        dnsRules: [[String: Any]],
+        localTag: String,
+        hasDirectLocal: Bool
+    ) throws {
+        let directAllIdx = try XCTUnwrap(dnsRules.firstIndex {
+            ($0["clash_mode"] as? String) == "Direct"
+                && $0["domain_suffix"] == nil
+                && ($0["server"] as? String) == OroConstants.dnsDirect
+        })
+        if hasDirectLocal {
+            let directLocalIdx = try XCTUnwrap(dnsRules.firstIndex {
+                ($0["clash_mode"] as? String) == "Direct"
+                    && ($0["server"] as? String) == localTag
+                    && ($0["domain_suffix"] as? [String]) == OroConstants.localDomainSuffixes
+            })
+            XCTAssertLessThan(directLocalIdx, directAllIdx)
+        }
+        let globalLocalIdx = try XCTUnwrap(dnsRules.firstIndex {
+            ($0["clash_mode"] as? String) == "Global"
+                && ($0["server"] as? String) == localTag
+                && ($0["domain_suffix"] as? [String]) == OroConstants.localDomainSuffixes
+        })
+        let globalProxyIdx = try XCTUnwrap(dnsRules.firstIndex {
+            ($0["clash_mode"] as? String) == "Global" && $0["domain_suffix"] == nil
+        })
+        XCTAssertLessThan(globalLocalIdx, globalProxyIdx)
+
+        let userIdx = try XCTUnwrap(dnsRules.firstIndex { ($0["domain_suffix"] as? [String]) == ["vpn.internal"] })
+        let localIdx = try XCTUnwrap(dnsRules.firstIndex {
+            $0["clash_mode"] == nil
+                && ($0["server"] as? String) == localTag
+                && ($0["domain_suffix"] as? [String]) == OroConstants.localDomainSuffixes
+        })
+        let cnIdx = try XCTUnwrap(dnsRules.firstIndex {
+            ($0["rule_set"] as? [String]) == [OroConstants.rulesetGeositeCN]
+        })
+        let fallbackIdx = try XCTUnwrap(dnsRules.firstIndex {
+            $0["clash_mode"] == nil && $0["domain_suffix"] == nil && ($0["server"] as? String) == OroConstants.dnsFakeIP
+        })
+        XCTAssertLessThan(userIdx, localIdx)
+        XCTAssertLessThan(localIdx, cnIdx)
+        XCTAssertLessThan(cnIdx, fallbackIdx)
+    }
+
+    private func assertLocalRouteRuleOrder(routeRules: [[String: Any]], localTag: String) throws {
+        let directResolveIdx = try XCTUnwrap(routeRules.firstIndex {
+            ($0["clash_mode"] as? String) == "Direct"
+                && ($0["action"] as? String) == "resolve"
+                && ($0["server"] as? String) == localTag
+                && ($0["domain_suffix"] as? [String]) == OroConstants.localDomainSuffixes
+        })
+        let directAllIdx = try XCTUnwrap(routeRules.firstIndex {
+            ($0["clash_mode"] as? String) == "Direct" && ($0["outbound"] as? String) == OroConstants.outboundDirect
+        })
+        XCTAssertLessThan(directResolveIdx, directAllIdx)
+
+        let globalPrivIdx = try XCTUnwrap(routeRules.firstIndex {
+            ($0["clash_mode"] as? String) == "Global" && ($0["ip_is_private"] as? Bool) == true
+        })
+        let globalResolveIdx = try XCTUnwrap(routeRules.firstIndex {
+            ($0["clash_mode"] as? String) == "Global"
+                && ($0["action"] as? String) == "resolve"
+                && ($0["server"] as? String) == localTag
+                && ($0["domain_suffix"] as? [String]) == OroConstants.localDomainSuffixes
+        })
+        let globalDefaultIdx = try XCTUnwrap(routeRules.firstIndex {
+            ($0["clash_mode"] as? String) == "Global" && ($0["outbound"] as? String) == OroConstants.groupDefault
+        })
+        XCTAssertLessThan(globalPrivIdx, globalDefaultIdx)
+        XCTAssertLessThan(globalResolveIdx, globalDefaultIdx)
+
+        let userIdx = try XCTUnwrap(routeRules.firstIndex {
+            $0["clash_mode"] == nil && ($0["domain_suffix"] as? [String]) == ["vpn.internal"]
+        })
+        let ruleResolveIdx = try XCTUnwrap(routeRules.firstIndex {
+            $0["clash_mode"] == nil
+                && ($0["action"] as? String) == "resolve"
+                && ($0["server"] as? String) == localTag
+                && ($0["domain_suffix"] as? [String]) == OroConstants.localDomainSuffixes
+        })
+        let ruleLocalDirectIdx = try XCTUnwrap(routeRules.firstIndex {
+            $0["clash_mode"] == nil
+                && ($0["outbound"] as? String) == OroConstants.outboundDirect
+                && ($0["domain_suffix"] as? [String]) == OroConstants.localDomainSuffixes
+        })
+        XCTAssertLessThan(userIdx, ruleResolveIdx)
+        XCTAssertLessThan(ruleResolveIdx, ruleLocalDirectIdx)
     }
 }

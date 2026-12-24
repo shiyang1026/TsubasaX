@@ -12,11 +12,14 @@ use oro_windows_ui::diagnostics::{
     LogLevel, LogRingBuffer, export_redacted_bundle, redact_config, redact_text,
 };
 use oro_windows_ui::model::{
-    AppConfig, GROUP_DEFAULT, LatencyTier, MAX_DIAGNOSTIC_BUNDLE_BYTES, OUTBOUND_DIRECT,
-    RuleMatcherKind, SubscriptionSource, TsubasaNode, UiInboundMode, UiOutboundMode, UserRule,
-    classify_latency,
+    AppConfig, DirectDnsProtocol, GROUP_AI, GROUP_DEFAULT, LatencyTier,
+    MAX_DIAGNOSTIC_BUNDLE_BYTES, OUTBOUND_DIRECT, RuleMatcherKind, SubscriptionSource, TsubasaNode,
+    UiInboundMode, UiOutboundMode, UserRule, classify_latency,
 };
-use oro_windows_ui::profile_gen::{ProfileRenderPaths, build_core_profile_value};
+use oro_windows_ui::profile_gen::{
+    DEFAULT_FAKEIP_TTL, DNS_SERVER_BOOTSTRAP, DNS_SERVER_DIRECT, DNS_SERVER_FAKEIP,
+    DNS_SERVER_LOCAL, LOCAL_DOMAIN_SUFFIXES, ProfileRenderPaths, build_core_profile_value,
+};
 use oro_windows_ui::storage::{AppPaths, enforce_dir_budget, load_config, save_config};
 use oro_windows_ui::tsubasa_uri::{
     MAX_SUBSCRIPTION_BODY, MAX_SUBSCRIPTION_NODES, TsubasaUriError, format_tsubasa_uri,
@@ -207,14 +210,241 @@ fn profile_generator_orders_user_rules_before_private_and_rulesets() {
     let Some(rules) = rules else {
         panic!("route.rules missing");
     };
-    let proc_idx = rules.iter().position(|r| r.get("process_name").is_some());
-    let priv_idx = rules.iter().position(|r| r.get("ip_is_private").is_some());
-    let ai_idx = rules.iter().position(|r| r["outbound"] == "AI 专线");
-    assert!(proc_idx.is_some() && priv_idx.is_some() && ai_idx.is_some());
+    let Some(proc_idx) = rules.iter().position(|r| r.get("process_name").is_some()) else {
+        panic!("process_name route rule missing");
+    };
+    let Some(priv_idx) = rules
+        .iter()
+        .position(|r| r.get("clash_mode").is_none() && r.get("ip_is_private").is_some())
+    else {
+        panic!("rule-mode ip_is_private rule missing");
+    };
+    let Some(ai_idx) = rules.iter().position(|r| r["outbound"] == GROUP_AI) else {
+        panic!("geosite-ai route rule missing");
+    };
     assert!(proc_idx < priv_idx);
     assert!(priv_idx < ai_idx);
     assert_eq!(doc["dns"]["strategy"], "prefer_ipv4");
     assert_eq!(doc["outbounds"][0]["tls_pin"], SAMPLE_PIN);
+}
+
+fn build_fakeip_test_profile(configure: impl FnOnce(&mut AppConfig)) -> serde_json::Value {
+    let mut cfg = AppConfig::default();
+    cfg.settings.dns.bootstrap_server = "223.5.5.5".to_string();
+    cfg.nodes.push(TsubasaNode::new(
+        "JP-01".to_string(),
+        "jp.example.com:443".to_string(),
+        "secret-pw".to_string(),
+    ));
+    cfg.user_rules.push(UserRule::new(
+        RuleMatcherKind::DomainSuffix,
+        "vpn.internal".to_string(),
+        GROUP_AI.to_string(),
+        false,
+    ));
+    configure(&mut cfg);
+    let paths = ProfileRenderPaths {
+        cache_file_path: None,
+        ruleset_dir: None,
+    };
+    let Ok(doc) = build_core_profile_value(&cfg, &paths) else {
+        panic!("profile generation should succeed");
+    };
+    doc
+}
+
+fn find_rule_index(
+    rules: &[serde_json::Value],
+    pred: impl Fn(&serde_json::Value) -> bool,
+    label: &str,
+) -> usize {
+    let Some(idx) = rules.iter().position(pred) else {
+        panic!("{label} missing");
+    };
+    idx
+}
+
+#[test]
+fn profile_generator_fakeip_ttl_and_local_domain_bypass() {
+    let doc = build_fakeip_test_profile(|cfg| {
+        cfg.settings.dns.enable_ipv6 = true;
+    });
+    let want_suffixes = serde_json::json!(LOCAL_DOMAIN_SUFFIXES);
+    let Some(servers) = doc["dns"]["servers"].as_array() else {
+        panic!("dns.servers missing");
+    };
+    assert!(
+        servers
+            .iter()
+            .any(|s| s["tag"] == DNS_SERVER_LOCAL && s["type"] == "local")
+    );
+
+    let Some(dns_rules) = doc["dns"]["rules"].as_array() else {
+        panic!("dns.rules missing");
+    };
+    let fakeip_rules: Vec<_> = dns_rules
+        .iter()
+        .filter(|r| r["server"] == DNS_SERVER_FAKEIP)
+        .collect();
+    assert_eq!(fakeip_rules.len(), 3);
+    for rule in fakeip_rules {
+        assert_eq!(rule["rewrite_ttl"], DEFAULT_FAKEIP_TTL);
+        assert_eq!(rule["query_type"], serde_json::json!(["A", "AAAA"]));
+    }
+
+    let is_local_dns = |r: &serde_json::Value, mode: Option<&str>| {
+        r.get("clash_mode").and_then(serde_json::Value::as_str) == mode
+            && r["server"] == DNS_SERVER_LOCAL
+            && r["domain_suffix"] == want_suffixes
+    };
+    let direct_local_idx = find_rule_index(
+        dns_rules,
+        |r| is_local_dns(r, Some("Direct")),
+        "Direct local DNS rule",
+    );
+    let direct_all_idx = find_rule_index(
+        dns_rules,
+        |r| {
+            r["clash_mode"] == "Direct"
+                && r["server"] == DNS_SERVER_DIRECT
+                && r.get("domain_suffix").is_none()
+        },
+        "Direct catch-all DNS rule",
+    );
+    let global_local_idx = find_rule_index(
+        dns_rules,
+        |r| is_local_dns(r, Some("Global")),
+        "Global local DNS rule",
+    );
+    let global_proxy_idx = find_rule_index(
+        dns_rules,
+        |r| r["clash_mode"] == "Global" && r.get("domain_suffix").is_none(),
+        "Global proxy DNS rule",
+    );
+    let user_dns_idx = find_rule_index(
+        dns_rules,
+        |r| r["domain_suffix"] == serde_json::json!(["vpn.internal"]),
+        "user proxy DNS rule",
+    );
+    let local_dns_idx = find_rule_index(
+        dns_rules,
+        |r| is_local_dns(r, None),
+        "rule-mode local DNS rule",
+    );
+    let fallback_fakeip_idx = find_rule_index(
+        dns_rules,
+        |r| {
+            r.get("clash_mode").is_none()
+                && r.get("domain_suffix").is_none()
+                && r["server"] == DNS_SERVER_FAKEIP
+        },
+        "fallback FakeIP DNS rule",
+    );
+    assert!(direct_local_idx < direct_all_idx);
+    assert!(global_local_idx < global_proxy_idx);
+    assert!(user_dns_idx < local_dns_idx);
+    assert!(local_dns_idx < fallback_fakeip_idx);
+}
+
+#[test]
+fn profile_generator_local_route_resolve_rules() {
+    let doc = build_fakeip_test_profile(|_| {});
+    let want_suffixes = serde_json::json!(LOCAL_DOMAIN_SUFFIXES);
+    let Some(rules) = doc["route"]["rules"].as_array() else {
+        panic!("route.rules missing");
+    };
+    let is_local_resolve = |r: &serde_json::Value, mode: Option<&str>| {
+        r.get("clash_mode").and_then(serde_json::Value::as_str) == mode
+            && r["action"] == "resolve"
+            && r["server"] == DNS_SERVER_LOCAL
+            && r["domain_suffix"] == want_suffixes
+    };
+    let direct_resolve_idx = find_rule_index(
+        rules,
+        |r| is_local_resolve(r, Some("Direct")),
+        "Direct local resolve rule",
+    );
+    let direct_out_idx = find_rule_index(
+        rules,
+        |r| r["clash_mode"] == "Direct" && r["outbound"] == OUTBOUND_DIRECT,
+        "Direct outbound rule",
+    );
+    let global_priv_idx = find_rule_index(
+        rules,
+        |r| r["clash_mode"] == "Global" && r["ip_is_private"] == true,
+        "Global ip_is_private rule",
+    );
+    let global_default_idx = find_rule_index(
+        rules,
+        |r| r["clash_mode"] == "Global" && r["outbound"] == GROUP_DEFAULT,
+        "Global default rule",
+    );
+    let user_idx = find_rule_index(
+        rules,
+        |r| {
+            r.get("clash_mode").is_none()
+                && r["domain_suffix"] == serde_json::json!(["vpn.internal"])
+        },
+        "user route rule",
+    );
+    let rule_resolve_idx = find_rule_index(
+        rules,
+        |r| is_local_resolve(r, None),
+        "rule-mode local resolve rule",
+    );
+    let rule_direct_idx = find_rule_index(
+        rules,
+        |r| {
+            r.get("clash_mode").is_none()
+                && r["outbound"] == OUTBOUND_DIRECT
+                && r["domain_suffix"] == want_suffixes
+        },
+        "rule-mode local direct rule",
+    );
+    assert!(direct_resolve_idx < direct_out_idx);
+    assert!(global_priv_idx < global_default_idx);
+    assert!(user_idx < rule_resolve_idx);
+    assert!(rule_resolve_idx < rule_direct_idx);
+}
+
+#[test]
+fn profile_generator_local_dns_server_modes_and_disable_fakeip() {
+    let want_suffixes = serde_json::json!(LOCAL_DOMAIN_SUFFIXES);
+    let local_doc = build_fakeip_test_profile(|cfg| {
+        cfg.settings.dns.direct_protocol = DirectDnsProtocol::Local;
+        cfg.settings.dns.disable_fakeip = true;
+    });
+    let Some(servers) = local_doc["dns"]["servers"].as_array() else {
+        panic!("dns.servers missing");
+    };
+    assert!(!servers.iter().any(|s| s["tag"] == DNS_SERVER_LOCAL));
+    let Some(dns_rules) = local_doc["dns"]["rules"].as_array() else {
+        panic!("dns.rules missing");
+    };
+    assert!(!dns_rules.iter().any(|r| r["server"] == DNS_SERVER_FAKEIP));
+    let has_dup_direct = dns_rules
+        .iter()
+        .any(|r| r["clash_mode"] == "Direct" && r["domain_suffix"] == want_suffixes);
+    assert!(!has_dup_direct);
+    let uses_direct_for_local = dns_rules.iter().any(|r| {
+        r.get("clash_mode").is_none()
+            && r["server"] == DNS_SERVER_DIRECT
+            && r["domain_suffix"] == want_suffixes
+    });
+    assert!(uses_direct_for_local);
+
+    let default_doc = build_fakeip_test_profile(|cfg| {
+        cfg.settings.dns.bootstrap_server.clear();
+    });
+    let Some(default_rules) = default_doc["dns"]["rules"].as_array() else {
+        panic!("default dns.rules missing");
+    };
+    let uses_bootstrap_for_local = default_rules.iter().any(|r| {
+        r.get("clash_mode").is_none()
+            && r["server"] == DNS_SERVER_BOOTSTRAP
+            && r["domain_suffix"] == want_suffixes
+    });
+    assert!(uses_bootstrap_for_local);
 }
 
 #[test]

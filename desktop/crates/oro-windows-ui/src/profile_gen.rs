@@ -12,9 +12,23 @@ use crate::model::{
 };
 
 pub const DNS_SERVER_BOOTSTRAP: &str = "dns-bootstrap";
+pub const DNS_SERVER_LOCAL: &str = "dns-local";
 pub const DNS_SERVER_DIRECT: &str = "dns-direct";
 pub const DNS_SERVER_REMOTE: &str = "dns-remote";
 pub const DNS_SERVER_FAKEIP: &str = "dns-fakeip";
+pub const DEFAULT_FAKEIP_TTL: u32 = 1;
+pub const LOCAL_DOMAIN_SUFFIXES: &[&str] = &[
+    "localhost",
+    "local",
+    "lan",
+    "home.arpa",
+    "internal",
+    "localdomain",
+    "home",
+    "corp",
+    "intranet",
+    "private",
+];
 
 pub const RULESET_GEOSITE_CN: &str = "geosite-cn";
 pub const RULESET_GEOIP_CN: &str = "geoip-cn";
@@ -138,8 +152,14 @@ pub fn build_core_profile_value(
     let (outbounds, declared_tags) = build_outbounds(cfg)?;
     let (rule_sets, rule_set_tags) = build_local_rulesets(paths.ruleset_dir.as_deref());
     let inbounds = build_inbounds(cfg);
-    let dns = build_dns(cfg, &rule_set_tags)?;
-    let route = build_route(cfg, &declared_tags, &rule_sets, &rule_set_tags)?;
+    let (dns, local_dns_tag) = build_dns(cfg, &rule_set_tags)?;
+    let route = build_route(
+        cfg,
+        &declared_tags,
+        &rule_sets,
+        &rule_set_tags,
+        local_dns_tag,
+    )?;
     let experimental = build_experimental(cfg, paths.cache_file_path.as_deref());
 
     let log_level = if cfg.settings.log_level.trim().is_empty() {
@@ -453,9 +473,12 @@ fn build_local_rulesets(ruleset_dir: Option<&str>) -> (Vec<Value>, BTreeSet<Stri
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_dns(cfg: &AppConfig, rule_set_tags: &BTreeSet<String>) -> Result<Value, ProfileGenError> {
+fn build_dns(
+    cfg: &AppConfig,
+    rule_set_tags: &BTreeSet<String>,
+) -> Result<(Value, &'static str), ProfileGenError> {
     let dns = &cfg.settings.dns;
-    let mut servers = Vec::with_capacity(4);
+    let mut servers = Vec::with_capacity(5);
 
     let bootstrap = dns.bootstrap_server.trim();
     if bootstrap.is_empty() {
@@ -477,6 +500,18 @@ fn build_dns(cfg: &AppConfig, rule_set_tags: &BTreeSet<String>) -> Result<Value,
     }
 
     servers.push(build_direct_dns_server(dns));
+    let local_dns_tag = if bootstrap.is_empty() {
+        DNS_SERVER_BOOTSTRAP
+    } else if matches!(dns.direct_protocol, DirectDnsProtocol::Local) {
+        DNS_SERVER_DIRECT
+    } else {
+        // Ensure LAN/mDNS domains still resolve via OS/local DNS when bootstrap is an explicit IP.
+        servers.push(json!({
+            "type": "local",
+            "tag": DNS_SERVER_LOCAL
+        }));
+        DNS_SERVER_LOCAL
+    };
     servers.push(build_remote_dns_server(dns));
 
     let fakeip_enabled = !dns.disable_fakeip;
@@ -497,16 +532,31 @@ fn build_dns(cfg: &AppConfig, rule_set_tags: &BTreeSet<String>) -> Result<Value,
         json!(["A"])
     };
 
-    let mut rules = vec![json!({
+    let mut rules = Vec::with_capacity(9 + cfg.user_rules.len());
+    if local_dns_tag != DNS_SERVER_DIRECT {
+        rules.push(json!({
+            "clash_mode": "Direct",
+            "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+            "server": local_dns_tag
+        }));
+    }
+    rules.push(json!({
         "clash_mode": "Direct",
         "server": DNS_SERVER_DIRECT
-    })];
+    }));
+    // Keep localhost and LAN/mDNS domains local even in Global mode.
+    rules.push(json!({
+        "clash_mode": "Global",
+        "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+        "server": local_dns_tag
+    }));
 
     if fakeip_enabled {
         rules.push(json!({
             "clash_mode": "Global",
             "query_type": query_types,
-            "server": DNS_SERVER_FAKEIP
+            "server": DNS_SERVER_FAKEIP,
+            "rewrite_ttl": DEFAULT_FAKEIP_TTL
         }));
         rules.push(json!({
             "clash_mode": "Global",
@@ -535,6 +585,7 @@ fn build_dns(cfg: &AppConfig, rule_set_tags: &BTreeSet<String>) -> Result<Value,
             let mut fake_entry = matcher.clone();
             fake_entry.insert("query_type".to_string(), query_types.clone());
             fake_entry.insert("server".to_string(), json!(DNS_SERVER_FAKEIP));
+            fake_entry.insert("rewrite_ttl".to_string(), json!(DEFAULT_FAKEIP_TTL));
             matcher.insert("server".to_string(), json!(DNS_SERVER_REMOTE));
             rules.push(Value::Object(fake_entry));
             rules.push(Value::Object(matcher));
@@ -543,6 +594,12 @@ fn build_dns(cfg: &AppConfig, rule_set_tags: &BTreeSet<String>) -> Result<Value,
             rules.push(Value::Object(matcher));
         }
     }
+
+    // Resolve LAN/mDNS domains via OS/local DNS so they avoid FakeIP and public resolvers.
+    rules.push(json!({
+        "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+        "server": local_dns_tag
+    }));
 
     if rule_set_tags.contains(RULESET_GEOSITE_CN) {
         rules.push(json!({
@@ -553,7 +610,8 @@ fn build_dns(cfg: &AppConfig, rule_set_tags: &BTreeSet<String>) -> Result<Value,
     if fakeip_enabled {
         rules.push(json!({
             "query_type": query_types,
-            "server": DNS_SERVER_FAKEIP
+            "server": DNS_SERVER_FAKEIP,
+            "rewrite_ttl": DEFAULT_FAKEIP_TTL
         }));
     }
 
@@ -563,13 +621,16 @@ fn build_dns(cfg: &AppConfig, rule_set_tags: &BTreeSet<String>) -> Result<Value,
         "ipv4_only"
     };
 
-    Ok(json!({
-        "servers": servers,
-        "rules": rules,
-        "final": DNS_SERVER_REMOTE,
-        "strategy": strategy,
-        "reverse_mapping": true
-    }))
+    Ok((
+        json!({
+            "servers": servers,
+            "rules": rules,
+            "final": DNS_SERVER_REMOTE,
+            "strategy": strategy,
+            "reverse_mapping": true
+        }),
+        local_dns_tag,
+    ))
 }
 
 fn build_direct_dns_server(dns: &crate::model::DnsSettings) -> Value {
@@ -640,13 +701,10 @@ fn attach_domain_resolver_if_needed(obj: &mut Map<String, Value>, host: &str) {
     }
 }
 
-fn build_route(
-    cfg: &AppConfig,
-    declared_outbounds: &BTreeSet<String>,
-    rule_sets: &[Value],
-    rule_set_tags: &BTreeSet<String>,
-) -> Result<Value, ProfileGenError> {
-    let mut rules = vec![
+fn build_base_route_rules(local_dns_tag: &'static str) -> Vec<Value> {
+    // Resolve local/LAN domain targets (e.g. mixed-in) via local_dns_tag so explicit bootstrap
+    // IPs do not hijack LAN resolution when routing directly.
+    vec![
         json!({
             "action": "sniff",
             "sniffer": ["tls", "http", "quic", "dns"]
@@ -657,13 +715,45 @@ fn build_route(
         }),
         json!({
             "clash_mode": "Direct",
+            "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+            "action": "resolve",
+            "server": local_dns_tag
+        }),
+        json!({
+            "clash_mode": "Direct",
+            "outbound": OUTBOUND_DIRECT
+        }),
+        json!({
+            "clash_mode": "Global",
+            "ip_is_private": true,
+            "outbound": OUTBOUND_DIRECT
+        }),
+        json!({
+            "clash_mode": "Global",
+            "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+            "action": "resolve",
+            "server": local_dns_tag
+        }),
+        json!({
+            "clash_mode": "Global",
+            "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
             "outbound": OUTBOUND_DIRECT
         }),
         json!({
             "clash_mode": "Global",
             "outbound": GROUP_DEFAULT
         }),
-    ];
+    ]
+}
+
+fn build_route(
+    cfg: &AppConfig,
+    declared_outbounds: &BTreeSet<String>,
+    rule_sets: &[Value],
+    rule_set_tags: &BTreeSet<String>,
+    local_dns_tag: &'static str,
+) -> Result<Value, ProfileGenError> {
+    let mut rules = build_base_route_rules(local_dns_tag);
 
     // User rules precede ip_is_private and community .srs rule-sets.
     for rule in cfg.user_rules.iter().filter(|r| r.enabled) {
@@ -690,6 +780,15 @@ fn build_route(
 
     rules.push(json!({
         "ip_is_private": true,
+        "outbound": OUTBOUND_DIRECT
+    }));
+    rules.push(json!({
+        "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+        "action": "resolve",
+        "server": local_dns_tag
+    }));
+    rules.push(json!({
+        "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
         "outbound": OUTBOUND_DIRECT
     }));
 

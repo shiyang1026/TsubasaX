@@ -46,6 +46,7 @@ const (
 	DefaultURLTest             string            = "https://www.gstatic.com/generate_204"
 	DefaultFakeIPv4            string            = "198.18.0.0/15"
 	DefaultFakeIPv6            string            = "fc00::/18"
+	DefaultFakeIPTTL           uint32            = 1
 	DefaultTUNIPv4             string            = "172.19.0.1/30"
 	DefaultTUNIPv6             string            = "fdfe:dcba:9876::1/126"
 	DefaultMixedHost           string            = "127.0.0.1"
@@ -65,10 +66,28 @@ const (
 	OutboundBlock  = "block"
 
 	DNSServerBootstrap = "dns-bootstrap"
+	DNSServerLocal     = "dns-local"
 	DNSServerDirect    = "dns-direct"
 	DNSServerRemote    = "dns-remote"
 	DNSServerFakeIP    = "dns-fakeip"
 )
+
+var localDomainSuffixes = []string{
+	"localhost",
+	"local",
+	"lan",
+	"home.arpa",
+	"internal",
+	"localdomain",
+	"home",
+	"corp",
+	"intranet",
+	"private",
+}
+
+func LocalDomainSuffixes() []string {
+	return slices.Clone(localDomainSuffixes)
+}
 
 type NodeOutbound struct {
 	Tag string
@@ -182,11 +201,11 @@ func Build(cfg Config) ([]byte, error) {
 	}
 
 	ruleSetTags := collectRuleSetTags(cfg.RuleSets)
-	dnsSection, err := buildDNS(platform, cfg, ruleSetTags)
+	dnsSection, localDNSTag, err := buildDNS(platform, cfg, ruleSetTags)
 	if err != nil {
 		return nil, err
 	}
-	routeSection, err := buildRoute(platform, cfg, outboundTags, ruleSetTags)
+	routeSection, err := buildRoute(platform, cfg, outboundTags, ruleSetTags, localDNSTag)
 	if err != nil {
 		return nil, err
 	}
@@ -575,8 +594,8 @@ func buildOutbounds(platform Platform, cfg Config) ([]any, map[string]struct{}, 
 	return outbounds, declared, nil
 }
 
-func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (map[string]any, error) {
-	servers := make([]map[string]any, 0, 4)
+func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (map[string]any, string, error) {
+	servers := make([]map[string]any, 0, 5)
 
 	bootstrapServer := strings.TrimSpace(cfg.DNS.BootstrapServer)
 	if bootstrapServer == "" {
@@ -586,7 +605,7 @@ func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (m
 		})
 	} else {
 		if _, parseErr := netip.ParseAddr(bootstrapServer); parseErr != nil {
-			return nil, fmt.Errorf("invalid dns bootstrap server %q (must be an IP address): %w", bootstrapServer, parseErr)
+			return nil, "", fmt.Errorf("invalid dns bootstrap server %q (must be an IP address): %w", bootstrapServer, parseErr)
 		}
 		servers = append(servers, map[string]any{
 			"type":   C.DNSTypeUDP,
@@ -597,13 +616,27 @@ func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (m
 
 	directSrv, err := buildDirectDNSServer(cfg.DNS)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	servers = append(servers, directSrv)
 
+	localDNSTag := DNSServerBootstrap
+	if bootstrapServer != "" {
+		if cfg.DNS.DirectProtocol == DirectDNSLocal {
+			localDNSTag = DNSServerDirect
+		} else {
+			// Ensure LAN/mDNS domains still resolve via the OS/local resolver when bootstrap is an explicit IP.
+			servers = append(servers, map[string]any{
+				"type": C.DNSTypeLocal,
+				"tag":  DNSServerLocal,
+			})
+			localDNSTag = DNSServerLocal
+		}
+	}
+
 	remoteSrv, err := buildRemoteDNSServer(cfg.DNS)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	servers = append(servers, remoteSrv)
 
@@ -614,7 +647,7 @@ func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (m
 			v4 = DefaultFakeIPv4
 		}
 		if _, err := netip.ParsePrefix(v4); err != nil {
-			return nil, fmt.Errorf("invalid fakeip inet4_range %q: %w", v4, err)
+			return nil, "", fmt.Errorf("invalid fakeip inet4_range %q: %w", v4, err)
 		}
 		fakeIPSrv := map[string]any{
 			"type":        C.DNSTypeFakeIP,
@@ -627,17 +660,31 @@ func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (m
 				v6 = DefaultFakeIPv6
 			}
 			if _, err := netip.ParsePrefix(v6); err != nil {
-				return nil, fmt.Errorf("invalid fakeip inet6_range %q: %w", v6, err)
+				return nil, "", fmt.Errorf("invalid fakeip inet6_range %q: %w", v6, err)
 			}
 			fakeIPSrv["inet6_range"] = v6
 		}
 		servers = append(servers, fakeIPSrv)
 	}
 
-	dnsRules := make([]map[string]any, 0, 6+len(cfg.UserRules))
+	dnsRules := make([]map[string]any, 0, 9+len(cfg.UserRules))
+	if localDNSTag != DNSServerDirect {
+		dnsRules = append(dnsRules, map[string]any{
+			"clash_mode":    string(ModeDirect),
+			"domain_suffix": LocalDomainSuffixes(),
+			"server":        localDNSTag,
+		})
+	}
 	dnsRules = append(dnsRules, map[string]any{
 		"clash_mode": string(ModeDirect),
 		"server":     DNSServerDirect,
+	})
+
+	// Keep localhost and LAN/mDNS domains local even in Global mode so they never hit remote DNS or FakeIP.
+	dnsRules = append(dnsRules, map[string]any{
+		"clash_mode":    string(ModeGlobal),
+		"domain_suffix": LocalDomainSuffixes(),
+		"server":        localDNSTag,
 	})
 
 	fakeIPQueryTypes := []string{"A"}
@@ -648,9 +695,10 @@ func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (m
 	if fakeIPEnabled {
 		dnsRules = append(dnsRules,
 			map[string]any{
-				"clash_mode": string(ModeGlobal),
-				"query_type": fakeIPQueryTypes,
-				"server":     DNSServerFakeIP,
+				"clash_mode":  string(ModeGlobal),
+				"query_type":  fakeIPQueryTypes,
+				"server":      DNSServerFakeIP,
+				"rewrite_ttl": DefaultFakeIPTTL,
 			},
 			// Catch non-A/AAAA records (HTTPS/SVCB/TXT) in Global mode so they never fall through to dns-direct.
 			map[string]any{
@@ -705,6 +753,7 @@ func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (m
 			fakeRule := buildMatcher()
 			fakeRule["query_type"] = fakeIPQueryTypes
 			fakeRule["server"] = DNSServerFakeIP
+			fakeRule["rewrite_ttl"] = DefaultFakeIPTTL
 			remoteRule := buildMatcher()
 			remoteRule["server"] = DNSServerRemote
 			dnsRules = append(dnsRules, fakeRule, remoteRule)
@@ -715,6 +764,12 @@ func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (m
 		}
 	}
 
+	// Resolve LAN/mDNS domains via OS/local DNS so they never receive FakeIPs or leak to public resolvers.
+	dnsRules = append(dnsRules, map[string]any{
+		"domain_suffix": LocalDomainSuffixes(),
+		"server":        localDNSTag,
+	})
+
 	if _, hasCN := ruleSetTags[ruleset.TagGeositeCN]; hasCN {
 		dnsRules = append(dnsRules, map[string]any{
 			"rule_set": []string{ruleset.TagGeositeCN},
@@ -724,8 +779,9 @@ func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (m
 
 	if fakeIPEnabled {
 		dnsRules = append(dnsRules, map[string]any{
-			"query_type": fakeIPQueryTypes,
-			"server":     DNSServerFakeIP,
+			"query_type":  fakeIPQueryTypes,
+			"server":      DNSServerFakeIP,
+			"rewrite_ttl": DefaultFakeIPTTL,
 		})
 	}
 
@@ -744,7 +800,7 @@ func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (m
 	if platform == PlatformIOS {
 		dnsDoc["cache_capacity"] = DefaultIOSDNSCacheCapacity
 	}
-	return dnsDoc, nil
+	return dnsDoc, localDNSTag, nil
 }
 
 func buildServices(platform Platform) []map[string]any {
@@ -893,8 +949,14 @@ func attachDomainResolverIfNeeded(srv map[string]any, host string) {
 	}
 }
 
-func buildRoute(platform Platform, cfg Config, outboundTags map[string]struct{}, ruleSetTags map[string]struct{}) (map[string]any, error) {
-	rules := make([]map[string]any, 0, 8+len(cfg.UserRules))
+func buildRoute(
+	platform Platform,
+	cfg Config,
+	outboundTags map[string]struct{},
+	ruleSetTags map[string]struct{},
+	localDNSTag string,
+) (map[string]any, error) {
+	rules := make([]map[string]any, 0, 14+len(cfg.UserRules))
 
 	rules = append(rules,
 		map[string]any{
@@ -905,9 +967,32 @@ func buildRoute(platform Platform, cfg Config, outboundTags map[string]struct{},
 			"protocol": "dns",
 			"action":   C.RuleActionTypeHijackDNS,
 		},
+		// Resolve local/LAN domain targets (e.g. mixed-in) via localDNSTag so explicit bootstrap IPs never hijack them.
+		map[string]any{
+			"clash_mode":    string(ModeDirect),
+			"domain_suffix": LocalDomainSuffixes(),
+			"action":        C.RuleActionTypeResolve,
+			"server":        localDNSTag,
+		},
 		map[string]any{
 			"clash_mode": string(ModeDirect),
 			"outbound":   OutboundDirect,
+		},
+		map[string]any{
+			"clash_mode":    string(ModeGlobal),
+			"ip_is_private": true,
+			"outbound":      OutboundDirect,
+		},
+		map[string]any{
+			"clash_mode":    string(ModeGlobal),
+			"domain_suffix": LocalDomainSuffixes(),
+			"action":        C.RuleActionTypeResolve,
+			"server":        localDNSTag,
+		},
+		map[string]any{
+			"clash_mode":    string(ModeGlobal),
+			"domain_suffix": LocalDomainSuffixes(),
+			"outbound":      OutboundDirect,
 		},
 		map[string]any{
 			"clash_mode": string(ModeGlobal),
@@ -965,10 +1050,21 @@ func buildRoute(platform Platform, cfg Config, outboundTags map[string]struct{},
 		rules = append(rules, entry)
 	}
 
-	rules = append(rules, map[string]any{
-		"ip_is_private": true,
-		"outbound":      OutboundDirect,
-	})
+	rules = append(rules,
+		map[string]any{
+			"ip_is_private": true,
+			"outbound":      OutboundDirect,
+		},
+		map[string]any{
+			"domain_suffix": LocalDomainSuffixes(),
+			"action":        C.RuleActionTypeResolve,
+			"server":        localDNSTag,
+		},
+		map[string]any{
+			"domain_suffix": LocalDomainSuffixes(),
+			"outbound":      OutboundDirect,
+		},
+	)
 
 	if _, hasAI := ruleSetTags[ruleset.TagGeositeAI]; hasAI {
 		rules = append(rules, map[string]any{

@@ -230,6 +230,253 @@ func TestProfileRejectsProcessRuleOnMobileAndPreservesRuleOrder(t *testing.T) {
 	assert.True(t, hasPrivateDirect, "ip_is_private must route directly to direct outbound")
 }
 
+func TestProfileFakeIPTTLAndLocalDomainBypass(t *testing.T) {
+	rsMgr, err := ruleset.NewManager(ruleset.Config{Dir: t.TempDir(), Cadence: ruleset.CadenceManual})
+	require.NoError(t, err)
+	_, err = rsMgr.EnsureBaseline(context.Background())
+	require.NoError(t, err)
+
+	wantSuffixes := make([]any, len(profile.LocalDomainSuffixes()))
+	for i, s := range profile.LocalDomainSuffixes() {
+		wantSuffixes[i] = s
+	}
+
+	cases := []struct {
+		name               string
+		dnsCfg             profile.DNSConfig
+		wantLocalTag       string
+		wantLocalServerAdd bool
+		wantDirectLocal    bool
+		wantFakeIPCount    int
+		wantQueryTypes     []any
+	}{
+		{
+			name: "default empty bootstrap reuses dns-bootstrap as local resolver",
+			dnsCfg: profile.DNSConfig{
+				RemoteProtocol: profile.DNSProtocolDoH,
+				DirectProtocol: profile.DirectDNSDoH,
+			},
+			wantLocalTag:       profile.DNSServerBootstrap,
+			wantLocalServerAdd: false,
+			wantDirectLocal:    true,
+			wantFakeIPCount:    3,
+			wantQueryTypes:     []any{"A"},
+		},
+		{
+			name: "explicit bootstrap ip with ipv6 adds dedicated dns-local server",
+			dnsCfg: profile.DNSConfig{
+				BootstrapServer: "223.5.5.5",
+				RemoteProtocol:  profile.DNSProtocolDoH,
+				DirectProtocol:  profile.DirectDNSDoH,
+				EnableIPv6:      true,
+			},
+			wantLocalTag:       profile.DNSServerLocal,
+			wantLocalServerAdd: true,
+			wantDirectLocal:    true,
+			wantFakeIPCount:    3,
+			wantQueryTypes:     []any{"A", "AAAA"},
+		},
+		{
+			name: "explicit bootstrap ip with local direct reuses dns-direct without duplicate direct rule",
+			dnsCfg: profile.DNSConfig{
+				BootstrapServer: "223.5.5.5",
+				RemoteProtocol:  profile.DNSProtocolDoH,
+				DirectProtocol:  profile.DirectDNSLocal,
+			},
+			wantLocalTag:       profile.DNSServerDirect,
+			wantLocalServerAdd: false,
+			wantDirectLocal:    false,
+			wantFakeIPCount:    3,
+			wantQueryTypes:     []any{"A"},
+		},
+		{
+			name: "disable fakeip keeps local domain bypass without fakeip rules",
+			dnsCfg: profile.DNSConfig{
+				DisableFakeIP:   true,
+				BootstrapServer: "223.5.5.5",
+				RemoteProtocol:  profile.DNSProtocolDoH,
+				DirectProtocol:  profile.DirectDNSDoH,
+			},
+			wantLocalTag:       profile.DNSServerLocal,
+			wantLocalServerAdd: true,
+			wantDirectLocal:    true,
+			wantFakeIPCount:    0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, buildErr := profile.Build(profile.Config{
+				Platform:     profile.PlatformDesktop,
+				InboundMode:  profile.InboundTUN,
+				OutboundMode: profile.ModeRule,
+				Nodes:        []profile.NodeOutbound{testDirectNode("hk-01")},
+				RuleSets:     rsMgr.RuleSetOptions(),
+				UserRules: []profile.UserRule{
+					{DomainSuffix: []string{"vpn.internal"}, Outbound: profile.GroupAI},
+				},
+				DNS:         tc.dnsCfg,
+				LogDisabled: true,
+			})
+			require.NoError(t, buildErr)
+			require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+				ConfigJSON: raw,
+				WorkingDir: t.TempDir(),
+				TempDir:    t.TempDir(),
+			}))
+
+			var doc struct {
+				DNS struct {
+					Servers []map[string]any `json:"servers"`
+					Rules   []map[string]any `json:"rules"`
+				} `json:"dns"`
+				Route struct {
+					Rules []map[string]any `json:"rules"`
+				} `json:"route"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &doc))
+
+			var hasDedicatedLocal bool
+			for _, srv := range doc.DNS.Servers {
+				if srv["tag"] == profile.DNSServerLocal && srv["type"] == "local" {
+					hasDedicatedLocal = true
+				}
+			}
+			assert.Equal(t, tc.wantLocalServerAdd, hasDedicatedLocal)
+
+			fakeIPRuleCount := 0
+			directLocalIdx := -1
+			directAllIdx := -1
+			globalLocalIdx := -1
+			globalProxyIdx := -1
+			userRuleIdx := -1
+			localRuleIdx := -1
+			cnRuleIdx := -1
+			fallbackFakeIPIdx := -1
+			for i, dr := range doc.DNS.Rules {
+				if dr["server"] == profile.DNSServerFakeIP {
+					fakeIPRuleCount++
+					assert.Equal(t, float64(profile.DefaultFakeIPTTL), dr["rewrite_ttl"], "fakeip rule[%d] must set rewrite_ttl", i)
+					assert.Equal(t, tc.wantQueryTypes, dr["query_type"])
+					if dr["clash_mode"] == nil && dr["domain_suffix"] == nil {
+						fallbackFakeIPIdx = i
+					}
+				}
+				if dr["clash_mode"] == string(profile.ModeDirect) && dr["server"] == tc.wantLocalTag && slices.Equal(toStringSlice(dr["domain_suffix"]), profile.LocalDomainSuffixes()) {
+					directLocalIdx = i
+				}
+				if dr["clash_mode"] == string(profile.ModeDirect) && dr["domain_suffix"] == nil && dr["server"] == profile.DNSServerDirect {
+					directAllIdx = i
+				}
+				if dr["clash_mode"] == string(profile.ModeGlobal) && dr["server"] == tc.wantLocalTag && slices.Equal(toStringSlice(dr["domain_suffix"]), profile.LocalDomainSuffixes()) {
+					globalLocalIdx = i
+				}
+				if dr["clash_mode"] == string(profile.ModeGlobal) && dr["domain_suffix"] == nil && globalProxyIdx == -1 {
+					globalProxyIdx = i
+				}
+				if slices.Equal(toStringSlice(dr["domain_suffix"]), []string{"vpn.internal"}) && userRuleIdx == -1 {
+					userRuleIdx = i
+				}
+				if dr["clash_mode"] == nil && dr["server"] == tc.wantLocalTag && slices.Equal(toStringSlice(dr["domain_suffix"]), profile.LocalDomainSuffixes()) {
+					localRuleIdx = i
+				}
+				if dr["rule_set"] != nil && dr["server"] == profile.DNSServerDirect {
+					cnRuleIdx = i
+				}
+			}
+			assert.Equal(t, tc.wantFakeIPCount, fakeIPRuleCount)
+			require.NotEqual(t, -1, directAllIdx)
+			if tc.wantDirectLocal {
+				require.NotEqual(t, -1, directLocalIdx)
+				assert.Less(t, directLocalIdx, directAllIdx)
+			} else {
+				assert.Equal(t, -1, directLocalIdx)
+			}
+			require.NotEqual(t, -1, globalLocalIdx)
+			require.NotEqual(t, -1, globalProxyIdx)
+			assert.Less(t, globalLocalIdx, globalProxyIdx)
+			require.NotEqual(t, -1, userRuleIdx)
+			require.NotEqual(t, -1, localRuleIdx)
+			require.NotEqual(t, -1, cnRuleIdx)
+			assert.Less(t, userRuleIdx, localRuleIdx)
+			assert.Less(t, localRuleIdx, cnRuleIdx)
+			if tc.wantFakeIPCount > 0 {
+				require.NotEqual(t, -1, fallbackFakeIPIdx)
+				assert.Less(t, localRuleIdx, fallbackFakeIPIdx)
+			}
+
+			routeDirectResolveIdx := -1
+			routeDirectAllIdx := -1
+			routeGlobalPrivateIdx := -1
+			routeGlobalResolveIdx := -1
+			routeGlobalLocalDirectIdx := -1
+			routeGlobalDefaultIdx := -1
+			routeUserIdx := -1
+			routeRuleResolveIdx := -1
+			routeRuleLocalDirectIdx := -1
+			routeRuleSetIdx := -1
+			for i, rr := range doc.Route.Rules {
+				isLocalSuffixes := assert.ObjectsAreEqual(wantSuffixes, rr["domain_suffix"])
+				switch {
+				case rr["clash_mode"] == string(profile.ModeDirect) && rr["action"] == "resolve" && rr["server"] == tc.wantLocalTag && isLocalSuffixes:
+					routeDirectResolveIdx = i
+				case rr["clash_mode"] == string(profile.ModeDirect) && rr["outbound"] == profile.OutboundDirect:
+					routeDirectAllIdx = i
+				case rr["clash_mode"] == string(profile.ModeGlobal) && rr["ip_is_private"] == true && rr["outbound"] == profile.OutboundDirect:
+					routeGlobalPrivateIdx = i
+				case rr["clash_mode"] == string(profile.ModeGlobal) && rr["action"] == "resolve" && rr["server"] == tc.wantLocalTag && isLocalSuffixes:
+					routeGlobalResolveIdx = i
+				case rr["clash_mode"] == string(profile.ModeGlobal) && rr["outbound"] == profile.OutboundDirect && isLocalSuffixes:
+					routeGlobalLocalDirectIdx = i
+				case rr["clash_mode"] == string(profile.ModeGlobal) && rr["outbound"] == profile.GroupDefault:
+					routeGlobalDefaultIdx = i
+				case rr["clash_mode"] == nil && slices.Equal(toStringSlice(rr["domain_suffix"]), []string{"vpn.internal"}):
+					routeUserIdx = i
+				case rr["clash_mode"] == nil && rr["action"] == "resolve" && rr["server"] == tc.wantLocalTag && isLocalSuffixes:
+					routeRuleResolveIdx = i
+				case rr["clash_mode"] == nil && rr["outbound"] == profile.OutboundDirect && isLocalSuffixes:
+					routeRuleLocalDirectIdx = i
+				case rr["rule_set"] != nil && routeRuleSetIdx == -1:
+					routeRuleSetIdx = i
+				}
+			}
+			require.NotEqual(t, -1, routeDirectResolveIdx)
+			require.NotEqual(t, -1, routeDirectAllIdx)
+			assert.Less(t, routeDirectResolveIdx, routeDirectAllIdx)
+			require.NotEqual(t, -1, routeGlobalPrivateIdx)
+			require.NotEqual(t, -1, routeGlobalResolveIdx)
+			require.NotEqual(t, -1, routeGlobalLocalDirectIdx)
+			require.NotEqual(t, -1, routeGlobalDefaultIdx)
+			assert.Less(t, routeGlobalPrivateIdx, routeGlobalDefaultIdx)
+			assert.Less(t, routeGlobalResolveIdx, routeGlobalLocalDirectIdx)
+			assert.Less(t, routeGlobalLocalDirectIdx, routeGlobalDefaultIdx)
+			require.NotEqual(t, -1, routeUserIdx)
+			require.NotEqual(t, -1, routeRuleResolveIdx)
+			require.NotEqual(t, -1, routeRuleLocalDirectIdx)
+			require.NotEqual(t, -1, routeRuleSetIdx)
+			assert.Less(t, routeUserIdx, routeRuleResolveIdx)
+			assert.Less(t, routeRuleResolveIdx, routeRuleLocalDirectIdx)
+			assert.Less(t, routeRuleLocalDirectIdx, routeRuleSetIdx)
+		})
+	}
+}
+
+func toStringSlice(raw any) []string {
+	items, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		s, isStr := item.(string)
+		if !isStr {
+			return nil
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
 func TestProfileIOSLowMemoryDefaults(t *testing.T) {
 	raw, err := profile.Build(profile.Config{
 		Platform:     profile.PlatformIOS,
