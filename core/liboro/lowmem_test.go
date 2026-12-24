@@ -134,6 +134,7 @@ func TestHandleMemoryPressureAndReadMemoryStats(t *testing.T) {
 	assert.Positive(t, stats.HeapSys)
 	assert.Positive(t, stats.NumGoroutine)
 	assert.Positive(t, stats.GoMaxProcs)
+	assert.GreaterOrEqual(t, ReadProcessFootprint(), int64(0))
 
 	require.NoError(t, svc.Close())
 	// Post-close pressure call must remain safe.

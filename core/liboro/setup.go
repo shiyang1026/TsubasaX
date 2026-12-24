@@ -19,8 +19,9 @@ const (
 	defaultGCPercent          = 100
 	defaultLowMemLimitBytes   = int64(oomkiller.DefaultAppleNetworkExtensionMemoryLimit)
 	defaultLowMemReserveBytes = 24 << 20
-	// GOGC=35 bounds transient heap spikes during multi-stream uploads within the 50 MiB iOS NE envelope.
-	defaultLowMemGCPercent = 35
+	// GOGC=65 paired with GOMEMLIMIT=26 MiB halves minor GC frequency and GC CPU on GOMAXPROCS=1
+	// while keeping transient heap growth bounded within the 50 MiB iOS NE envelope.
+	defaultLowMemGCPercent = 65
 	// Single Go P in low-memory NE avoids cross-core wakep() interrupt wakeups (XNU EXC_RESOURCE WAKEUPS) and stream.Conn contention.
 	defaultLowMemMaxProcs = 1
 
@@ -203,6 +204,10 @@ func HandleMemoryPressure(level int32) {
 		extraPlugins = append(extraPlugins, s.reclaimMemory(engineLevel)...)
 	}
 	engine.RunProcessMemoryReclaim(engineLevel, extraPlugins...)
+}
+
+func ReadProcessFootprint() int64 {
+	return clampUint64ToInt64(memory.Total())
 }
 
 func ReadMemoryStats() *MemoryStats {

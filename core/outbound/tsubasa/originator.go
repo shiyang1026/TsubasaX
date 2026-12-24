@@ -30,9 +30,10 @@ const (
 	lowMemOriginatorQueueLen                  = 64
 	lowMemOriginatorTCPBufDefault             = 32 << 10
 	lowMemOriginatorTCPBufMax                 = 128 << 10
-	originatorReadWait                        = 500 * time.Millisecond
 	originatorResolveTimeout                  = 5 * time.Second
 )
+
+var _ relay.ReadWaker = (*packetOriginator)(nil)
 
 type packetOriginator struct {
 	mtu         uint32
@@ -52,11 +53,13 @@ type packetOriginator struct {
 	started   atomic.Bool
 	startedCh chan struct{}
 	notifyCh  chan struct{}
+	wakeCh    chan struct{}
+	ctxDone   <-chan struct{}
 	closed    chan struct{}
 	once      sync.Once
 }
 
-func newPacketOriginator(mtu int, localV4, localV6, dnsResolver netip.Addr, lowMemory bool) (*packetOriginator, error) {
+func newPacketOriginator(ctxDone <-chan struct{}, mtu int, localV4, localV6, dnsResolver netip.Addr, lowMemory bool) (*packetOriginator, error) {
 	if mtu < 576 || mtu > 65535 {
 		return nil, fmt.Errorf("originator mtu %d out of range", mtu)
 	}
@@ -71,12 +74,21 @@ func newPacketOriginator(mtu int, localV4, localV6, dnsResolver netip.Addr, lowM
 		lowMemory:   lowMemory,
 		startedCh:   make(chan struct{}),
 		notifyCh:    make(chan struct{}, 1),
+		wakeCh:      make(chan struct{}, 1),
+		ctxDone:     ctxDone,
 		closed:      make(chan struct{}),
 	}, nil
 }
 
 func (o *packetOriginator) Initialized() bool {
 	return o.started.Load()
+}
+
+func (o *packetOriginator) WakeRead() {
+	select {
+	case o.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (o *packetOriginator) WriteNotify() {
@@ -227,6 +239,8 @@ func (o *packetOriginator) ReadPacket() ([]byte, error) {
 	select {
 	case <-o.closed:
 		return nil, net.ErrClosed
+	case <-o.ctxDone:
+		return nil, relay.ErrNoPacket
 	default:
 	}
 
@@ -236,17 +250,16 @@ func (o *packetOriginator) ReadPacket() ([]byte, error) {
 		}
 	}
 
-	timer := time.NewTimer(originatorReadWait)
-	defer timer.Stop()
-
 	for {
 		if !o.started.Load() {
 			select {
 			case <-o.closed:
 				return nil, net.ErrClosed
-			case <-o.startedCh:
-			case <-timer.C:
+			case <-o.ctxDone:
 				return nil, relay.ErrNoPacket
+			case <-o.wakeCh:
+				return nil, relay.ErrNoPacket
+			case <-o.startedCh:
 			}
 		}
 
@@ -261,7 +274,9 @@ func (o *packetOriginator) ReadPacket() ([]byte, error) {
 			}
 		case <-o.closed:
 			return nil, net.ErrClosed
-		case <-timer.C:
+		case <-o.ctxDone:
+			return nil, relay.ErrNoPacket
+		case <-o.wakeCh:
 			return nil, relay.ErrNoPacket
 		}
 	}

@@ -66,6 +66,10 @@ public final class LiveLiboroRuntime: CoreRuntimeProvider, @unchecked Sendable {
         }
     }
 
+    public func readProcessFootprint() -> UInt64 {
+        UInt64(max(0, LiboroReadProcessFootprint()))
+    }
+
     public func readMemoryStats() -> MemoryStatsSnapshot {
         guard let raw = LiboroReadMemoryStats() else {
             return MemoryStatsSnapshot()

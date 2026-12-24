@@ -260,6 +260,13 @@ func (p *uploadPacer) sleepInterruptible(
 	sessDone <-chan struct{},
 ) (sessInterrupted bool, err error) {
 	target := p.cfg.now().Add(wait)
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
 	for {
 		now := p.cfg.now()
 		remaining := target.Sub(now)
@@ -281,7 +288,11 @@ func (p *uploadPacer) sleepInterruptible(
 			}
 		}
 
-		timer := time.NewTimer(remaining)
+		if timer == nil {
+			timer = time.NewTimer(remaining)
+		} else {
+			timer.Reset(remaining)
+		}
 		select {
 		case <-timer.C:
 			if deadlineHit {
@@ -291,10 +302,8 @@ func (p *uploadPacer) sleepInterruptible(
 		case <-dlNotify:
 			timer.Stop()
 		case <-closedCh:
-			timer.Stop()
 			return false, net.ErrClosed
 		case <-sessDone:
-			timer.Stop()
 			return true, nil
 		}
 	}

@@ -331,28 +331,24 @@ extension PacketTunnelProvider {
     }
 
     private func sampleMemoryFootprint() {
-        let stats = currentMemoryStats()
-        let footprint = stats.processFootprint
+        let footprint = currentFootprint()
         stateCoordinator.updateRunningFootprint(footprint)
         if footprint >= UInt64(OroConstants.extensionMemoryCriticalBytes) {
             triggerMemoryReclaim(
                 level: .critical,
-                origin: "footprint_threshold_critical",
-                preSampledStats: stats
+                origin: "footprint_threshold_critical"
             )
         } else if footprint >= UInt64(OroConstants.extensionMemoryWarningBytes) {
             triggerMemoryReclaim(
                 level: .warning,
-                origin: "footprint_threshold_warning",
-                preSampledStats: stats
+                origin: "footprint_threshold_warning"
             )
         }
     }
 
     private func triggerMemoryReclaim(
         level: CoreMemoryPressureLevel,
-        origin: String,
-        preSampledStats: MemoryStatsSnapshot? = nil
+        origin: String
     ) {
         let now = Date()
         switch level {
@@ -366,7 +362,7 @@ extension PacketTunnelProvider {
             return
         }
 
-        let beforeStats = preSampledStats ?? currentMemoryStats()
+        let beforeStats = currentMemoryStats()
         currentServiceHandle()?.handleMemoryPressure(level)
         let afterStats = currentMemoryStats()
         stateCoordinator.updateRunningFootprint(afterStats.processFootprint)
@@ -407,7 +403,11 @@ extension PacketTunnelProvider {
     }
 
     private func currentFootprint() -> UInt64 {
-        currentMemoryStats().processFootprint
+        #if canImport(Liboro)
+        return runtime.readProcessFootprint()
+        #else
+        return 0
+        #endif
     }
 
     private func publishStatusSnapshot(

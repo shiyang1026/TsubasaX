@@ -268,4 +268,29 @@ final class AppMessageRouterTests: XCTestCase {
         let idleCtx = idleSnap.tunnelStopLogContext(stopReason: 2)
         XCTAssertEqual(idleCtx, ["reason": "2", "inner_up": "0", "inner_down": "0"])
     }
+
+    func testCoreRuntimeProviderDefaultReadProcessFootprintForwardsMemoryStats() {
+        struct StubRuntime: CoreRuntimeProvider {
+            let footprint: UInt64
+
+            func version() -> String { "" }
+            func coreVersion() -> String { "" }
+            func singBoxVersion() -> String { "" }
+            func deriveTsubasaPSK(password _: String) throws -> String { "" }
+            func validateSRS(data _: Data) throws {}
+            func ensureBaselineRulesets(directory _: String) throws -> String { "" }
+            func checkConfig(_: String) throws {}
+            func readMemoryStats() -> MemoryStatsSnapshot {
+                MemoryStatsSnapshot(processFootprint: footprint)
+            }
+
+            func freeOSMemory() {}
+        }
+
+        let unavailable: any CoreRuntimeProvider = UnavailableCoreRuntime()
+        XCTAssertEqual(unavailable.readProcessFootprint(), 0)
+
+        let stub: any CoreRuntimeProvider = StubRuntime(footprint: 24_576_000)
+        XCTAssertEqual(stub.readProcessFootprint(), 24_576_000)
+    }
 }

@@ -45,20 +45,20 @@ const (
 	TransportFakeTCP     = "faketcp"
 	TransportFakeTCPAuto = "faketcp-auto"
 
-	// Upstream stripe.go bounds receive store at recvCap = 2*ConnWindow + 4 MiB; capping ConnWindow
-	// at 10 MiB keeps recvCap (24 MiB) below the 26 MiB GOMEMLIMIT while covering 15-20% loss repair
-	// gaps at ~190 ms RTT, and 4 MiB default StreamWindow (40%) preserves multi-stream isolation.
-	lowMemDefaultStreamWindow     uint64        = 4 << 20
-	lowMemMaxStreamWindow         uint64        = 5 << 20
-	lowMemDefaultConnWindow       uint64        = 10 << 20
-	lowMemMaxConnWindow           uint64        = 10 << 20
+	// Upstream stripe.go bounds receive store at recvCap = 2*ConnWindow + 4 MiB; 6 MiB ConnWindow
+	// (recvCap = 16 MiB) and 3 MiB StreamWindow leave headroom below GOMEMLIMIT=26 MiB during
+	// concurrent iOS Speedtest sessions while improving single-stream loss-recovery throughput.
+	lowMemDefaultStreamWindow     uint64        = 3 << 20
+	lowMemMaxStreamWindow         uint64        = 4 << 20
+	lowMemDefaultConnWindow       uint64        = 6 << 20
+	lowMemMaxConnWindow           uint64        = 8 << 20
 	lowMemDefaultStreamSendBuffer int           = 64 << 10
 	lowMemMaxStreamSendBuffer     int           = 128 << 10
 	lowMemMaxPaths                int           = 4
 	lowMemDefaultFECMaxGen        int           = 8
 	lowMemMaxFECMaxGen            int           = 16
 	lowMemReorderDepth            int           = 64
-	lowMemDefaultIdleTimeout      time.Duration = 30 * time.Second
+	lowMemDefaultIdleTimeout      time.Duration = 15 * time.Second
 	lowMemMaxIdleTimeout          time.Duration = 60 * time.Second
 	lowMemDefaultKeepalive        time.Duration = 25 * time.Second
 	lowMemMinKeepalive            time.Duration = 25 * time.Second

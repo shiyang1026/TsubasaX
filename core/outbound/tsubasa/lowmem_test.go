@@ -23,6 +23,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/sagernet/sing-box/adapter"
 	boxlog "github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -128,8 +129,8 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemDefaultIdleTimeout, rc.idleTimeout)
 		assert.Equal(t, lowMemDefaultKeepalive, rc.keepalive)
 		assert.Equal(t, time.Duration(0), rc.hop)
-		assert.Equal(t, uint64(4<<20), rc.streamWindow)
-		assert.Equal(t, uint64(10<<20), rc.connWindow)
+		assert.Equal(t, uint64(3<<20), rc.streamWindow)
+		assert.Equal(t, uint64(6<<20), rc.connWindow)
 		assert.Equal(t, 64<<10, rc.streamSendBuffer)
 	})
 
@@ -209,8 +210,8 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemMaxIdleTimeout, rc.idleTimeout)
 		assert.Equal(t, lowMemMinKeepalive, rc.keepalive)
 		assert.Equal(t, lowMemMinHop, rc.hop)
-		assert.Equal(t, uint64(5<<20), rc.streamWindow)
-		assert.Equal(t, uint64(10<<20), rc.connWindow)
+		assert.Equal(t, uint64(4<<20), rc.streamWindow)
+		assert.Equal(t, uint64(8<<20), rc.connWindow)
 		assert.Equal(t, 128<<10, rc.streamSendBuffer)
 
 		clampedFields := make(map[string]bool, len(warnings))
@@ -229,22 +230,22 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		rcDefault, warningsDefault, err := resolveOptions(Options{
 			Server:     "198.51.100.10:15300",
 			PSK:        pskHex,
-			ConnWindow: 3 << 20,
+			ConnWindow: 2 << 20,
 		})
 		require.NoError(t, err)
 		assert.Empty(t, warningsDefault)
-		assert.Equal(t, uint64(3<<20), rcDefault.connWindow)
-		assert.Equal(t, uint64(3<<20), rcDefault.streamWindow)
+		assert.Equal(t, uint64(2<<20), rcDefault.connWindow)
+		assert.Equal(t, uint64(2<<20), rcDefault.streamWindow)
 
 		rcMaxStream, warningsMaxStream, err := resolveOptions(Options{
 			Server:       "198.51.100.10:15300",
 			PSK:          pskHex,
-			StreamWindow: 5 << 20,
+			StreamWindow: 4 << 20,
 		})
 		require.NoError(t, err)
 		assert.Empty(t, warningsMaxStream)
-		assert.Equal(t, uint64(5<<20), rcMaxStream.streamWindow)
-		assert.Equal(t, uint64(10<<20), rcMaxStream.connWindow)
+		assert.Equal(t, uint64(4<<20), rcMaxStream.streamWindow)
+		assert.Equal(t, uint64(6<<20), rcMaxStream.connWindow)
 
 		rcExplicit, warningsExplicit, err := resolveOptions(Options{
 			Server:       "198.51.100.10:15300",
@@ -496,7 +497,8 @@ func TestInterfaceUpdatedResetsActiveSessionAndRemainsIdleWhenQuiesced(t *testin
 }
 
 func TestLazyOriginatorActivatesOnDemandWithLowMemBounds(t *testing.T) {
-	orig, err := newPacketOriginator(1380, netip.MustParseAddr("10.9.0.2"), netip.Addr{}, netip.MustParseAddr("1.1.1.1"), true)
+	ctx, cancel := context.WithCancel(context.Background())
+	orig, err := newPacketOriginator(ctx.Done(), 1380, netip.MustParseAddr("10.9.0.2"), netip.Addr{}, netip.MustParseAddr("1.1.1.1"), true)
 	require.NoError(t, err)
 	defer func() { _ = orig.Close() }()
 
@@ -504,10 +506,190 @@ func TestLazyOriginatorActivatesOnDemandWithLowMemBounds(t *testing.T) {
 	require.NoError(t, orig.WritePacket([]byte{0x45, 0x00, 0x00, 0x14}))
 	assert.False(t, orig.Initialized(), "inbound write before packet-path activation must not spin up gVisor")
 
+	// Pre-signaled WakeRead causes the next ReadPacket to return ErrNoPacket immediately.
+	orig.WakeRead()
+	_, err = orig.ReadPacket()
+	require.ErrorIs(t, err, relay.ErrNoPacket)
+
+	// In-flight ReadPacket stays parked without polling and wakes promptly on WakeRead.
+	errCh := make(chan error, 1)
+	go func() {
+		_, rErr := orig.ReadPacket()
+		errCh <- rErr
+	}()
+	select {
+	case rErr := <-errCh:
+		t.Fatalf("uninitialized ReadPacket returned early without WakeRead: %v", rErr)
+	case <-time.After(40 * time.Millisecond):
+	}
+	orig.WakeRead()
+	select {
+	case rErr := <-errCh:
+		require.ErrorIs(t, rErr, relay.ErrNoPacket)
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("WakeRead did not unblock ReadPacket promptly")
+	}
+
 	pc, err := orig.ListenPacket(M.ParseSocksaddr("198.51.100.1:53"))
 	require.NoError(t, err)
 	assert.True(t, orig.Initialized())
 	require.NoError(t, pc.Close())
+
+	// Session context cancellation unblocks ReadPacket with ErrNoPacket even after activation.
+	cancel()
+	_, err = orig.ReadPacket()
+	require.ErrorIs(t, err, relay.ErrNoPacket)
+}
+
+func TestTrackedConnBoundsCopyBufferMTUOnlyForLowMemoryTCP(t *testing.T) {
+	lowOb := &Outbound{cfg: resolvedConfig{lowMemory: true}}
+
+	// Both *trackedWriteCloserConn (CloseWrite-capable) and plain *trackedConn bound TCP copy buffers at 16 KiB.
+	lowWriteCloser := lowOb.wrapConn(&stubChunkConn{}, nil, nil, lowMemCopyBufferMTU)
+	defer func() { _ = lowWriteCloser.Close() }()
+	_, isWC := lowWriteCloser.(*trackedWriteCloserConn)
+	require.True(t, isWC)
+
+	pipeA, pipeB := net.Pipe()
+	defer func() { _ = pipeB.Close() }()
+	lowPlain := lowOb.wrapConn(pipeA, nil, nil, lowMemCopyBufferMTU)
+	defer func() { _ = lowPlain.Close() }()
+	_, isPlain := lowPlain.(*trackedConn)
+	require.True(t, isPlain)
+
+	for _, c := range []net.Conn{lowWriteCloser, lowPlain} {
+		assert.Equal(t, lowMemCopyBufferMTU, N.CalculateMTU(c, nil))
+		assert.Equal(t, lowMemCopyBufferMTU, N.CalculateMTU(nil, c))
+		opts := N.NewReadWaitOptions(c, nil)
+		opts.IncreaseBuffer = true
+		b := opts.NewBuffer()
+		assert.Equal(t, lowMemCopyBufferMTU, b.Cap())
+		b.Release()
+	}
+
+	// Connected UDP wrappers pass copyBufferMTU=0 so sing retains compact UDPBufferSize (8 KiB in low-memory builds).
+	udpConn := lowOb.wrapConn(&stubChunkConn{}, nil, nil, 0)
+	defer func() { _ = udpConn.Close() }()
+	assert.Zero(t, N.CalculateMTU(udpConn, nil))
+	assert.Zero(t, N.CalculateMTU(nil, udpConn))
+	udpOpts := N.NewReadWaitOptions(udpConn, nil)
+	pktBuf := udpOpts.NewPacketBuffer()
+	assert.Equal(t, buf.UDPBufferSize, pktBuf.Cap())
+	pktBuf.Release()
+}
+
+func TestStartUDPClientDialTimeoutUnblocksWaitWithoutCancellingSession(t *testing.T) {
+	withLowMemoryOverride(t, true)
+	pskBytes, pskHex := makeTestPSK(0x91)
+	relayAddr, _, stop := startLocalRelayAndEcho(t, pskBytes)
+	defer stop()
+
+	fecOff := false
+	calibOff := false
+	pmtuOff := false
+	rawOb, err := NewOutbound(context.Background(), nil, boxlog.NewNOPFactory().NewLogger("ts-dial-race"), "ts-dial-race", Options{
+		Server:    relayAddr,
+		PSK:       pskHex,
+		FEC:       &fecOff,
+		Calibrate: &calibOff,
+		PMTU:      &pmtuOff,
+	})
+	require.NoError(t, err)
+	ob := rawOb.(*Outbound)
+
+	// Simulate the startUDPClient timeout race where child startCtx is cancelled while parent sessCtx stays open.
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	defer sessCancel()
+	orig, err := newPacketOriginator(sessCtx.Done(), ob.cfg.tunMTU, ob.cfg.tunAddr, ob.cfg.tunAddr6, ob.cfg.dnsResolver, true)
+	require.NoError(t, err)
+	defer func() { _ = orig.Close() }()
+
+	cli, err := ob.buildUDPClient(context.Background(), orig, pskBytes, nil)
+	require.NoError(t, err)
+
+	startCtx, cancelStart := context.WithCancel(sessCtx)
+	require.NoError(t, cli.Start(startCtx))
+
+	// Cancel only startCtx (sessCtx remains alive) and wake orig before Wait; must not deadlock.
+	cancelStart()
+	orig.WakeRead()
+	waited := make(chan struct{})
+	go func() {
+		cli.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(time.Second):
+		t.Fatal("relay.Client.Wait deadlocked after child startCtx cancel + orig.WakeRead")
+	}
+
+	// Verify startUDPClient itself returns promptly when dialCtx is already cancelled before Start.
+	canceledDial, cancelDial := context.WithCancel(context.Background())
+	cancelDial()
+	doneStart := make(chan error, 1)
+	go func() {
+		_, sErr := ob.startUDPClient(sessCtx, canceledDial, orig, pskBytes, nil)
+		doneStart <- sErr
+	}()
+	select {
+	case sErr := <-doneStart:
+		require.Error(t, sErr)
+	case <-time.After(time.Second):
+		t.Fatal("startUDPClient hung on cancelled dialCtx")
+	}
+}
+
+func TestPerSessionActivityIsolationAndIdleWatcherWake(t *testing.T) {
+	withLowMemoryOverride(t, true)
+	pskBytes, pskHex := makeTestPSK(0x92)
+	relayAddr, echoAddr, stop := startLocalRelayAndEcho(t, pskBytes)
+	defer stop()
+
+	fecOff := false
+	calibOff := false
+	pmtuOff := false
+	rawOb, err := NewOutbound(context.Background(), nil, boxlog.NewNOPFactory().NewLogger("ts-iso"), "ts-iso", Options{
+		Server:      relayAddr,
+		PSK:         pskHex,
+		Transport:   TransportAuto,
+		TCPServer:   "127.0.0.1:1",
+		FEC:         &fecOff,
+		Calibrate:   &calibOff,
+		PMTU:        &pmtuOff,
+		IdleTimeout: badoption.Duration(120 * time.Millisecond),
+	})
+	require.NoError(t, err)
+	ob := rawOb.(*Outbound)
+
+	scope := adapter.NewScope(context.Background(), boxlog.NewNOPFactory().NewLogger("scope"))
+	require.NoError(t, ob.Start(adapter.StartStateInitialize, scope))
+	require.NoError(t, ob.Start(adapter.StartStateStart, scope))
+	defer func() { _ = ob.Close() }()
+
+	// First session installs its own activityCh and wakes the parked idle watcher.
+	c1, err := ob.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr(echoAddr))
+	require.NoError(t, err)
+	ob.mu.Lock()
+	sess1Ch := ob.session.activityCh
+	ob.mu.Unlock()
+	require.NotNil(t, sess1Ch)
+	require.NoError(t, c1.Close())
+
+	// Idle watcher must wake and quiesce session 1 cleanly after idle_timeout.
+	require.Eventually(t, func() bool {
+		return ob.quiesceCount.Load() >= 1 && ob.activeActivityCh.Load() == nil
+	}, 2*time.Second, 15*time.Millisecond)
+
+	// Second session receives a fresh activityCh pointer isolated from session 1.
+	c2, err := ob.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr(echoAddr))
+	require.NoError(t, err)
+	ob.mu.Lock()
+	sess2Ch := ob.session.activityCh
+	ob.mu.Unlock()
+	require.NotNil(t, sess2Ch)
+	assert.NotEqual(t, sess1Ch, sess2Ch)
+	require.NoError(t, c2.Close())
 }
 
 func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
@@ -815,7 +997,7 @@ func (l *captureBoxLogger) Warn(args ...any) {
 func TestClosedWrappersReleaseReferencesAndBridgeBoxLogger(t *testing.T) {
 	ob := &Outbound{}
 	raw := &stubChunkConn{}
-	wrapped := ob.wrapConn(raw, nil, nil)
+	wrapped := ob.wrapConn(raw, nil, nil, 0)
 	wc, ok := wrapped.(*trackedWriteCloserConn)
 	require.True(t, ok)
 
@@ -963,7 +1145,7 @@ func TestTrackedConnChunkingDynamicDeadlineAndShortWriteGuard(t *testing.T) {
 		memLimitProvider:   func() int64 { return math.MaxInt64 },
 	})
 	raw := &stubChunkConn{}
-	conn := ob.wrapConn(raw, nil, fastPacer)
+	conn := ob.wrapConn(raw, nil, fastPacer, 0)
 	defer func() { _ = conn.Close() }()
 
 	n, err := conn.Write(make([]byte, 80<<10))
@@ -973,7 +1155,7 @@ func TestTrackedConnChunkingDynamicDeadlineAndShortWriteGuard(t *testing.T) {
 
 	// Zero-byte nil-error underlying write must terminate with io.ErrShortWrite.
 	shortRaw := &stubChunkConn{shortOnCall: 1}
-	shortConn := ob.wrapConn(shortRaw, nil, fastPacer)
+	shortConn := ob.wrapConn(shortRaw, nil, fastPacer, 0)
 	defer func() { _ = shortConn.Close() }()
 	n, err = shortConn.Write(make([]byte, 1024))
 	assert.Equal(t, 0, n)
@@ -986,7 +1168,7 @@ func TestTrackedConnChunkingDynamicDeadlineAndShortWriteGuard(t *testing.T) {
 		rttProvider:        func() time.Duration { return time.Second },
 		memLimitProvider:   func() int64 { return math.MaxInt64 },
 	})
-	slowConn := ob.wrapConn(&stubChunkConn{}, nil, slowPacer)
+	slowConn := ob.wrapConn(&stubChunkConn{}, nil, slowPacer, 0)
 	defer func() { _ = slowConn.Close() }()
 	errCh := make(chan error, 1)
 	go func() {

@@ -32,8 +32,15 @@ public protocol CoreRuntimeProvider: Sendable {
     func validateSRS(data: Data) throws
     func ensureBaselineRulesets(directory: String) throws -> String
     func checkConfig(_ json: String) throws
+    func readProcessFootprint() -> UInt64
     func readMemoryStats() -> MemoryStatsSnapshot
     func freeOSMemory()
+}
+
+public extension CoreRuntimeProvider {
+    func readProcessFootprint() -> UInt64 {
+        readMemoryStats().processFootprint
+    }
 }
 
 public protocol CoreServiceHandle: Sendable {

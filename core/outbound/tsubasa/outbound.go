@@ -37,12 +37,13 @@ type syscallRawConn = syscall.RawConn
 
 const (
 	idleCheckInterval        = 5 * time.Second
-	runtimeFallbackPoll      = 500 * time.Millisecond
+	runtimeFallbackPoll      = time.Second
 	runtimeFallbackRetryMax  = 30 * time.Second
 	defaultConnectTimeout    = 15 * time.Second
 	udpDatagramFlowTimeout   = 2 * time.Minute
 	defaultDatagramRecvQueue = 256
 	lowMemDatagramRecvQueue  = 64
+	lowMemCopyBufferMTU      = 16 << 10
 )
 
 var (
@@ -50,6 +51,8 @@ var (
 	_ adapter.Lifecycle               = (*Outbound)(nil)
 	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
 	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ N.ReaderWithMTU                 = (*trackedConn)(nil)
+	_ N.WriterWithMTU                 = (*trackedConn)(nil)
 )
 
 func Plugin() engine.OutboundPlugin {
@@ -82,6 +85,7 @@ type activeSession struct {
 	udpClient      *relay.Client
 	streamClient   *relay.StreamClient
 	activeMode     string
+	activityCh     chan struct{}
 	fallbackCancel context.CancelFunc
 	archived       bool
 }
@@ -94,20 +98,22 @@ type Outbound struct {
 	networkMgr adapter.NetworkManager
 	cfg        resolvedConfig
 
-	mu             sync.Mutex
-	lifecycleCtx   context.Context
-	lifecycleStop  context.CancelFunc
-	session        *activeSession
-	startingCh     chan struct{}
-	startingCancel context.CancelFunc
-	startErr       error
-	closed         bool
-	idleLoopStop   context.CancelFunc
-	bgWG           sync.WaitGroup
-	referenced     atomic.Bool
-	lastActivityNs atomic.Int64
-	activeConns    atomic.Int64
-	inFlightDials  atomic.Int64
+	mu               sync.Mutex
+	lifecycleCtx     context.Context
+	lifecycleStop    context.CancelFunc
+	session          *activeSession
+	startingCh       chan struct{}
+	startingCancel   context.CancelFunc
+	startErr         error
+	closed           bool
+	idleLoopStop     context.CancelFunc
+	bgWG             sync.WaitGroup
+	referenced       atomic.Bool
+	lastActivityNs   atomic.Int64
+	activeActivityCh atomic.Pointer[chan struct{}]
+	idleWakeCh       chan struct{}
+	activeConns      atomic.Int64
+	inFlightDials    atomic.Int64
 
 	statsMu         sync.Mutex
 	archivedBytesUp uint64
@@ -131,6 +137,7 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLog
 		slogLogger: slog.Default().With(logging.KeyComponent, "outbound/tsubasa", "tag", tag),
 		networkMgr: service.FromContext[adapter.NetworkManager](ctx),
 		cfg:        rc,
+		idleWakeCh: make(chan struct{}, 1),
 	}
 	if rc.lowMemory {
 		ob.pacer = newUploadPacer(uploadPacerConfig{
@@ -196,12 +203,21 @@ func (o *Outbound) Close() error {
 		o.lifecycleStop()
 	}
 	sess := o.session
-	o.session = nil
+	o.setSessionLocked(nil)
 	o.mu.Unlock()
 
 	o.teardownSession(sess, "closed")
 	o.bgWG.Wait()
 	return nil
+}
+
+func (o *Outbound) setSessionLocked(sess *activeSession) {
+	o.session = sess
+	if sess != nil && sess.activityCh != nil {
+		o.activeActivityCh.Store(&sess.activityCh)
+	} else {
+		o.activeActivityCh.Store(nil)
+	}
 }
 
 func (o *Outbound) SetKeepIdleConnections(keep bool) {
@@ -228,7 +244,7 @@ func (o *Outbound) resetSessionOnInterfaceChange() {
 	cancelStart := o.startingCancel
 	o.startingCancel = nil
 	sess := o.session
-	o.session = nil
+	o.setSessionLocked(nil)
 	o.mu.Unlock()
 
 	if cancelStart != nil {
@@ -241,6 +257,18 @@ func (o *Outbound) resetSessionOnInterfaceChange() {
 
 func (o *Outbound) touchActivity() {
 	o.lastActivityNs.Store(time.Now().UnixNano())
+	if chPtr := o.activeActivityCh.Load(); chPtr != nil {
+		select {
+		case *chPtr <- struct{}{}:
+		default:
+		}
+	}
+	if o.idleWakeCh != nil {
+		select {
+		case o.idleWakeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (o *Outbound) startIdleWatcher() {
@@ -252,18 +280,44 @@ func (o *Outbound) startIdleWatcher() {
 	watchCtx, cancel := context.WithCancel(o.lifecycleCtx)
 	o.idleLoopStop = cancel
 	interval := max(min(o.cfg.idleTimeout/4, idleCheckInterval), 20*time.Millisecond)
+	idleWakeCh := o.idleWakeCh
 	o.bgWG.Add(1)
 	o.mu.Unlock()
 
 	go func() {
 		defer o.bgWG.Done()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		var timer *time.Timer
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+
 		for {
+			if watchCtx.Err() != nil {
+				return
+			}
+			o.mu.Lock()
+			hasSession := o.session != nil
+			o.mu.Unlock()
+			if !hasSession && idleWakeCh != nil {
+				select {
+				case <-watchCtx.Done():
+					return
+				case <-idleWakeCh:
+					continue
+				}
+			}
+
+			if timer == nil {
+				timer = time.NewTimer(interval)
+			} else {
+				timer.Reset(interval)
+			}
 			select {
 			case <-watchCtx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				o.quiesceIfIdle(false)
 			}
 		}
@@ -288,7 +342,7 @@ func (o *Outbound) quiesceIfIdle(forceNow bool) {
 		}
 	}
 	sess := o.session
-	o.session = nil
+	o.setSessionLocked(nil)
 	o.mu.Unlock()
 
 	o.quiesceCount.Add(1)
@@ -303,6 +357,9 @@ func (o *Outbound) teardownSession(sess *activeSession, reason string) {
 		sess.fallbackCancel()
 	}
 	sess.cancel()
+	if sess.originator != nil {
+		sess.originator.WakeRead()
+	}
 	if sess.udpClient != nil {
 		sess.udpClient.Wait()
 	}
@@ -495,7 +552,7 @@ func (o *Outbound) acquireSession(ctx context.Context) (*activeSession, func(), 
 				return
 			}
 			if err == nil {
-				o.session = sess
+				o.setSessionLocked(sess)
 				o.touchActivity()
 			} else {
 				o.startErr = err
@@ -598,7 +655,7 @@ func (o *Outbound) connectSession(parentCtx, dialParentCtx context.Context) (*ac
 	ctrl := o.socketControl()
 
 	sessCtx, sessCancel := context.WithCancel(parentCtx)
-	orig, err := newPacketOriginator(o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver, o.cfg.lowMemory)
+	orig, err := newPacketOriginator(sessCtx.Done(), o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver, o.cfg.lowMemory)
 	if err != nil {
 		sessCancel()
 		return nil, err
@@ -639,6 +696,7 @@ func (o *Outbound) connectSession(parentCtx, dialParentCtx context.Context) (*ac
 				transport:  udpCli,
 				udpClient:  udpCli,
 				activeMode: o.udpChannelMode(udpCli),
+				activityCh: make(chan struct{}, 1),
 			}
 			o.logSessionStarted(sess)
 			o.startRuntimeFallbackMonitor(parentCtx, sess)
@@ -724,6 +782,9 @@ func (o *Outbound) startUDPClient(sessCtx, dialCtx context.Context, orig *packet
 	if !stopWatch() {
 		cancelStart()
 		if err == nil {
+			if orig != nil {
+				orig.WakeRead()
+			}
 			cli.Wait()
 		}
 		return nil, dialCtx.Err()
@@ -800,57 +861,79 @@ func (o *Outbound) startRuntimeFallbackMonitor(parentCtx context.Context, sess *
 	sess.fallbackCancel = monCancel
 	threshold := max(o.cfg.fallbackTimeout, time.Second)
 	poll := max(min(threshold/4, runtimeFallbackPoll), 100*time.Millisecond)
+	activityCh := sess.activityCh
 
 	o.spawnBackground(func() {
-		ticker := time.NewTicker(poll)
-		defer ticker.Stop()
+		var timer *time.Timer
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+
 		var lastUp, lastDown uint64
 		var stalledSince time.Time
 		retryBackoff := time.Second
 
 		for {
-			select {
-			case <-monCtx.Done():
-				return
-			case <-ticker.C:
-			}
-
-			if sess.udpClient == nil {
+			if monCtx.Err() != nil || sess.udpClient == nil {
 				return
 			}
 			st := sess.udpClient.Stats()
-			active := o.activeConns.Load() > 0 || sess.udpClient.StreamsOpen() > 0
+			active := o.activeConns.Load() > 0 || o.inFlightDials.Load() > 0 || sess.udpClient.StreamsOpen() > 0
 			if !active {
 				stalledSince = time.Time{}
 				lastUp, lastDown = st.BytesUp, st.BytesDown
-				continue
+				if activityCh != nil {
+					select {
+					case <-monCtx.Done():
+						return
+					case <-activityCh:
+						continue
+					}
+				}
+			} else {
+				if st.BytesDown > lastDown {
+					stalledSince = time.Time{}
+					retryBackoff = time.Second
+					lastUp, lastDown = st.BytesUp, st.BytesDown
+				} else {
+					if st.BytesUp > lastUp {
+						if stalledSince.IsZero() {
+							stalledSince = time.Now()
+						}
+						lastUp = st.BytesUp
+					}
+					if !stalledSince.IsZero() && time.Since(stalledSince) >= threshold {
+						if o.triggerRuntimeTCPFallback(parentCtx, sess) {
+							return
+						}
+						stalledSince = time.Time{}
+						if timer == nil {
+							timer = time.NewTimer(retryBackoff)
+						} else {
+							timer.Reset(retryBackoff)
+						}
+						select {
+						case <-monCtx.Done():
+							return
+						case <-timer.C:
+						}
+						retryBackoff = min(retryBackoff*2, runtimeFallbackRetryMax)
+						continue
+					}
+				}
 			}
 
-			if st.BytesDown > lastDown {
-				stalledSince = time.Time{}
-				retryBackoff = time.Second
-				lastUp, lastDown = st.BytesUp, st.BytesDown
-				continue
+			if timer == nil {
+				timer = time.NewTimer(poll)
+			} else {
+				timer.Reset(poll)
 			}
-			if st.BytesUp > lastUp {
-				if stalledSince.IsZero() {
-					stalledSince = time.Now()
-				}
-				lastUp = st.BytesUp
-			}
-			if !stalledSince.IsZero() && time.Since(stalledSince) >= threshold {
-				if o.triggerRuntimeTCPFallback(parentCtx, sess) {
-					return
-				}
-				stalledSince = time.Time{}
-				retryTimer := time.NewTimer(retryBackoff)
-				select {
-				case <-monCtx.Done():
-					retryTimer.Stop()
-					return
-				case <-retryTimer.C:
-				}
-				retryBackoff = min(retryBackoff*2, runtimeFallbackRetryMax)
+			select {
+			case <-monCtx.Done():
+				return
+			case <-timer.C:
 			}
 		}
 	})
@@ -874,7 +957,7 @@ func (o *Outbound) triggerRuntimeTCPFallback(parentCtx context.Context, oldSess 
 	}
 	ctrl := o.socketControl()
 	sessCtx, sessCancel := context.WithCancel(parentCtx)
-	orig, err := newPacketOriginator(o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver, o.cfg.lowMemory)
+	orig, err := newPacketOriginator(sessCtx.Done(), o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver, o.cfg.lowMemory)
 	if err != nil {
 		sessCancel()
 		return false
@@ -908,7 +991,7 @@ func (o *Outbound) triggerRuntimeTCPFallback(parentCtx context.Context, oldSess 
 		o.teardownSession(newSess, "fallback_superseded")
 		return true
 	}
-	o.session = newSess
+	o.setSessionLocked(newSess)
 	o.touchActivity()
 	o.mu.Unlock()
 
@@ -976,10 +1059,14 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 
 	switch netName {
 	case N.NetworkTCP:
+		copyMTU := 0
+		if o.cfg.lowMemory {
+			copyMTU = lowMemCopyBufferMTU
+		}
 		if o.cfg.streamsTCP && sess.udpClient != nil && sess.udpClient.StreamsAvailable() {
 			conn, openErr := sess.udpClient.OpenStream(destination.String())
 			if openErr == nil {
-				return o.wrapConn(conn, sess.done(), o.pacer), nil
+				return o.wrapConn(conn, sess.done(), o.pacer, copyMTU), nil
 			}
 			if !errors.Is(openErr, relay.ErrNoStreams) {
 				return nil, openErr
@@ -989,13 +1076,13 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		return o.wrapConn(conn, sess.done(), o.pacer), nil
+		return o.wrapConn(conn, sess.done(), o.pacer, copyMTU), nil
 
 	case N.NetworkUDP:
 		if o.cfg.udpOverStream && sess.udpClient != nil && sess.udpClient.DatagramsAvailable() {
 			flow, openErr := sess.udpClient.OpenUDP(destination.String())
 			if openErr == nil {
-				return o.wrapConn(newDatagramConn(flow, destination.String()), sess.done(), nil), nil
+				return o.wrapConn(newDatagramConn(flow, destination.String()), sess.done(), nil, 0), nil
 			}
 			if !errors.Is(openErr, relay.ErrNoStreams) {
 				return nil, openErr
@@ -1005,7 +1092,7 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		return o.wrapConn(conn, sess.done(), nil), nil
+		return o.wrapConn(conn, sess.done(), nil, 0), nil
 
 	default:
 		return nil, fmt.Errorf("tsubasa: unsupported network %q", network)
@@ -1085,17 +1172,18 @@ func (s *activeSession) done() <-chan struct{} {
 	return s.ctx.Done()
 }
 
-func (o *Outbound) wrapConn(conn net.Conn, sessDone <-chan struct{}, pacer *uploadPacer) net.Conn {
+func (o *Outbound) wrapConn(conn net.Conn, sessDone <-chan struct{}, pacer *uploadPacer, copyBufferMTU int) net.Conn {
 	o.activeConns.Add(1)
 	o.touchActivity()
 	base := &trackedConn{
-		outbound:   o,
-		pacer:      pacer,
-		sessDone:   sessDone,
-		closedCh:   make(chan struct{}),
-		dlNotify:   make(chan struct{}, 1),
-		localAddr:  conn.LocalAddr(),
-		remoteAddr: conn.RemoteAddr(),
+		outbound:      o,
+		pacer:         pacer,
+		copyBufferMTU: copyBufferMTU,
+		sessDone:      sessDone,
+		closedCh:      make(chan struct{}),
+		dlNotify:      make(chan struct{}, 1),
+		localAddr:     conn.LocalAddr(),
+		remoteAddr:    conn.RemoteAddr(),
 	}
 	base.conn.Store(&conn)
 	if _, ok := conn.(interface{ CloseWrite() error }); ok {
@@ -1123,6 +1211,7 @@ type trackedConn struct {
 	remoteAddr    net.Addr
 	outbound      *Outbound
 	pacer         *uploadPacer
+	copyBufferMTU int
 	sessDone      <-chan struct{}
 	closedCh      chan struct{}
 	dlNotify      chan struct{}
@@ -1142,6 +1231,12 @@ func (c *trackedConn) loadConn() net.Conn {
 
 func (c *trackedConn) LocalAddr() net.Addr  { return c.localAddr }
 func (c *trackedConn) RemoteAddr() net.Addr { return c.remoteAddr }
+
+// ReaderMTU and WriterMTU bound sing's TCP bufio copy buffers at 16 KiB in low-memory mode
+// so IncreaseBuffer does not inflate concurrent streams to 64 KiB/72 KiB pooled slabs,
+// while UDP connected wrappers keep copyBufferMTU=0 to preserve sing's 8 KiB UDPBufferSize.
+func (c *trackedConn) ReaderMTU() int { return c.copyBufferMTU }
+func (c *trackedConn) WriterMTU() int { return c.copyBufferMTU }
 
 func (c *trackedConn) Read(p []byte) (int, error) {
 	conn := c.loadConn()
@@ -1558,6 +1653,13 @@ func (c *datagramPacketConn) pumpFlow(key string, remote net.Addr, flow relay.Da
 }
 
 func (c *datagramPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
 	for {
 		select {
 		case pkt := <-c.recvCh:
@@ -1571,27 +1673,26 @@ func (c *datagramPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		deadline := c.deadline
 		c.mu.Unlock()
 
-		var timer *time.Timer
 		var timeoutCh <-chan time.Time
 		if !deadline.IsZero() {
 			wait := time.Until(deadline)
 			if wait <= 0 {
 				return 0, nil, os.ErrDeadlineExceeded
 			}
-			timer = time.NewTimer(wait)
+			if timer == nil {
+				timer = time.NewTimer(wait)
+			} else {
+				timer.Reset(wait)
+			}
 			timeoutCh = timer.C
+		} else if timer != nil {
+			timer.Stop()
 		}
 
 		select {
 		case pkt := <-c.recvCh:
-			if timer != nil {
-				timer.Stop()
-			}
 			return copy(p, pkt.data), pkt.from, nil
 		case <-c.closedCh:
-			if timer != nil {
-				timer.Stop()
-			}
 			return 0, nil, net.ErrClosed
 		case <-timeoutCh:
 			return 0, nil, os.ErrDeadlineExceeded
