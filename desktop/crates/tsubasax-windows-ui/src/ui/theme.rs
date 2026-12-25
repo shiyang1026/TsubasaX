@@ -9,7 +9,7 @@ use gpui_kit::{
 
 use crate::model::{ThemePreference, clamp_ui_font_size};
 
-/// Neutral Deep Carbon + TsubasaX Gold (Dark) & Clean Neutral Alabaster + Deep TsubasaX Gold (Light).
+/// Neutral Deep Carbon + `TsubasaX` Gold (Dark) & Clean Neutral Alabaster + Deep `TsubasaX` Gold (Light).
 /// Uses borderless surface elevation steps and embedded `Geist` + `JetBrains Mono` typography.
 const TSUBASAX_THEME_SET_JSON: &str = r##"{
   "name": "TsubasaX",

@@ -165,7 +165,7 @@ final class TsubasaXDesktopCoreTests: XCTestCase {
         XCTAssertTrue(IPCRequest.getStatus.isIdempotentRead)
         XCTAssertTrue(IPCRequest.getControlAPICredentials.isIdempotentRead)
         XCTAssertFalse(IPCRequest.stopCore(gracefulTimeoutMS: 3000).isIdempotentRead)
-        XCTAssertFalse(IPCRequest.setInboundMode(.off).isIdempotentRead)
+        XCTAssertFalse(IPCRequest.setInboundMode(mode: .off).isIdempotentRead)
     }
 }
 
