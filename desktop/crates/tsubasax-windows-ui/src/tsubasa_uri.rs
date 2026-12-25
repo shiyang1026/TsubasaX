@@ -232,7 +232,7 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
             if sni.is_empty() {
                 return Err(TsubasaUriError::LookRequiresSni(look));
             }
-            if !matches!(transport.as_str(), TRANSPORT_TCP | TRANSPORT_FAKETCP) {
+            if transport != TRANSPORT_FAKETCP {
                 return Err(TsubasaUriError::LookIncompatibleTransport(look, transport));
             }
             if obfs {

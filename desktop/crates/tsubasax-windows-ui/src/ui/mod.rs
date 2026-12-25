@@ -305,18 +305,22 @@ impl TsubasaXAppView {
 
     fn spawn_sync_pump(window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |weak_this, cx| {
+            let mut interval = Duration::from_millis(250);
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
+                cx.background_executor().timer(interval).await;
+                let mut next_interval = Duration::from_millis(250);
                 let keep_going = weak_this
                     .update_in(cx, |this, window, cx| {
                         this.tick_sync(window, cx);
+                        if this.window_minimized {
+                            next_interval = Duration::from_millis(500);
+                        }
                     })
                     .is_ok();
                 if !keep_going {
                     break;
                 }
+                interval = next_interval;
             }
         })
         .detach();

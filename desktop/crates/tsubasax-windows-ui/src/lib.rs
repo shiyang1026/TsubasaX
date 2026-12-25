@@ -1,5 +1,6 @@
 pub mod app;
 pub mod control_api;
+pub mod core_ssot;
 pub mod diagnostics;
 pub mod i18n;
 pub mod ipc_bridge;

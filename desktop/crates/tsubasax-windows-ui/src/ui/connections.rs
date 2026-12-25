@@ -22,7 +22,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::control_api::ActiveConnection;
 use crate::model::{GROUP_DEFAULT, GROUP_DIRECT_CN, OUTBOUND_DIRECT, RuleMatcherKind, UserRule};
-use crate::presentation::{format_elapsed_short, format_si_bytes};
+use crate::presentation::{format_elapsed_short, format_si_bytes, normalize_logical_node_tag};
 use crate::runtime::{AppController, RuntimeSnapshot, UiCommand};
 use crate::ui::components::{empty_state, grouped_card, status_dot};
 use crate::ui::theme::{self, TextRole, text_size};
@@ -1145,7 +1145,7 @@ fn ip_to_host_cidr(ip: &str) -> String {
 fn primary_outbound(conn: &ActiveConnection) -> &str {
     conn.chains
         .first()
-        .map(String::as_str)
+        .map(|s| normalize_logical_node_tag(s))
         .filter(|s| !s.is_empty())
         .unwrap_or(OUTBOUND_DIRECT)
 }
@@ -1168,10 +1168,16 @@ fn display_chain_compact(conn: &ActiveConnection) -> String {
             },
         );
     }
-    if conn.chains.len() >= 2 {
-        return format!("{} › {}", conn.chains[1], conn.chains[0]);
-    }
     let primary = primary_outbound(conn);
+    if let Some(parent) = conn
+        .chains
+        .iter()
+        .skip(1)
+        .map(|s| normalize_logical_node_tag(s))
+        .find(|s| !s.is_empty() && *s != primary)
+    {
+        return format!("{parent} › {primary}");
+    }
     if primary.eq_ignore_ascii_case(OUTBOUND_DIRECT) {
         "Direct".to_string()
     } else {
@@ -1242,13 +1248,17 @@ fn format_rule_timeline(conn: &ActiveConnection) -> (String, String) {
 }
 
 fn lookup_node_delay(snap: &RuntimeSnapshot, tag: &str) -> Option<u16> {
-    if let Some(Some(ms)) = snap.node_delays.get(tag)
+    let logical = normalize_logical_node_tag(tag);
+    if let Some(Some(ms)) = snap
+        .node_delays
+        .get(logical)
+        .or_else(|| snap.node_delays.get(tag))
         && *ms > 0
     {
         return Some(*ms);
     }
     for group in &snap.groups {
-        if let Some(ms) = group.delays.get(tag)
+        if let Some(ms) = group.delays.get(logical).or_else(|| group.delays.get(tag))
             && *ms > 0
         {
             return Some(*ms);

@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::Path;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
@@ -10,6 +12,7 @@ use crate::model::{
     GROUP_FALLBACK, OUTBOUND_BLOCK, OUTBOUND_DIRECT, RemoteDnsProtocol, RuleMatcherKind,
     TsubasaNode, UiInboundMode, UserRule, is_reserved_tag,
 };
+use crate::tsubasa_uri::{TRANSPORT_AUTO, TRANSPORT_TCP, normalize_tls_pin};
 
 pub const DNS_SERVER_BOOTSTRAP: &str = "dns-bootstrap";
 pub const DNS_SERVER_LOCAL: &str = "dns-local";
@@ -38,6 +41,10 @@ pub const RULESET_GEOSITE_AI: &str = "geosite-ai";
 pub enum ProfileGenError {
     #[error("节点名称冲突或无效: {0}")]
     InvalidNodeTag(String),
+    #[error("节点服务器地址或 TLS 参数无效: {0}")]
+    InvalidNodeServer(String),
+    #[error("节点 {0} 使用 TCP/AnyTLS 传输时缺少密码")]
+    MissingAnyTlsPassword(String),
     #[error("自定义策略组无效: {0}")]
     InvalidCustomGroup(String),
     #[error("自定义规则无效: {0}")]
@@ -69,7 +76,9 @@ pub fn generate_core_profile_json(
 ///
 /// Only includes the requested target nodes (or all active nodes when `target_nodes` is empty)
 /// and omits `urltest`/`fallback`/custom groups so `tsubasax-core` does not trigger `PostStart`
-/// background probe storms across the entire subscription.
+/// background probe storms across the entire subscription. `auto` nodes are probed directly via
+/// their `udp` `tsubasa` outbound without emitting a `fallback` group, while `tcp` nodes emit
+/// their `anytls` outbound directly.
 pub fn generate_delay_probe_profile_json(
     cfg: &AppConfig,
     target_nodes: &[String],
@@ -81,6 +90,12 @@ pub fn generate_delay_probe_profile_json(
     let mut declared = BTreeSet::new();
     let mut node_tags = Vec::new();
 
+    let test_url = if cfg.settings.url_test_url.trim().is_empty() {
+        crate::model::DEFAULT_URL_TEST
+    } else {
+        cfg.settings.url_test_url.trim()
+    };
+
     for node in cfg.active_nodes() {
         let tag = node.name.trim();
         if tag.is_empty() || is_reserved_tag(tag) {
@@ -89,10 +104,19 @@ pub fn generate_delay_probe_profile_json(
         if !target_filter.is_empty() && !target_filter.contains(tag) {
             continue;
         }
-        if declared.insert(tag.to_string()) {
-            node_tags.push(tag.to_string());
-            outbounds.push(build_tsubasa_outbound(node, tag));
+        if !declared.insert(tag.to_string()) {
+            return Err(ProfileGenError::InvalidNodeTag(format!("重复节点: {tag}")));
         }
+        node_tags.push(tag.to_string());
+        let (expanded, extra_tags) = expand_node_outbounds(node, tag, test_url, false)?;
+        for extra in extra_tags {
+            if !declared.insert(extra.clone()) {
+                return Err(ProfileGenError::InvalidNodeTag(format!(
+                    "节点展开标签冲突: {extra}"
+                )));
+            }
+        }
+        outbounds.extend(expanded);
     }
 
     outbounds.push(json!({"type": "direct", "tag": OUTBOUND_DIRECT}));
@@ -228,6 +252,12 @@ fn build_outbounds(cfg: &AppConfig) -> Result<(Vec<Value>, BTreeSet<String>), Pr
     let mut declared = BTreeSet::new();
     let mut node_tags = Vec::new();
 
+    let test_url = if cfg.settings.url_test_url.trim().is_empty() {
+        crate::model::DEFAULT_URL_TEST
+    } else {
+        cfg.settings.url_test_url.trim()
+    };
+
     for node in cfg.active_nodes() {
         let tag = node.name.trim();
         if tag.is_empty() || is_reserved_tag(tag) {
@@ -237,19 +267,21 @@ fn build_outbounds(cfg: &AppConfig) -> Result<(Vec<Value>, BTreeSet<String>), Pr
             return Err(ProfileGenError::InvalidNodeTag(format!("重复节点: {tag}")));
         }
         node_tags.push(tag.to_string());
-        outbounds.push(build_tsubasa_outbound(node, tag));
+        let (expanded, extra_tags) = expand_node_outbounds(node, tag, test_url, true)?;
+        for extra in extra_tags {
+            if !declared.insert(extra.clone()) {
+                return Err(ProfileGenError::InvalidNodeTag(format!(
+                    "节点展开标签冲突: {extra}"
+                )));
+            }
+        }
+        outbounds.extend(expanded);
     }
 
     outbounds.push(json!({"type": "direct", "tag": OUTBOUND_DIRECT}));
     outbounds.push(json!({"type": "block", "tag": OUTBOUND_BLOCK}));
     declared.insert(OUTBOUND_DIRECT.to_string());
     declared.insert(OUTBOUND_BLOCK.to_string());
-
-    let test_url = if cfg.settings.url_test_url.trim().is_empty() {
-        crate::model::DEFAULT_URL_TEST
-    } else {
-        cfg.settings.url_test_url.trim()
-    };
 
     if node_tags.is_empty() {
         outbounds.push(json!({
@@ -418,14 +450,76 @@ fn build_outbounds(cfg: &AppConfig) -> Result<(Vec<Value>, BTreeSet<String>), Pr
     Ok((outbounds, declared))
 }
 
-fn build_tsubasa_outbound(node: &TsubasaNode, tag: &str) -> Value {
+fn expand_node_outbounds(
+    node: &TsubasaNode,
+    tag: &str,
+    test_url: &str,
+    expand_auto_fallback: bool,
+) -> Result<(Vec<Value>, Vec<String>), ProfileGenError> {
+    let transport = node.transport.trim().to_ascii_lowercase();
+    let password = node.password.trim();
+    let has_via = !node.via.trim().is_empty();
+
+    if transport == TRANSPORT_TCP {
+        if has_via {
+            return Err(ProfileGenError::InvalidNodeServer(
+                "中继链 via 不支持 tcp/anytls 传输".to_string(),
+            ));
+        }
+        if password.is_empty() {
+            return Err(ProfileGenError::MissingAnyTlsPassword(tag.to_string()));
+        }
+        return Ok((
+            vec![build_anytls_outbound(node, tag, password)?],
+            Vec::new(),
+        ));
+    }
+
+    if expand_auto_fallback && transport == TRANSPORT_AUTO && !password.is_empty() && !has_via {
+        let primary_tag = format!("{tag}::tsubasa");
+        let fallback_tag = format!("{tag}::anytls");
+        let primary = build_tsubasa_outbound(node, &primary_tag, Some("udp"), true);
+        let anytls = build_anytls_outbound(node, &fallback_tag, password)?;
+        let fb_group = json!({
+            "type": "fallback",
+            "tag": tag,
+            "outbounds": [&primary_tag, &fallback_tag],
+            "url": test_url,
+            "interval": "3m"
+        });
+        return Ok((
+            vec![primary, anytls, fb_group],
+            vec![primary_tag, fallback_tag],
+        ));
+    }
+
+    let transport_override = (transport == TRANSPORT_AUTO).then_some("udp");
+    let strip_tls = transport == TRANSPORT_AUTO;
+    Ok((
+        vec![build_tsubasa_outbound(
+            node,
+            tag,
+            transport_override,
+            strip_tls,
+        )],
+        Vec::new(),
+    ))
+}
+
+fn build_tsubasa_outbound(
+    node: &TsubasaNode,
+    tag: &str,
+    transport_override: Option<&str>,
+    strip_tls_fallback: bool,
+) -> Value {
     let mut obj = Map::new();
     obj.insert("type".to_string(), json!("tsubasa"));
     obj.insert("tag".to_string(), json!(tag));
     obj.insert("server".to_string(), json!(node.server));
     obj.insert("password".to_string(), json!(node.password));
-    if !node.transport.is_empty() {
-        obj.insert("transport".to_string(), json!(node.transport));
+    let effective_transport = transport_override.unwrap_or(node.transport.as_str());
+    if !effective_transport.is_empty() {
+        obj.insert("transport".to_string(), json!(effective_transport));
     }
     obj.insert("obfs".to_string(), json!(node.obfs));
     if !node.obfs_prefix.is_empty() {
@@ -434,7 +528,7 @@ fn build_tsubasa_outbound(node: &TsubasaNode, tag: &str) -> Value {
     if !node.sni.is_empty() {
         obj.insert("sni".to_string(), json!(node.sni));
     }
-    if !node.pin.is_empty() {
+    if !strip_tls_fallback && !node.pin.is_empty() {
         obj.insert("tls_pin".to_string(), json!(node.pin));
     }
     if !node.look.is_empty() {
@@ -444,6 +538,85 @@ fn build_tsubasa_outbound(node: &TsubasaNode, tag: &str) -> Value {
         obj.insert("via_password".to_string(), json!(node.via));
     }
     Value::Object(obj)
+}
+
+fn build_anytls_outbound(
+    node: &TsubasaNode,
+    tag: &str,
+    password: &str,
+) -> Result<Value, ProfileGenError> {
+    let (host, port) = split_host_port(&node.server)?;
+    let explicit_sni = node.sni.trim();
+    let sni = if !explicit_sni.is_empty() {
+        explicit_sni.to_string()
+    } else if host.parse::<IpAddr>().is_err() {
+        host.clone()
+    } else {
+        String::new()
+    };
+
+    let mut tls = Map::new();
+    tls.insert("enabled".to_string(), json!(true));
+    if !sni.is_empty() {
+        tls.insert("server_name".to_string(), json!(sni));
+    }
+    let raw_pin = node.pin.trim();
+    if !raw_pin.is_empty() {
+        let normalized = normalize_tls_pin(raw_pin)
+            .map_err(|err| ProfileGenError::InvalidNodeServer(err.to_string()))?;
+        let raw_bytes = hex::decode(&normalized)
+            .map_err(|err| ProfileGenError::InvalidNodeServer(err.to_string()))?;
+        let pin_b64 = BASE64_STANDARD.encode(raw_bytes);
+        tls.insert(
+            "certificate_public_key_sha256".to_string(),
+            json!([pin_b64]),
+        );
+    } else if sni.is_empty() {
+        tls.insert("server_name".to_string(), json!("node.tsubasax.local"));
+    }
+
+    Ok(json!({
+        "type": "anytls",
+        "tag": tag,
+        "server": host,
+        "server_port": port,
+        "password": password,
+        "idle_session_check_interval": "30s",
+        "idle_session_timeout": "30s",
+        "min_idle_session": 1,
+        "tls": Value::Object(tls)
+    }))
+}
+
+fn split_host_port(raw: &str) -> Result<(String, u16), ProfileGenError> {
+    let trimmed = raw.trim();
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return Err(ProfileGenError::InvalidNodeServer(raw.to_string()));
+        };
+        let Some(port_part) = after.strip_prefix(':') else {
+            return Err(ProfileGenError::InvalidNodeServer(raw.to_string()));
+        };
+        (ipv6.trim(), port_part)
+    } else {
+        let Some((h, p)) = trimmed.rsplit_once(':') else {
+            return Err(ProfileGenError::InvalidNodeServer(raw.to_string()));
+        };
+        if h.contains(':') {
+            return Err(ProfileGenError::InvalidNodeServer(raw.to_string()));
+        }
+        (h.trim(), p)
+    };
+    if host.is_empty() {
+        return Err(ProfileGenError::InvalidNodeServer(raw.to_string()));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| ProfileGenError::InvalidNodeServer(raw.to_string()))?;
+    if port == 0 {
+        return Err(ProfileGenError::InvalidNodeServer(raw.to_string()));
+    }
+    Ok((host.to_string(), port))
 }
 
 fn build_local_rulesets(ruleset_dir: Option<&str>) -> (Vec<Value>, BTreeSet<String>) {

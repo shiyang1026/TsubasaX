@@ -297,8 +297,9 @@ pub mod layout {
     pub const WINDOW_MIN_HEIGHT: f32 = 580.0;
 }
 
-/// Type ramp from the macOS client, expressed relative to the default UI font size so the
-/// user's font-size preference scales every role proportionally.
+/// Compact desktop type ramp expressed relative to `DEFAULT_UI_FONT_SIZE` (14 px),
+/// keeping body copy at 13 px and labels at 12 px to fit dense 24 px toolbar/card controls
+/// while scaling proportionally with the user's font-size preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextRole {
     Headline,
@@ -320,15 +321,14 @@ impl TextRole {
         match self {
             Self::Headline => 24.0,
             Self::Metric => 20.0,
-            Self::Title => 15.0,
-            Self::Value => 14.0,
-            Self::Section => 13.5,
-            Self::Nav => 13.0,
-            Self::CardTitle => 12.5,
-            Self::Body => 12.0,
-            Self::Label => 11.5,
-            Self::Caption => 11.0,
-            Self::Micro => 10.5,
+            Self::Title => 15.5,
+            Self::Value => 14.5,
+            Self::Section => 14.0,
+            Self::Nav => 13.5,
+            Self::CardTitle | Self::Body => 13.0,
+            Self::Label => 12.0,
+            Self::Caption => 11.5,
+            Self::Micro => 11.0,
         }
     }
 }
@@ -338,9 +338,28 @@ pub fn text_size(role: TextRole) -> Rems {
     rems(role.reference_px() / f32::from(DEFAULT_UI_FONT_SIZE))
 }
 
-const UI_FONT_CANDIDATES: &[&str] = &["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"];
+const UI_FONT_CANDIDATES: &[&str] = &[
+    "HarmonyOS Sans SC",
+    "PingFang SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Sarasa UI SC",
+    "MiSans",
+    "Segoe UI Variable Text",
+    "Segoe UI Variable",
+    "Segoe UI",
+];
 const MONO_FONT_CANDIDATES: &[&str] = &["Cascadia Mono", "Cascadia Code", "Consolas"];
-const CJK_FALLBACKS: &[&str] = &["Microsoft YaHei UI", "Microsoft YaHei", "SimSun"];
+const CJK_FALLBACKS: &[&str] = &[
+    "HarmonyOS Sans SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Sarasa UI SC",
+    "MiSans",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "SimSun",
+];
 
 fn pick_installed_family(installed: &[String], candidates: &[&str]) -> Option<SharedString> {
     candidates
@@ -560,8 +579,14 @@ mod tests {
     #[test]
     fn text_roles_scale_from_default_font_size() {
         let headline = text_size(TextRole::Headline);
+        let section = text_size(TextRole::Section);
         let body = text_size(TextRole::Body);
-        assert!(headline.0 > body.0);
-        assert!((text_size(TextRole::Value).0 - 1.0).abs() < f32::EPSILON);
+        let caption = text_size(TextRole::Caption);
+        let micro = text_size(TextRole::Micro);
+        assert!(headline.0 > section.0);
+        assert!(section.0 > body.0);
+        assert!(body.0 > caption.0);
+        assert!(caption.0 > micro.0);
+        assert!((section.0 - 1.0).abs() < f32::EPSILON);
     }
 }

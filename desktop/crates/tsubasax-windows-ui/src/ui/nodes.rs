@@ -10,7 +10,6 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{Select, SelectState};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
@@ -19,27 +18,29 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, Context, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use url::Url;
 
+use crate::core_ssot::{parse_subscription_prefer_ssot, validate_node_prefer_ssot};
 use crate::diagnostics::redact_text;
 use crate::model::{
     GROUP_AI, GROUP_AUTO, GROUP_DEFAULT, GROUP_DIRECT_CN, GROUP_FALLBACK, OUTBOUND_DIRECT,
     SubscriptionSource, TsubasaNode,
 };
 use crate::presentation::{
-    is_valid_http_url, resolve_group_members, resolve_group_selection, resolve_member_chain,
-    resolve_member_delay,
+    DelayRefreshTarget, is_valid_http_url, resolve_delay_refresh_target, resolve_group_members,
+    resolve_group_selection, resolve_member_chain, resolve_member_delay,
 };
 use crate::runtime::{RuntimeSnapshot, UiCommand};
 use crate::tsubasa_uri::{
     TRANSPORT_AUTO, TRANSPORT_FAKETCP, TRANSPORT_FAKETCP_AUTO, TRANSPORT_TCP, TRANSPORT_UDP,
-    normalize_tls_pin, parse_host_port_strict, parse_subscription_body,
+    normalize_tls_pin, parse_host_port_strict,
 };
 use crate::ui::components::{
-    DialogConfirmFn, build_dialog_footer, circular_flag, empty_state, grouped_card, latency_display,
+    DialogConfirmFn, build_dialog_footer, circular_flag, clickable_latency_badge, empty_state,
+    grouped_card,
 };
 use crate::ui::theme::{self, TextRole, layout, text_size};
 use crate::ui::{PolicySegment, TsubasaXAppView};
@@ -113,24 +114,31 @@ pub fn render_toolbar(
                             this.request_refresh_subscriptions(window, cx);
                         })),
                 )
-                .child(
-                    Button::new("nodes-test-delays")
-                        .ghost()
-                        .small()
-                        .icon(LucideIcon::Gauge)
-                        .tooltip("全部节点测速 (Ctrl+Shift+T)")
-                        .accessibility_label("全部节点测速")
-                        .disabled(!snap.config.has_nodes() || !snap.testing_nodes.is_empty())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.request_test_all_nodes(window, cx);
-                        })),
-                )
+                .when(view.policy_segment == PolicySegment::Subscriptions, |row| {
+                    let is_testing_any = !snap.testing_nodes.is_empty();
+                    row.child(
+                        Button::new("nodes-test-delays")
+                            .ghost()
+                            .small()
+                            .icon(LucideIcon::Zap)
+                            .loading(is_testing_any)
+                            .tooltip(if is_testing_any {
+                                "正在测速…"
+                            } else {
+                                "延迟测试 (Ctrl+Shift+T)"
+                            })
+                            .accessibility_label("延迟测试")
+                            .disabled(!snap.config.has_nodes() || is_testing_any)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.request_test_all_nodes(window, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("nodes-add-menu")
                         .ghost()
                         .small()
                         .icon(LucideIcon::Plus)
-                        .dropdown_caret(true)
                         .tooltip("添加订阅或节点")
                         .accessibility_label("添加订阅或节点")
                         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
@@ -248,7 +256,19 @@ fn render_policy_group_card(
     let pal = theme::palette(cx);
     let (chain_text, _) = resolve_member_chain(&group.now, &snap.groups);
     let reading = resolve_member_delay(&group.now, &group.tag, &snap.groups, &snap.node_delays);
-    let (delay_text, delay_color) = latency_display(reading, cx);
+    let refresh_target = resolve_delay_refresh_target(
+        &group.now,
+        &snap.groups,
+        &snap.config.selected_members,
+        &snap.config.nodes,
+    );
+    let delay_badge = clickable_latency_badge(
+        SharedString::from(format!("policy-group-delay-{}", group.tag)),
+        reading,
+        refresh_target,
+        snap,
+        cx,
+    );
 
     let bg = if selected {
         pal.tile_selected
@@ -296,15 +316,7 @@ fn render_policy_group_card(
                         .text_color(pal.text_primary)
                         .child(group.tag.clone()),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font(theme::mono_font(cx))
-                        .text_size(text_size(TextRole::Label))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(delay_color)
-                        .child(delay_text),
-                ),
+                .child(delay_badge),
         )
         .child(
             div()
@@ -376,6 +388,24 @@ fn render_selected_group_section(
         sort_btn.outline()
     };
 
+    let is_testing_any = !snap.testing_nodes.is_empty();
+    let test_all_tip = if is_testing_any {
+        "正在测速…"
+    } else {
+        "延迟测试 (Ctrl+Shift+T)"
+    };
+    let test_all_btn = Button::new("policy-test-all-delays")
+        .outline()
+        .small()
+        .icon(LucideIcon::Zap)
+        .loading(is_testing_any)
+        .tooltip(test_all_tip)
+        .accessibility_label("延迟测试")
+        .disabled(!snap.config.has_nodes() || is_testing_any)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.request_test_all_nodes(window, cx);
+        }));
+
     let header = h_flex()
         .w_full()
         .items_center()
@@ -412,7 +442,8 @@ fn render_selected_group_section(
                             .prefix(Icon::new(LucideIcon::Search).with_size(Size::XSmall)),
                     ),
                 )
-                .child(sort_btn),
+                .child(sort_btn)
+                .child(test_all_btn),
         );
 
     let body = if group.all.is_empty() {
@@ -462,59 +493,26 @@ fn render_node_tile(
 ) -> AnyElement {
     let pal = theme::palette(cx);
     let is_active = member == group.now;
-    let is_real_node = snap.config.nodes.iter().any(|n| n.name == member);
-    let is_testing = snap.testing_nodes.contains(member);
     let reading = resolve_member_delay(member, &group.tag, &snap.groups, &snap.node_delays);
-    let (delay_text, delay_color) = latency_display(reading, cx);
+    let refresh_target = resolve_delay_refresh_target(
+        member,
+        &snap.groups,
+        &snap.config.selected_members,
+        &snap.config.nodes,
+    );
+    let single_node_target = match &refresh_target {
+        Some(DelayRefreshTarget::SingleNode(name)) => Some(name.clone()),
+        _ => None,
+    };
     let subtitle = member_subtitle(snap, member);
     let display_title = display_member_name(member);
-
-    let delay_inner = if is_testing {
-        Spinner::new()
-            .with_size(Size::XSmall)
-            .color(pal.brand)
-            .into_any_element()
-    } else {
-        div()
-            .font(theme::mono_font(cx))
-            .text_size(text_size(TextRole::Label))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(delay_color)
-            .child(delay_text)
-            .into_any_element()
-    };
-
-    let delay_element = if is_real_node {
-        let test_target = member.to_string();
-        let delay_id = SharedString::from(format!("policy-delay-{}-{member}", group.tag));
-        let hover_fill = pal.subtle_fill;
-        let tip = if is_testing {
-            "正在测速…"
-        } else {
-            "测试此节点延迟"
-        };
-        div()
-            .id(delay_id)
-            .px_1p5()
-            .py_0p5()
-            .rounded(px(6.0))
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-            .when(!is_testing, |el| el.hover(move |s| s.bg(hover_fill)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                if !is_testing {
-                    this.controller
-                        .send(UiCommand::TestSingleNodeDelay(test_target.clone()));
-                }
-            }))
-            .child(delay_inner)
-            .into_any_element()
-    } else {
-        div().px_1().child(delay_inner).into_any_element()
-    };
+    let delay_element = clickable_latency_badge(
+        SharedString::from(format!("policy-delay-{}-{member}", group.tag)),
+        reading,
+        refresh_target,
+        snap,
+        cx,
+    );
 
     let tile_id = SharedString::from(format!("policy-tile-{}-{member}", group.tag));
     let bg = if is_active {
@@ -605,15 +603,15 @@ fn render_node_tile(
                 .child(delay_element),
         );
 
-    if is_real_node {
+    if let Some(target_name) = single_node_target {
+        let is_testing = snap.testing_nodes.contains(&target_name);
         let weak = cx.entity().downgrade();
-        let member_for_menu = member.to_string();
         tile.context_menu(move |menu, _, _| {
             let weak_test = weak.clone();
-            let target = member_for_menu.clone();
+            let target = target_name.clone();
             menu.item(
-                PopupMenuItem::new("测试此节点延迟")
-                    .icon(Icon::new(LucideIcon::Gauge))
+                PopupMenuItem::new("延迟测试")
+                    .icon(Icon::new(LucideIcon::Zap))
                     .disabled(is_testing)
                     .on_click(move |_, _, cx| {
                         if let Some(entity) = weak_test.upgrade() {
@@ -1015,7 +1013,7 @@ impl TsubasaXAppView {
             return;
         }
 
-        match parse_subscription_body(trimmed.as_bytes()) {
+        match parse_subscription_prefer_ssot(trimmed.as_bytes()) {
             Ok(nodes) => {
                 let count = nodes.len();
                 self.controller.send(UiCommand::AddNodes(nodes));
@@ -1053,7 +1051,7 @@ impl TsubasaXAppView {
                     window.push_notification(Notification::error("请输入至少一条链接"), cx);
                     return false;
                 }
-                match parse_subscription_body(trimmed.as_bytes()) {
+                match parse_subscription_prefer_ssot(trimmed.as_bytes()) {
                     Ok(nodes) => {
                         let count = nodes.len();
                         ctrl_ok.send(UiCommand::AddNodes(nodes));
@@ -1481,8 +1479,8 @@ fn validate_and_build_node(
             if sni.is_empty() {
                 return Err("look=tls 需要配置 SNI".to_string());
             }
-            if !matches!(transport, TRANSPORT_TCP | TRANSPORT_FAKETCP) {
-                return Err(format!("look=tls 与传输模式 {transport} 不兼容"));
+            if transport != TRANSPORT_FAKETCP {
+                return Err(format!("look=tls 仅兼容 faketcp 传输，不支持 {transport}"));
             }
             if draft.obfs {
                 return Err("look=tls 不能与混淆同时启用".to_string());
@@ -1526,7 +1524,8 @@ fn validate_and_build_node(
         updated.pin = pin;
         updated.look = look;
         updated.via = via;
-        Ok((updated, true))
+        let validated = validate_node_prefer_ssot(&updated)?;
+        Ok((validated, true))
     } else {
         let mut node = TsubasaNode::new(name, server, password_input);
         node.transport.clone_from(&draft.transport);
@@ -1540,7 +1539,8 @@ fn validate_and_build_node(
         node.pin = pin;
         node.look = look;
         node.via = via;
-        Ok((node, false))
+        let validated = validate_node_prefer_ssot(&node)?;
+        Ok((validated, false))
     }
 }
 

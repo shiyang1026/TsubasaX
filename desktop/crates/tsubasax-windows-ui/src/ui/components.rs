@@ -3,17 +3,21 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Div, FontWeight, Hsla, IntoElement as _, ParentElement as _, SharedString,
-    Styled as _, Window, div, img, px,
+    AnyElement, App, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
+    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, img, px,
 };
 
-use crate::presentation::DelayReading;
+use crate::presentation::{DelayReading, DelayRefreshTarget};
 use crate::region_flag::{flag_asset_path, infer_country_code};
-use crate::ui::theme;
+use crate::runtime::{RuntimeSnapshot, UiCommand};
+use crate::ui::{TsubasaXAppView, theme};
 
 /// Crisp circular vector country/region flag rendered from bundled MIT `circle-flags` SVGs.
 #[must_use]
@@ -127,6 +131,86 @@ pub fn latency_display(reading: DelayReading, cx: &App) -> (String, Hsla) {
             };
             (format!("{ms} ms"), tint)
         }
+    }
+}
+
+/// Interactive latency badge that refreshes either a single node or all active nodes on click
+/// while stopping click propagation so parent cards do not change selection.
+pub fn clickable_latency_badge(
+    id: impl Into<SharedString>,
+    reading: DelayReading,
+    target: Option<DelayRefreshTarget>,
+    snap: &RuntimeSnapshot,
+    cx: &mut Context<TsubasaXAppView>,
+) -> AnyElement {
+    let pal = theme::palette(cx);
+    let is_testing = target
+        .as_ref()
+        .is_some_and(|t| t.is_testing(&snap.testing_nodes));
+    let (delay_text, delay_color) = latency_display(reading, cx);
+
+    let delay_inner = if is_testing {
+        Spinner::new()
+            .with_size(Size::XSmall)
+            .color(pal.brand)
+            .into_any_element()
+    } else {
+        div()
+            .font(theme::mono_font(cx))
+            .text_size(theme::text_size(theme::TextRole::Label))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(delay_color)
+            .child(delay_text)
+            .into_any_element()
+    };
+
+    if let Some(refresh_target) = target {
+        let hover_fill = pal.subtle_fill;
+        let tip = if is_testing {
+            "正在测速…"
+        } else {
+            match &refresh_target {
+                DelayRefreshTarget::SingleNode(_) => "点击刷新此节点延迟",
+                DelayRefreshTarget::AllNodes => "点击刷新全部节点延迟",
+            }
+        };
+        div()
+            .id(id.into())
+            .flex_shrink_0()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(6.0))
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            // Keep `.hover(...)` registered during `is_testing` so GPUI updates hover_state
+            // when the pointer leaves before the probe finishes.
+            .hover(move |s| if is_testing { s } else { s.bg(hover_fill) })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                if is_testing {
+                    return;
+                }
+                match &refresh_target {
+                    DelayRefreshTarget::SingleNode(name) => {
+                        this.controller
+                            .send(UiCommand::TestSingleNodeDelay(name.clone()));
+                    }
+                    DelayRefreshTarget::AllNodes => {
+                        this.request_test_all_nodes(window, cx);
+                    }
+                }
+            }))
+            .child(delay_inner)
+            .into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py_0p5()
+            .child(delay_inner)
+            .into_any_element()
     }
 }
 

@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use url::Url;
 
 use crate::control_api::{GroupInfo, OutboundTelemetry, PathTelemetry};
 use crate::model::{
-    AppConfig, GROUP_AI, GROUP_AUTO, GROUP_DEFAULT, GROUP_FALLBACK, OUTBOUND_DIRECT,
+    AppConfig, GROUP_AI, GROUP_AUTO, GROUP_DEFAULT, GROUP_DIRECT_CN, GROUP_FALLBACK,
+    OUTBOUND_DIRECT, TsubasaNode,
 };
 
 /// Link quality classification ported from
@@ -36,6 +37,7 @@ pub const DEGRADED_ENTER_THRESHOLD: f64 = 0.15;
 pub const DEGRADED_EXIT_THRESHOLD: f64 = 0.08;
 pub const REQUIRED_CONSECUTIVE_DEGRADED_SAMPLES: u32 = 3;
 pub const MAX_IDLE_DEGRADED_POLLS: u32 = 6;
+pub const IDLE_LOSS_DISPLAY_STALE_POLLS: u32 = 3;
 
 /// Hysteresis evaluator that ignores BBR probing loss under bandwidth pressure, uses only the
 /// current window's FEC repair share, and expires a frozen loss peak once traffic stops.
@@ -44,6 +46,7 @@ pub struct LinkHealthEvaluator {
     last_tag: Option<String>,
     consecutive_high_loss_samples: u32,
     sustained_loss_degraded: bool,
+    consecutive_idle_polls: u32,
     consecutive_idle_polls_while_degraded: u32,
     last_fec: Option<(u64, u64)>,
     last_progress_bytes: u64,
@@ -52,6 +55,22 @@ pub struct LinkHealthEvaluator {
 impl LinkHealthEvaluator {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Returns a display-safe loss rate that clears upstream `cc.Estimator`'s frozen post-burst
+    /// loss value after consecutive idle polls without fresh byte progress, while remaining
+    /// aligned with active `DegradedLoss` state so warning banner and percentage never contradict.
+    #[must_use]
+    pub fn display_loss_rate(&self, telemetry: Option<&OutboundTelemetry>) -> f64 {
+        let Some(telemetry) = telemetry.filter(|t| !t.quiesced) else {
+            return 0.0;
+        };
+        if !self.sustained_loss_degraded
+            && self.consecutive_idle_polls >= IDLE_LOSS_DISPLAY_STALE_POLLS
+        {
+            return 0.0;
+        }
+        telemetry.loss_rate.max(0.0)
     }
 
     pub fn evaluate(&mut self, telemetry: Option<&OutboundTelemetry>) -> LinkHealthStatus {
@@ -68,8 +87,16 @@ impl LinkHealthEvaluator {
         let progress_bytes = telemetry.bytes_down.wrapping_add(telemetry.bytes_up);
         let has_traffic_progress = progress_bytes > self.last_progress_bytes;
         self.last_progress_bytes = progress_bytes;
+        if has_traffic_progress {
+            self.consecutive_idle_polls = 0;
+        } else {
+            self.consecutive_idle_polls = self.consecutive_idle_polls.saturating_add(1);
+        }
 
-        if matches!(telemetry.active_transport.as_str(), "tcp" | "tcp_tls") {
+        if matches!(
+            telemetry.active_transport.as_str(),
+            "tcp" | "tcp_tls" | "anytls"
+        ) {
             self.clear_degraded();
             self.update_fec_baseline(telemetry);
             return LinkHealthStatus::TcpFallback;
@@ -190,6 +217,16 @@ pub enum ChannelIndicator {
     TcpFallback,
 }
 
+pub const SUB_OUTBOUND_SUFFIX_TSUBASA: &str = "::tsubasa";
+pub const SUB_OUTBOUND_SUFFIX_ANYTLS: &str = "::anytls";
+
+#[must_use]
+pub fn normalize_logical_node_tag(tag: &str) -> &str {
+    tag.strip_suffix(SUB_OUTBOUND_SUFFIX_TSUBASA)
+        .or_else(|| tag.strip_suffix(SUB_OUTBOUND_SUFFIX_ANYTLS))
+        .unwrap_or(tag)
+}
+
 impl ChannelIndicator {
     #[must_use]
     pub fn from_telemetry(telemetry: &OutboundTelemetry) -> Option<Self> {
@@ -199,10 +236,16 @@ impl ChannelIndicator {
         if telemetry.active_transport == "faketcp" {
             return Some(Self::FakeTcp);
         }
+        if matches!(
+            telemetry.active_transport.as_str(),
+            "tcp_tls" | "tcp" | "anytls"
+        ) {
+            return Some(Self::TcpFallback);
+        }
         match telemetry.channel_mode.as_str() {
             "idle" => Some(Self::Idle),
             "udp_streams_bbr" | "udp_packet" => Some(Self::Udp),
-            "tcp_tls" | "tcp" => Some(Self::TcpFallback),
+            "tcp_tls" | "tcp" | "anytls" => Some(Self::TcpFallback),
             _ => None,
         }
     }
@@ -352,10 +395,11 @@ pub fn is_valid_http_url(raw: &str) -> bool {
 /// Canonical display label for an outbound tag (`direct` renders as `Direct`).
 #[must_use]
 pub fn display_outbound_tag(tag: &str) -> String {
-    if tag.eq_ignore_ascii_case(OUTBOUND_DIRECT) {
+    let logical = normalize_logical_node_tag(tag);
+    if logical.eq_ignore_ascii_case(OUTBOUND_DIRECT) {
         "Direct".to_string()
     } else {
-        tag.to_string()
+        logical.to_string()
     }
 }
 
@@ -423,9 +467,10 @@ pub fn resolve_group_selection(group_tag: &str, groups: &[GroupInfo], cfg: &AppC
         .unwrap_or_else(|| OUTBOUND_DIRECT.to_string())
 }
 
-/// Follows nested group `now` links with cycle protection and returns the resolved leaf tag.
+/// Follows nested group `now` links with cycle protection and returns the raw leaf outbound tag
+/// (preserving internal `::tsubasa`/`::anytls` suffixes when a per-node fallback group is exposed).
 #[must_use]
-pub fn resolve_leaf_outbound(start: &str, groups: &[GroupInfo]) -> String {
+pub fn resolve_raw_leaf_outbound(start: &str, groups: &[GroupInfo]) -> String {
     let mut current = start;
     let mut visited = HashSet::new();
     visited.insert(current);
@@ -438,16 +483,106 @@ pub fn resolve_leaf_outbound(start: &str, groups: &[GroupInfo]) -> String {
     current.to_string()
 }
 
+/// Follows nested group `now` links with cycle protection and returns the logical leaf node tag
+/// with internal `::tsubasa`/`::anytls` sub-outbound suffixes stripped.
+#[must_use]
+pub fn resolve_leaf_outbound(start: &str, groups: &[GroupInfo]) -> String {
+    let raw = resolve_raw_leaf_outbound(start, groups);
+    normalize_logical_node_tag(&raw).to_string()
+}
+
 /// Resolves a member into `(display_chain, leaf_tag)` (e.g. `"自动选择 › Tokyo-01"`).
 #[must_use]
 pub fn resolve_member_chain(member: &str, groups: &[GroupInfo]) -> (String, String) {
     let leaf = resolve_leaf_outbound(member, groups);
-    let top_display = display_outbound_tag(member);
-    if leaf == member {
+    let logical_member = normalize_logical_node_tag(member);
+    let top_display = display_outbound_tag(logical_member);
+    if leaf == logical_member {
         (top_display, leaf)
     } else {
         let leaf_display = display_outbound_tag(&leaf);
         (format!("{top_display} › {leaf_display}"), leaf)
+    }
+}
+
+/// Target action when a user clicks a latency reading to refresh it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelayRefreshTarget {
+    SingleNode(String),
+    AllNodes,
+}
+
+impl DelayRefreshTarget {
+    #[must_use]
+    pub fn is_testing(&self, testing_nodes: &BTreeSet<String>) -> bool {
+        match self {
+            Self::SingleNode(name) => testing_nodes.contains(name),
+            Self::AllNodes => !testing_nodes.is_empty(),
+        }
+    }
+}
+
+/// Resolves which delay test action clicking `member`'s latency badge should trigger.
+/// Returns `None` for `direct` outbounds or when no active nodes exist.
+#[must_use]
+pub fn resolve_delay_refresh_target(
+    member: &str,
+    groups: &[GroupInfo],
+    selected_members: &BTreeMap<String, String>,
+    nodes: &[TsubasaNode],
+) -> Option<DelayRefreshTarget> {
+    let has_active_nodes = nodes.iter().any(|n| n.enabled);
+    if !has_active_nodes {
+        return None;
+    }
+
+    let mut current = member;
+    let mut visited = HashSet::new();
+    visited.insert(current);
+
+    loop {
+        if current.eq_ignore_ascii_case(OUTBOUND_DIRECT) {
+            return None;
+        }
+        let logical = normalize_logical_node_tag(current);
+        if nodes.iter().any(|n| n.enabled && n.name == logical) {
+            return Some(DelayRefreshTarget::SingleNode(logical.to_string()));
+        }
+        if current == GROUP_AUTO || current == GROUP_FALLBACK {
+            return Some(DelayRefreshTarget::AllNodes);
+        }
+        if let Some(nested) = groups.iter().find(|g| g.tag == current) {
+            if !nested.group_type.eq_ignore_ascii_case("selector") {
+                return Some(DelayRefreshTarget::AllNodes);
+            }
+            if nested.now.is_empty() || !visited.insert(nested.now.as_str()) {
+                return Some(DelayRefreshTarget::AllNodes);
+            }
+            current = nested.now.as_str();
+            continue;
+        }
+        if let Some(saved) = selected_members.get(current)
+            && !saved.is_empty()
+            && visited.insert(saved.as_str())
+        {
+            current = saved.as_str();
+            continue;
+        }
+        // Mirror default_group_members fallback when offline before core groups or user
+        // selection entries are populated (e.g. AI -> Default -> Auto).
+        let fallback_next = match current {
+            GROUP_DEFAULT => Some(GROUP_AUTO),
+            GROUP_AI => Some(GROUP_DEFAULT),
+            GROUP_DIRECT_CN => Some(OUTBOUND_DIRECT),
+            _ => None,
+        };
+        if let Some(next) = fallback_next
+            && visited.insert(next)
+        {
+            current = next;
+            continue;
+        }
+        return None;
     }
 }
 
@@ -459,11 +594,16 @@ pub fn resolve_member_delay(
     groups: &[GroupInfo],
     node_delays: &BTreeMap<String, Option<u16>>,
 ) -> DelayReading {
+    let raw_leaf = resolve_raw_leaf_outbound(member, groups);
     let (_, leaf) = resolve_member_chain(member, groups);
     if leaf.eq_ignore_ascii_case(OUTBOUND_DIRECT) {
         return DelayReading::Direct;
     }
-    if let Some(recorded) = node_delays.get(&leaf).copied() {
+    if let Some(recorded) = node_delays.get(&leaf).copied().or_else(|| {
+        (raw_leaf != leaf)
+            .then(|| node_delays.get(&raw_leaf).copied())
+            .flatten()
+    }) {
         return match recorded {
             Some(ms) if ms > 0 => DelayReading::Measured(ms),
             _ => DelayReading::Timeout,
@@ -474,6 +614,9 @@ pub fn resolve_member_delay(
     let mut visited = HashSet::new();
     visited.insert(current);
     while let Some(nested) = groups.iter().find(|g| g.tag == current) {
+        if let Some(&ms) = nested.delays.get(&raw_leaf).filter(|&&d| d > 0) {
+            return DelayReading::Measured(ms);
+        }
         if let Some(&ms) = nested.delays.get(&leaf).filter(|&&d| d > 0) {
             return DelayReading::Measured(ms);
         }
@@ -493,6 +636,9 @@ pub fn resolve_member_delay(
 
     if let Some(group) = groups.iter().find(|g| g.tag == group_tag) {
         if let Some(&ms) = group.delays.get(&leaf).filter(|&&d| d > 0) {
+            return DelayReading::Measured(ms);
+        }
+        if let Some(&ms) = group.delays.get(&raw_leaf).filter(|&&d| d > 0) {
             return DelayReading::Measured(ms);
         }
         if let Some(&ms) = group.delays.get(member).filter(|&&d| d > 0) {
@@ -571,12 +717,28 @@ mod tests {
             let _ = eval.evaluate(Some(&telemetry(0.30, bytes)));
         }
         for _ in 0..MAX_IDLE_DEGRADED_POLLS - 1 {
-            assert!(eval.evaluate(Some(&telemetry(0.30, 30))).is_degraded());
+            let frozen = telemetry(0.30, 30);
+            assert!(eval.evaluate(Some(&frozen)).is_degraded());
+            assert!((eval.display_loss_rate(Some(&frozen)) - 0.30).abs() < f64::EPSILON);
         }
-        assert_eq!(
-            eval.evaluate(Some(&telemetry(0.30, 30))),
-            LinkHealthStatus::Healthy
-        );
+        let frozen = telemetry(0.30, 30);
+        assert_eq!(eval.evaluate(Some(&frozen)), LinkHealthStatus::Healthy);
+        assert!(eval.display_loss_rate(Some(&frozen)).abs() < f64::EPSILON);
+
+        // Non-degraded post-burst loss stays visible for 2 idle polls, clears on the 3rd,
+        // and resumes showing fresh loss once traffic progresses again.
+        let mut non_degraded = LinkHealthEvaluator::default();
+        let active = telemetry(0.16, 100);
+        let _ = non_degraded.evaluate(Some(&active));
+        for _ in 0..IDLE_LOSS_DISPLAY_STALE_POLLS - 1 {
+            let _ = non_degraded.evaluate(Some(&active));
+            assert!((non_degraded.display_loss_rate(Some(&active)) - 0.16).abs() < f64::EPSILON);
+        }
+        let _ = non_degraded.evaluate(Some(&active));
+        assert!(non_degraded.display_loss_rate(Some(&active)).abs() < f64::EPSILON);
+        let resumed = telemetry(0.04, 200);
+        let _ = non_degraded.evaluate(Some(&resumed));
+        assert!((non_degraded.display_loss_rate(Some(&resumed)) - 0.04).abs() < f64::EPSILON);
 
         let quiesced = OutboundTelemetry {
             quiesced: true,
@@ -761,11 +923,178 @@ mod tests {
     }
 
     #[test]
+    fn sub_outbound_suffixes_are_normalized_across_chain_delay_and_channel() {
+        let groups = vec![
+            GroupInfo {
+                tag: GROUP_DEFAULT.to_string(),
+                now: GROUP_AUTO.to_string(),
+                all: vec![GROUP_AUTO.to_string(), "Edge-Auto".to_string()],
+                ..GroupInfo::default()
+            },
+            GroupInfo {
+                tag: GROUP_AUTO.to_string(),
+                now: "Edge-Auto".to_string(),
+                all: vec!["Edge-Auto".to_string()],
+                ..GroupInfo::default()
+            },
+            GroupInfo {
+                tag: "Edge-Auto".to_string(),
+                now: "Edge-Auto::anytls".to_string(),
+                all: vec![
+                    "Edge-Auto::tsubasa".to_string(),
+                    "Edge-Auto::anytls".to_string(),
+                ],
+                ..GroupInfo::default()
+            },
+        ];
+
+        assert_eq!(
+            resolve_raw_leaf_outbound(GROUP_DEFAULT, &groups),
+            "Edge-Auto::anytls"
+        );
+        assert_eq!(resolve_leaf_outbound(GROUP_DEFAULT, &groups), "Edge-Auto");
+        assert_eq!(
+            resolve_member_chain(GROUP_DEFAULT, &groups),
+            (
+                format!("{GROUP_DEFAULT} › Edge-Auto"),
+                "Edge-Auto".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_member_chain("Edge-Auto", &groups),
+            ("Edge-Auto".to_string(), "Edge-Auto".to_string())
+        );
+
+        let mut cached = BTreeMap::new();
+        cached.insert("Edge-Auto".to_string(), Some(64));
+        assert_eq!(
+            resolve_member_delay(GROUP_AUTO, GROUP_DEFAULT, &groups, &cached),
+            DelayReading::Measured(64)
+        );
+        assert_eq!(
+            resolve_member_delay("Edge-Auto", GROUP_DEFAULT, &groups, &cached),
+            DelayReading::Measured(64)
+        );
+
+        let anytls_tele = OutboundTelemetry {
+            tag: "Edge-Auto::anytls".to_string(),
+            active_transport: "anytls".to_string(),
+            ..OutboundTelemetry::default()
+        };
+        assert_eq!(
+            ChannelIndicator::from_telemetry(&anytls_tele),
+            Some(ChannelIndicator::TcpFallback)
+        );
+    }
+
+    #[test]
     fn valid_http_url_accepts_case_insensitive_scheme_and_rejects_empty_host() {
         assert!(is_valid_http_url("HTTPS://Example.COM/sub"));
         assert!(is_valid_http_url("http://127.0.0.1:8080/sub"));
         assert!(!is_valid_http_url("https://"));
         assert!(!is_valid_http_url("ftp://example.com/file"));
         assert!(!is_valid_http_url("not a url"));
+    }
+
+    #[test]
+    fn delay_refresh_target_resolves_nodes_aggregate_groups_selectors_and_direct() {
+        let mut node = TsubasaNode::new(
+            "Tokyo-01".to_string(),
+            "203.0.113.10:8443".to_string(),
+            "secret".to_string(),
+        );
+        node.enabled = true;
+        let nodes = vec![node];
+
+        let groups = vec![
+            GroupInfo {
+                tag: GROUP_DEFAULT.to_string(),
+                group_type: "selector".to_string(),
+                now: GROUP_AUTO.to_string(),
+                ..GroupInfo::default()
+            },
+            GroupInfo {
+                tag: GROUP_AI.to_string(),
+                group_type: "selector".to_string(),
+                now: "Tokyo-01".to_string(),
+                ..GroupInfo::default()
+            },
+            GroupInfo {
+                tag: GROUP_AUTO.to_string(),
+                group_type: "urltest".to_string(),
+                now: "Tokyo-01::tsubasa".to_string(),
+                ..GroupInfo::default()
+            },
+        ];
+        let mut selected = BTreeMap::new();
+        selected.insert(GROUP_DEFAULT.to_string(), GROUP_AUTO.to_string());
+
+        assert_eq!(
+            resolve_delay_refresh_target("Tokyo-01", &groups, &selected, &nodes),
+            Some(DelayRefreshTarget::SingleNode("Tokyo-01".to_string()))
+        );
+        assert_eq!(
+            resolve_delay_refresh_target(GROUP_AUTO, &groups, &selected, &nodes),
+            Some(DelayRefreshTarget::AllNodes)
+        );
+        assert_eq!(
+            resolve_delay_refresh_target(GROUP_FALLBACK, &groups, &selected, &nodes),
+            Some(DelayRefreshTarget::AllNodes)
+        );
+        assert_eq!(
+            resolve_delay_refresh_target(GROUP_DEFAULT, &groups, &selected, &nodes),
+            Some(DelayRefreshTarget::AllNodes)
+        );
+        assert_eq!(
+            resolve_delay_refresh_target(GROUP_AI, &groups, &selected, &nodes),
+            Some(DelayRefreshTarget::SingleNode("Tokyo-01".to_string()))
+        );
+        assert_eq!(
+            resolve_delay_refresh_target(OUTBOUND_DIRECT, &groups, &selected, &nodes),
+            None
+        );
+        assert_eq!(
+            resolve_delay_refresh_target(GROUP_DEFAULT, &[], &selected, &nodes),
+            Some(DelayRefreshTarget::AllNodes)
+        );
+        // Cold-start offline (empty groups & empty selected_members): AI -> Default -> Auto.
+        let empty_selected = BTreeMap::new();
+        assert_eq!(
+            resolve_delay_refresh_target(GROUP_AI, &[], &empty_selected, &nodes),
+            Some(DelayRefreshTarget::AllNodes)
+        );
+        assert_eq!(
+            resolve_delay_refresh_target(GROUP_DIRECT_CN, &[], &empty_selected, &nodes),
+            None
+        );
+        // Cycle protection and disabled node handling.
+        let cycle_groups = vec![
+            GroupInfo {
+                tag: "LoopA".to_string(),
+                group_type: "selector".to_string(),
+                now: "LoopB".to_string(),
+                ..GroupInfo::default()
+            },
+            GroupInfo {
+                tag: "LoopB".to_string(),
+                group_type: "selector".to_string(),
+                now: "LoopA".to_string(),
+                ..GroupInfo::default()
+            },
+        ];
+        assert_eq!(
+            resolve_delay_refresh_target("LoopA", &cycle_groups, &empty_selected, &nodes),
+            Some(DelayRefreshTarget::AllNodes)
+        );
+        let mut disabled_node = TsubasaNode::new(
+            "Disabled-01".to_string(),
+            "203.0.113.11:8443".to_string(),
+            "secret".to_string(),
+        );
+        disabled_node.enabled = false;
+        assert_eq!(
+            resolve_delay_refresh_target("Disabled-01", &[], &empty_selected, &[disabled_node]),
+            None
+        );
     }
 }

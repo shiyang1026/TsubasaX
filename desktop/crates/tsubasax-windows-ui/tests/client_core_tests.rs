@@ -117,6 +117,13 @@ fn tsubasa_uri_parse_format_and_validation_boundaries() {
         Err(TsubasaUriError::LookIncompatiblePin(_))
     ));
     assert!(matches!(
+        parse_tsubasa_uri("tsubasa://pass@host:443?transport=tcp&look=tls&sni=a.com"),
+        Err(TsubasaUriError::LookIncompatibleTransport(_, _))
+    ));
+    assert!(
+        parse_tsubasa_uri("tsubasa://pass@host:443?transport=faketcp&look=tls&sni=a.com").is_ok()
+    );
+    assert!(matches!(
         normalize_tls_pin("not-a-sha256"),
         Err(TsubasaUriError::InvalidTlsPin)
     ));
@@ -226,6 +233,257 @@ fn profile_generator_orders_user_rules_before_private_and_rulesets() {
     assert!(priv_idx < ai_idx);
     assert_eq!(doc["dns"]["strategy"], "prefer_ipv4");
     assert_eq!(doc["outbounds"][0]["tls_pin"], SAMPLE_PIN);
+}
+
+#[test]
+fn profile_generator_expands_auto_and_tcp_nodes_to_anytls() {
+    let mut cfg = AppConfig::default();
+
+    let mut auto_node = TsubasaNode::new(
+        "Edge-Auto".to_string(),
+        "198.51.100.10:443".to_string(),
+        "auto-secret".to_string(),
+    );
+    auto_node.transport = "auto".to_string();
+    auto_node.sni = "edge.example.com".to_string();
+    auto_node.pin = SAMPLE_PIN.to_string();
+    cfg.nodes.push(auto_node);
+
+    let mut tcp_node = TsubasaNode::new(
+        "Edge-TCP".to_string(),
+        "[2001:db8::1]:443".to_string(),
+        "tcp-secret".to_string(),
+    );
+    tcp_node.transport = "tcp".to_string();
+    tcp_node.sni = "tcp.example.com".to_string();
+    tcp_node.pin = SAMPLE_PIN.to_string();
+    cfg.nodes.push(tcp_node);
+
+    let paths = ProfileRenderPaths {
+        cache_file_path: None,
+        ruleset_dir: None,
+    };
+    let Ok(doc) = build_core_profile_value(&cfg, &paths) else {
+        panic!("profile generation should succeed");
+    };
+    let Some(outbounds) = doc["outbounds"].as_array() else {
+        panic!("outbounds array missing");
+    };
+    let find = |tag: &str| {
+        outbounds
+            .iter()
+            .find(|ob| ob["tag"] == tag)
+            .unwrap_or_else(|| panic!("missing outbound {tag}"))
+    };
+
+    let want_pin_b64 = base64::engine::general_purpose::STANDARD
+        .encode(hex::decode(SAMPLE_PIN).unwrap_or_default());
+
+    let primary = find("Edge-Auto::tsubasa");
+    assert_eq!(primary["type"], "tsubasa");
+    assert_eq!(primary["transport"], "udp");
+    assert!(primary.get("tls_pin").is_none());
+
+    let anytls = find("Edge-Auto::anytls");
+    assert_eq!(anytls["type"], "anytls");
+    assert_eq!(anytls["server"], "198.51.100.10");
+    assert_eq!(anytls["server_port"], 443);
+    assert_eq!(anytls["password"], "auto-secret");
+    assert_eq!(anytls["min_idle_session"], 1);
+    assert_eq!(anytls["tls"]["enabled"], true);
+    assert_eq!(anytls["tls"]["server_name"], "edge.example.com");
+    assert_eq!(
+        anytls["tls"]["certificate_public_key_sha256"],
+        serde_json::json!([want_pin_b64])
+    );
+
+    let fb = find("Edge-Auto");
+    assert_eq!(fb["type"], "fallback");
+    assert_eq!(
+        fb["outbounds"],
+        serde_json::json!(["Edge-Auto::tsubasa", "Edge-Auto::anytls"])
+    );
+
+    let direct_tcp = find("Edge-TCP");
+    assert_eq!(direct_tcp["type"], "anytls");
+    assert_eq!(direct_tcp["server"], "2001:db8::1");
+    assert_eq!(direct_tcp["server_port"], 443);
+    assert_eq!(direct_tcp["password"], "tcp-secret");
+}
+
+#[test]
+fn profile_generator_rejects_auto_sub_outbound_tag_collisions() {
+    use tsubasax_windows_ui::profile_gen::{ProfileGenError, generate_delay_probe_profile_json};
+
+    let paths = ProfileRenderPaths {
+        cache_file_path: None,
+        ruleset_dir: None,
+    };
+
+    for (first_name, first_transport, second_name, second_transport) in [
+        ("Edge", "auto", "Edge::tsubasa", "udp"),
+        ("Edge::tsubasa", "udp", "Edge", "auto"),
+        ("Edge::anytls", "udp", "Edge", "auto"),
+    ] {
+        let mut cfg = AppConfig::default();
+        let mut a = TsubasaNode::new(
+            first_name.to_string(),
+            "198.51.100.10:443".to_string(),
+            "secret-a".to_string(),
+        );
+        a.transport = first_transport.to_string();
+        let mut b = TsubasaNode::new(
+            second_name.to_string(),
+            "198.51.100.11:443".to_string(),
+            "secret-b".to_string(),
+        );
+        b.transport = second_transport.to_string();
+        cfg.nodes.push(a);
+        cfg.nodes.push(b);
+
+        let err = build_core_profile_value(&cfg, &paths);
+        assert!(
+            matches!(err, Err(ProfileGenError::InvalidNodeTag(_))),
+            "expected InvalidNodeTag collision for ({first_name}, {second_name}), got {err:?}"
+        );
+    }
+
+    let mut dup_cfg = AppConfig::default();
+    dup_cfg.nodes.push(TsubasaNode::new(
+        "DupNode".to_string(),
+        "198.51.100.10:443".to_string(),
+        "secret-1".to_string(),
+    ));
+    dup_cfg.nodes.push(TsubasaNode::new(
+        "DupNode".to_string(),
+        "198.51.100.11:443".to_string(),
+        "secret-2".to_string(),
+    ));
+    let probe_err = generate_delay_probe_profile_json(&dup_cfg, &[], "127.0.0.1:19999", "tok");
+    assert!(matches!(probe_err, Err(ProfileGenError::InvalidNodeTag(_))));
+}
+
+#[test]
+fn delay_probe_profile_omits_fallback_for_auto_and_keeps_anytls_for_tcp() {
+    use tsubasax_windows_ui::profile_gen::generate_delay_probe_profile_json;
+
+    let mut cfg = AppConfig::default();
+    let mut auto_node = TsubasaNode::new(
+        "Edge-Auto".to_string(),
+        "198.51.100.10:443".to_string(),
+        "auto-secret".to_string(),
+    );
+    auto_node.transport = "auto".to_string();
+    auto_node.sni = "edge.example.com".to_string();
+    auto_node.pin = SAMPLE_PIN.to_string();
+    cfg.nodes.push(auto_node);
+
+    let mut tcp_node = TsubasaNode::new(
+        "Edge-TCP".to_string(),
+        "198.51.100.11:443".to_string(),
+        "tcp-secret".to_string(),
+    );
+    tcp_node.transport = "tcp".to_string();
+    tcp_node.sni = "tcp.example.com".to_string();
+    cfg.nodes.push(tcp_node);
+
+    let Ok(raw) =
+        generate_delay_probe_profile_json(&cfg, &[], "127.0.0.1:19999", "ephemeral-secret")
+    else {
+        panic!("delay probe profile generation should succeed");
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        panic!("invalid JSON");
+    };
+    let Some(outbounds) = parsed["outbounds"].as_array() else {
+        panic!("outbounds array missing");
+    };
+    assert!(
+        !outbounds
+            .iter()
+            .any(|o| matches!(o["type"].as_str(), Some("urltest" | "fallback"))),
+        "delay probe must not emit urltest/fallback groups for auto nodes"
+    );
+    let auto_ob = outbounds
+        .iter()
+        .find(|o| o["tag"] == "Edge-Auto")
+        .unwrap_or_else(|| panic!("Edge-Auto outbound missing"));
+    assert_eq!(auto_ob["type"], "tsubasa");
+    assert_eq!(auto_ob["transport"], "udp");
+    assert!(auto_ob.get("tls_pin").is_none());
+    assert!(outbounds.iter().all(|o| o["tag"] != "Edge-Auto::tsubasa"));
+    assert!(outbounds.iter().all(|o| o["tag"] != "Edge-Auto::anytls"));
+
+    let tcp_ob = outbounds
+        .iter()
+        .find(|o| o["tag"] == "Edge-TCP")
+        .unwrap_or_else(|| panic!("Edge-TCP outbound missing"));
+    assert_eq!(tcp_ob["type"], "anytls");
+}
+
+#[test]
+fn runtime_snapshot_matches_sub_outbound_telemetry_and_anytls_state() {
+    use tsubasax_windows_ui::control_api::{GroupInfo, OutboundTelemetry};
+    use tsubasax_windows_ui::model::GROUP_AUTO;
+    use tsubasax_windows_ui::runtime::RuntimeSnapshot;
+
+    let mut cfg = AppConfig::default();
+    let mut auto_node = TsubasaNode::new(
+        "Edge-Auto".to_string(),
+        "198.51.100.10:443".to_string(),
+        "auto-secret".to_string(),
+    );
+    auto_node.transport = "auto".to_string();
+    let mut tcp_node = TsubasaNode::new(
+        "Edge-TCP".to_string(),
+        "198.51.100.11:443".to_string(),
+        "tcp-secret".to_string(),
+    );
+    tcp_node.transport = "tcp".to_string();
+    cfg.nodes.push(auto_node);
+    cfg.nodes.push(tcp_node);
+
+    let mut snap = RuntimeSnapshot::initial(cfg);
+    snap.groups = vec![
+        GroupInfo {
+            tag: GROUP_DEFAULT.to_string(),
+            now: GROUP_AUTO.to_string(),
+            ..GroupInfo::default()
+        },
+        GroupInfo {
+            tag: GROUP_AUTO.to_string(),
+            now: "Edge-Auto".to_string(),
+            ..GroupInfo::default()
+        },
+        GroupInfo {
+            tag: "Edge-Auto".to_string(),
+            now: "Edge-Auto::tsubasa".to_string(),
+            ..GroupInfo::default()
+        },
+    ];
+    snap.telemetry = vec![OutboundTelemetry {
+        tag: "Edge-Auto::tsubasa".to_string(),
+        active_transport: "udp".to_string(),
+        rtt_ms: 28.0,
+        ..OutboundTelemetry::default()
+    }];
+
+    assert!(!snap.is_active_anytls());
+    let Some(tele) = snap.active_telemetry() else {
+        panic!("expected ::tsubasa telemetry to match logical Edge-Auto node");
+    };
+    assert_eq!(tele.tag, "Edge-Auto::tsubasa");
+
+    // When fallback switches to ::anytls without an anytls telemetry entry, active_telemetry
+    // must not return stale ::tsubasa telemetry and is_active_anytls must report true.
+    snap.groups[2].now = "Edge-Auto::anytls".to_string();
+    assert!(snap.is_active_anytls());
+    assert!(snap.active_telemetry().is_none());
+
+    // Pure TCP/AnyTLS node also reports is_active_anytls() == true.
+    snap.groups[0].now = "Edge-TCP".to_string();
+    assert!(snap.is_active_anytls());
+    assert!(snap.active_telemetry().is_none());
 }
 
 fn build_fakeip_test_profile(configure: impl FnOnce(&mut AppConfig)) -> serde_json::Value {

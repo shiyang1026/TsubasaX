@@ -16,6 +16,7 @@ use crate::control_api::{
     ActiveConnection, ControlApiClient, GroupInfo, OutboundTelemetry, RulesetUpdateOutcome,
     RulesetsSnapshot, SubscriptionFetchOutcome, TrafficTick, fetch_subscription,
 };
+use crate::core_ssot::{build_delay_probe_json_prefer_ssot_async, build_profile_json_prefer_ssot};
 use crate::diagnostics::{
     LogEntry, LogLevel, LogRingBuffer, enforce_log_retention, export_redacted_bundle,
 };
@@ -27,11 +28,10 @@ use crate::model::{
     UiOutboundMode, UserRule,
 };
 use crate::presentation::{
-    LastSessionSummary, LinkHealthEvaluator, LinkHealthStatus, resolve_leaf_outbound,
+    LastSessionSummary, LinkHealthEvaluator, LinkHealthStatus, SUB_OUTBOUND_SUFFIX_ANYTLS,
+    normalize_logical_node_tag, resolve_leaf_outbound, resolve_raw_leaf_outbound,
 };
-use crate::profile_gen::{
-    ProfileRenderPaths, generate_core_profile_json, generate_delay_probe_profile_json,
-};
+use crate::profile_gen::ProfileRenderPaths;
 use crate::service_probe::{
     ServiceProbeResult, ServiceProbeStatus, find_service_spec, initial_service_results,
     probe_all_services, probe_single_service,
@@ -81,6 +81,7 @@ pub struct RuntimeSnapshot {
     pub peak_connections: usize,
     pub last_session: Option<LastSessionSummary>,
     pub link_health: LinkHealthStatus,
+    pub display_loss_rate: f64,
     pub revision: u64,
 }
 
@@ -117,6 +118,7 @@ impl RuntimeSnapshot {
             peak_connections: 0,
             last_session: None,
             link_health: LinkHealthStatus::Healthy,
+            display_loss_rate: 0.0,
             revision: 0,
         }
     }
@@ -136,13 +138,58 @@ impl RuntimeSnapshot {
     }
 
     #[must_use]
+    pub fn active_raw_leaf_outbound(&self) -> String {
+        let selected = self.default_group_now();
+        resolve_raw_leaf_outbound(&selected, &self.groups)
+    }
+
+    #[must_use]
+    pub fn is_active_anytls(&self) -> bool {
+        let raw_leaf = self.active_raw_leaf_outbound();
+        if raw_leaf.ends_with(SUB_OUTBOUND_SUFFIX_ANYTLS) {
+            return true;
+        }
+        let logical_leaf = normalize_logical_node_tag(&raw_leaf);
+        self.config
+            .active_nodes()
+            .into_iter()
+            .find(|n| n.name.trim() == logical_leaf)
+            .is_some_and(|n| n.transport.trim().eq_ignore_ascii_case("tcp"))
+    }
+
+    #[must_use]
     pub fn active_telemetry(&self) -> Option<&OutboundTelemetry> {
         let selected = self.default_group_now();
+        let raw_leaf = resolve_raw_leaf_outbound(&selected, &self.groups);
         let leaf = resolve_leaf_outbound(&selected, &self.groups);
+        let logical_selected = normalize_logical_node_tag(&selected);
+
+        if self.is_active_anytls() {
+            return self
+                .telemetry
+                .iter()
+                .find(|t| t.tag == raw_leaf)
+                .or_else(|| {
+                    self.telemetry.iter().find(|t| {
+                        normalize_logical_node_tag(&t.tag) == leaf
+                            && t.active_transport.eq_ignore_ascii_case("anytls")
+                    })
+                });
+        }
+
         self.telemetry
             .iter()
-            .find(|t| t.tag == leaf)
-            .or_else(|| self.telemetry.iter().find(|t| t.tag == selected))
+            .find(|t| t.tag == raw_leaf)
+            .or_else(|| {
+                self.telemetry
+                    .iter()
+                    .find(|t| normalize_logical_node_tag(&t.tag) == leaf)
+            })
+            .or_else(|| {
+                self.telemetry
+                    .iter()
+                    .find(|t| normalize_logical_node_tag(&t.tag) == logical_selected)
+            })
             .or_else(|| self.telemetry.iter().find(|t| !t.quiesced))
             .or_else(|| self.telemetry.first())
     }
@@ -467,7 +514,7 @@ impl ControllerState {
             ),
             ruleset_dir: Some(self.paths.ruleset_dir.to_string_lossy().into_owned()),
         };
-        generate_core_profile_json(cfg, &render_paths).map_err(|err| err.to_string())
+        build_profile_json_prefer_ssot(cfg, &render_paths)
     }
 
     fn persist_and_render_profile(&self, cfg: &AppConfig) -> Result<PathBuf, String> {
@@ -577,9 +624,7 @@ impl ControllerState {
     }
 
     fn bump_delay_epoch(&self) -> u64 {
-        let next = (*self.delay_epoch.borrow()).wrapping_add(1);
-        let _ = self.delay_epoch.send(next);
-        next
+        advance_delay_epoch(&self.delay_epoch)
     }
 
     fn invalidate_delay_tests(&self) {
@@ -846,8 +891,19 @@ impl ControllerState {
             if let Ok(groups) = groups_res {
                 for g in &groups {
                     for (member, delay) in &g.delays {
-                        if *delay > 0 && !matches!(s.node_delays.get(member), Some(None)) {
-                            s.node_delays.insert(member.clone(), Some(*delay));
+                        if *delay == 0 {
+                            continue;
+                        }
+                        let logical = normalize_logical_node_tag(member);
+                        let is_sub_outbound = logical != member.as_str();
+                        if is_sub_outbound
+                            && g.now != *member
+                            && s.node_delays.contains_key(logical)
+                        {
+                            continue;
+                        }
+                        if !matches!(s.node_delays.get(logical), Some(None)) {
+                            s.node_delays.insert(logical.to_string(), Some(*delay));
                         }
                     }
                 }
@@ -870,15 +926,32 @@ impl ControllerState {
     }
 
     fn refresh_link_health(&mut self) {
-        let active = self
-            .snapshot
-            .read()
-            .ok()
-            .and_then(|s| s.active_telemetry().cloned());
-        let status = self.link_health.evaluate(active.as_ref());
-        let changed = self.snapshot.read().is_ok_and(|s| s.link_health != status);
+        let (active, is_anytls_fallback) = self.snapshot.read().map_or((None, false), |s| {
+            let active = s.active_telemetry().cloned();
+            let fallback = s.proxy_running
+                && active.is_none()
+                && s.active_raw_leaf_outbound()
+                    .ends_with(SUB_OUTBOUND_SUFFIX_ANYTLS);
+            (active, fallback)
+        });
+        let status = if is_anytls_fallback {
+            LinkHealthStatus::TcpFallback
+        } else {
+            self.link_health.evaluate(active.as_ref())
+        };
+        let display_loss = if is_anytls_fallback {
+            0.0
+        } else {
+            self.link_health.display_loss_rate(active.as_ref())
+        };
+        let changed = self.snapshot.read().is_ok_and(|s| {
+            s.link_health != status || (s.display_loss_rate - display_loss).abs() > 1e-6
+        });
         if changed {
-            self.update_snapshot(|s| s.link_health = status);
+            self.update_snapshot(|s| {
+                s.link_health = status;
+                s.display_loss_rate = display_loss;
+            });
         }
     }
 
@@ -1587,12 +1660,25 @@ impl ControllerState {
         });
 
         tokio::spawn(async move {
-            let results = if let Some(client) = client_opt {
-                Ok(client.test_nodes_concurrently(&names, &url, 5000).await)
-            } else {
-                run_ephemeral_delay_probe(&cfg, &names, &url, epoch_rx.clone(), epoch).await
+            let mut guard_cleanup =
+                TestingNodesGuard::new(Arc::clone(&snap), names.clone(), epoch_rx.clone(), epoch);
+            let Some(results) = run_delay_probe_with_timeout(
+                client_opt,
+                &cfg,
+                &names,
+                &url,
+                epoch_rx.clone(),
+                epoch,
+                Duration::from_secs(30),
+                "批量测速超时，请稍后重试",
+            )
+            .await
+            else {
+                guard_cleanup.disarm();
+                return;
             };
             if *epoch_rx.borrow() != epoch {
+                guard_cleanup.disarm();
                 return;
             }
             match results {
@@ -1612,16 +1698,7 @@ impl ControllerState {
                             guard.testing_nodes.remove(name);
                         }
                         for (k, v) in results {
-                            for g in &mut guard.groups {
-                                if let Some(ms) = v {
-                                    if g.all.iter().any(|m| m == &k) {
-                                        g.delays.insert(k.clone(), ms);
-                                    }
-                                } else {
-                                    g.delays.remove(&k);
-                                }
-                            }
-                            guard.node_delays.insert(k, v);
+                            apply_node_delay_update(&mut guard, k, v);
                         }
                         if let Some(logs) = logs {
                             guard.logs = logs;
@@ -1630,6 +1707,7 @@ impl ControllerState {
                         guard.notice_seq = guard.notice_seq.wrapping_add(1);
                         guard.revision = guard.revision.wrapping_add(1);
                     }
+                    guard_cleanup.disarm();
                 }
                 Err(err) => {
                     if let Ok(mut guard) = snap.write() {
@@ -1640,6 +1718,7 @@ impl ControllerState {
                         guard.notice_seq = guard.notice_seq.wrapping_add(1);
                         guard.revision = guard.revision.wrapping_add(1);
                     }
+                    guard_cleanup.disarm();
                 }
             }
         });
@@ -1664,12 +1743,29 @@ impl ControllerState {
         });
         tokio::spawn(async move {
             let names = [name.clone()];
-            let res = if let Some(client) = client_opt {
-                Ok(client.test_nodes_concurrently(&names, &url, 5000).await)
-            } else {
-                run_ephemeral_delay_probe(&cfg, &names, &url, epoch_rx.clone(), epoch).await
+            let mut guard_cleanup = TestingNodesGuard::new(
+                Arc::clone(&snap),
+                vec![name.clone()],
+                epoch_rx.clone(),
+                epoch,
+            );
+            let Some(res) = run_delay_probe_with_timeout(
+                client_opt,
+                &cfg,
+                &names,
+                &url,
+                epoch_rx.clone(),
+                epoch,
+                Duration::from_secs(20),
+                "单节点测速超时，请稍后重试",
+            )
+            .await
+            else {
+                guard_cleanup.disarm();
+                return;
             };
             if *epoch_rx.borrow() != epoch {
+                guard_cleanup.disarm();
                 return;
             }
             match res {
@@ -1677,18 +1773,10 @@ impl ControllerState {
                     let delay = results.get(&name).copied().flatten();
                     if let Ok(mut guard) = snap.write() {
                         guard.testing_nodes.remove(&name);
-                        for g in &mut guard.groups {
-                            if let Some(ms) = delay {
-                                if g.all.iter().any(|m| m == &name) {
-                                    g.delays.insert(name.clone(), ms);
-                                }
-                            } else {
-                                g.delays.remove(&name);
-                            }
-                        }
-                        guard.node_delays.insert(name, delay);
+                        apply_node_delay_update(&mut guard, name, delay);
                         guard.revision = guard.revision.wrapping_add(1);
                     }
+                    guard_cleanup.disarm();
                 }
                 Err(err) => {
                     if let Ok(mut guard) = snap.write() {
@@ -1697,6 +1785,7 @@ impl ControllerState {
                         guard.notice_seq = guard.notice_seq.wrapping_add(1);
                         guard.revision = guard.revision.wrapping_add(1);
                     }
+                    guard_cleanup.disarm();
                 }
             }
         });
@@ -2132,6 +2221,7 @@ fn clear_live_session_state(s: &mut RuntimeSnapshot) {
     }
     s.peak_connections = 0;
     s.link_health = LinkHealthStatus::Healthy;
+    s.display_loss_rate = 0.0;
     s.current_speed = TrafficTick::default();
     s.peak_up_bps = 0;
     s.peak_down_bps = 0;
@@ -2219,12 +2309,166 @@ fn resolve_url_test_url(cfg: &AppConfig) -> String {
     }
 }
 
+fn advance_delay_epoch(tx: &watch::Sender<u64>) -> u64 {
+    let next = (*tx.borrow()).wrapping_add(1);
+    // `send_replace` updates the stored epoch even when there are zero active receivers
+    // (unlike `send`, which returns Err and discards the new value when receiver_count == 0).
+    tx.send_replace(next);
+    next
+}
+
 async fn wait_epoch_changed(rx: &mut watch::Receiver<u64>, expected: u64) {
     while *rx.borrow() == expected {
         if rx.changed().await.is_err() {
             return;
         }
     }
+}
+
+struct TestingNodesGuard {
+    snap: Arc<RwLock<RuntimeSnapshot>>,
+    names: Vec<String>,
+    epoch_rx: watch::Receiver<u64>,
+    expected_epoch: u64,
+    armed: bool,
+}
+
+impl TestingNodesGuard {
+    const fn new(
+        snap: Arc<RwLock<RuntimeSnapshot>>,
+        names: Vec<String>,
+        epoch_rx: watch::Receiver<u64>,
+        expected_epoch: u64,
+    ) -> Self {
+        Self {
+            snap,
+            names,
+            epoch_rx,
+            expected_epoch,
+            armed: true,
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TestingNodesGuard {
+    fn drop(&mut self) {
+        if !self.armed || *self.epoch_rx.borrow() != self.expected_epoch {
+            return;
+        }
+        if let Ok(mut guard) = self.snap.write() {
+            let mut removed = false;
+            for name in &self.names {
+                removed |= guard.testing_nodes.remove(name);
+            }
+            if removed {
+                guard.revision = guard.revision.wrapping_add(1);
+            }
+        }
+    }
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn apply_node_delay_update(guard: &mut RuntimeSnapshot, name: String, delay: Option<u16>) {
+    for g in &mut guard.groups {
+        if let Some(ms) = delay {
+            if g.all.iter().any(|m| m == &name) {
+                g.delays.insert(name.clone(), ms);
+            }
+        } else {
+            g.delays.remove(&name);
+        }
+    }
+    guard.node_delays.insert(name, delay);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_delay_probe_with_timeout(
+    client_opt: Option<ControlApiClient>,
+    cfg: &AppConfig,
+    names: &[String],
+    url: &str,
+    epoch_rx: watch::Receiver<u64>,
+    expected_epoch: u64,
+    total_timeout: Duration,
+    timeout_msg: &str,
+) -> Option<Result<BTreeMap<String, Option<u16>>, String>> {
+    let mode = if client_opt.is_some() {
+        "online"
+    } else {
+        "offline"
+    };
+    let started = Instant::now();
+    tracing::info!(
+        event = "delay_probe_started",
+        mode,
+        epoch = expected_epoch,
+        node_count = names.len(),
+        url = %url,
+        "starting node delay probe"
+    );
+
+    let outcome = if let Some(client) = client_opt {
+        let mut cancel_rx = epoch_rx;
+        tokio::select! {
+            () = wait_epoch_changed(&mut cancel_rx, expected_epoch) => None,
+            timed = tokio::time::timeout(
+                total_timeout,
+                client.test_nodes_concurrently(names, url, 5000),
+            ) => Some(timed.map_err(|_| timeout_msg.to_string())),
+        }
+    } else {
+        // Directly await offline probe so cancellation/timeout stays inside the
+        // helper and always runs ordered child kill, stderr abort, and temp cleanup.
+        Some(
+            run_ephemeral_delay_probe(cfg, names, url, epoch_rx, expected_epoch, total_timeout)
+                .await,
+        )
+    };
+
+    match &outcome {
+        None => tracing::info!(
+            event = "delay_probe_cancelled",
+            mode,
+            epoch = expected_epoch,
+            elapsed_ms = started.elapsed().as_millis(),
+            "delay probe cancelled by epoch change"
+        ),
+        Some(Ok(results)) => {
+            let ok_count = results.values().filter(|v| v.is_some()).count();
+            tracing::info!(
+                event = "delay_probe_finished",
+                mode,
+                epoch = expected_epoch,
+                ok_count,
+                total = names.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "delay probe finished"
+            );
+        }
+        Some(Err(err)) => tracing::warn!(
+            event = "delay_probe_failed",
+            mode,
+            epoch = expected_epoch,
+            elapsed_ms = started.elapsed().as_millis(),
+            error = %err,
+            "delay probe failed"
+        ),
+    }
+
+    outcome
 }
 
 static EPHEMERAL_PROBE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
@@ -2237,6 +2481,7 @@ async fn run_ephemeral_delay_probe(
     url: &str,
     mut epoch_rx: watch::Receiver<u64>,
     expected_epoch: u64,
+    total_timeout: Duration,
 ) -> Result<BTreeMap<String, Option<u16>>, String> {
     use std::io::Write as _;
     use tokio::io::AsyncReadExt as _;
@@ -2252,6 +2497,10 @@ async fn run_ephemeral_delay_probe(
         return Ok(BTreeMap::new());
     }
 
+    // Start the probe budget after acquiring the lock so queued single-node probes
+    // do not expire while waiting behind an earlier offline probe.
+    let total_deadline = tokio::time::Instant::now() + total_timeout;
+
     let core_bin = discover_sibling_binary("tsubasax-core")
         .ok_or_else(|| "未找到 tsubasax-core，无法执行离线测速".to_string())?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -2263,8 +2512,27 @@ async fn run_ephemeral_delay_probe(
     drop(listener);
 
     let bearer_token = Uuid::new_v4().simple().to_string();
-    let profile_json = generate_delay_probe_profile_json(cfg, names, &control_addr, &bearer_token)
-        .map_err(|err| err.to_string())?;
+    let profile_json = tokio::select! {
+        () = wait_epoch_changed(&mut epoch_rx, expected_epoch) => return Ok(BTreeMap::new()),
+        timed = tokio::time::timeout_at(
+            total_deadline,
+            build_delay_probe_json_prefer_ssot_async(
+                cfg,
+                names,
+                &control_addr,
+                &bearer_token,
+                Some(core_bin.as_path()),
+            ),
+        ) => {
+            match timed {
+                Ok(res) => res?,
+                Err(_) => return Err("生成离线测速配置超时，请稍后重试".to_string()),
+            }
+        }
+    };
+    if *epoch_rx.borrow() != expected_epoch {
+        return Ok(BTreeMap::new());
+    }
 
     let mut temp_cfg =
         tempfile::NamedTempFile::new().map_err(|err| format!("创建临时测速配置失败: {err}"))?;
@@ -2293,15 +2561,34 @@ async fn run_ephemeral_delay_probe(
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("启动临时测速核心失败: {err}"))?;
-    let mut child_stderr = child.stderr.take();
+    // Continuously drain stderr into a bounded buffer so Windows's 4 KiB pipe buffer
+    // can never block tsubasax-core while running delay probes.
+    let mut stderr_task = AbortOnDrop(child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut captured = Vec::with_capacity(2048);
+            let mut buf = [0_u8; 1024];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if captured.len() < 4096 {
+                            let take = n.min(4096 - captured.len());
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+            captured
+        })
+    }));
 
     let client = ControlApiClient::from_addr_and_token(&control_addr, &bearer_token)
         .map_err(|err| err.to_string())?;
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let ready_deadline = total_deadline.min(tokio::time::Instant::now() + Duration::from_secs(3));
     let mut ready = false;
     let mut exited_early: Option<Option<i32>> = None;
-    while Instant::now() < deadline {
+    while tokio::time::Instant::now() < ready_deadline {
         if *epoch_rx.borrow() != expected_epoch {
             break;
         }
@@ -2310,13 +2597,13 @@ async fn run_ephemeral_delay_probe(
             break;
         }
         let check = tokio::select! {
-            res = client.get_groups() => Some(res),
+            res = tokio::time::timeout_at(ready_deadline, client.get_groups()) => Some(res),
             () = wait_epoch_changed(&mut epoch_rx, expected_epoch) => None,
         };
         let Some(res) = check else {
             break;
         };
-        if res.is_ok() {
+        if matches!(res, Ok(Ok(_))) {
             ready = true;
             break;
         }
@@ -2330,18 +2617,24 @@ async fn run_ephemeral_delay_probe(
         Ok(BTreeMap::new())
     } else if ready {
         tokio::select! {
-            res = client.test_nodes_concurrently(names, url, 5000) => Ok(res),
+            timed = tokio::time::timeout_at(
+                total_deadline,
+                client.test_nodes_concurrently(names, url, 5000),
+            ) => {
+                timed.map_err(|_| "离线测速超时，请稍后重试".to_string())
+            }
             () = wait_epoch_changed(&mut epoch_rx, expected_epoch) => Ok(BTreeMap::new()),
         }
     } else if let Some(code) = exited_early {
-        let mut err_buf = Vec::new();
-        if let Some(stderr) = child_stderr.take() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(200),
-                stderr.take(2048).read_to_end(&mut err_buf),
-            )
-            .await;
-        }
+        let err_buf = if let Some(handle) = stderr_task.0.as_mut() {
+            tokio::time::timeout(Duration::from_millis(200), handle)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let detail = String::from_utf8_lossy(&err_buf);
         let detail_trimmed = detail.trim();
         tracing::warn!(
@@ -2362,7 +2655,7 @@ async fn run_ephemeral_delay_probe(
 
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-    drop(child_stderr);
+    drop(stderr_task);
     drop(temp_path);
     outcome
 }
@@ -2413,4 +2706,41 @@ pub fn discover_sibling_binary(base_name: &str) -> Option<PathBuf> {
         return Some(direct);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn advance_delay_epoch_updates_stored_value_with_zero_receivers() {
+        let tx = watch::channel(0_u64).0;
+        let epoch1 = advance_delay_epoch(&tx);
+        assert_eq!(epoch1, 1);
+
+        let mut rx = tx.subscribe();
+        assert_eq!(*rx.borrow(), epoch1);
+
+        let still_pending = tokio::time::timeout(
+            Duration::from_millis(30),
+            wait_epoch_changed(&mut rx, epoch1),
+        )
+        .await;
+        assert!(
+            still_pending.is_err(),
+            "wait_epoch_changed must remain pending until epoch actually advances"
+        );
+
+        let epoch2 = advance_delay_epoch(&tx);
+        assert_eq!(epoch2, 2);
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_epoch_changed(&mut rx, epoch1),
+        )
+        .await;
+        assert!(
+            cancelled.is_ok(),
+            "wait_epoch_changed must wake immediately when epoch advances"
+        );
+    }
 }

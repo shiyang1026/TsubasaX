@@ -74,7 +74,6 @@ pub fn render_toolbar(
                         .primary()
                         .small()
                         .icon(LucideIcon::Plus)
-                        .dropdown_caret(true)
                         .tooltip("添加自定义规则")
                         .accessibility_label("添加自定义规则")
                         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {

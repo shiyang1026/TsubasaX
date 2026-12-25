@@ -19,6 +19,7 @@ use gpui_kit::{
 use url::Url;
 
 use crate::control_api::OutboundTelemetry;
+use crate::core_ssot::parse_subscription_prefer_ssot;
 use crate::i18n::{TextKey, t};
 use crate::ipc_bridge::UiConnectionState;
 use crate::model::{
@@ -27,14 +28,13 @@ use crate::model::{
 };
 use crate::presentation::{
     ChannelIndicator, LastSessionSummary, display_outbound_tag, format_clock, format_si_bytes,
-    format_si_rate, is_valid_http_url, resolve_group_members, resolve_group_selection,
-    resolve_member_chain, resolve_member_delay, split_si_rate,
+    format_si_rate, is_valid_http_url, resolve_delay_refresh_target, resolve_group_members,
+    resolve_group_selection, resolve_member_chain, resolve_member_delay, split_si_rate,
 };
 use crate::runtime::{RuntimeSnapshot, UiCommand};
 use crate::service_probe::{ServiceProbeResult, ServiceProbeStatus};
-use crate::tsubasa_uri::parse_subscription_body;
 use crate::ui::components::{
-    capability_tag, card_header, latency_display, metric, status_dot, surface_card,
+    capability_tag, card_header, clickable_latency_badge, metric, status_dot, surface_card,
 };
 use crate::ui::theme::{self, Palette, TextRole, layout, text_size};
 use crate::ui::{NavPage, TsubasaXAppView};
@@ -226,7 +226,7 @@ impl TsubasaXAppView {
             return;
         }
 
-        match parse_subscription_body(trimmed.as_bytes()) {
+        match parse_subscription_prefer_ssot(trimmed.as_bytes()) {
             Ok(nodes) => {
                 let count = nodes.len();
                 self.controller.send(UiCommand::AddNodes(nodes));
@@ -424,7 +424,8 @@ fn render_status_summary(snap: &RuntimeSnapshot, cx: &mut Context<TsubasaXAppVie
     let is_error = matches!(snap.helper_state, UiConnectionState::Error(_));
     let channel = snap
         .active_telemetry()
-        .and_then(ChannelIndicator::from_telemetry);
+        .and_then(ChannelIndicator::from_telemetry)
+        .or_else(|| (running && snap.is_active_anytls()).then_some(ChannelIndicator::TcpFallback));
 
     let headline = if running {
         format_clock(
@@ -674,7 +675,13 @@ fn render_route_topology_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXA
 
     let speed_test_btn = render_topology_speed_btn(running, is_testing, &pal, cx);
 
-    let left_summary = topology_left_summary(running, outbound_mode, tele);
+    let left_summary = topology_left_summary(
+        running,
+        outbound_mode,
+        snap.is_active_anytls(),
+        snap.display_loss_rate,
+        tele,
+    );
     let right_summary = if running {
         if snap.link_health.is_degraded() {
             "链路波动"
@@ -930,6 +937,8 @@ fn topology_center_tint(
 fn topology_left_summary(
     running: bool,
     outbound_mode: UiOutboundMode,
+    is_anytls: bool,
+    display_loss_rate: f64,
     tele: Option<&OutboundTelemetry>,
 ) -> String {
     if !running {
@@ -938,16 +947,19 @@ fn topology_left_summary(
     let Some(tele) = tele else {
         return if outbound_mode == UiOutboundMode::Direct {
             "直连模式".to_string()
+        } else if is_anytls {
+            "AnyTLS · 已加密".to_string()
         } else {
             "链路已就绪".to_string()
         };
     };
     let proto = match tele.active_transport.to_ascii_lowercase().as_str() {
+        "anytls" => "AnyTLS",
         "tcp" | "tcp_tls" | "tcp-fallback" | "stream" => "TCP",
         "faketcp" => "FakeTCP",
         _ => "UDP · BBR",
     };
-    let loss_pct = tele.loss_rate.max(0.0) * 100.0;
+    let loss_pct = display_loss_rate.max(0.0) * 100.0;
     let enc = if tele.secured {
         "已加密"
     } else {
@@ -1317,7 +1329,19 @@ fn render_quick_outbound_row(
     let selected = resolve_group_selection(group_tag, &snap.groups, &snap.config);
     let (chain_label, _) = resolve_member_chain(&selected, &snap.groups);
     let reading = resolve_member_delay(&selected, group_tag, &snap.groups, &snap.node_delays);
-    let (delay_text, delay_color) = latency_display(reading, cx);
+    let refresh_target = resolve_delay_refresh_target(
+        &selected,
+        &snap.groups,
+        &snap.config.selected_members,
+        &snap.config.nodes,
+    );
+    let delay_badge = clickable_latency_badge(
+        SharedString::from(format!("dash-quick-delay-{group_tag}")),
+        reading,
+        refresh_target,
+        snap,
+        cx,
+    );
     let dropdown = build_group_dropdown(view, group_tag, chain_label, selected, members, &pal);
 
     h_flex()
@@ -1337,15 +1361,11 @@ fn render_quick_outbound_row(
         .child(div().flex_1().min_w(px(8.0)))
         .child(dropdown)
         .child(
-            div()
-                .w(px(54.0))
+            h_flex()
+                .min_w(px(62.0))
                 .flex_shrink_0()
-                .text_right()
-                .font(theme::mono_font(cx))
-                .text_size(text_size(TextRole::Label))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(delay_color)
-                .child(delay_text),
+                .justify_end()
+                .child(delay_badge),
         )
 }
 

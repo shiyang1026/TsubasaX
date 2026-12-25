@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tsubasax_ipc::ControlApiCredentials;
 use url::Url;
 
+use crate::core_ssot::CoreSsotClient;
 use crate::model::{TsubasaNode, UiOutboundMode};
 use crate::tsubasa_uri::{MAX_SUBSCRIPTION_BODY, TsubasaUriError, parse_subscription_body};
 
@@ -45,6 +46,8 @@ pub enum ControlApiError {
     InvalidUrl(String),
     #[error("订阅内容解析失败: {0}")]
     SubscriptionParse(#[from] TsubasaUriError),
+    #[error("Core SSOT 订阅解析失败: {0}")]
+    CoreSsot(String),
     #[error("WebSocket 连接失败: {0}")]
     WebSocket(String),
 }
@@ -477,27 +480,49 @@ impl ControlApiClient {
         timeout_ms: u32,
     ) -> BTreeMap<String, Option<u16>> {
         let sem = Arc::new(Semaphore::new(DELAY_TEST_CONCURRENCY));
-        let mut handles = Vec::with_capacity(node_names.len());
+        let mut set = tokio::task::JoinSet::new();
         for name in node_names {
             let client = self.clone();
             let sem_clone = Arc::clone(&sem);
             let name_owned = name.clone();
             let url_owned = test_url.to_string();
-            handles.push(tokio::spawn(async move {
+            set.spawn(async move {
                 let Ok(_permit) = sem_clone.acquire_owned().await else {
                     return (name_owned, None);
                 };
-                let delay = client
+                let started = std::time::Instant::now();
+                let delay = match client
                     .test_proxy_delay(&name_owned, &url_owned, timeout_ms)
                     .await
-                    .ok();
+                {
+                    Ok(ms) => {
+                        tracing::info!(
+                            event = "proxy_delay_probe_ok",
+                            proxy = %name_owned,
+                            delay_ms = ms,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "proxy delay probe succeeded"
+                        );
+                        Some(ms)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            event = "proxy_delay_probe_failed",
+                            proxy = %name_owned,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            error = %err,
+                            "proxy delay probe failed"
+                        );
+                        None
+                    }
+                };
                 (name_owned, delay)
-            }));
+            });
         }
 
         let mut results = BTreeMap::new();
-        for handle in handles {
-            if let Ok((name, delay)) = handle.await {
+        while let Some(joined) = set.join_next().await {
+            if let Ok((name, delay)) = joined {
                 results.insert(name, delay);
             }
         }
@@ -766,7 +791,15 @@ pub async fn fetch_subscription(
         body.extend_from_slice(&chunk);
     }
 
-    let nodes = parse_subscription_body(&body)?;
+    let nodes = if let Some(ssot) = CoreSsotClient::discover() {
+        match ssot.parse_subscription_async(&body).await {
+            Ok(nodes) => nodes,
+            Err(err) if err.should_fallback_to_local() => parse_subscription_body(&body)?,
+            Err(err) => return Err(ControlApiError::CoreSsot(err.to_string())),
+        }
+    } else {
+        parse_subscription_body(&body)?
+    };
     Ok(SubscriptionFetchOutcome::Updated {
         nodes,
         etag: new_etag,
