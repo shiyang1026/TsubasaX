@@ -270,6 +270,7 @@ jobs:
           fi
           sign_id="$(security find-identity -v -p codesigning "$keychain" | awk -F '"' "$id_pattern{print \$2; exit}")"
           test -n "$sign_id"
+          printf '::add-mask::%s\n' "$sign_id"
 
           prof_dir="$HOME/Library/MobileDevice/Provisioning Profiles"
           mkdir -p "$prof_dir"

@@ -344,6 +344,7 @@ jobs:
                   break
           if not matched:
               raise SystemExit(f"ERROR: Developer ID Application identity for team {team_id} not found")
+          print(f"::add-mask::{matched}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"sign_id={matched}\n")
           PY
