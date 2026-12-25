@@ -19,7 +19,7 @@ TsubasaX enforces strict separation between data-plane logic, OS privilege manag
 | :--- | :--- | :--- | :--- | :--- |
 | **macOS** | macOS 14+ | Apple Silicon (`arm64`), Intel (`x64`) | System Proxy, `utun` TUN via `SMAppService` LaunchDaemon (`tsubasax-helper`) | Native SwiftUI (`MenuBarExtra`, floating sidebar shell, macOS Liquid Glass) |
 | **iOS** | iOS 17+ | `arm64` | `NEPacketTunnelProvider` (steady-state RSS `< 30 MiB`, peak `< 40 MiB`, `50 MiB` Jetsam hard limit) | Native SwiftUI (`TabView`, iOS Liquid Glass) |
-| **Windows** | Windows 10/11 | `x64` | System Proxy, WinTun TUN via Windows Service (`TsubasaXHelper`) | Rust [`longbridge/gpui-kit`](https://github.com/longbridge/gpui-kit) (Windows 11 Fluent 2, native install/uninstall wizards) |
+| **Windows** | Windows 10/11 | `x64` | System Proxy, WinTun TUN via Windows Service (`TsubasaXHelper`) | Rust [`longbridge/gpui-kit`](https://github.com/longbridge/gpui-kit) (Windows 11 Fluent 2, native install/uninstall wizards; UI redesign in progress, tracked in `#21`) |
 | **Android** | Android 8.0+ (API 26+) | `arm64-v8a` | `VpnService`, per-app proxy (`addDisallowedApplication`), Quick Settings Tile | Kotlin Jetpack Compose + Material 3 (planned, tracked in `#14`) |
 | **Linux** | Modern `systemd` distros | `x64`, `arm64` | System Proxy, TUN via `systemd` helper | Rust `gpui-kit` / headless `tsubasax-core` |
 

@@ -35,7 +35,7 @@ TsubasaX is an unofficial third-party cross-platform client and server suite for
 | :--- | :--- | :--- | :--- |
 | **macOS** (`14+`, Apple Silicon) | Active | System Proxy & `utun` TUN (`SMAppService`) | SwiftUI |
 | **iOS** (`17+`, `arm64`) | Active | `NEPacketTunnelProvider` (`< 30 MiB` steady-state) | SwiftUI |
-| **Windows** (`10/11`, `x64`) | Active | System Proxy & WinTun TUN (`TsubasaXHelper`) | Rust [`gpui-kit`](https://github.com/longbridge/gpui-kit) |
+| **Windows** (`10/11`, `x64`) | In Progress ([`#21`](https://github.com/shiyang1026/TsubasaX/issues/21)) | System Proxy & WinTun TUN (`TsubasaXHelper`) | Rust [`gpui-kit`](https://github.com/longbridge/gpui-kit) |
 | **Linux Server** (`amd64` / `arm64`) | Active | `tsubasax-node` / `tsubasax-control` / `tsubasax-ctl` | Web UI & CLI |
 | **Android** (`8.0+`, `arm64-v8a`) | Planned ([`#14`](https://github.com/shiyang1026/TsubasaX/issues/14)) | `VpnService` | Jetpack Compose |
 

@@ -35,7 +35,7 @@ TsubasaX 是 [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) 协议�
 | :--- | :--- | :--- | :--- |
 | **macOS**（`14+`，Apple Silicon） | 已可用 | 系统代理与 `utun` TUN（`SMAppService`） | SwiftUI |
 | **iOS**（`17+`，`arm64`） | 已可用 | `NEPacketTunnelProvider`（稳态内存 `< 30 MiB`） | SwiftUI |
-| **Windows**（`10/11`，`x64`） | 已可用 | 系统代理与 WinTun TUN（`TsubasaXHelper`） | Rust [`gpui-kit`](https://github.com/longbridge/gpui-kit) |
+| **Windows**（`10/11`，`x64`） | 开发中（[`#21`](https://github.com/shiyang1026/TsubasaX/issues/21)） | 系统代理与 WinTun TUN（`TsubasaXHelper`） | Rust [`gpui-kit`](https://github.com/longbridge/gpui-kit) |
 | **Linux 服务端**（`amd64` / `arm64`） | 已可用 | `tsubasax-node` / `tsubasax-control` / `tsubasax-ctl` | Web 后台与 CLI |
 | **Android**（`8.0+`，`arm64-v8a`） | 规划中（[`#14`](https://github.com/shiyang1026/TsubasaX/issues/14)） | `VpnService` | Jetpack Compose |
 
