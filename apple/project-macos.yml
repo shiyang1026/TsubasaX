@@ -64,7 +64,6 @@ targets:
         product: TsubasaXDesktopCore
       - package: Sparkle
         product: Sparkle
-        embed: true
     postBuildScripts:
       - name: Embed Bundled tsubasax-core and tsubasax-helper Binaries
         basedOnDependencyAnalysis: false

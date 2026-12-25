@@ -787,6 +787,7 @@ jobs:
 
           app_bundle="${derived_mac}/Build/Products/Debug/TsubasaX.app"
           test -d "$app_bundle"
+          test -d "${app_bundle}/Contents/Frameworks/Sparkle.framework"
           test -f "${app_bundle}/Contents/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist"
           test -f "${app_bundle}/Contents/Resources/PrivacyInfo.xcprivacy"
 
