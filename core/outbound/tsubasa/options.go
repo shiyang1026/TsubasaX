@@ -37,6 +37,7 @@ const (
 	defaultFallbackTimeout = 8 * time.Second
 	defaultIdleTimeout     = 2 * time.Minute
 	defaultPaths           = 1
+	defaultDesktopPaths    = 4
 	maxPSKCacheEntries     = 64
 
 	TransportUDP         = "udp"
@@ -348,7 +349,9 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 		rc.transport = TransportUDP
 	}
 	switch rc.transport {
-	case TransportUDP, TransportTCP, TransportAuto, TransportFakeTCP, TransportFakeTCPAuto:
+	case TransportUDP, TransportAuto, TransportFakeTCP, TransportFakeTCPAuto:
+	case TransportTCP:
+		return rc, nil, errors.New("transport \"tcp\" is no longer supported directly by tsubasa v312+; use anytls outbound for TCP/TLS fallback")
 	default:
 		return rc, nil, fmt.Errorf("invalid transport %q", opts.Transport)
 	}
@@ -403,7 +406,7 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 		if rc.obfs {
 			return rc, nil, errors.New("look=tls cannot be combined with obfs")
 		}
-		if rc.transport != TransportTCP && rc.transport != TransportFakeTCP {
+		if rc.transport != TransportFakeTCP {
 			return rc, nil, fmt.Errorf("look=tls is incompatible with transport %q", rc.transport)
 		}
 	default:
@@ -443,7 +446,11 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	}
 	rc.paths = opts.Paths
 	if rc.paths == 0 {
-		rc.paths = defaultPaths
+		if lowMem {
+			rc.paths = defaultPaths
+		} else {
+			rc.paths = defaultDesktopPaths
+		}
 	}
 	if lowMem && rc.paths > lowMemMaxPaths {
 		warnings = append(warnings, clampWarning{
@@ -586,7 +593,7 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	rc.pmtu = boolOrTrue(opts.PMTU)
 	rc.cc = opts.CC
 	// Match upstream tsubasa-tun: avoid pinning the 100 Hz link ackLoop while idle;
-	// buildRelayConfig still enables Measure for CC or multipath, and Streams drives reports on demand.
+	// buildRelayConfig still enables Measure for CC, while OpenPath handles multipath reports.
 	rc.measure = opts.Measure != nil && *opts.Measure
 
 	tunAddrRaw := strings.TrimSpace(opts.TunAddr)
@@ -704,22 +711,8 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 
 	// Validate effective wire sizing/FEC/transport budget against upstream relay.Config without running Argon2id.
 	dummyPSK := make([]byte, crypto.PSKSize)
-	switch rc.transport {
-	case TransportTCP:
-		if err := rc.buildStreamRelayConfig(dummyPSK, nil).Validate(); err != nil {
-			return rc, nil, err
-		}
-	case TransportAuto:
-		if err := rc.buildRelayConfig(dummyPSK, rc.relayTransport(), nil).Validate(); err != nil {
-			return rc, nil, err
-		}
-		if err := rc.buildStreamRelayConfig(dummyPSK, nil).Validate(); err != nil {
-			return rc, nil, err
-		}
-	default:
-		if err := rc.buildRelayConfig(dummyPSK, rc.relayTransport(), nil).Validate(); err != nil {
-			return rc, nil, err
-		}
+	if err := rc.buildRelayConfig(dummyPSK, rc.relayTransport(), nil).Validate(); err != nil {
+		return rc, nil, err
 	}
 	return rc, warnings, nil
 }
@@ -758,7 +751,7 @@ func (rc resolvedConfig) buildRelayConfig(psk []byte, transport string, control 
 		Policy:           rc.policy,
 		Calibrate:        rc.calibrate,
 		FEC:              rc.fec,
-		Measure:          rc.measure || rc.cc || rc.paths > 1,
+		Measure:          rc.measure || rc.cc,
 		CC:               rc.cc,
 		Obfs:             rc.obfs,
 		ObfsPrefix:       rc.obfsPrefix,
@@ -779,27 +772,6 @@ func (rc resolvedConfig) buildRelayConfig(psk []byte, transport string, control 
 	if rc.look != "" {
 		cfg.LookName = rc.sni
 		cfg.Obfs = false
-	}
-	return cfg
-}
-
-func (rc resolvedConfig) buildStreamRelayConfig(psk []byte, control func(network, address string, c syscallRawConn) error) relay.Config {
-	cfg := relay.Config{
-		PSK:              psk,
-		MaxWire:          rc.mtu,
-		Policy:           rc.policy,
-		Obfs:             false,
-		Transport:        "udp",
-		Control:          control,
-		Look:             "",
-		LookName:         "",
-		StreamWindow:     rc.streamWindow,
-		ConnWindow:       rc.connWindow,
-		StreamSendBuffer: rc.streamSendBuffer,
-	}
-	if rc.look == "tls" {
-		cfg.Look = "tls"
-		cfg.LookName = rc.sni
 	}
 	return cfg
 }

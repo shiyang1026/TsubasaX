@@ -1,0 +1,1171 @@
+package profile
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+
+	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
+	"github.com/shiyang1026/TsubasaX/core/ruleset"
+)
+
+const (
+	AppPlatformIOS     = "ios"
+	AppPlatformMacOS   = "macos"
+	AppPlatformWindows = "windows"
+	AppPlatformDesktop = "desktop"
+	AppPlatformAndroid = "android"
+
+	DefaultIOSConservativeTUNMTU uint32 = 1280
+	DefaultDesktopTUNMTU         uint32 = 1500
+	DefaultOOMMemoryLimitMB      int    = 50
+	DefaultOOMSafetyMarginMB     int    = 5
+)
+
+var (
+	defaultMacOSTUNExcludeIPv4 = []string{
+		"10.0.0.0/8",
+		"100.64.0.0/10",
+		"127.0.0.0/8",
+		"169.254.0.0/16",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"224.0.0.0/4",
+		"255.255.255.255/32",
+	}
+	defaultMacOSTUNExcludeIPv6 = []string{
+		"fc00::/7",
+		"fe80::/10",
+		"ff00::/8",
+	}
+)
+
+type AppNodeInput struct {
+	Name        string `json:"name"`
+	Server      string `json:"server"`
+	TCPServer   string `json:"tcp_server,omitempty"`
+	Password    string `json:"password,omitempty"`
+	PSK         string `json:"psk,omitempty"`
+	ViaPassword string `json:"via_password,omitempty"`
+	ViaPSK      string `json:"via_psk,omitempty"`
+	Transport   string `json:"transport,omitempty"`
+	Obfs        bool   `json:"obfs,omitempty"`
+	ObfsPrefix  string `json:"obfs_prefix,omitempty"`
+	SNI         string `json:"sni,omitempty"`
+	Pin         string `json:"pin,omitempty"`
+	Look        string `json:"look,omitempty"`
+	Enabled     *bool  `json:"enabled,omitempty"`
+}
+
+func (n AppNodeInput) isEnabled() bool {
+	return n.Enabled == nil || *n.Enabled
+}
+
+type AppCustomGroup struct {
+	Tag                       string   `json:"tag"`
+	Type                      string   `json:"type"`
+	Outbounds                 []string `json:"outbounds"`
+	Default                   string   `json:"default,omitempty"`
+	URL                       string   `json:"url,omitempty"`
+	Interval                  string   `json:"interval,omitempty"`
+	Tolerance                 uint16   `json:"tolerance,omitempty"`
+	IdleTimeout               string   `json:"idle_timeout,omitempty"`
+	Strategy                  string   `json:"strategy,omitempty"`
+	InterruptExistConnections bool     `json:"interrupt_exist_connections,omitempty"`
+}
+
+type AppUserRule struct {
+	Kind          string   `json:"kind,omitempty"`
+	Pattern       string   `json:"pattern,omitempty"`
+	Domain        []string `json:"domain,omitempty"`
+	DomainSuffix  []string `json:"domain_suffix,omitempty"`
+	DomainKeyword []string `json:"domain_keyword,omitempty"`
+	DomainRegex   []string `json:"domain_regex,omitempty"`
+	IPCIDR        []string `json:"ip_cidr,omitempty"`
+	ProcessName   []string `json:"process_name,omitempty"`
+	Outbound      string   `json:"outbound,omitempty"`
+	Reject        bool     `json:"reject,omitempty"`
+	Enabled       *bool    `json:"enabled,omitempty"`
+}
+
+func (r AppUserRule) isEnabled() bool {
+	return r.Enabled == nil || *r.Enabled
+}
+
+type AppDNSInput struct {
+	DisableFakeIP   bool   `json:"disable_fakeip,omitempty"`
+	FakeIPv4Range   string `json:"fakeip_v4_range,omitempty"`
+	FakeIPv6Range   string `json:"fakeip_v6_range,omitempty"`
+	RemoteProtocol  string `json:"remote_protocol,omitempty"`
+	RemoteServer    string `json:"remote_server,omitempty"`
+	RemotePort      uint16 `json:"remote_port,omitempty"`
+	RemotePath      string `json:"remote_path,omitempty"`
+	DirectProtocol  string `json:"direct_protocol,omitempty"`
+	DirectServer    string `json:"direct_server,omitempty"`
+	DirectPort      uint16 `json:"direct_port,omitempty"`
+	DirectPath      string `json:"direct_path,omitempty"`
+	BootstrapServer string `json:"bootstrap_server,omitempty"`
+	EnableIPv6      bool   `json:"enable_ipv6,omitempty"`
+}
+
+type AppTUNInput struct {
+	InterfaceName             string   `json:"interface_name,omitempty"`
+	MTU                       uint32   `json:"mtu,omitempty"`
+	Stack                     string   `json:"stack,omitempty"`
+	AutoRoute                 *bool    `json:"auto_route,omitempty"`
+	StrictRoute               *bool    `json:"strict_route,omitempty"`
+	IPv4Address               string   `json:"ipv4_address,omitempty"`
+	IPv6Address               string   `json:"ipv6_address,omitempty"`
+	IncludeAllNetworks        bool     `json:"include_all_networks,omitempty"`
+	ConservativeMTU           bool     `json:"conservative_mtu,omitempty"`
+	ExcludeLocalAndContinuity bool     `json:"exclude_local_and_continuity,omitempty"`
+	RouteExcludeAddress       []string `json:"route_exclude_address,omitempty"`
+	IncludePackage            []string `json:"include_package,omitempty"`
+	ExcludePackage            []string `json:"exclude_package,omitempty"`
+}
+
+type AppControlAPIInput struct {
+	Listen         string   `json:"listen,omitempty"`
+	Secret         string   `json:"secret,omitempty"`
+	ExternalUI     string   `json:"external_ui,omitempty"`
+	AllowedOrigins []string `json:"allowed_origins,omitempty"`
+}
+
+type AppProfileRequest struct {
+	Platform          string              `json:"platform"`
+	InboundMode       string              `json:"inbound_mode,omitempty"`
+	OutboundMode      string              `json:"outbound_mode,omitempty"`
+	Nodes             []AppNodeInput      `json:"nodes"`
+	SelectedMembers   map[string]string   `json:"selected_members,omitempty"`
+	CustomGroups      []AppCustomGroup    `json:"custom_groups,omitempty"`
+	UserRules         []AppUserRule       `json:"user_rules,omitempty"`
+	DNS               AppDNSInput         `json:"dns,omitzero"`
+	MixedPort         uint16              `json:"mixed_port,omitempty"`
+	AllowLAN          bool                `json:"allow_lan,omitempty"`
+	TUN               AppTUNInput         `json:"tun,omitzero"`
+	URLTestURL        string              `json:"url_test_url,omitempty"`
+	LogLevel          string              `json:"log_level,omitempty"`
+	LogDisabled       bool                `json:"log_disabled,omitempty"`
+	CacheFilePath     string              `json:"cache_file_path,omitempty"`
+	RulesetDir        string              `json:"ruleset_dir,omitempty"`
+	ControlAPI        *AppControlAPIInput `json:"control_api,omitempty"`
+	OOMMemoryLimitMB  int                 `json:"oom_memory_limit_mb,omitempty"`
+	OOMSafetyMarginMB int                 `json:"oom_safety_margin_mb,omitempty"`
+}
+
+type AppProfileResponse struct {
+	ConfigJSON  string   `json:"config_json"`
+	ServerHosts []string `json:"server_hosts"`
+}
+
+type DelayProbeProfileRequest struct {
+	Platform    string         `json:"platform,omitempty"`
+	Nodes       []AppNodeInput `json:"nodes"`
+	TargetNodes []string       `json:"target_nodes,omitempty"`
+	ControlAddr string         `json:"control_addr"`
+	BearerToken string         `json:"bearer_token,omitempty"`
+	EnableIPv6  bool           `json:"enable_ipv6,omitempty"`
+	URLTestURL  string         `json:"url_test_url,omitempty"`
+}
+
+func BuildAppProfileJSON(reqJSON []byte) ([]byte, error) {
+	var req AppProfileRequest
+	if err := json.Unmarshal(reqJSON, &req); err != nil {
+		return nil, fmt.Errorf("decode app profile request: %w", err)
+	}
+	resp, err := BuildAppProfile(req)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(resp)
+}
+
+func BuildAppProfile(req AppProfileRequest) (AppProfileResponse, error) {
+	appPlatform, corePlatform, err := normalizeAppPlatform(req.Platform)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+	outboundMode, err := normalizeAppOutboundMode(req.OutboundMode)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+	inboundMode, err := normalizeAppInboundMode(appPlatform, req.InboundMode)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+
+	inbounds, err := buildAppInbounds(appPlatform, inboundMode, req)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+	outbounds, outboundTags, serverHosts, err := buildAppOutbounds(corePlatform, req)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+
+	userRules, err := convertAppUserRules(req.UserRules)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+
+	ruleSets := buildAppLocalRuleSets(appPlatform, req.RulesetDir)
+	ruleSetTags := collectRuleSetTags(ruleSets)
+
+	coreCfg := Config{
+		Platform:      corePlatform,
+		InboundMode:   inboundMode,
+		OutboundMode:  outboundMode,
+		UserRules:     userRules,
+		RuleSets:      ruleSets,
+		DNS:           convertAppDNS(req.DNS),
+		URLTestURL:    req.URLTestURL,
+		CacheFilePath: req.CacheFilePath,
+		LogLevel:      req.LogLevel,
+		LogDisabled:   req.LogDisabled,
+	}
+	if req.ControlAPI != nil {
+		coreCfg.ControlAPI = ControlAPIConfig{
+			Listen:         req.ControlAPI.Listen,
+			Secret:         req.ControlAPI.Secret,
+			ExternalUI:     req.ControlAPI.ExternalUI,
+			AllowedOrigins: req.ControlAPI.AllowedOrigins,
+		}
+	}
+
+	dnsSection, localDNSTag, err := buildDNS(corePlatform, coreCfg, ruleSetTags)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+	routeSection, err := buildRoute(corePlatform, coreCfg, outboundTags, ruleSetTags, localDNSTag)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+	if corePlatform == PlatformIOS && !req.DNS.EnableIPv6 {
+		// Prepend IPv6 reject before sniff so sing-box PreMatch rejects IPv6 at L3 on iOS.
+		existingRules, _ := routeSection["rules"].([]map[string]any)
+		prefixed := make([]map[string]any, 0, len(existingRules)+1)
+		prefixed = append(prefixed, map[string]any{
+			"ip_version": 6,
+			"action":     C.RuleActionTypeReject,
+		})
+		prefixed = append(prefixed, existingRules...)
+		routeSection["rules"] = prefixed
+	}
+
+	doc := map[string]any{
+		"log":       buildAppLog(corePlatform, req),
+		"dns":       dnsSection,
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"route":     routeSection,
+	}
+	if services := buildAppServices(corePlatform, req); len(services) > 0 {
+		doc["services"] = services
+	}
+	if exp := buildExperimental(coreCfg, outboundMode); len(exp) > 0 {
+		doc["experimental"] = exp
+	}
+
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return AppProfileResponse{}, fmt.Errorf("encode app profile config: %w", err)
+	}
+	return AppProfileResponse{
+		ConfigJSON:  string(encoded),
+		ServerHosts: serverHosts,
+	}, nil
+}
+
+func BuildDelayProbeProfileJSON(reqJSON []byte) ([]byte, error) {
+	var req DelayProbeProfileRequest
+	if err := json.Unmarshal(reqJSON, &req); err != nil {
+		return nil, fmt.Errorf("decode delay probe profile request: %w", err)
+	}
+	resp, err := BuildDelayProbeProfile(req)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(resp)
+}
+
+func BuildDelayProbeProfile(req DelayProbeProfileRequest) (AppProfileResponse, error) {
+	platformRaw := req.Platform
+	if strings.TrimSpace(platformRaw) == "" {
+		platformRaw = AppPlatformWindows
+	}
+	_, corePlatform, err := normalizeAppPlatform(platformRaw)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+
+	reserved := reservedOutboundTagSet()
+	targetFilter := make(map[string]struct{}, len(req.TargetNodes))
+	for _, t := range req.TargetNodes {
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			targetFilter[trimmed] = struct{}{}
+		}
+	}
+
+	outbounds := make([]any, 0, len(req.Nodes)+3)
+	declared := make(map[string]struct{}, len(req.Nodes)+3)
+	nodeTags := make([]string, 0, len(req.Nodes))
+	serverHosts := make([]string, 0, len(req.Nodes))
+	seenHosts := make(map[string]struct{}, len(req.Nodes))
+
+	for i, node := range req.Nodes {
+		if !node.isEnabled() {
+			continue
+		}
+		tag := strings.TrimSpace(node.Name)
+		if tag == "" || isReservedTag(tag, reserved) {
+			continue
+		}
+		if len(targetFilter) > 0 {
+			if _, ok := targetFilter[tag]; !ok {
+				continue
+			}
+		}
+		if _, dup := declared[tag]; dup {
+			return AppProfileResponse{}, fmt.Errorf("node[%d] duplicate tag %q", i, tag)
+		}
+
+		ob, buildErr := buildDelayProbeNodeOutbound(tag, node, corePlatform)
+		if buildErr != nil {
+			return AppProfileResponse{}, fmt.Errorf("node %q: %w", tag, buildErr)
+		}
+		declared[tag] = struct{}{}
+		nodeTags = append(nodeTags, tag)
+		outbounds = append(outbounds, ob)
+
+		if host := extractHostOnly(node.Server); host != "" {
+			if _, seen := seenHosts[host]; !seen {
+				seenHosts[host] = struct{}{}
+				serverHosts = append(serverHosts, host)
+			}
+		}
+	}
+
+	outbounds = append(outbounds,
+		map[string]any{"type": C.TypeDirect, "tag": OutboundDirect},
+		map[string]any{"type": C.TypeBlock, "tag": OutboundBlock},
+	)
+	selectorMembers := make([]string, 0, len(nodeTags)+1)
+	selectorMembers = append(selectorMembers, nodeTags...)
+	selectorMembers = append(selectorMembers, OutboundDirect)
+	outbounds = append(outbounds, map[string]any{
+		"type":      C.TypeSelector,
+		"tag":       GroupDefault,
+		"outbounds": selectorMembers,
+		"default":   OutboundDirect,
+	})
+
+	strategy := "ipv4_only"
+	if req.EnableIPv6 {
+		strategy = "prefer_ipv4"
+	}
+	clashAPI := map[string]any{
+		"default_mode": string(ModeRule),
+	}
+	if addr := strings.TrimSpace(req.ControlAddr); addr != "" {
+		clashAPI["external_controller"] = addr
+	}
+	if req.BearerToken != "" {
+		clashAPI["secret"] = req.BearerToken
+	}
+
+	doc := map[string]any{
+		"log": map[string]any{
+			"level":     "error",
+			"timestamp": false,
+		},
+		"dns": map[string]any{
+			"servers": []map[string]any{
+				{
+					"tag":  "local",
+					"type": C.DNSTypeLocal,
+				},
+			},
+			"final":    "local",
+			"strategy": strategy,
+		},
+		"inbounds":  []any{},
+		"outbounds": outbounds,
+		"route": map[string]any{
+			"final":                   OutboundDirect,
+			"default_domain_resolver": "local",
+		},
+		"experimental": map[string]any{
+			"clash_api": clashAPI,
+		},
+	}
+
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return AppProfileResponse{}, fmt.Errorf("encode delay probe profile config: %w", err)
+	}
+	return AppProfileResponse{
+		ConfigJSON:  string(encoded),
+		ServerHosts: serverHosts,
+	}, nil
+}
+
+func buildDelayProbeNodeOutbound(tag string, node AppNodeInput, platform Platform) (map[string]any, error) {
+	transport := strings.ToLower(strings.TrimSpace(node.Transport))
+	if transport == "" {
+		transport = "udp"
+	}
+	psk := strings.TrimSpace(node.PSK)
+	password := strings.TrimSpace(node.Password)
+	viaPSK := strings.TrimSpace(node.ViaPSK)
+	viaPassword := strings.TrimSpace(node.ViaPassword)
+	hasVia := viaPSK != "" || viaPassword != ""
+
+	if platform == PlatformIOS && transport != "tcp" && psk == "" {
+		return nil, fmt.Errorf("missing derived psk for node %q on ios", tag)
+	}
+
+	if transport == "tcp" {
+		if hasVia {
+			return nil, errors.New("tsubasa relay chain (via) cannot use tcp/anytls transport")
+		}
+		if password == "" {
+			return nil, errors.New("tsubasa tcp/anytls transport requires plaintext password")
+		}
+		anytlsAddr := strings.TrimSpace(node.TCPServer)
+		if anytlsAddr == "" {
+			anytlsAddr = strings.TrimSpace(node.Server)
+		}
+		return buildAnyTLSOutboundFromTsubasa(tag, anytlsAddr, password, appNodeToRawMap(tag, node), platform)
+	}
+
+	// Keep offline delay probing free of PostStart fallback groups: probe auto nodes directly via UDP.
+	obj := buildTsubasaOutboundMap(tag, node, platform, transport == "auto")
+	return obj, nil
+}
+
+func normalizeAppPlatform(raw string) (string, Platform, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case AppPlatformIOS:
+		return AppPlatformIOS, PlatformIOS, nil
+	case AppPlatformMacOS:
+		return AppPlatformMacOS, PlatformDesktop, nil
+	case "", AppPlatformWindows, AppPlatformDesktop:
+		return AppPlatformWindows, PlatformDesktop, nil
+	case AppPlatformAndroid:
+		return AppPlatformAndroid, PlatformAndroid, nil
+	default:
+		return "", "", fmt.Errorf("unsupported platform %q", raw)
+	}
+}
+
+func normalizeAppOutboundMode(raw string) (OutboundMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "rule":
+		return ModeRule, nil
+	case "global":
+		return ModeGlobal, nil
+	case "direct":
+		return ModeDirect, nil
+	default:
+		return "", fmt.Errorf("unsupported outbound mode %q", raw)
+	}
+}
+
+func normalizeAppInboundMode(appPlatform, raw string) (InboundMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		switch appPlatform {
+		case AppPlatformIOS, AppPlatformAndroid:
+			return InboundTUN, nil
+		case AppPlatformMacOS:
+			return InboundBoth, nil
+		default:
+			return InboundSystemProxy, nil
+		}
+	case "off":
+		if appPlatform == AppPlatformMacOS {
+			return InboundBoth, nil
+		}
+		return InboundSystemProxy, nil
+	case string(InboundSystemProxy):
+		return InboundSystemProxy, nil
+	case string(InboundTUN):
+		if appPlatform == AppPlatformWindows {
+			return InboundBoth, nil
+		}
+		return InboundTUN, nil
+	case string(InboundBoth):
+		return InboundBoth, nil
+	default:
+		return "", fmt.Errorf("unsupported inbound mode %q", raw)
+	}
+}
+
+func buildAppLog(platform Platform, req AppProfileRequest) map[string]any {
+	if req.LogDisabled {
+		return map[string]any{"disabled": true}
+	}
+	level := strings.ToLower(strings.TrimSpace(req.LogLevel))
+	if level == "" {
+		if platform == PlatformIOS {
+			level = "warn"
+		} else {
+			level = "info"
+		}
+	}
+	return map[string]any{
+		"level":     level,
+		"timestamp": true,
+	}
+}
+
+func buildAppServices(platform Platform, req AppProfileRequest) []map[string]any {
+	if platform != PlatformIOS {
+		return nil
+	}
+	limitMB := req.OOMMemoryLimitMB
+	if limitMB <= 0 {
+		limitMB = DefaultOOMMemoryLimitMB
+	}
+	marginMB := req.OOMSafetyMarginMB
+	if marginMB <= 0 {
+		marginMB = DefaultOOMSafetyMarginMB
+	}
+	return []map[string]any{
+		{
+			"type":          C.TypeOOMKiller,
+			"tag":           ServiceOOMKiller,
+			"memory_limit":  strconv.Itoa(limitMB) + "MB",
+			"safety_margin": strconv.Itoa(marginMB) + "MB",
+		},
+	}
+}
+
+func buildAppInbounds(appPlatform string, mode InboundMode, req AppProfileRequest) ([]map[string]any, error) {
+	inbounds := make([]map[string]any, 0, 2)
+
+	if mode == InboundSystemProxy || mode == InboundBoth {
+		listen := DefaultMixedHost
+		if req.AllowLAN {
+			listen = "0.0.0.0"
+		}
+		port := req.MixedPort
+		if port == 0 {
+			port = DefaultMixedPort
+		}
+		inbounds = append(inbounds, map[string]any{
+			"type":             C.TypeMixed,
+			"tag":              "mixed-in",
+			"listen":           listen,
+			"listen_port":      port,
+			"set_system_proxy": false,
+		})
+	}
+
+	if mode == InboundTUN || mode == InboundBoth {
+		tunInbound, err := buildAppTUNInbound(appPlatform, req)
+		if err != nil {
+			return nil, err
+		}
+		inbounds = append(inbounds, tunInbound)
+	}
+
+	return inbounds, nil
+}
+
+func buildAppTUNInbound(appPlatform string, req AppProfileRequest) (map[string]any, error) {
+	tun := req.TUN
+	ipv4 := strings.TrimSpace(tun.IPv4Address)
+	if ipv4 == "" {
+		ipv4 = DefaultTUNIPv4
+	}
+	if _, err := netip.ParsePrefix(ipv4); err != nil {
+		return nil, fmt.Errorf("invalid tun ipv4 address %q: %w", ipv4, err)
+	}
+	addrs := []string{ipv4}
+
+	ipv6 := strings.TrimSpace(tun.IPv6Address)
+	if appPlatform == AppPlatformIOS {
+		if ipv6 == "" {
+			ipv6 = DefaultTUNIPv6
+		}
+		if _, err := netip.ParsePrefix(ipv6); err != nil {
+			return nil, fmt.Errorf("invalid tun ipv6 address %q: %w", ipv6, err)
+		}
+		addrs = append(addrs, ipv6)
+	} else if req.DNS.EnableIPv6 {
+		if ipv6 == "" {
+			ipv6 = DefaultTUNIPv6
+		}
+		if _, err := netip.ParsePrefix(ipv6); err != nil {
+			return nil, fmt.Errorf("invalid tun ipv6 address %q: %w", ipv6, err)
+		}
+		addrs = append(addrs, ipv6)
+	}
+
+	stack := strings.ToLower(strings.TrimSpace(tun.Stack))
+	switch appPlatform {
+	case AppPlatformIOS:
+		// sing-tun rejects system/mixed stacks when includeAllNetworks is active on Apple NetworkExtension.
+		if tun.IncludeAllNetworks {
+			stack = "gvisor"
+		} else if stack == "" {
+			stack = "gvisor"
+		}
+	case AppPlatformAndroid:
+		if stack == "" {
+			stack = "gvisor"
+		}
+	default:
+		if stack == "" {
+			stack = "mixed"
+		}
+	}
+	switch stack {
+	case "system", "gvisor", "mixed":
+	default:
+		return nil, fmt.Errorf("unsupported tun stack %q", stack)
+	}
+
+	autoRoute := true
+	if tun.AutoRoute != nil {
+		autoRoute = *tun.AutoRoute
+	}
+	strictRoute := true
+	if tun.StrictRoute != nil {
+		strictRoute = *tun.StrictRoute
+	}
+
+	tunInbound := map[string]any{
+		"type":       C.TypeTun,
+		"tag":        "tun-in",
+		"address":    addrs,
+		"dns_mode":   "hijack",
+		"auto_route": autoRoute,
+		"stack":      stack,
+	}
+	if strictRoute || appPlatform == AppPlatformMacOS || appPlatform == AppPlatformIOS {
+		tunInbound["strict_route"] = strictRoute
+	}
+	if name := strings.TrimSpace(tun.InterfaceName); name != "" && appPlatform != AppPlatformIOS {
+		tunInbound["interface_name"] = name
+	}
+
+	switch appPlatform {
+	case AppPlatformIOS:
+		mtu := tun.MTU
+		if mtu == 0 {
+			if tun.ConservativeMTU {
+				mtu = DefaultIOSConservativeTUNMTU
+			} else {
+				mtu = DefaultIOSTUNMTU
+			}
+		}
+		tunInbound["mtu"] = mtu
+	case AppPlatformMacOS:
+		mtu := tun.MTU
+		if mtu == 0 {
+			mtu = DefaultDesktopTUNMTU
+		} else if mtu < 576 {
+			mtu = 576
+		}
+		tunInbound["mtu"] = mtu
+		if len(tun.RouteExcludeAddress) > 0 {
+			tunInbound["route_exclude_address"] = slices.Clone(tun.RouteExcludeAddress)
+		} else if tun.ExcludeLocalAndContinuity {
+			excludes := slices.Clone(defaultMacOSTUNExcludeIPv4)
+			if req.DNS.EnableIPv6 {
+				excludes = append(excludes, defaultMacOSTUNExcludeIPv6...)
+			}
+			tunInbound["route_exclude_address"] = excludes
+		} else {
+			tunInbound["route_exclude_address"] = []string{}
+		}
+	default:
+		if tun.MTU > 0 {
+			tunInbound["mtu"] = tun.MTU
+		}
+		if len(tun.RouteExcludeAddress) > 0 {
+			tunInbound["route_exclude_address"] = slices.Clone(tun.RouteExcludeAddress)
+		}
+	}
+
+	if len(tun.IncludePackage) > 0 {
+		tunInbound["include_package"] = slices.Clone(tun.IncludePackage)
+	}
+	if len(tun.ExcludePackage) > 0 {
+		tunInbound["exclude_package"] = slices.Clone(tun.ExcludePackage)
+	}
+	return tunInbound, nil
+}
+
+func buildAppOutbounds(platform Platform, req AppProfileRequest) ([]any, map[string]struct{}, []string, error) {
+	reserved := reservedOutboundTagSet()
+	testURL := strings.TrimSpace(req.URLTestURL)
+	if testURL == "" {
+		testURL = DefaultURLTest
+	}
+	probeInterval := "3m"
+	if platform == PlatformIOS {
+		probeInterval = "5m"
+	}
+
+	outbounds := make([]any, 0, len(req.Nodes)*3+len(req.CustomGroups)+7)
+	declared := make(map[string]struct{}, len(req.Nodes)*3+len(req.CustomGroups)+7)
+	nodeTags := make([]string, 0, len(req.Nodes))
+	serverHosts := make([]string, 0, len(req.Nodes))
+	seenHosts := make(map[string]struct{}, len(req.Nodes))
+
+	for i, node := range req.Nodes {
+		if !node.isEnabled() {
+			continue
+		}
+		tag := strings.TrimSpace(node.Name)
+		if tag == "" {
+			return nil, nil, nil, fmt.Errorf("node[%d] tag must not be empty", i)
+		}
+		if isReservedTag(tag, reserved) {
+			return nil, nil, nil, fmt.Errorf("node[%d] tag %q conflicts with reserved outbound tag", i, tag)
+		}
+		if _, dup := declared[tag]; dup {
+			return nil, nil, nil, fmt.Errorf("duplicate node tag %q", tag)
+		}
+
+		transport := strings.ToLower(strings.TrimSpace(node.Transport))
+		if transport == "" {
+			transport = "udp"
+		}
+		if platform == PlatformIOS && transport != "tcp" && strings.TrimSpace(node.PSK) == "" {
+			return nil, nil, nil, fmt.Errorf("missing derived psk for node %q on ios", tag)
+		}
+
+		rawObj := appNodeToRawMap(tag, node)
+		expanded, expandErr := expandTsubasaFallbackNode(tag, rawObj, platform, testURL, probeInterval)
+		if expandErr != nil {
+			return nil, nil, nil, fmt.Errorf("expand node %q: %w", tag, expandErr)
+		}
+		for _, item := range expanded {
+			itemTag, _ := item["tag"].(string)
+			if itemTag != "" && itemTag != tag {
+				if isReservedTag(itemTag, reserved) {
+					return nil, nil, nil, fmt.Errorf("node %q synthetic outbound tag %q conflicts with reserved outbound tag", tag, itemTag)
+				}
+				if _, dup := declared[itemTag]; dup {
+					return nil, nil, nil, fmt.Errorf("node %q synthetic outbound tag %q conflicts with existing outbound tag", tag, itemTag)
+				}
+			}
+		}
+		for _, item := range expanded {
+			itemTag, _ := item["tag"].(string)
+			if itemTag != "" {
+				declared[itemTag] = struct{}{}
+			}
+			outbounds = append(outbounds, item)
+		}
+		declared[tag] = struct{}{}
+		nodeTags = append(nodeTags, tag)
+
+		if host := extractHostOnly(node.Server); host != "" {
+			if _, seen := seenHosts[host]; !seen {
+				seenHosts[host] = struct{}{}
+				serverHosts = append(serverHosts, host)
+			}
+		}
+	}
+
+	outbounds = append(outbounds,
+		map[string]any{"type": C.TypeDirect, "tag": OutboundDirect},
+		map[string]any{"type": C.TypeBlock, "tag": OutboundBlock},
+	)
+	declared[OutboundDirect] = struct{}{}
+	declared[OutboundBlock] = struct{}{}
+
+	if len(nodeTags) > 0 {
+		outbounds = append(outbounds,
+			map[string]any{
+				"type":      C.TypeURLTest,
+				"tag":       GroupAuto,
+				"outbounds": slices.Clone(nodeTags),
+				"url":       testURL,
+				"interval":  probeInterval,
+				"tolerance": 50,
+			},
+			map[string]any{
+				"type":      tsubasaxgroup.TypeFallback,
+				"tag":       GroupFallback,
+				"outbounds": slices.Clone(nodeTags),
+				"url":       testURL,
+				"interval":  probeInterval,
+			},
+		)
+		declared[GroupAuto] = struct{}{}
+		declared[GroupFallback] = struct{}{}
+
+		defaultMembers := make([]string, 0, len(nodeTags)+3)
+		defaultMembers = append(defaultMembers, GroupAuto, GroupFallback)
+		defaultMembers = append(defaultMembers, nodeTags...)
+		defaultMembers = append(defaultMembers, OutboundDirect)
+
+		aiMembers := make([]string, 0, len(nodeTags)+3)
+		aiMembers = append(aiMembers, GroupDefault, GroupAuto, GroupFallback)
+		aiMembers = append(aiMembers, nodeTags...)
+
+		cnMembers := []string{OutboundDirect, GroupDefault}
+
+		outbounds = append(outbounds,
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupDefault,
+				"outbounds": defaultMembers,
+				"default":   selectedOrFallback(req.SelectedMembers[GroupDefault], defaultMembers, GroupAuto),
+			},
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupAI,
+				"outbounds": aiMembers,
+				"default":   selectedOrFallback(req.SelectedMembers[GroupAI], aiMembers, GroupDefault),
+			},
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupDirectCN,
+				"outbounds": cnMembers,
+				"default":   selectedOrFallback(req.SelectedMembers[GroupDirectCN], cnMembers, OutboundDirect),
+			},
+		)
+	} else {
+		outbounds = append(outbounds,
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupDefault,
+				"outbounds": []string{OutboundDirect},
+				"default":   OutboundDirect,
+			},
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupAI,
+				"outbounds": []string{GroupDefault, OutboundDirect},
+				"default":   GroupDefault,
+			},
+			map[string]any{
+				"type":      C.TypeSelector,
+				"tag":       GroupDirectCN,
+				"outbounds": []string{OutboundDirect, GroupDefault},
+				"default":   OutboundDirect,
+			},
+		)
+	}
+	declared[GroupDefault] = struct{}{}
+	declared[GroupAI] = struct{}{}
+	declared[GroupDirectCN] = struct{}{}
+
+	for i, cg := range req.CustomGroups {
+		tag := strings.TrimSpace(cg.Tag)
+		if tag == "" {
+			return nil, nil, nil, fmt.Errorf("custom_groups[%d] tag must not be empty", i)
+		}
+		if _, dup := declared[tag]; dup {
+			return nil, nil, nil, fmt.Errorf("duplicate custom group tag %q", tag)
+		}
+		validMembers := make([]string, 0, len(cg.Outbounds))
+		for _, m := range cg.Outbounds {
+			if m == tag {
+				continue
+			}
+			if _, ok := declared[m]; ok {
+				validMembers = append(validMembers, m)
+			}
+		}
+		if len(validMembers) == 0 {
+			if platform == PlatformIOS {
+				continue
+			}
+			return nil, nil, nil, fmt.Errorf("custom group %q has no valid members", tag)
+		}
+
+		groupType := strings.ToLower(strings.TrimSpace(cg.Type))
+		entry := map[string]any{
+			"type":      groupType,
+			"tag":       tag,
+			"outbounds": validMembers,
+		}
+		if cg.InterruptExistConnections {
+			entry["interrupt_exist_connections"] = true
+		}
+
+		switch groupType {
+		case C.TypeSelector:
+			if cg.Default != "" && slices.Contains(validMembers, cg.Default) {
+				entry["default"] = cg.Default
+			}
+		case C.TypeURLTest:
+			if cg.URL != "" {
+				entry["url"] = cg.URL
+			} else {
+				entry["url"] = testURL
+			}
+			if cg.Interval != "" {
+				entry["interval"] = cg.Interval
+			}
+			if cg.Tolerance > 0 {
+				entry["tolerance"] = cg.Tolerance
+			}
+			if cg.IdleTimeout != "" {
+				entry["idle_timeout"] = cg.IdleTimeout
+			}
+		case tsubasaxgroup.TypeFallback:
+			if cg.URL != "" {
+				entry["url"] = cg.URL
+			} else {
+				entry["url"] = testURL
+			}
+			if cg.Interval != "" {
+				entry["interval"] = cg.Interval
+			}
+			if cg.IdleTimeout != "" {
+				entry["idle_timeout"] = cg.IdleTimeout
+			}
+		case tsubasaxgroup.TypeLoadBalance:
+			if cg.URL != "" {
+				entry["url"] = cg.URL
+			} else {
+				entry["url"] = testURL
+			}
+			if cg.Interval != "" {
+				entry["interval"] = cg.Interval
+			}
+			if cg.IdleTimeout != "" {
+				entry["idle_timeout"] = cg.IdleTimeout
+			}
+			strategy := strings.ToLower(strings.TrimSpace(cg.Strategy))
+			if strategy != "" {
+				if strategy != tsubasaxgroup.StrategyRoundRobin && strategy != tsubasaxgroup.StrategyConsistentHashing {
+					return nil, nil, nil, fmt.Errorf("custom group %q unsupported loadbalance strategy %q", tag, cg.Strategy)
+				}
+				entry["strategy"] = strategy
+			}
+		default:
+			return nil, nil, nil, fmt.Errorf("custom group %q unsupported type %q", tag, cg.Type)
+		}
+
+		declared[tag] = struct{}{}
+		outbounds = append(outbounds, entry)
+	}
+
+	return outbounds, declared, serverHosts, nil
+}
+
+func appNodeToRawMap(tag string, node AppNodeInput) map[string]any {
+	obj := map[string]any{
+		"type":   "tsubasa",
+		"tag":    tag,
+		"server": strings.TrimSpace(node.Server),
+		"obfs":   node.Obfs,
+	}
+	transport := strings.ToLower(strings.TrimSpace(node.Transport))
+	if transport == "" {
+		transport = "udp"
+	}
+	obj["transport"] = transport
+
+	if tcpSrv := strings.TrimSpace(node.TCPServer); tcpSrv != "" {
+		obj["tcp_server"] = tcpSrv
+	}
+	if psk := strings.TrimSpace(node.PSK); psk != "" {
+		obj["psk"] = psk
+	}
+	if pw := strings.TrimSpace(node.Password); pw != "" {
+		obj["password"] = pw
+	}
+	if viaPSK := strings.TrimSpace(node.ViaPSK); viaPSK != "" {
+		obj["via_psk"] = viaPSK
+	}
+	if viaPW := strings.TrimSpace(node.ViaPassword); viaPW != "" {
+		obj["via_password"] = viaPW
+	}
+	if prefix := strings.TrimSpace(node.ObfsPrefix); prefix != "" {
+		obj["obfs_prefix"] = prefix
+	}
+	if sni := strings.TrimSpace(node.SNI); sni != "" {
+		obj["sni"] = sni
+	}
+	if pin := strings.TrimSpace(node.Pin); pin != "" {
+		obj["tls_pin"] = pin
+	}
+	if look := strings.TrimSpace(node.Look); look != "" {
+		obj["look"] = look
+	}
+	return obj
+}
+
+func buildTsubasaOutboundMap(tag string, node AppNodeInput, platform Platform, degradeAutoToUDP bool) map[string]any {
+	obj := appNodeToRawMap(tag, node)
+	if degradeAutoToUDP {
+		obj["transport"] = "udp"
+		stripTsubasaFallbackFields(obj, platform)
+		return obj
+	}
+	stripTsubasaPlaintextPasswords(obj, platform)
+	return obj
+}
+
+func convertAppUserRules(rules []AppUserRule) ([]UserRule, error) {
+	out := make([]UserRule, 0, len(rules))
+	for i, r := range rules {
+		if !r.isEnabled() {
+			continue
+		}
+		ur := UserRule{
+			Domain:        slices.Clone(r.Domain),
+			DomainSuffix:  slices.Clone(r.DomainSuffix),
+			DomainKeyword: slices.Clone(r.DomainKeyword),
+			DomainRegex:   slices.Clone(r.DomainRegex),
+			IPCIDR:        slices.Clone(r.IPCIDR),
+			ProcessName:   slices.Clone(r.ProcessName),
+			Outbound:      strings.TrimSpace(r.Outbound),
+			Reject:        r.Reject,
+		}
+		if kind := strings.ToUpper(strings.TrimSpace(r.Kind)); kind != "" {
+			pattern := strings.TrimSpace(r.Pattern)
+			if pattern == "" {
+				return nil, fmt.Errorf("user_rules[%d]: pattern must not be empty", i)
+			}
+			switch kind {
+			case "DOMAIN":
+				ur.Domain = append(ur.Domain, pattern)
+			case "DOMAIN-SUFFIX":
+				ur.DomainSuffix = append(ur.DomainSuffix, pattern)
+			case "DOMAIN-KEYWORD":
+				ur.DomainKeyword = append(ur.DomainKeyword, pattern)
+			case "DOMAIN-REGEX":
+				ur.DomainRegex = append(ur.DomainRegex, pattern)
+			case "IP-CIDR":
+				ur.IPCIDR = append(ur.IPCIDR, pattern)
+			case "PROCESS-NAME":
+				ur.ProcessName = append(ur.ProcessName, pattern)
+			default:
+				return nil, fmt.Errorf("user_rules[%d]: unsupported kind %q", i, r.Kind)
+			}
+		}
+		out = append(out, ur)
+	}
+	return out, nil
+}
+
+func convertAppDNS(d AppDNSInput) DNSConfig {
+	return DNSConfig{
+		DisableFakeIP:   d.DisableFakeIP,
+		FakeIPv4Range:   d.FakeIPv4Range,
+		FakeIPv6Range:   d.FakeIPv6Range,
+		RemoteProtocol:  RemoteDNSProtocol(strings.ToLower(strings.TrimSpace(d.RemoteProtocol))),
+		RemoteServer:    d.RemoteServer,
+		RemotePort:      d.RemotePort,
+		RemotePath:      d.RemotePath,
+		DirectProtocol:  DirectDNSProtocol(strings.ToLower(strings.TrimSpace(d.DirectProtocol))),
+		DirectServer:    d.DirectServer,
+		DirectPort:      d.DirectPort,
+		DirectPath:      d.DirectPath,
+		BootstrapServer: d.BootstrapServer,
+		EnableIPv6:      d.EnableIPv6,
+	}
+}
+
+func buildAppLocalRuleSets(appPlatform, rulesetDir string) []option.RuleSet {
+	candidates := []struct {
+		tag  string
+		file string
+	}{
+		{ruleset.TagGeositeCN, ruleset.TagGeositeCN + ".srs"},
+		{ruleset.TagGeoIPCN, ruleset.TagGeoIPCN + ".srs"},
+		{ruleset.TagGeositeAI, ruleset.TagGeositeAI + ".srs"},
+	}
+
+	dir := strings.TrimSpace(rulesetDir)
+	if dir == "" {
+		// macOS tsubasax-core materializes embedded baseline .srs files into <workdir>/rulesets/.
+		if appPlatform == AppPlatformMacOS {
+			sets := make([]option.RuleSet, 0, len(candidates))
+			for _, c := range candidates {
+				sets = append(sets, option.RuleSet{
+					Type:   C.RuleSetTypeLocal,
+					Tag:    []string{c.tag},
+					Format: C.RuleSetFormatBinary,
+					LocalOptions: option.LocalRuleSet{
+						Path: "rulesets/" + c.file,
+					},
+				})
+			}
+			return sets
+		}
+		return nil
+	}
+
+	sets := make([]option.RuleSet, 0, len(candidates))
+	for _, c := range candidates {
+		fullPath := filepath.Join(dir, c.file)
+		info, err := os.Stat(fullPath)
+		if err == nil && !info.IsDir() {
+			sets = append(sets, option.RuleSet{
+				Type:   C.RuleSetTypeLocal,
+				Tag:    []string{c.tag},
+				Format: C.RuleSetFormatBinary,
+				LocalOptions: option.LocalRuleSet{
+					Path: fullPath,
+				},
+			})
+		}
+	}
+	return sets
+}
+
+func reservedOutboundTagSet() map[string]struct{} {
+	return map[string]struct{}{
+		OutboundDirect: {},
+		OutboundBlock:  {},
+		GroupDefault:   {},
+		GroupAI:        {},
+		GroupDirectCN:  {},
+		GroupAuto:      {},
+		GroupFallback:  {},
+	}
+}
+
+func isReservedTag(tag string, reserved map[string]struct{}) bool {
+	_, ok := reserved[tag]
+	return ok
+}
+
+func selectedOrFallback(candidate string, members []string, fallback string) string {
+	if candidate != "" && slices.Contains(members, candidate) {
+		return candidate
+	}
+	return fallback
+}
+
+func extractHostOnly(rawServer string) string {
+	trimmed := strings.TrimSpace(rawServer)
+	if trimmed == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(trimmed); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		if end := strings.Index(trimmed, "]"); end > 1 {
+			return trimmed[1:end]
+		}
+	}
+	if idx := strings.LastIndex(trimmed, ":"); idx > 0 {
+		return trimmed[:idx]
+	}
+	return trimmed
+}

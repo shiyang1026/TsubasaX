@@ -2,9 +2,6 @@ package tsubasa
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +17,6 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/relay"
-	"github.com/AFK-in-RL/tsubasa/streamconn"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	boxlog "github.com/sagernet/sing-box/log"
@@ -37,8 +33,6 @@ type syscallRawConn = syscall.RawConn
 
 const (
 	idleCheckInterval        = 5 * time.Second
-	runtimeFallbackPoll      = time.Second
-	runtimeFallbackRetryMax  = 30 * time.Second
 	defaultConnectTimeout    = 15 * time.Second
 	udpDatagramFlowTimeout   = 2 * time.Minute
 	defaultDatagramRecvQueue = 256
@@ -78,16 +72,14 @@ func RegisterOutbound(r *outbound.Registry) {
 }
 
 type activeSession struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	originator     *packetOriginator
-	transport      relay.Transport
-	udpClient      *relay.Client
-	streamClient   *relay.StreamClient
-	activeMode     string
-	activityCh     chan struct{}
-	fallbackCancel context.CancelFunc
-	archived       bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	originator *packetOriginator
+	transport  relay.Transport
+	udpClient  *relay.Client
+	activeMode string
+	activityCh chan struct{}
+	archived   bool
 }
 
 type Outbound struct {
@@ -352,9 +344,6 @@ func (o *Outbound) quiesceIfIdle(forceNow bool) {
 func (o *Outbound) teardownSession(sess *activeSession, reason string) {
 	if sess == nil {
 		return
-	}
-	if sess.fallbackCancel != nil {
-		sess.fallbackCancel()
 	}
 	sess.cancel()
 	if sess.originator != nil {
@@ -666,89 +655,34 @@ func (o *Outbound) connectSession(parentCtx, dialParentCtx context.Context) (*ac
 		_ = orig.Close()
 	}
 
-	switch o.cfg.transport {
-	case TransportTCP:
-		dialCtx, dialCancel := context.WithTimeout(dialParentCtx, defaultConnectTimeout)
-		sc, mode, startErr := o.startStreamClient(sessCtx, dialCtx, orig, psk, ctrl)
-		dialCancel()
-		if startErr != nil {
-			cleanup()
-			return nil, startErr
-		}
-		sess := &activeSession{
-			ctx:          sessCtx,
-			cancel:       sessCancel,
-			originator:   orig,
-			transport:    sc,
-			streamClient: sc,
-			activeMode:   mode,
-		}
-		o.logSessionStarted(sess)
-		return sess, nil
-
-	case TransportAuto:
-		udpCli, udpErr := o.startUDPClientWithTimeout(sessCtx, dialParentCtx, orig, psk, ctrl, o.cfg.fallbackTimeout)
-		if udpErr == nil {
-			sess := &activeSession{
-				ctx:        sessCtx,
-				cancel:     sessCancel,
-				originator: orig,
-				transport:  udpCli,
-				udpClient:  udpCli,
-				activeMode: o.udpChannelMode(udpCli),
-				activityCh: make(chan struct{}, 1),
-			}
-			o.logSessionStarted(sess)
-			o.startRuntimeFallbackMonitor(parentCtx, sess)
-			return sess, nil
-		}
-		if dialParentCtx.Err() != nil {
-			cleanup()
-			return nil, udpErr
-		}
-		o.logWarn("udp handshake failed under auto transport, falling back to tcp/tls",
-			logging.KeyEvent, "fallback_to_tcp",
-			logging.KeyErr, udpErr,
-			"tcp_server", o.cfg.tcpServer,
-		)
-		o.fallbackCount.Add(1)
-		dialCtx, dialCancel := context.WithTimeout(dialParentCtx, defaultConnectTimeout)
-		sc, mode, tcpErr := o.startStreamClient(sessCtx, dialCtx, orig, psk, ctrl)
-		dialCancel()
-		if tcpErr != nil {
-			cleanup()
-			return nil, fmt.Errorf("udp failed (%w) and tcp fallback failed (%w)", udpErr, tcpErr)
-		}
-		sess := &activeSession{
-			ctx:          sessCtx,
-			cancel:       sessCancel,
-			originator:   orig,
-			transport:    sc,
-			streamClient: sc,
-			activeMode:   mode,
-		}
-		o.logSessionStarted(sess)
-		return sess, nil
-
-	default:
-		dialCtx, dialCancel := context.WithTimeout(dialParentCtx, defaultConnectTimeout)
-		udpCli, udpErr := o.startUDPClient(sessCtx, dialCtx, orig, psk, ctrl)
-		dialCancel()
-		if udpErr != nil {
-			cleanup()
-			return nil, udpErr
-		}
-		sess := &activeSession{
-			ctx:        sessCtx,
-			cancel:     sessCancel,
-			originator: orig,
-			transport:  udpCli,
-			udpClient:  udpCli,
-			activeMode: o.udpChannelMode(udpCli),
-		}
-		o.logSessionStarted(sess)
-		return sess, nil
+	if o.cfg.transport == TransportTCP {
+		cleanup()
+		return nil, errors.New("tsubasa v312+ removed single-TCP streamconn transport; use anytls outbound for TCP/TLS fallback")
 	}
+	if o.cfg.transport == TransportAuto {
+		o.logInfo("tsubasa v312+ auto transport runs over UDP; configure profile fallback group with anytls for TCP/TLS failover",
+			logging.KeyEvent, "auto_transport_udp_only",
+		)
+	}
+
+	dialCtx, dialCancel := context.WithTimeout(dialParentCtx, defaultConnectTimeout)
+	udpCli, udpErr := o.startUDPClient(sessCtx, dialCtx, orig, psk, ctrl)
+	dialCancel()
+	if udpErr != nil {
+		cleanup()
+		return nil, udpErr
+	}
+	sess := &activeSession{
+		ctx:        sessCtx,
+		cancel:     sessCancel,
+		originator: orig,
+		transport:  udpCli,
+		udpClient:  udpCli,
+		activeMode: o.udpChannelMode(udpCli),
+		activityCh: make(chan struct{}, 1),
+	}
+	o.logSessionStarted(sess)
+	return sess, nil
 }
 
 func (o *Outbound) buildUDPClient(ctx context.Context, orig *packetOriginator, psk []byte, ctrl func(network, address string, c syscallRawConn) error) (*relay.Client, error) {
@@ -796,215 +730,6 @@ func (o *Outbound) startUDPClient(sessCtx, dialCtx context.Context, orig *packet
 	return cli, nil
 }
 
-func (o *Outbound) startUDPClientWithTimeout(sessCtx, parentCtx context.Context, orig *packetOriginator, psk []byte, ctrl func(network, address string, c syscallRawConn) error, timeout time.Duration) (*relay.Client, error) {
-	attemptCtx, cancelAttempt := context.WithTimeout(parentCtx, timeout)
-	defer cancelAttempt()
-	return o.startUDPClient(sessCtx, attemptCtx, orig, psk, ctrl)
-}
-
-func buildClientTLSConfig(sni string, insecure bool, pin []byte) *tls.Config {
-	if len(pin) == 0 {
-		return streamconn.ClientTLSConfig(sni, insecure)
-	}
-	expected := append([]byte(nil), pin...)
-	return &tls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: true, //nolint:gosec // custom VerifyConnection enforces exact leaf certificate SHA-256 pinning
-		MinVersion:         tls.VersionTLS12,
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) == 0 {
-				return errors.New("tsubasa: server presented no TLS certificate")
-			}
-			leaf := cs.PeerCertificates[0]
-			now := time.Now()
-			if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
-				return errors.New("tsubasa: pinned TLS certificate is not valid at current time")
-			}
-			sum := sha256.Sum256(leaf.Raw)
-			if subtle.ConstantTimeCompare(sum[:], expected) != 1 {
-				return errors.New("tsubasa: server TLS certificate SHA-256 pin mismatch")
-			}
-			return nil
-		},
-	}
-}
-
-func (o *Outbound) startStreamClient(sessCtx, dialCtx context.Context, orig *packetOriginator, psk []byte, ctrl func(network, address string, c syscallRawConn) error) (*relay.StreamClient, string, error) {
-	streamCfg := o.cfg.buildStreamRelayConfig(psk, ctrl)
-	var tlsConf *tls.Config
-	mode := "tcp"
-	if o.cfg.look == "tls" {
-		mode = "tcp_tls"
-	} else if o.cfg.sni != "" || len(o.cfg.tlsPin) > 0 {
-		tlsConf = buildClientTLSConfig(o.cfg.sni, o.cfg.tlsInsecure, o.cfg.tlsPin)
-		mode = "tcp_tls"
-	}
-
-	sc := relay.NewStreamPacketClient(orig, relay.StreamDialerControl(o.cfg.tcpServer, tlsConf, ctrl), streamCfg)
-
-	startCtx, cancelStart := context.WithCancel(sessCtx)
-	stopWatch := context.AfterFunc(dialCtx, cancelStart)
-	err := sc.Start(startCtx)
-	if !stopWatch() {
-		cancelStart()
-		return nil, "", dialCtx.Err()
-	}
-	if err != nil {
-		cancelStart()
-		return nil, "", err
-	}
-	return sc, mode, nil
-}
-
-func (o *Outbound) startRuntimeFallbackMonitor(parentCtx context.Context, sess *activeSession) {
-	monCtx, monCancel := context.WithCancel(sess.ctx)
-	sess.fallbackCancel = monCancel
-	threshold := max(o.cfg.fallbackTimeout, time.Second)
-	poll := max(min(threshold/4, runtimeFallbackPoll), 100*time.Millisecond)
-	activityCh := sess.activityCh
-
-	o.spawnBackground(func() {
-		var timer *time.Timer
-		defer func() {
-			if timer != nil {
-				timer.Stop()
-			}
-		}()
-
-		var lastUp, lastDown uint64
-		var stalledSince time.Time
-		retryBackoff := time.Second
-
-		for {
-			if monCtx.Err() != nil || sess.udpClient == nil {
-				return
-			}
-			st := sess.udpClient.Stats()
-			active := o.activeConns.Load() > 0 || o.inFlightDials.Load() > 0 || sess.udpClient.StreamsOpen() > 0
-			if !active {
-				stalledSince = time.Time{}
-				lastUp, lastDown = st.BytesUp, st.BytesDown
-				if activityCh != nil {
-					select {
-					case <-monCtx.Done():
-						return
-					case <-activityCh:
-						continue
-					}
-				}
-			} else {
-				if st.BytesDown > lastDown {
-					stalledSince = time.Time{}
-					retryBackoff = time.Second
-					lastUp, lastDown = st.BytesUp, st.BytesDown
-				} else {
-					if st.BytesUp > lastUp {
-						if stalledSince.IsZero() {
-							stalledSince = time.Now()
-						}
-						lastUp = st.BytesUp
-					}
-					if !stalledSince.IsZero() && time.Since(stalledSince) >= threshold {
-						if o.triggerRuntimeTCPFallback(parentCtx, sess) {
-							return
-						}
-						stalledSince = time.Time{}
-						if timer == nil {
-							timer = time.NewTimer(retryBackoff)
-						} else {
-							timer.Reset(retryBackoff)
-						}
-						select {
-						case <-monCtx.Done():
-							return
-						case <-timer.C:
-						}
-						retryBackoff = min(retryBackoff*2, runtimeFallbackRetryMax)
-						continue
-					}
-				}
-			}
-
-			if timer == nil {
-				timer = time.NewTimer(poll)
-			} else {
-				timer.Reset(poll)
-			}
-			select {
-			case <-monCtx.Done():
-				return
-			case <-timer.C:
-			}
-		}
-	})
-}
-
-func (o *Outbound) triggerRuntimeTCPFallback(parentCtx context.Context, oldSess *activeSession) bool {
-	o.mu.Lock()
-	if o.closed || o.session != oldSess {
-		o.mu.Unlock()
-		return true
-	}
-	o.mu.Unlock()
-
-	if parentCtx == nil || parentCtx.Err() != nil {
-		return true
-	}
-
-	psk, err := deriveOrUsePSK(o.cfg.rawPSK, o.cfg.password)
-	if err != nil {
-		return true
-	}
-	ctrl := o.socketControl()
-	sessCtx, sessCancel := context.WithCancel(parentCtx)
-	orig, err := newPacketOriginator(sessCtx.Done(), o.cfg.tunMTU, o.cfg.tunAddr, o.cfg.tunAddr6, o.cfg.dnsResolver, o.cfg.lowMemory)
-	if err != nil {
-		sessCancel()
-		return false
-	}
-
-	dialCtx, dialCancel := context.WithTimeout(parentCtx, o.cfg.fallbackTimeout)
-	sc, mode, err := o.startStreamClient(sessCtx, dialCtx, orig, psk, ctrl)
-	dialCancel()
-	if err != nil {
-		sessCancel()
-		_ = orig.Close()
-		o.logWarn("runtime tcp fallback dial failed",
-			logging.KeyEvent, "runtime_fallback_failed",
-			logging.KeyErr, err,
-		)
-		return false
-	}
-
-	newSess := &activeSession{
-		ctx:          sessCtx,
-		cancel:       sessCancel,
-		originator:   orig,
-		transport:    sc,
-		streamClient: sc,
-		activeMode:   mode,
-	}
-
-	o.mu.Lock()
-	if o.closed || o.session != oldSess {
-		o.mu.Unlock()
-		o.teardownSession(newSess, "fallback_superseded")
-		return true
-	}
-	o.setSessionLocked(newSess)
-	o.touchActivity()
-	o.mu.Unlock()
-
-	o.fallbackCount.Add(1)
-	o.logWarn("switched active tsubasa session from udp to tcp/tls",
-		logging.KeyEvent, "fallback_to_tcp",
-		"channel_mode", mode,
-		"tcp_server", o.cfg.tcpServer,
-	)
-	o.teardownSession(oldSess, "runtime_fallback")
-	return true
-}
-
 func (o *Outbound) udpChannelMode(cli *relay.Client) string {
 	if o.cfg.transport == TransportFakeTCP {
 		return "faketcp"
@@ -1029,9 +754,6 @@ func (o *Outbound) logSessionStarted(sess *activeSession) {
 func (o *Outbound) activeServerAddr(sess *activeSession) string {
 	if sess == nil {
 		return o.cfg.servers[0]
-	}
-	if sess.streamClient != nil {
-		return o.cfg.tcpServer
 	}
 	if sess.transport != nil {
 		idx := sess.transport.ActiveServer()

@@ -134,6 +134,17 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, 64<<10, rc.streamSendBuffer)
 	})
 
+	t.Run("non-low-memory desktop defaults to multipath", func(t *testing.T) {
+		withLowMemoryOverride(t, false)
+		rc, _, err := resolveOptions(Options{
+			Server: "198.51.100.10:15300",
+			PSK:    pskHex,
+		})
+		require.NoError(t, err)
+		assert.False(t, rc.lowMemory)
+		assert.Equal(t, defaultDesktopPaths, rc.paths)
+	})
+
 	t.Run("explicit udp_over_stream false and paths within cap respected", func(t *testing.T) {
 		udpOff := false
 		rc, warnings, err := resolveOptions(Options{
@@ -147,7 +158,7 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, 4, rc.paths)
 		assert.False(t, rc.udpOverStream)
 		assert.True(t, rc.fec.Enabled)
-		assert.True(t, rc.buildRelayConfig(make([]byte, 32), "udp", nil).Measure)
+		assert.False(t, rc.buildRelayConfig(make([]byte, 32), "udp", nil).Measure)
 	})
 
 	t.Run("measure enabled explicitly or via cc and fec defaults on desktop", func(t *testing.T) {
@@ -177,6 +188,7 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.True(t, rcDesktop.fec.Enabled)
+		assert.Equal(t, defaultDesktopPaths, rcDesktop.paths)
 		assert.False(t, rcDesktop.measure)
 		assert.False(t, rcDesktop.buildRelayConfig(make([]byte, 32), "udp", nil).Measure)
 	})

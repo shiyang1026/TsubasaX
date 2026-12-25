@@ -1,11 +1,16 @@
 package controlapi_test
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -207,4 +212,107 @@ func TestGenerateBearerTokenIsRandomAndSufficientEntropy(t *testing.T) {
 	assert.Len(t, t1, 64)
 	assert.Len(t, t2, 64)
 	assert.NotEqual(t, t1, t2)
+}
+
+type stubOutbound struct {
+	obType string
+	tag    string
+}
+
+func (s *stubOutbound) Type() string           { return s.obType }
+func (s *stubOutbound) Tag() string            { return s.tag }
+func (s *stubOutbound) Network() []string      { return []string{"tcp", "udp"} }
+func (s *stubOutbound) Dependencies() []string { return nil }
+func (s *stubOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, nil
+}
+func (s *stubOutbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, nil
+}
+
+type stubGroupOutbound struct {
+	obType   string
+	tag      string
+	all      []string
+	selected adapter.Outbound
+}
+
+func (g *stubGroupOutbound) Type() string           { return g.obType }
+func (g *stubGroupOutbound) Tag() string            { return g.tag }
+func (g *stubGroupOutbound) Network() []string      { return []string{"tcp", "udp"} }
+func (g *stubGroupOutbound) Dependencies() []string { return nil }
+func (g *stubGroupOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, nil
+}
+func (g *stubGroupOutbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, nil
+}
+func (g *stubGroupOutbound) All() []string                     { return g.all }
+func (g *stubGroupOutbound) Selected(string) adapter.Outbound  { return g.selected }
+func (g *stubGroupOutbound) AttachConnection(io.Closer) func() { return func() {} }
+
+type stubOutboundManager struct {
+	adapter.OutboundManager
+	list []adapter.Outbound
+	byID map[string]adapter.Outbound
+}
+
+func (m *stubOutboundManager) Outbounds() []adapter.Outbound { return m.list }
+func (m *stubOutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
+	ob, ok := m.byID[tag]
+	return ob, ok
+}
+
+func TestGroupsHandlerFiltersInternalNodeFallbackWrapper(t *testing.T) {
+	primary := &stubOutbound{obType: "tsubasa", tag: "edge-auto::tsubasa"}
+	fallback := &stubOutbound{obType: "anytls", tag: "edge-auto::anytls"}
+	internalWrapper := &stubGroupOutbound{
+		obType:   "fallback",
+		tag:      "edge-auto",
+		all:      []string{"edge-auto::tsubasa", "edge-auto::anytls"},
+		selected: fallback,
+	}
+	userFallback := &stubGroupOutbound{
+		obType:   "fallback",
+		tag:      "故障转移",
+		all:      []string{"edge-auto", "hk-01"},
+		selected: internalWrapper,
+	}
+	defaultSel := &stubGroupOutbound{
+		obType:   "selector",
+		tag:      "默认出口",
+		all:      []string{"故障转移", "edge-auto"},
+		selected: internalWrapper,
+	}
+
+	assert.True(t, controlapi.IsInternalNodeFallbackGroup(internalWrapper))
+	assert.False(t, controlapi.IsInternalNodeFallbackGroup(userFallback))
+	assert.False(t, controlapi.IsInternalNodeFallbackGroup(defaultSel))
+	assert.False(t, controlapi.IsInternalNodeFallbackGroup(primary))
+
+	mgr := &stubOutboundManager{
+		list: []adapter.Outbound{primary, fallback, internalWrapper, userFallback, defaultSel},
+		byID: map[string]adapter.Outbound{
+			primary.Tag():         primary,
+			fallback.Tag():        fallback,
+			internalWrapper.Tag(): internalWrapper,
+			userFallback.Tag():    userFallback,
+			defaultSel.Tag():      defaultSel,
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/tsubasax/groups", nil)
+	controlapi.GroupsHandler(mgr, nil).ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Groups []controlapi.GroupInfo `json:"groups"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Groups, 2)
+	assert.Equal(t, "故障转移", resp.Groups[0].Tag)
+	assert.Equal(t, "edge-auto", resp.Groups[0].Now)
+	assert.Equal(t, "默认出口", resp.Groups[1].Tag)
+	assert.Equal(t, "edge-auto", resp.Groups[1].Now)
 }

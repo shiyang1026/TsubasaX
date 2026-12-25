@@ -1,11 +1,11 @@
 module github.com/shiyang1026/TsubasaX/core
 
-go 1.27.3
+go 1.27.5
 
 require (
-	github.com/AFK-in-RL/tsubasa v1.310.29
+	github.com/AFK-in-RL/tsubasa v1.312.25
 	github.com/Microsoft/go-winio v0.6.4
-	github.com/shiyang1026/TsubasaX/pkg/logging v0.0.0
+	github.com/anytls/sing-anytls v0.0.11
 	github.com/gofrs/uuid/v5 v5.5.1
 	github.com/sagernet/cors v1.2.1
 	github.com/sagernet/gomobile v0.1.13
@@ -14,6 +14,7 @@ require (
 	github.com/sagernet/sing-box v1.14.10
 	github.com/sagernet/sing-tun v0.9.7-0.20261215065133-72d5a0b1f096
 	github.com/sagernet/ws v0.0.0-20231204124109-acfe8907c854
+	github.com/shiyang1026/TsubasaX/pkg/logging v0.0.0
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/sys v0.50.0
 )

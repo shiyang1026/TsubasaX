@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -21,8 +22,10 @@ import (
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,7 +33,8 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/sizing"
-	"github.com/AFK-in-RL/tsubasa/streamconn"
+	anytls "github.com/anytls/sing-anytls"
+	"github.com/anytls/sing-anytls/padding"
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
 	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
@@ -40,12 +44,15 @@ import (
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
 	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
 	"github.com/sagernet/gvisor/pkg/tcpip/transport/udp"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/shiyang1026/TsubasaX/core/engine"
 	"github.com/shiyang1026/TsubasaX/core/outbound/tsubasa"
+	"github.com/shiyang1026/TsubasaX/core/profile"
 )
 
 func testPSK(seed byte) ([]byte, string) {
@@ -154,22 +161,93 @@ func runRelayServer(t *testing.T, srv *relay.Server, closer io.Closer) context.C
 	return cancel
 }
 
-func runStreamServer(t *testing.T, srv *relay.StreamServer, closer io.Closer) context.CancelFunc {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = srv.Run(ctx)
+type testAnyTLSHandler struct {
+	dialTarget string
+	dialRouter func(M.Socksaddr) string
+}
+
+func (h testAnyTLSHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	defer func() {
+		if onClose != nil {
+			onClose(nil)
+		}
+		_ = conn.Close()
 	}()
+	target := h.dialTarget
+	if h.dialRouter != nil {
+		target = h.dialRouter(destination)
+	}
+	var d net.Dialer
+	up, err := d.DialContext(ctx, "tcp", target)
+	if err != nil {
+		return
+	}
+	defer up.Close()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = io.Copy(up, conn)
+		if tc, ok := up.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	})
+	_, _ = io.Copy(conn, up)
+	wg.Wait()
+}
+
+func startTestAnyTLSServer(t *testing.T, dnsName, password, dialTarget string) (string, string, string) {
+	t.Helper()
+	return startTestAnyTLSServerWithRouter(t, dnsName, password, func(M.Socksaddr) string {
+		return dialTarget
+	})
+}
+
+func startTestAnyTLSServerWithRouter(t *testing.T, dnsName, password string, router func(M.Socksaddr) string) (string, string, string) {
+	t.Helper()
+	certPEM, keyPEM := generateSelfSignedCert(t, dnsName)
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	require.NoError(t, err)
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	require.NoError(t, err)
+	spkiDER, err := x509.MarshalPKIXPublicKey(leaf.PublicKey)
+	require.NoError(t, err)
+	spkiSum := sha256.Sum256(spkiDER)
+	pinHex := hex.EncodeToString(spkiSum[:])
+	pinB64 := base64.StdEncoding.EncodeToString(spkiSum[:])
+
+	svc, err := anytls.NewService(anytls.ServiceConfig{
+		Users:         []anytls.User{{Name: "test-peer", Password: password}},
+		PaddingScheme: padding.DefaultPaddingScheme,
+		Handler:       testAnyTLSHandler{dialRouter: router},
+		Logger:        logger.NOP(),
+	})
+	require.NoError(t, err)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
 	t.Cleanup(func() {
 		cancel()
-		if closer != nil {
-			_ = closer.Close()
-		}
-		<-done
+		_ = ln.Close()
+		wg.Wait()
 	})
-	return cancel
+	wg.Go(func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Go(func() {
+				defer c.Close()
+				_ = svc.NewConnection(ctx, c, M.SocksaddrFromNet(c.RemoteAddr()), nil)
+			})
+		}
+	})
+	return ln.Addr().String(), pinHex, pinB64
 }
 
 // gvisorExitBridge emulates the gateway TUN exit side of tsubasa-tun in userspace
@@ -915,9 +993,17 @@ func TestInteropPortRangeHopAndAutoFallbackToTCPTLS(t *testing.T) {
 		}
 	})
 
-	t.Run("auto transport falls back to tcp/tls when udp is blackholed", func(t *testing.T) {
-		psk, pskHex := testPSK(0x44)
-		exitUDP := startGVisorExitBridge(t, "198.51.100.40", 9003)
+	t.Run("auto profile falls back to anytls when udp is blackholed", func(t *testing.T) {
+		if engine.IsLowMemory() {
+			t.Skip("plaintext password config test skipped under lowmem build")
+		}
+		echoAddr := startTCPEchoServer(t)
+
+		probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer probeSrv.Close()
+		probeHostPort := strings.TrimPrefix(probeSrv.URL, "http://")
 
 		// Blackhole UDP socket that silently drops everything.
 		blackholeUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -936,40 +1022,47 @@ func TestInteropPortRangeHopAndAutoFallbackToTCPTLS(t *testing.T) {
 			}
 		})
 
-		certPEM, keyPEM := generateSelfSignedCert(t, "fallback.tsubasa.test")
-		tlsConf, err := streamconn.ServerTLSConfig(certPEM, keyPEM)
-		require.NoError(t, err)
-
-		tcpLn, err := tls.Listen("tcp", "127.0.0.1:0", tlsConf)
-		require.NoError(t, err)
-
-		streamSrv := relay.NewStreamServer(tcpLn, exitUDP, relay.Config{
-			PSK:     psk,
-			MaxWire: 1452,
-			Policy:  sizing.Auto,
+		const password = "anytls-fallback-secret"
+		anytlsAddr, pinHex, _ := startTestAnyTLSServerWithRouter(t, "fallback.tsubasa.test", password, func(dest M.Socksaddr) string {
+			if dest.String() == probeHostPort {
+				return probeHostPort
+			}
+			return echoAddr
 		})
-		runStreamServer(t, streamSrv, tcpLn)
 
-		coreCfg := fmt.Sprintf(`{
-			"log": {"disabled": true},
-			"outbounds": [{
-				"type": "tsubasa",
-				"tag": "ts-fallback",
-				"server": %q,
-				"tcp_server": %q,
-				"transport": "auto",
-				"fallback_timeout": "800ms",
-				"sni": "fallback.tsubasa.test",
-				"tls_insecure": true,
-				"psk": %q,
-				"calibrate": false,
-				"window": "none"
-			}],
-			"route": {"final": "ts-fallback"}
-		}`, blackholeUDP.LocalAddr().String(), tcpLn.Addr().String(), pskHex)
+		// Expand an auto tsubasa node via profile.Build to exercise the exact production fallback chain.
+		nodeJSON, err := json.Marshal(map[string]any{
+			"type":       "tsubasa",
+			"tag":        "edge-auto",
+			"server":     blackholeUDP.LocalAddr().String(),
+			"tcp_server": anytlsAddr,
+			"transport":  "auto",
+			"password":   password,
+			"sni":        "fallback.tsubasa.test",
+			"tls_pin":    pinHex,
+			"calibrate":  false,
+			"window":     "none",
+		})
+		require.NoError(t, err)
+
+		probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		mixedPort := uint16(probeLn.Addr().(*net.TCPAddr).Port)
+		require.NoError(t, probeLn.Close())
+
+		profileJSON, err := profile.Build(profile.Config{
+			Platform:     profile.PlatformDesktop,
+			InboundMode:  profile.InboundSystemProxy,
+			OutboundMode: profile.ModeRule,
+			Nodes:        []profile.NodeOutbound{{Tag: "edge-auto", Raw: nodeJSON}},
+			Mixed:        profile.MixedConfig{Listen: "127.0.0.1", ListenPort: mixedPort},
+			URLTestURL:   probeSrv.URL + "/generate_204",
+			LogDisabled:  true,
+		})
+		require.NoError(t, err)
 
 		inst, err := engine.New(context.Background(), engine.Options{
-			ConfigJSON:           []byte(coreCfg),
+			ConfigJSON:           profileJSON,
 			WorkingDir:           t.TempDir(),
 			TempDir:              t.TempDir(),
 			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
@@ -978,15 +1071,28 @@ func TestInteropPortRangeHopAndAutoFallbackToTCPTLS(t *testing.T) {
 		require.NoError(t, inst.Start())
 		defer func() { assert.NoError(t, inst.Close()) }()
 
-		ob, ok := inst.Box().Outbound().Outbound("ts-fallback")
+		ob, ok := inst.Box().Outbound().Outbound("edge-auto")
 		require.True(t, ok)
 
-		// Dial TCP through gVisor originator -> TLS StreamClient -> StreamServer -> gVisor exit echo.
-		conn, err := ob.DialContext(context.Background(), "tcp", M.ParseSocksaddr("198.51.100.40:9003"))
+		// Wait until the logical fallback group fails over from blackholed UDP to edge-auto::anytls
+		// (sgroup.URLTestOutbounds uses C.TCPTimeout = 15s per blackholed probe).
+		require.Eventually(t, func() bool {
+			raw, qerr := inst.QueryControlRoute(tsubasa.TelemetryPath + "?tag=edge-auto")
+			if qerr != nil {
+				return false
+			}
+			var resp tsubasa.TelemetryResponse
+			if uerr := json.Unmarshal(raw, &resp); uerr != nil || len(resp.Outbounds) != 1 {
+				return false
+			}
+			return resp.Outbounds[0].ActiveTransport == "anytls"
+		}, 25*time.Second, 200*time.Millisecond)
+
+		conn, err := ob.DialContext(context.Background(), "tcp", M.ParseSocksaddr("echo.anytls.test:80"))
 		require.NoError(t, err)
 		defer conn.Close()
 
-		want := []byte("hello-over-tls-fallback")
+		want := []byte("hello-over-anytls-fallback")
 		_, err = conn.Write(want)
 		require.NoError(t, err)
 		got := make([]byte, len(want))
@@ -995,10 +1101,29 @@ func TestInteropPortRangeHopAndAutoFallbackToTCPTLS(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want, got)
 
-		snap := ob.(*tsubasa.Outbound).Telemetry()
-		assert.Equal(t, "tcp_tls", snap.ChannelMode)
-		assert.Equal(t, "tcp_tls", snap.ActiveTransport)
-		assert.GreaterOrEqual(t, snap.FallbackCount, uint64(1))
+		// Verify telemetry reports logical node name with anytls active transport and fallback count.
+		rawTele, err := inst.QueryControlRoute(tsubasa.TelemetryPath + "?tag=edge-auto")
+		require.NoError(t, err)
+		var tele tsubasa.TelemetryResponse
+		require.NoError(t, json.Unmarshal(rawTele, &tele))
+		require.Len(t, tele.Outbounds, 1)
+		assert.Equal(t, "edge-auto", tele.Outbounds[0].Tag)
+		assert.Equal(t, "anytls", tele.Outbounds[0].ChannelMode)
+		assert.Equal(t, "anytls", tele.Outbounds[0].ActiveTransport)
+		assert.Equal(t, "auto", tele.Outbounds[0].Transport)
+		assert.False(t, tele.Outbounds[0].Quiesced)
+		assert.True(t, tele.Outbounds[0].Secured)
+		assert.Equal(t, uint64(1), tele.Outbounds[0].FallbackCount)
+
+		// Verify /tsubasax/groups filters out the internal single-node fallback wrapper group.
+		groups, err := inst.GroupsSnapshot()
+		require.NoError(t, err)
+		for _, g := range groups {
+			assert.NotEqual(t, "edge-auto", g.Tag, "internal fallback wrapper must not be exposed as a policy group")
+		}
+		snap, err := inst.StatusSnapshot()
+		require.NoError(t, err)
+		assert.Equal(t, "edge-auto", snap.SelectedDefault)
 	})
 }
 
@@ -1178,65 +1303,7 @@ func TestInteropFailoverIdleQuiesceAndWake(t *testing.T) {
 	})
 }
 
-func TestInteropLookTLSAndQUIC(t *testing.T) {
-	t.Run("look=tls over tcp stream", func(t *testing.T) {
-		psk, pskHex := testPSK(0x77)
-		exitUDP := startGVisorExitBridge(t, "198.51.100.70", 9006)
-
-		tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-
-		srv := relay.NewStreamServer(tcpLn, exitUDP, relay.Config{
-			PSK:     psk,
-			MaxWire: 1452,
-			Policy:  sizing.Auto,
-			Look:    "tls",
-		})
-		runStreamServer(t, srv, tcpLn)
-
-		coreCfg := fmt.Sprintf(`{
-			"log": {"disabled": true},
-			"outbounds": [{
-				"type": "tsubasa",
-				"tag": "ts-look-tls",
-				"server": %q,
-				"psk": %q,
-				"transport": "tcp",
-				"look": "tls",
-				"sni": "www.example.com",
-				"calibrate": false,
-				"window": "none"
-			}],
-			"route": {"final": "ts-look-tls"}
-		}`, tcpLn.Addr().String(), pskHex)
-
-		inst, err := engine.New(context.Background(), engine.Options{
-			ConfigJSON:           []byte(coreCfg),
-			WorkingDir:           t.TempDir(),
-			TempDir:              t.TempDir(),
-			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
-		})
-		require.NoError(t, err)
-		require.NoError(t, inst.Start())
-		defer func() { assert.NoError(t, inst.Close()) }()
-
-		ob, ok := inst.Box().Outbound().Outbound("ts-look-tls")
-		require.True(t, ok)
-
-		conn, err := ob.DialContext(context.Background(), "tcp", M.ParseSocksaddr("198.51.100.70:9006"))
-		require.NoError(t, err)
-		defer conn.Close()
-
-		want := []byte("look-tls-mimicry")
-		_, err = conn.Write(want)
-		require.NoError(t, err)
-		got := make([]byte, len(want))
-		require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
-		_, err = io.ReadFull(conn, got)
-		require.NoError(t, err)
-		assert.Equal(t, want, got)
-	})
-
+func TestInteropLookQUIC(t *testing.T) {
 	t.Run("look=quic over udp", func(t *testing.T) {
 		psk, pskHex := testPSK(0x88)
 		echoAddr := startTCPEchoServer(t)
@@ -1300,108 +1367,6 @@ func TestInteropLookTLSAndQUIC(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want, got)
 	})
-}
-
-func TestInteropRuntimeFallbackAfterUDPBlackhole(t *testing.T) {
-	psk, pskHex := testPSK(0x91)
-	echoAddr := startTCPEchoServer(t)
-	exitUDP := startGVisorExitBridge(t, "198.51.100.90", 9008)
-
-	udpSrvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	require.NoError(t, err)
-	udpSrv := relay.NewServer(udpSrvConn, exitUDP, relay.Config{
-		PSK:     psk,
-		MaxWire: 1452,
-		Policy:  sizing.Auto,
-		Streams: true,
-		Dial: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(dialCtx, network, echoAddr)
-		},
-	})
-	runRelayServer(t, udpSrv, udpSrvConn)
-	tap := startFaultTap(t, udpSrvConn.LocalAddr().(*net.UDPAddr), 0, 0)
-
-	certPEM, keyPEM := generateSelfSignedCert(t, "runtime.tsubasa.test")
-	tlsConf, err := streamconn.ServerTLSConfig(certPEM, keyPEM)
-	require.NoError(t, err)
-	tcpLn, err := tls.Listen("tcp", "127.0.0.1:0", tlsConf)
-	require.NoError(t, err)
-	streamSrv := relay.NewStreamServer(tcpLn, exitUDP, relay.Config{
-		PSK:     psk,
-		MaxWire: 1452,
-		Policy:  sizing.Auto,
-	})
-	runStreamServer(t, streamSrv, tcpLn)
-
-	coreCfg := fmt.Sprintf(`{
-		"log": {"disabled": true},
-		"outbounds": [{
-			"type": "tsubasa",
-			"tag": "ts-runtime-fb",
-			"server": %q,
-			"tcp_server": %q,
-			"transport": "auto",
-			"fallback_timeout": "1s",
-			"sni": "runtime.tsubasa.test",
-			"tls_insecure": true,
-			"psk": %q,
-			"calibrate": false,
-			"window": "none"
-		}],
-		"route": {"final": "ts-runtime-fb"}
-	}`, tap.Addr(), tcpLn.Addr().String(), pskHex)
-
-	inst, err := engine.New(context.Background(), engine.Options{
-		ConfigJSON:           []byte(coreCfg),
-		WorkingDir:           t.TempDir(),
-		TempDir:              t.TempDir(),
-		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
-	})
-	require.NoError(t, err)
-	require.NoError(t, inst.Start())
-	defer func() { assert.NoError(t, inst.Close()) }()
-
-	ob, ok := inst.Box().Outbound().Outbound("ts-runtime-fb")
-	require.True(t, ok)
-	tsOb := ob.(*tsubasa.Outbound)
-
-	c1, err := ob.DialContext(context.Background(), "tcp", M.ParseSocksaddr("echo.test:80"))
-	require.NoError(t, err)
-	defer c1.Close()
-
-	_, err = c1.Write([]byte("before-blackhole"))
-	require.NoError(t, err)
-	b1 := make([]byte, len("before-blackhole"))
-	require.NoError(t, c1.SetReadDeadline(time.Now().Add(5*time.Second)))
-	_, err = io.ReadFull(c1, b1)
-	require.NoError(t, err)
-	assert.Equal(t, "before-blackhole", string(b1))
-	assert.Equal(t, "udp_streams_bbr", tsOb.Telemetry().ChannelMode)
-
-	// Blackhole UDP mid-session and keep sending on the active stream so runtime monitor detects stall.
-	tap.blackhole.Store(true)
-	_, _ = c1.Write([]byte("stalled-payload"))
-
-	require.Eventually(t, func() bool {
-		_, _ = c1.Write([]byte("probe"))
-		snap := tsOb.Telemetry()
-		return snap.ChannelMode == "tcp_tls" && snap.FallbackCount >= 1
-	}, 10*time.Second, 200*time.Millisecond)
-
-	// New connections must now traverse the TLS fallback channel cleanly.
-	c2, err := ob.DialContext(context.Background(), "tcp", M.ParseSocksaddr("198.51.100.90:9008"))
-	require.NoError(t, err)
-	defer c2.Close()
-
-	want := []byte("after-runtime-fallback")
-	_, err = c2.Write(want)
-	require.NoError(t, err)
-	got := make([]byte, len(want))
-	require.NoError(t, c2.SetReadDeadline(time.Now().Add(10*time.Second)))
-	_, err = io.ReadFull(c2, got)
-	require.NoError(t, err)
-	assert.Equal(t, want, got)
 }
 
 func TestInteropUDPOverStream(t *testing.T) {
@@ -1570,44 +1535,30 @@ func TestInteropViaRelayChain(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
-func TestInteropTLSPinVerification(t *testing.T) {
-	psk, pskHex := testPSK(0xB1)
-	exitUDP := startGVisorExitBridge(t, "198.51.100.96", 9011)
-
-	certPEM, keyPEM := generateSelfSignedCert(t, "pinned.tsubasa.test")
-	block, _ := pem.Decode(certPEM)
-	require.NotNil(t, block)
-	certPin := sha256.Sum256(block.Bytes)
-	certPinHex := hex.EncodeToString(certPin[:])
-
-	tlsConf, err := streamconn.ServerTLSConfig(certPEM, keyPEM)
-	require.NoError(t, err)
-	tcpLn, err := tls.Listen("tcp", "127.0.0.1:0", tlsConf)
+func TestInteropAnyTLSSPKIPinVerification(t *testing.T) {
+	echoAddr := startTCPEchoServer(t)
+	const password = "anytls-pin-password"
+	anytlsAddr, _, pinB64 := startTestAnyTLSServer(t, "pinned.tsubasa.test", password, echoAddr)
+	host, portStr, err := net.SplitHostPort(anytlsAddr)
 	require.NoError(t, err)
 
-	streamSrv := relay.NewStreamServer(tcpLn, exitUDP, relay.Config{
-		PSK:     psk,
-		MaxWire: 1452,
-		Policy:  sizing.Auto,
-	})
-	runStreamServer(t, streamSrv, tcpLn)
-
-	t.Run("accepts matching leaf sha256 pin without tls_insecure", func(t *testing.T) {
+	t.Run("accepts matching spki sha256 pin without insecure", func(t *testing.T) {
 		coreCfg := fmt.Sprintf(`{
 			"log": {"disabled": true},
 			"outbounds": [{
-				"type": "tsubasa",
-				"tag": "ts-pin-ok",
+				"type": "anytls",
+				"tag": "anytls-pin-ok",
 				"server": %q,
-				"transport": "tcp",
-				"sni": "pinned.tsubasa.test",
-				"tls_pin": %q,
-				"psk": %q,
-				"calibrate": false,
-				"window": "none"
+				"server_port": %s,
+				"password": %q,
+				"tls": {
+					"enabled": true,
+					"server_name": "pinned.tsubasa.test",
+					"certificate_public_key_sha256": [%q]
+				}
 			}],
-			"route": {"final": "ts-pin-ok"}
-		}`, tcpLn.Addr().String(), certPinHex, pskHex)
+			"route": {"final": "anytls-pin-ok"}
+		}`, host, portStr, password, pinB64)
 
 		inst, nerr := engine.New(context.Background(), engine.Options{
 			ConfigJSON:           []byte(coreCfg),
@@ -1619,14 +1570,14 @@ func TestInteropTLSPinVerification(t *testing.T) {
 		require.NoError(t, inst.Start())
 		defer func() { assert.NoError(t, inst.Close()) }()
 
-		ob, ok := inst.Box().Outbound().Outbound("ts-pin-ok")
+		ob, ok := inst.Box().Outbound().Outbound("anytls-pin-ok")
 		require.True(t, ok)
 
-		conn, derr := ob.DialContext(context.Background(), "tcp", M.ParseSocksaddr("198.51.100.96:9011"))
+		conn, derr := ob.DialContext(context.Background(), "tcp", M.ParseSocksaddr("echo.pin.test:80"))
 		require.NoError(t, derr)
 		defer conn.Close()
 
-		want := []byte("pinned-tls-verified")
+		want := []byte("pinned-anytls-verified")
 		_, werr := conn.Write(want)
 		require.NoError(t, werr)
 		got := make([]byte, len(want))
@@ -1636,23 +1587,24 @@ func TestInteropTLSPinVerification(t *testing.T) {
 		assert.Equal(t, want, got)
 	})
 
-	t.Run("rejects mismatched leaf sha256 pin", func(t *testing.T) {
-		wrongPin := bytes.Repeat([]byte{0xAA}, sha256.Size)
+	t.Run("rejects mismatched spki sha256 pin", func(t *testing.T) {
+		wrongPinB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xAA}, sha256.Size))
 		coreCfg := fmt.Sprintf(`{
 			"log": {"disabled": true},
 			"outbounds": [{
-				"type": "tsubasa",
-				"tag": "ts-pin-bad",
+				"type": "anytls",
+				"tag": "anytls-pin-bad",
 				"server": %q,
-				"transport": "tcp",
-				"sni": "pinned.tsubasa.test",
-				"tls_pin": %q,
-				"psk": %q,
-				"calibrate": false,
-				"window": "none"
+				"server_port": %s,
+				"password": %q,
+				"tls": {
+					"enabled": true,
+					"server_name": "pinned.tsubasa.test",
+					"certificate_public_key_sha256": [%q]
+				}
 			}],
-			"route": {"final": "ts-pin-bad"}
-		}`, tcpLn.Addr().String(), hex.EncodeToString(wrongPin), pskHex)
+			"route": {"final": "anytls-pin-bad"}
+		}`, host, portStr, password, wrongPinB64)
 
 		inst, nerr := engine.New(context.Background(), engine.Options{
 			ConfigJSON:           []byte(coreCfg),
@@ -1664,80 +1616,12 @@ func TestInteropTLSPinVerification(t *testing.T) {
 		require.NoError(t, inst.Start())
 		defer func() { assert.NoError(t, inst.Close()) }()
 
-		ob, ok := inst.Box().Outbound().Outbound("ts-pin-bad")
+		ob, ok := inst.Box().Outbound().Outbound("anytls-pin-bad")
 		require.True(t, ok)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err = ob.DialContext(ctx, "tcp", M.ParseSocksaddr("198.51.100.96:9011"))
+		_, err = ob.DialContext(ctx, "tcp", M.ParseSocksaddr("echo.pin.test:80"))
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "pin mismatch")
-	})
-
-	t.Run("rejects expired pinned certificate", func(t *testing.T) {
-		expKey, kerr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		require.NoError(t, kerr)
-		expTmpl := &x509.Certificate{
-			SerialNumber: big.NewInt(99),
-			Subject:      pkix.Name{CommonName: "expired.tsubasa.test"},
-			NotBefore:    time.Now().Add(-48 * time.Hour),
-			NotAfter:     time.Now().Add(-24 * time.Hour),
-			KeyUsage:     x509.KeyUsageDigitalSignature,
-			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-			DNSNames:     []string{"expired.tsubasa.test"},
-		}
-		expDER, cerr := x509.CreateCertificate(rand.Reader, expTmpl, expTmpl, &expKey.PublicKey, expKey)
-		require.NoError(t, cerr)
-		expKeyDER, merr := x509.MarshalECPrivateKey(expKey)
-		require.NoError(t, merr)
-		expCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: expDER})
-		expKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: expKeyDER})
-		expPin := sha256.Sum256(expDER)
-
-		expTLS, terr := streamconn.ServerTLSConfig(expCertPEM, expKeyPEM)
-		require.NoError(t, terr)
-		expLn, lerr := tls.Listen("tcp", "127.0.0.1:0", expTLS)
-		require.NoError(t, lerr)
-		expSrv := relay.NewStreamServer(expLn, exitUDP, relay.Config{
-			PSK:     psk,
-			MaxWire: 1452,
-			Policy:  sizing.Auto,
-		})
-		runStreamServer(t, expSrv, expLn)
-
-		coreCfg := fmt.Sprintf(`{
-			"log": {"disabled": true},
-			"outbounds": [{
-				"type": "tsubasa",
-				"tag": "ts-pin-expired",
-				"server": %q,
-				"transport": "tcp",
-				"sni": "expired.tsubasa.test",
-				"tls_pin": %q,
-				"psk": %q,
-				"calibrate": false,
-				"window": "none"
-			}],
-			"route": {"final": "ts-pin-expired"}
-		}`, expLn.Addr().String(), hex.EncodeToString(expPin[:]), pskHex)
-
-		inst, ierr := engine.New(context.Background(), engine.Options{
-			ConfigJSON:           []byte(coreCfg),
-			WorkingDir:           t.TempDir(),
-			TempDir:              t.TempDir(),
-			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
-		})
-		require.NoError(t, ierr)
-		require.NoError(t, inst.Start())
-		defer func() { assert.NoError(t, inst.Close()) }()
-
-		ob, ok := inst.Box().Outbound().Outbound("ts-pin-expired")
-		require.True(t, ok)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, err = ob.DialContext(ctx, "tcp", M.ParseSocksaddr("198.51.100.96:9011"))
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not valid at current time")
 	})
 }

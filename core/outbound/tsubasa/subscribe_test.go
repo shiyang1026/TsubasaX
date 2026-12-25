@@ -56,13 +56,13 @@ func TestParseURIValidCasesAndRoundTrip(t *testing.T) {
 			},
 		},
 		{
-			name: "tls look over tcp",
-			raw:  "tsubasa://secret@198.51.100.20:443?transport=tcp&look=tls&sni=cdn.example.com#Look-TLS",
+			name: "tls look over faketcp",
+			raw:  "tsubasa://secret@198.51.100.20:443?transport=faketcp&look=tls&sni=cdn.example.com#Look-TLS",
 			want: tsubasa.Node{
 				Name:      "Look-TLS",
 				Server:    "198.51.100.20:443",
 				Password:  "secret",
-				Transport: "tcp",
+				Transport: "faketcp",
 				Look:      "tls",
 				SNI:       "cdn.example.com",
 			},
@@ -194,8 +194,9 @@ func TestParseURIRejectsMalformedInputs(t *testing.T) {
 		{name: "look quic with obfs", raw: "tsubasa://pass@198.51.100.1:15300?look=quic&sni=a.com&obfs=tls"},
 		{name: "look quic with tcp", raw: "tsubasa://pass@198.51.100.1:443?transport=tcp&look=quic&sni=a.com"},
 		{name: "look tls with udp", raw: "tsubasa://pass@198.51.100.1:15300?transport=udp&look=tls&sni=a.com"},
+		{name: "look tls with tcp", raw: "tsubasa://pass@198.51.100.1:443?transport=tcp&look=tls&sni=a.com"},
 		{name: "invalid pin length", raw: "tsubasa://pass@198.51.100.1:443?transport=auto&pin=deadbeef"},
-		{name: "pin with look tls", raw: "tsubasa://pass@198.51.100.1:443?transport=tcp&look=tls&sni=a.com&pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+		{name: "pin with look tls", raw: "tsubasa://pass@198.51.100.1:443?transport=faketcp&look=tls&sni=a.com&pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 	}
 
 	for _, tc := range cases {

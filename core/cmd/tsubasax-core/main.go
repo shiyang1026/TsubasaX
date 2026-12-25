@@ -20,10 +20,14 @@ import (
 )
 
 func main() {
-	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(runCLIWithStdin(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
+	return runCLIWithStdin(args, os.Stdin, stdout, stderr)
+}
+
+func runCLIWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stderr)
 		return 2
@@ -36,6 +40,18 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return checkCommand(args[1:], stderr)
 	case "version":
 		return versionCommand(args[1:], stdout, stderr)
+	case "parse-uri":
+		return parseURICommand(args[1:], stdin, stdout, stderr)
+	case "parse-subscription":
+		return parseSubscriptionCommand(args[1:], stdin, stdout, stderr)
+	case "validate-node":
+		return validateNodeCommand(args[1:], stdin, stdout, stderr)
+	case "format-uri":
+		return formatURICommand(args[1:], stdin, stdout, stderr)
+	case "build-profile":
+		return buildProfileCommand(args[1:], stdin, stdout, stderr)
+	case "build-delay-probe":
+		return buildDelayProbeCommand(args[1:], stdin, stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -47,7 +63,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: tsubasax-core <run|check|version> [flags]")
+	fmt.Fprintln(w, "Usage: tsubasax-core <run|check|version|parse-uri|parse-subscription|validate-node|format-uri|build-profile|build-delay-probe> [flags]")
 }
 
 type commonFlags struct {

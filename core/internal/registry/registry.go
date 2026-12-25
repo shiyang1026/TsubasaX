@@ -23,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/dns/transport/hosts"
 	"github.com/sagernet/sing-box/dns/transport/local"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/anytls"
 	"github.com/sagernet/sing-box/protocol/block"
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/group"
@@ -206,6 +207,7 @@ func OutboundRegistry(plugins ...OutboundPlugin) *outbound.Registry {
 	r := outbound.NewRegistry()
 	direct.RegisterOutbound(r)
 	block.RegisterOutbound(r)
+	anytls.RegisterOutbound(r)
 	group.RegisterSelector(r)
 	tsubasaxgroup.RegisterURLTest(r)
 	tsubasaxgroup.RegisterFallback(r)
@@ -256,6 +258,7 @@ func InspectCapabilities(extraPlugins ...OutboundPlugin) Capabilities {
 	outbounds := []string{
 		C.TypeDirect,
 		C.TypeBlock,
+		C.TypeAnyTLS,
 		C.TypeSelector,
 		C.TypeURLTest,
 		tsubasaxgroup.TypeFallback,

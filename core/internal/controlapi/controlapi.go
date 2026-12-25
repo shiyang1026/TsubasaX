@@ -204,6 +204,29 @@ func CoreGroupsProvider(history *urltest.HistoryStorage) RouteProvider {
 	}
 }
 
+func IsInternalNodeFallbackGroup(ob adapter.Outbound) bool {
+	if ob == nil || ob.Type() != tsubasaxgroup.TypeFallback {
+		return false
+	}
+	var all []string
+	switch typed := ob.(type) {
+	case adapter.OutboundGroup:
+		all = typed.All()
+	case tsubasaxgroup.Inspector:
+		all = typed.All()
+	default:
+		return false
+	}
+	return isInternalNodeFallbackGroup(ob.Type(), ob.Tag(), all)
+}
+
+func isInternalNodeFallbackGroup(obType, tag string, all []string) bool {
+	return obType == tsubasaxgroup.TypeFallback &&
+		len(all) == 2 &&
+		all[0] == tag+"::tsubasa" &&
+		all[1] == tag+"::anytls"
+}
+
 func BuildGroupInfo(ob adapter.Outbound, outbounds adapter.OutboundManager, history *urltest.HistoryStorage) (GroupInfo, bool) {
 	var (
 		all      []string
@@ -221,6 +244,10 @@ func BuildGroupInfo(ob adapter.Outbound, outbounds adapter.OutboundManager, hist
 		now = typed.Now(N.NetworkTCP)
 		strategy = typed.Strategy()
 	default:
+		return GroupInfo{}, false
+	}
+
+	if isInternalNodeFallbackGroup(ob.Type(), ob.Tag(), all) {
 		return GroupInfo{}, false
 	}
 

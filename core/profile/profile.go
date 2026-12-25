@@ -1,11 +1,16 @@
 package profile
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -382,8 +387,18 @@ func buildOutbounds(platform Platform, cfg Config) ([]any, map[string]struct{}, 
 		GroupFallback:  {},
 	}
 
-	outbounds := make([]any, 0, len(cfg.Nodes)+len(cfg.CustomGroups)+7)
-	declared := make(map[string]struct{}, len(cfg.Nodes)+len(cfg.CustomGroups)+7)
+	testURL := strings.TrimSpace(cfg.URLTestURL)
+	if testURL == "" {
+		testURL = DefaultURLTest
+	}
+
+	probeInterval := "3m"
+	if platform == PlatformIOS {
+		probeInterval = "5m"
+	}
+
+	outbounds := make([]any, 0, len(cfg.Nodes)*3+len(cfg.CustomGroups)+7)
+	declared := make(map[string]struct{}, len(cfg.Nodes)*3+len(cfg.CustomGroups)+7)
 	nodeTags := make([]string, 0, len(cfg.Nodes))
 
 	for i, node := range cfg.Nodes {
@@ -412,9 +427,31 @@ func buildOutbounds(platform Platform, cfg Config) ([]any, map[string]struct{}, 
 		} else {
 			obj["tag"] = tag
 		}
+
+		expanded, expandErr := expandTsubasaFallbackNode(tag, obj, platform, testURL, probeInterval)
+		if expandErr != nil {
+			return nil, nil, fmt.Errorf("expand node %q: %w", tag, expandErr)
+		}
+		for _, item := range expanded {
+			itemTag, _ := item["tag"].(string)
+			if itemTag != "" && itemTag != tag {
+				if _, isReserved := reserved[itemTag]; isReserved {
+					return nil, nil, fmt.Errorf("node %q synthetic outbound tag %q conflicts with reserved outbound tag", tag, itemTag)
+				}
+				if _, dup := declared[itemTag]; dup {
+					return nil, nil, fmt.Errorf("node %q synthetic outbound tag %q conflicts with existing outbound tag", tag, itemTag)
+				}
+			}
+		}
+		for _, item := range expanded {
+			itemTag, _ := item["tag"].(string)
+			if itemTag != "" {
+				declared[itemTag] = struct{}{}
+			}
+			outbounds = append(outbounds, item)
+		}
 		declared[tag] = struct{}{}
 		nodeTags = append(nodeTags, tag)
-		outbounds = append(outbounds, obj)
 	}
 
 	outbounds = append(outbounds,
@@ -423,16 +460,6 @@ func buildOutbounds(platform Platform, cfg Config) ([]any, map[string]struct{}, 
 	)
 	declared[OutboundDirect] = struct{}{}
 	declared[OutboundBlock] = struct{}{}
-
-	testURL := strings.TrimSpace(cfg.URLTestURL)
-	if testURL == "" {
-		testURL = DefaultURLTest
-	}
-
-	probeInterval := "3m"
-	if platform == PlatformIOS {
-		probeInterval = "5m"
-	}
 
 	if len(nodeTags) > 0 {
 		outbounds = append(outbounds,
@@ -592,6 +619,171 @@ func buildOutbounds(platform Platform, cfg Config) ([]any, map[string]struct{}, 
 	}
 
 	return outbounds, declared, nil
+}
+
+func stripTsubasaPlaintextPasswords(m map[string]any, platform Platform) {
+	if strings.TrimSpace(stringField(m, "psk")) != "" || platform == PlatformIOS {
+		delete(m, "password")
+	}
+	if strings.TrimSpace(stringField(m, "via_psk")) != "" || platform == PlatformIOS {
+		delete(m, "via_password")
+	}
+}
+
+func stripTsubasaFallbackFields(m map[string]any, platform Platform) {
+	delete(m, "tcp_server")
+	delete(m, "tls_pin")
+	delete(m, "tls_insecure")
+	delete(m, "fallback_timeout")
+	stripTsubasaPlaintextPasswords(m, platform)
+}
+
+// expandTsubasaFallbackNode maps tsubasa v312+ TCP/Auto transport nodes onto sing-box's
+// native AnyTLS outbound (avoiding TCP-over-TCP meltdown) and fallback group while keeping
+// the public node tag unchanged for selectors, URLTest, and routing rules.
+func expandTsubasaFallbackNode(tag string, obj map[string]any, platform Platform, testURL, probeInterval string) ([]map[string]any, error) {
+	typ, _ := obj["type"].(string)
+	if !strings.EqualFold(strings.TrimSpace(typ), "tsubasa") {
+		return []map[string]any{obj}, nil
+	}
+	transport := strings.ToLower(strings.TrimSpace(stringField(obj, "transport")))
+	if transport != "auto" && transport != "tcp" {
+		cleaned := maps.Clone(obj)
+		stripTsubasaPlaintextPasswords(cleaned, platform)
+		return []map[string]any{cleaned}, nil
+	}
+	if strings.TrimSpace(stringField(obj, "via_password")) != "" || strings.TrimSpace(stringField(obj, "via_psk")) != "" {
+		if transport == "tcp" {
+			return nil, errors.New("tsubasa relay chain (via) cannot use tcp/anytls transport")
+		}
+		udpObj := maps.Clone(obj)
+		udpObj["transport"] = "udp"
+		stripTsubasaFallbackFields(udpObj, platform)
+		return []map[string]any{udpObj}, nil
+	}
+	password := strings.TrimSpace(stringField(obj, "password"))
+	if password == "" {
+		if transport == "tcp" {
+			return nil, errors.New("tsubasa tcp/anytls transport requires plaintext password")
+		}
+		udpObj := maps.Clone(obj)
+		udpObj["transport"] = "udp"
+		stripTsubasaFallbackFields(udpObj, platform)
+		return []map[string]any{udpObj}, nil
+	}
+
+	anytlsAddr := strings.TrimSpace(stringField(obj, "tcp_server"))
+	if anytlsAddr == "" {
+		anytlsAddr = strings.TrimSpace(stringField(obj, "server"))
+	}
+	anytlsOutbound, err := buildAnyTLSOutboundFromTsubasa(tag, anytlsAddr, password, obj, platform)
+	if err != nil {
+		return nil, err
+	}
+	if transport == "tcp" {
+		return []map[string]any{anytlsOutbound}, nil
+	}
+
+	primaryTag := tag + "::tsubasa"
+	fallbackTag := tag + "::anytls"
+
+	primary := maps.Clone(obj)
+	primary["tag"] = primaryTag
+	primary["transport"] = "udp"
+	stripTsubasaFallbackFields(primary, platform)
+
+	anytlsOutbound["tag"] = fallbackTag
+
+	fbGroup := map[string]any{
+		"type":      tsubasaxgroup.TypeFallback,
+		"tag":       tag,
+		"outbounds": []string{primaryTag, fallbackTag},
+		"url":       testURL,
+		"interval":  probeInterval,
+	}
+	return []map[string]any{primary, anytlsOutbound, fbGroup}, nil
+}
+
+func buildAnyTLSOutboundFromTsubasa(tag, rawServer, password string, obj map[string]any, platform Platform) (map[string]any, error) {
+	trimmed := strings.TrimSpace(rawServer)
+	host, portStr, err := net.SplitHostPort(trimmed)
+	var port int
+	if err != nil {
+		sp, ok := numberField(obj, "server_port")
+		if !ok || trimmed == "" || sp < 1 || sp > 65535 {
+			return nil, fmt.Errorf("parse server %q for anytls: %w", rawServer, err)
+		}
+		host = strings.Trim(trimmed, "[]")
+		port = sp
+	} else {
+		port, err = strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("invalid server port %q for anytls", portStr)
+		}
+	}
+
+	sni := strings.TrimSpace(stringField(obj, "sni"))
+	if sni == "" && net.ParseIP(host) == nil {
+		sni = host
+	}
+	tlsObj := map[string]any{
+		"enabled": true,
+	}
+	if sni != "" {
+		tlsObj["server_name"] = sni
+	}
+	if pinRaw := strings.TrimSpace(stringField(obj, "tls_pin")); pinRaw != "" {
+		pinNorm := strings.ToLower(pinRaw)
+		if after, ok := strings.CutPrefix(pinNorm, "sha256:"); ok {
+			pinNorm = after
+		} else if after, ok := strings.CutPrefix(pinNorm, "sha-256:"); ok {
+			pinNorm = after
+		}
+		pinNorm = strings.ReplaceAll(pinNorm, ":", "")
+		pinBytes, derr := hex.DecodeString(pinNorm)
+		if derr != nil || len(pinBytes) != 32 {
+			return nil, fmt.Errorf("invalid tls_pin %q for anytls (expected 64-hex SPKI SHA-256)", pinRaw)
+		}
+		tlsObj["certificate_public_key_sha256"] = []string{base64.StdEncoding.EncodeToString(pinBytes)}
+	} else if insecure, ok := obj["tls_insecure"].(bool); ok && insecure {
+		tlsObj["insecure"] = true
+	} else if sni == "" {
+		tlsObj["server_name"] = "node.tsubasax.local"
+	}
+
+	minIdle := 1
+	if platform == PlatformIOS {
+		minIdle = 0
+	}
+	return map[string]any{
+		"type":                        C.TypeAnyTLS,
+		"tag":                         tag,
+		"server":                      host,
+		"server_port":                 port,
+		"password":                    password,
+		"idle_session_check_interval": "30s",
+		"idle_session_timeout":        "30s",
+		"min_idle_session":            minIdle,
+		"tls":                         tlsObj,
+	}, nil
+}
+
+func stringField(obj map[string]any, key string) string {
+	v, _ := obj[key].(string)
+	return v
+}
+
+func numberField(obj map[string]any, key string) (int, bool) {
+	switch v := obj[key].(type) {
+	case float64:
+		return int(v), true
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	default:
+		return 0, false
+	}
 }
 
 func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (map[string]any, string, error) {

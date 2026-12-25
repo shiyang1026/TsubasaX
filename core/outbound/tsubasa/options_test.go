@@ -89,7 +89,7 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 			}`,
 		},
 		{
-			name:              "look tls over tcp",
+			name:              "look tls over faketcp",
 			plaintextPassword: true,
 			config: `{
 				"outbounds": [{
@@ -97,7 +97,7 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 					"tag": "ts-look-tls",
 					"server": "198.51.100.10:443",
 					"password": "test-password",
-					"transport": "tcp",
+					"transport": "faketcp",
 					"look": "tls",
 					"sni": "www.example.com"
 				}],
@@ -121,23 +121,7 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 			}`,
 		},
 		{
-			name:              "tcp transport validates against stream config",
-			plaintextPassword: true,
-			config: `{
-				"outbounds": [{
-					"type": "tsubasa",
-					"tag": "ts-tcp",
-					"server": "198.51.100.10:443",
-					"password": "test-password",
-					"transport": "tcp",
-					"sni": "edge.example.com",
-					"cc_compete": true
-				}],
-				"route": {"final": "ts-tcp"}
-			}`,
-		},
-		{
-			name: "tcp transport with sha256 tls_pin",
+			name: "auto transport with sha256 tls_pin",
 			config: `{
 				"outbounds": [{
 					"type": "tsubasa",
@@ -261,8 +245,16 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","psk":"` + pskHex + `","tls_pin":"not-a-sha256"}],"route":{"final":"bad"}}`,
 		},
 		{
+			name:   "bare tcp transport rejected by tsubasa outbound",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","psk":"` + pskHex + `","transport":"tcp","sni":"edge.example.com"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "look tls over udp rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","psk":"` + pskHex + `","transport":"udp","look":"tls","sni":"a.com"}],"route":{"final":"bad"}}`,
+		},
+		{
 			name:   "tls_pin combined with look",
-			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","psk":"` + pskHex + `","transport":"tcp","look":"tls","sni":"a.com","tls_pin":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}],"route":{"final":"bad"}}`,
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","psk":"` + pskHex + `","transport":"faketcp","look":"tls","sni":"a.com","tls_pin":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}],"route":{"final":"bad"}}`,
 		},
 	}
 

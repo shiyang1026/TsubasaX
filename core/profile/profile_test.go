@@ -2,6 +2,8 @@ package profile_test
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"testing"
@@ -10,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/shiyang1026/TsubasaX/core/engine"
+	"github.com/shiyang1026/TsubasaX/core/outbound/tsubasa"
 	"github.com/shiyang1026/TsubasaX/core/profile"
 	"github.com/shiyang1026/TsubasaX/core/ruleset"
 )
@@ -525,4 +528,322 @@ func TestProfileIOSLowMemoryDefaults(t *testing.T) {
 		WorkingDir: t.TempDir(),
 		TempDir:    t.TempDir(),
 	}))
+}
+
+func TestProfileTsubasaAutoAndTCPExpandToAnyTLS(t *testing.T) {
+	const pinHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	pinBytes, err := hex.DecodeString(pinHex)
+	require.NoError(t, err)
+	wantPinB64 := base64.StdEncoding.EncodeToString(pinBytes)
+
+	autoRaw := json.RawMessage(`{
+		"type": "tsubasa",
+		"server": "198.51.100.10:15300",
+		"tcp_server": "198.51.100.10:443",
+		"transport": "auto",
+		"password": "secret-password",
+		"sni": "edge.example.com",
+		"tls_pin": "sha256:` + pinHex + `",
+		"obfs": true,
+		"obfs_prefix": "tls"
+	}`)
+	tcpRaw := json.RawMessage(`{
+		"type": "tsubasa",
+		"server": "198.51.100.11",
+		"server_port": 443,
+		"transport": "tcp",
+		"password": "secret-tcp-password",
+		"sni": "tcp.example.com",
+		"tls_pin": "` + pinHex + `"
+	}`)
+	pskOnlyAutoRaw := json.RawMessage(`{
+		"type": "tsubasa",
+		"server": "198.51.100.12:15300",
+		"transport": "auto",
+		"psk": "` + pinHex + `"
+	}`)
+
+	raw, err := profile.Build(profile.Config{
+		Platform:     profile.PlatformDesktop,
+		InboundMode:  profile.InboundSystemProxy,
+		OutboundMode: profile.ModeRule,
+		Nodes: []profile.NodeOutbound{
+			{Tag: "edge-auto", Raw: autoRaw},
+			{Tag: "edge-tcp", Raw: tcpRaw},
+			{Tag: "edge-psk", Raw: pskOnlyAutoRaw},
+		},
+		LogDisabled: true,
+	})
+	require.NoError(t, err)
+
+	var doc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &doc))
+
+	byTag := make(map[string]map[string]any, len(doc.Outbounds))
+	for _, ob := range doc.Outbounds {
+		if tag, ok := ob["tag"].(string); ok {
+			byTag[tag] = ob
+		}
+	}
+
+	// Auto node expands into primary UDP tsubasa, fallback AnyTLS, and fallback group keeping original tag.
+	primary := byTag["edge-auto::tsubasa"]
+	require.NotNil(t, primary)
+	assert.Equal(t, "tsubasa", primary["type"])
+	assert.Equal(t, "udp", primary["transport"])
+	assert.Nil(t, primary["tcp_server"])
+	assert.Nil(t, primary["tls_pin"])
+
+	fbAnyTLS := byTag["edge-auto::anytls"]
+	require.NotNil(t, fbAnyTLS)
+	assert.Equal(t, "anytls", fbAnyTLS["type"])
+	assert.Equal(t, "198.51.100.10", fbAnyTLS["server"])
+	assert.Equal(t, float64(443), fbAnyTLS["server_port"])
+	assert.Equal(t, "secret-password", fbAnyTLS["password"])
+	assert.Equal(t, float64(1), fbAnyTLS["min_idle_session"])
+	tlsObj := fbAnyTLS["tls"].(map[string]any)
+	assert.Equal(t, true, tlsObj["enabled"])
+	assert.Equal(t, "edge.example.com", tlsObj["server_name"])
+	assert.Equal(t, []any{wantPinB64}, tlsObj["certificate_public_key_sha256"])
+
+	fbGroup := byTag["edge-auto"]
+	require.NotNil(t, fbGroup)
+	assert.Equal(t, "fallback", fbGroup["type"])
+	assert.Equal(t, []any{"edge-auto::tsubasa", "edge-auto::anytls"}, fbGroup["outbounds"])
+
+	// TCP node maps directly to AnyTLS outbound keeping original tag.
+	directAnyTLS := byTag["edge-tcp"]
+	require.NotNil(t, directAnyTLS)
+	assert.Equal(t, "anytls", directAnyTLS["type"])
+	assert.Equal(t, "198.51.100.11", directAnyTLS["server"])
+	assert.Equal(t, float64(443), directAnyTLS["server_port"])
+
+	// PSK-only auto node degrades cleanly to UDP tsubasa without AnyTLS.
+	pskNode := byTag["edge-psk"]
+	require.NotNil(t, pskNode)
+	assert.Equal(t, "tsubasa", pskNode["type"])
+	assert.Equal(t, "udp", pskNode["transport"])
+	assert.Nil(t, byTag["edge-psk::anytls"])
+
+	if !engine.IsLowMemory() {
+		require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+			ConfigJSON:           raw,
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		}))
+	}
+
+	// iOS sets min_idle_session to 0 to save background memory.
+	iosRaw, err := profile.Build(profile.Config{
+		Platform:     profile.PlatformIOS,
+		InboundMode:  profile.InboundSystemProxy,
+		OutboundMode: profile.ModeRule,
+		Nodes:        []profile.NodeOutbound{{Tag: "edge-tcp", Raw: tcpRaw}},
+		LogDisabled:  true,
+	})
+	require.NoError(t, err)
+	var iosDoc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	require.NoError(t, json.Unmarshal(iosRaw, &iosDoc))
+	for _, ob := range iosDoc.Outbounds {
+		if ob["tag"] == "edge-tcp" {
+			assert.Equal(t, float64(0), ob["min_idle_session"])
+		}
+	}
+
+	// TCP without plaintext password must fail explicitly.
+	_, err = profile.Build(profile.Config{
+		Nodes: []profile.NodeOutbound{{
+			Tag: "bad-tcp",
+			Raw: json.RawMessage(`{"type":"tsubasa","server":"198.51.100.10:443","transport":"tcp","psk":"` + pinHex + `"}`),
+		}},
+	})
+	require.Error(t, err)
+}
+
+func TestProfileAutoStripsPasswordOnPSKAndIOSAndCleansDegradedFields(t *testing.T) {
+	const hex32 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	pinBytes, err := hex.DecodeString(hex32)
+	require.NoError(t, err)
+	wantPinB64 := base64.StdEncoding.EncodeToString(pinBytes)
+
+	autoWithPSK := json.RawMessage(`{
+		"type": "tsubasa",
+		"server": "198.51.100.10:15300",
+		"tcp_server": "198.51.100.10:443",
+		"transport": "auto",
+		"password": "plain-secret-for-anytls",
+		"psk": "` + hex32 + `",
+		"sni": "edge.example.com",
+		"tls_pin": "SHA-256:` + hex32 + `",
+		"fallback_timeout": "5s"
+	}`)
+	degradedViaAuto := json.RawMessage(`{
+		"type": "tsubasa",
+		"server": "198.51.100.11:15300",
+		"tcp_server": "198.51.100.11:443",
+		"transport": "auto",
+		"psk": "` + hex32 + `",
+		"password": "unused-plaintext-password",
+		"via_psk": "` + hex32 + `",
+		"via_password": "unused-via-password",
+		"tls_pin": "sha-256:` + hex32 + `",
+		"tls_insecure": true,
+		"fallback_timeout": "5s"
+	}`)
+	degradedNoPWAuto := json.RawMessage(`{
+		"type": "tsubasa",
+		"server": "198.51.100.12:15300",
+		"tcp_server": "198.51.100.12:443",
+		"transport": "auto",
+		"psk": "` + hex32 + `",
+		"tls_pin": "sha256:` + hex32 + `",
+		"tls_insecure": true,
+		"fallback_timeout": "5s"
+	}`)
+	udpWithPSKAndPW := json.RawMessage(`{
+		"type": "tsubasa",
+		"server": "198.51.100.13:15300",
+		"transport": "udp",
+		"psk": "` + hex32 + `",
+		"password": "plain-udp-password",
+		"via_psk": "` + hex32 + `",
+		"via_password": "plain-via-password"
+	}`)
+	faketcpWithPSKAndPW := json.RawMessage(`{
+		"type": "tsubasa",
+		"server": "198.51.100.14:443",
+		"transport": "faketcp",
+		"psk": "` + hex32 + `",
+		"password": "plain-faketcp-password"
+	}`)
+
+	raw, err := profile.Build(profile.Config{
+		Platform:     profile.PlatformIOS,
+		InboundMode:  profile.InboundTUN,
+		OutboundMode: profile.ModeRule,
+		Nodes: []profile.NodeOutbound{
+			{Tag: "ios-auto", Raw: autoWithPSK},
+			{Tag: "ios-via", Raw: degradedViaAuto},
+			{Tag: "ios-nopw", Raw: degradedNoPWAuto},
+			{Tag: "ios-udp", Raw: udpWithPSKAndPW},
+			{Tag: "ios-faketcp", Raw: faketcpWithPSKAndPW},
+		},
+		LogDisabled: true,
+	})
+	require.NoError(t, err)
+
+	var doc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &doc))
+
+	byTag := make(map[string]map[string]any, len(doc.Outbounds))
+	for _, ob := range doc.Outbounds {
+		if tag, ok := ob["tag"].(string); ok {
+			byTag[tag] = ob
+		}
+	}
+
+	primary := byTag["ios-auto::tsubasa"]
+	require.NotNil(t, primary)
+	assert.Equal(t, hex32, primary["psk"])
+	assert.Nil(t, primary["password"], "primary tsubasa outbound must strip plaintext password when psk or iOS is active")
+	assert.Nil(t, primary["tcp_server"])
+	assert.Nil(t, primary["tls_pin"])
+	assert.Nil(t, primary["tls_insecure"])
+	assert.Nil(t, primary["fallback_timeout"])
+
+	fbAnyTLS := byTag["ios-auto::anytls"]
+	require.NotNil(t, fbAnyTLS)
+	assert.Equal(t, "plain-secret-for-anytls", fbAnyTLS["password"])
+	tlsObj := fbAnyTLS["tls"].(map[string]any)
+	assert.Equal(t, []any{wantPinB64}, tlsObj["certificate_public_key_sha256"])
+
+	for _, degradedTag := range []string{"ios-via", "ios-nopw"} {
+		ob := byTag[degradedTag]
+		require.NotNil(t, ob, degradedTag)
+		assert.Equal(t, "udp", ob["transport"])
+		assert.Nil(t, ob["password"])
+		assert.Nil(t, ob["via_password"])
+		assert.Nil(t, ob["tcp_server"])
+		assert.Nil(t, ob["tls_pin"])
+		assert.Nil(t, ob["tls_insecure"])
+		assert.Nil(t, ob["fallback_timeout"])
+	}
+
+	for _, directTag := range []string{"ios-udp", "ios-faketcp"} {
+		ob := byTag[directTag]
+		require.NotNil(t, ob, directTag)
+		assert.Equal(t, hex32, ob["psk"])
+		assert.Nil(t, ob["password"], "%s must strip plaintext password when psk or iOS is active", directTag)
+		assert.Nil(t, ob["via_password"], "%s must strip plaintext via_password when via_psk or iOS is active", directTag)
+	}
+
+	// Must pass full sing-box validation including under low-memory / iOS mode without ErrPlaintextPasswordDisallowed.
+	require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+		ConfigJSON:           raw,
+		WorkingDir:           t.TempDir(),
+		TempDir:              t.TempDir(),
+		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+	}))
+}
+
+func TestProfileRejectsSyntheticAutoTagCollisions(t *testing.T) {
+	autoRaw := json.RawMessage(`{
+		"type": "tsubasa",
+		"server": "198.51.100.10:443",
+		"transport": "auto",
+		"password": "secret"
+	}`)
+
+	cases := []struct {
+		name  string
+		nodes []profile.NodeOutbound
+	}{
+		{
+			name: "colliding primary declared before auto node",
+			nodes: []profile.NodeOutbound{
+				testDirectNode("edge::tsubasa"),
+				{Tag: "edge", Raw: autoRaw},
+			},
+		},
+		{
+			name: "colliding fallback declared before auto node",
+			nodes: []profile.NodeOutbound{
+				testDirectNode("edge::anytls"),
+				{Tag: "edge", Raw: autoRaw},
+			},
+		},
+		{
+			name: "colliding primary declared after auto node",
+			nodes: []profile.NodeOutbound{
+				{Tag: "edge", Raw: autoRaw},
+				testDirectNode("edge::tsubasa"),
+			},
+		},
+		{
+			name: "colliding fallback declared after auto node",
+			nodes: []profile.NodeOutbound{
+				{Tag: "edge", Raw: autoRaw},
+				testDirectNode("edge::anytls"),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := profile.Build(profile.Config{
+				Platform:    profile.PlatformDesktop,
+				InboundMode: profile.InboundSystemProxy,
+				Nodes:       tc.nodes,
+				LogDisabled: true,
+			})
+			require.Error(t, err)
+		})
+	}
 }

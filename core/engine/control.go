@@ -244,12 +244,30 @@ func defaultOutboundRealTag(mgr adapter.OutboundManager) string {
 	if defOb == nil {
 		return ""
 	}
+	var realTag string
 	if grp, isGrp := defOb.(adapter.OutboundGroup); isGrp {
 		if selected := grp.Selected(N.NetworkTCP); selected != nil {
-			return sgroup.RealTag(selected, N.NetworkTCP)
+			realTag = sgroup.RealTag(selected, N.NetworkTCP)
 		}
 	}
-	return sgroup.RealTag(defOb, N.NetworkTCP)
+	if realTag == "" {
+		realTag = sgroup.RealTag(defOb, N.NetworkTCP)
+	}
+	return normalizeLogicalOutboundTag(mgr, realTag)
+}
+
+func normalizeLogicalOutboundTag(mgr adapter.OutboundManager, tag string) string {
+	if mgr == nil {
+		return tag
+	}
+	for _, suffix := range []string{"::tsubasa", "::anytls"} {
+		if logical, ok := strings.CutSuffix(tag, suffix); ok && logical != "" {
+			if parent, exists := mgr.Outbound(logical); exists && controlapi.IsInternalNodeFallbackGroup(parent) {
+				return logical
+			}
+		}
+	}
+	return tag
 }
 
 func (i *Instance) collectPluginTelemetry(selectedTag string) map[string]json.RawMessage {
@@ -548,7 +566,7 @@ func (i *Instance) URLTestGroup(groupTag, testURL string, timeout time.Duration)
 		if !exists || member == nil {
 			continue
 		}
-		if _, isNested := member.(adapter.OutboundGroup); isNested {
+		if _, isNested := member.(adapter.OutboundGroup); isNested && !controlapi.IsInternalNodeFallbackGroup(member) {
 			continue
 		}
 		if member.Type() == C.TypeDirect || member.Type() == C.TypeBlock {
@@ -581,14 +599,15 @@ func (i *Instance) URLTestGroup(groupTag, testURL string, timeout time.Duration)
 			defer oneCancel()
 			defer reclaimOutboundAfterProbe(b.Outbound(), target)
 			d, probeErr := urltest.URLTest(oneCtx, testURL, target)
+			realTag := sgroup.RealTag(target, N.NetworkTCP)
 			mu.Lock()
 			defer mu.Unlock()
 			if probeErr != nil {
-				deleted = append(deleted, tTag)
+				deleted = append(deleted, realTag)
 				return nil, nil
 			}
 			delays[tTag] = d
-			stored[tTag] = &adapter.URLTestHistory{Time: time.Now(), Delay: d}
+			stored[realTag] = &adapter.URLTestHistory{Time: time.Now(), Delay: d}
 			return nil, nil
 		})
 	}
@@ -608,7 +627,7 @@ func reclaimOutboundAfterProbe(mgr adapter.OutboundManager, target adapter.Outbo
 	if !ok {
 		return
 	}
-	if defTag := defaultOutboundRealTag(mgr); defTag != "" && defTag == target.Tag() {
+	if defTag := defaultOutboundRealTag(mgr); defTag != "" && defTag == normalizeLogicalOutboundTag(mgr, target.Tag()) {
 		return
 	}
 	keeper.CloseIdleConnections()

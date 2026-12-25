@@ -1,0 +1,70 @@
+package tsubasa_test
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/shiyang1026/TsubasaX/core/outbound/tsubasa"
+)
+
+func TestSSOTURISubscriptionValidateAndFormatJSON(t *testing.T) {
+	const rawPin = "SHA-256:01:23:45:67:89:ab:cd:ef:0123456789abcdef0123456789abcdef0123456789abcdef"
+	const normPin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	uri := "tsubasa://my-secret@edge.example.com:443?transport=auto&obfs=tls&sni=edge.example.com&pin=" + rawPin + "#Tokyo-01"
+
+	parsedJSON, err := tsubasa.ParseURIJSON(uri)
+	require.NoError(t, err)
+
+	var node tsubasa.Node
+	require.NoError(t, json.Unmarshal(parsedJSON, &node))
+	assert.Equal(t, "Tokyo-01", node.Name)
+	assert.Equal(t, "edge.example.com:443", node.Server)
+	assert.Equal(t, "my-secret", node.Password)
+	assert.Equal(t, "auto", node.Transport)
+	assert.True(t, node.Obfs)
+	assert.Equal(t, "tls", node.ObfsPrefix)
+	assert.Equal(t, "edge.example.com", node.SNI)
+	assert.Equal(t, normPin, node.Pin)
+
+	validatedJSON, err := tsubasa.ValidateNodeJSON(parsedJSON)
+	require.NoError(t, err)
+	var validated tsubasa.Node
+	require.NoError(t, json.Unmarshal(validatedJSON, &validated))
+	assert.Equal(t, node, validated)
+
+	formattedJSON, err := tsubasa.FormatURIJSON(parsedJSON)
+	require.NoError(t, err)
+	var formatted tsubasa.FormatURIResponse
+	require.NoError(t, json.Unmarshal(formattedJSON, &formatted))
+	reparsed, err := tsubasa.ParseURI(formatted.URI)
+	require.NoError(t, err)
+	assert.Equal(t, node, reparsed)
+
+	subBody := base64.StdEncoding.EncodeToString([]byte(uri + "\n"))
+	subJSON, err := tsubasa.ParseSubscriptionJSON([]byte(subBody))
+	require.NoError(t, err)
+	var subResp tsubasa.SubscriptionNodesResponse
+	require.NoError(t, json.Unmarshal(subJSON, &subResp))
+	require.Len(t, subResp.Nodes, 1)
+	assert.Equal(t, node, subResp.Nodes[0])
+
+	// Reject incompatible look + transport combination in ValidateNodeJSON.
+	_, err = tsubasa.ValidateNodeJSON([]byte(`{
+		"name": "bad-look",
+		"server": "198.51.100.1:443",
+		"password": "secret",
+		"transport": "tcp",
+		"look": "tls",
+		"sni": "cdn.example.com"
+	}`))
+	require.Error(t, err)
+
+	// Reject malformed JSON.
+	_, err = tsubasa.FormatURIJSON([]byte(`{not-json`))
+	require.Error(t, err)
+}

@@ -8,6 +8,10 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	N "github.com/sagernet/sing/common/network"
+
+	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
 )
 
 type PathTelemetry struct {
@@ -97,12 +101,8 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 	}
 
 	snap.ChannelMode = sess.activeMode
-	switch {
-	case sess.streamClient != nil:
-		snap.ActiveTransport = sess.activeMode
-		// Upstream StreamClient completes X25519 + ML-KEM-768 upgrade before Start returns.
-		snap.Secured = true
-	case o.cfg.transport == TransportFakeTCP:
+	switch o.cfg.transport {
+	case TransportFakeTCP:
 		snap.ActiveTransport = TransportFakeTCP
 	default:
 		snap.ActiveTransport = TransportUDP
@@ -160,9 +160,7 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 		snap.MaxWire = st.MaxWire
 		snap.WindowLo = st.Window.Lo
 		snap.WindowHi = st.Window.Hi
-		if sess.streamClient == nil {
-			snap.Secured = st.Secured
-		}
+		snap.Secured = st.Secured
 
 		o.statsMu.Lock()
 		snap.BytesUp = o.archivedBytesUp
@@ -204,14 +202,12 @@ func TelemetryHandler(outbounds adapter.OutboundManager) http.Handler {
 		items := make([]OutboundTelemetry, 0)
 		if outbounds != nil {
 			for _, ob := range outbounds.Outbounds() {
-				tsOb, ok := ob.(*Outbound)
-				if !ok {
-					continue
+				if snap, ok := buildTelemetryEntry(ob, outbounds); ok {
+					if tagFilter != "" && snap.Tag != tagFilter {
+						continue
+					}
+					items = append(items, snap)
 				}
-				if tagFilter != "" && tsOb.Tag() != tagFilter {
-					continue
-				}
-				items = append(items, tsOb.Telemetry())
 			}
 		}
 		if tagFilter != "" && len(items) == 0 {
@@ -222,6 +218,48 @@ func TelemetryHandler(outbounds adapter.OutboundManager) http.Handler {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(TelemetryResponse{Outbounds: items})
 	})
+}
+
+func buildTelemetryEntry(ob adapter.Outbound, outbounds adapter.OutboundManager) (OutboundTelemetry, bool) {
+	if tsOb, ok := ob.(*Outbound); ok {
+		if logical, isPrimary := strings.CutSuffix(tsOb.Tag(), "::tsubasa"); isPrimary && logical != "" {
+			if parent, loaded := outbounds.Outbound(logical); loaded && controlapi.IsInternalNodeFallbackGroup(parent) {
+				if grp, isGrp := parent.(adapter.OutboundGroup); isGrp {
+					if selected := grp.Selected(N.NetworkTCP); selected != nil && selected.Tag() == logical+"::anytls" {
+						return OutboundTelemetry{
+							Tag:             logical,
+							ChannelMode:     C.TypeAnyTLS,
+							Transport:       TransportAuto,
+							ActiveTransport: C.TypeAnyTLS,
+							Quiesced:        false,
+							Secured:         true,
+							FallbackCount:   1,
+						}, true
+					}
+				}
+				snap := tsOb.Telemetry()
+				snap.Tag = logical
+				snap.Transport = TransportAuto
+				return snap, true
+			}
+		}
+		return tsOb.Telemetry(), true
+	}
+
+	if ob.Type() == C.TypeAnyTLS {
+		if strings.HasSuffix(ob.Tag(), "::anytls") {
+			return OutboundTelemetry{}, false
+		}
+		return OutboundTelemetry{
+			Tag:             ob.Tag(),
+			ChannelMode:     C.TypeAnyTLS,
+			Transport:       TransportTCP,
+			ActiveTransport: C.TypeAnyTLS,
+			Quiesced:        false,
+			Secured:         true,
+		}, true
+	}
+	return OutboundTelemetry{}, false
 }
 
 func writeJSONError(w http.ResponseWriter, code int, message string) {

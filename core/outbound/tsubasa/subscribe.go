@@ -120,7 +120,7 @@ func ParseURI(raw string) (Node, error) {
 	case "quic", "tls":
 		allowed := map[string][]string{
 			"quic": {TransportUDP, TransportAuto, TransportFakeTCPAuto},
-			"tls":  {TransportTCP, TransportFakeTCP},
+			"tls":  {TransportFakeTCP},
 		}[node.Look]
 		if node.SNI == "" {
 			return Node{}, fmt.Errorf("look=%s requires sni", node.Look)
