@@ -15,7 +15,7 @@ concurrency:
 jobs:
   scope:
     name: Detect changed scopes
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 5
     outputs:
       go: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go == 'true' }}
@@ -69,7 +69,7 @@ jobs:
     name: Lint GitHub Actions workflows
     needs: scope
     if: needs.scope.outputs.workflows == 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
@@ -86,7 +86,7 @@ jobs:
     name: Go lint, test and cross-build
     needs: scope
     if: needs.scope.outputs.go == 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 15
     env:
       CORE_TAGS: with_gvisor,with_quic,with_wireguard,with_clash_api,with_tsubasa,http2legacy,badlinkname,tfogo_checklinkname0
@@ -110,7 +110,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           mkdir -p "$cache_root/go-build" "$cache_root/go-mod" "$cache_root/golangci-lint"
           {
             printf 'GOCACHE=%s\n' "$cache_root/go-build"
@@ -167,7 +167,7 @@ jobs:
           go test -count=1 -tags "${CORE_TAGS},with_low_memory" -ldflags "$CORE_LDFLAGS" ./core/...
 
           CORE_TAGS_NO_TSUBASA="${CORE_TAGS//,with_tsubasa/}"
-          go build -tags "$CORE_TAGS_NO_TSUBASA" -ldflags "$CORE_LDFLAGS" ./core/cmd/oro-core ./core/liboro
+          go build -tags "$CORE_TAGS_NO_TSUBASA" -ldflags "$CORE_LDFLAGS" ./core/cmd/tsubasax-core ./core/libtsubasax
 
           go build ./pkg/logging/... ./server/...
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./pkg/logging/... ./server/...
@@ -182,35 +182,35 @@ jobs:
           fi
           bash deploy/scripts/build-server-artifacts.sh "${short_sha:-dev}" server/dist
           for arch in amd64 arm64; do
-            test -s "server/dist/oro-node-${short_sha:-dev}-linux-${arch}.tar.gz"
-            test -s "server/dist/oro-node-tsubasa-noncommercial-${short_sha:-dev}-linux-${arch}.tar.gz"
-            test -s "server/dist/oro-control-${short_sha:-dev}-linux-${arch}.tar.gz"
-            test -s "server/dist/oro-ctl-${short_sha:-dev}-linux-${arch}.tar.gz"
+            test -s "server/dist/tsubasax-node-${short_sha:-dev}-linux-${arch}.tar.gz"
+            test -s "server/dist/tsubasax-node-tsubasa-noncommercial-${short_sha:-dev}-linux-${arch}.tar.gz"
+            test -s "server/dist/tsubasax-control-${short_sha:-dev}-linux-${arch}.tar.gz"
+            test -s "server/dist/tsubasax-ctl-${short_sha:-dev}-linux-${arch}.tar.gz"
           done
           test -s "server/dist/install.sh"
           test -s "server/dist/SHA256SUMS"
           verify_dir="$(mktemp -d)"
-          tar -xzf "server/dist/oro-node-${short_sha:-dev}-linux-amd64.tar.gz" -C "$verify_dir"
-          tar -xzf "server/dist/oro-control-${short_sha:-dev}-linux-amd64.tar.gz" -C "$verify_dir"
-          tar -xzf "server/dist/oro-ctl-${short_sha:-dev}-linux-amd64.tar.gz" -C "$verify_dir"
-          "${verify_dir}/oro-node-${short_sha:-dev}-linux-amd64/oro-node" version --json
-          "${verify_dir}/oro-control-${short_sha:-dev}-linux-amd64/oro-control" version --json
-          "${verify_dir}/oro-ctl-${short_sha:-dev}-linux-amd64/oro-ctl" version --json
+          tar -xzf "server/dist/tsubasax-node-${short_sha:-dev}-linux-amd64.tar.gz" -C "$verify_dir"
+          tar -xzf "server/dist/tsubasax-control-${short_sha:-dev}-linux-amd64.tar.gz" -C "$verify_dir"
+          tar -xzf "server/dist/tsubasax-ctl-${short_sha:-dev}-linux-amd64.tar.gz" -C "$verify_dir"
+          "${verify_dir}/tsubasax-node-${short_sha:-dev}-linux-amd64/tsubasax-node" version --json
+          "${verify_dir}/tsubasax-control-${short_sha:-dev}-linux-amd64/tsubasax-control" version --json
+          "${verify_dir}/tsubasax-ctl-${short_sha:-dev}-linux-amd64/tsubasax-ctl" version --json
           rm -rf "$verify_dir"
 
           for target in linux/amd64 darwin/arm64 windows/amd64; do
-            (cd core && go run ./cmd/build-liboro -target desktop -platform "$target" -version "${short_sha:-dev}")
+            (cd core && go run ./cmd/build-libtsubasax -target desktop -platform "$target" -version "${short_sha:-dev}")
           done
-          test -s core/dist/oro-core-linux-amd64
-          test -s core/dist/oro-core-darwin-arm64
-          test -s core/dist/oro-core-windows-amd64.exe
-          ./core/dist/oro-core-linux-amd64 version -json
+          test -s core/dist/tsubasax-core-linux-amd64
+          test -s core/dist/tsubasax-core-darwin-arm64
+          test -s core/dist/tsubasax-core-windows-amd64.exe
+          ./core/dist/tsubasax-core-linux-amd64 version -json
 
   core-mobile-ios:
     name: Core iOS XCFramework and iOS app build
     needs: scope
     if: needs.scope.outputs.core_mobile == 'true' || needs.scope.outputs.apple == 'true'
-    runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
+    runs-on: ${{ vars.CI_MACOS_RUNNER || 'tsubasax-macos-arm64' }}
     timeout-minutes: 30
     env:
       GOMOBILE_VERSION: v0.1.13
@@ -234,7 +234,7 @@ jobs:
           RUNNER_ENV: ${{ runner.environment }}
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           gm_bin="$cache_root/tools/gomobile-${GOMOBILE_VERSION}/bin"
           mkdir -p "$gm_bin"
           if [ "$RUNNER_ENV" = "self-hosted" ]; then
@@ -259,15 +259,15 @@ jobs:
           fi
           printf '%s\n' "$gm_bin" >> "$GITHUB_PATH"
 
-      - name: Build and verify liboro.xcframework
+      - name: Build and verify libtsubasax.xcframework
         shell: bash
         run: |
           set -euo pipefail
           short_sha="${GITHUB_SHA:0:7}"
-          (cd core && go run ./cmd/build-liboro -target ios -platform ios,iossimulator -version "${short_sha:-dev}")
-          test -f core/dist/liboro.xcframework/Info.plist
-          ios_bin="$(find core/dist/liboro.xcframework -path '*/ios-arm64/Liboro.framework/Liboro' -size +0c)"
-          sim_bin="$(find core/dist/liboro.xcframework -path '*/ios-*-simulator/Liboro.framework/Liboro' -size +0c)"
+          (cd core && go run ./cmd/build-libtsubasax -target ios -platform ios,iossimulator -version "${short_sha:-dev}")
+          test -f core/dist/libtsubasax.xcframework/Info.plist
+          ios_bin="$(find core/dist/libtsubasax.xcframework -path '*/ios-arm64/Libtsubasax.framework/Libtsubasax' -size +0c)"
+          sim_bin="$(find core/dist/libtsubasax.xcframework -path '*/ios-*-simulator/Libtsubasax.framework/Libtsubasax' -size +0c)"
           test -n "$ios_bin"
           test -n "$sim_bin"
 
@@ -275,7 +275,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           xg_dir="$cache_root/tools/xcodegen-${XCODEGEN_VERSION}"
           if [ ! -x "$xg_dir/bin/xcodegen" ]; then
             mkdir -p "$cache_root/tools"
@@ -297,10 +297,10 @@ jobs:
           xcodegen --version
           (cd apple && xcodegen generate --spec project.yml)
 
-          derived_sim="${RUNNER_TEMP}/oro-ios-derived-sim"
+          derived_sim="${RUNNER_TEMP}/tsubasax-ios-derived-sim"
           xcodebuild build \
-            -project apple/OroProxy.xcodeproj \
-            -scheme OroProxy \
+            -project apple/TsubasaX.xcodeproj \
+            -scheme TsubasaX \
             -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$derived_sim" \
@@ -308,10 +308,10 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
-          derived_ios="${RUNNER_TEMP}/oro-ios-derived-device"
+          derived_ios="${RUNNER_TEMP}/tsubasax-ios-derived-device"
           xcodebuild build \
-            -project apple/OroProxy.xcodeproj \
-            -scheme OroProxy \
+            -project apple/TsubasaX.xcodeproj \
+            -scheme TsubasaX \
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$derived_ios" \
@@ -319,7 +319,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
-          app_bundle="${derived_ios}/Build/Products/Release-iphoneos/OroProxy.app"
+          app_bundle="${derived_ios}/Build/Products/Release-iphoneos/TsubasaX.app"
           ext_bundle="${app_bundle}/PlugIns/PacketTunnelExtension.appex"
           test -d "$app_bundle"
           test -d "$ext_bundle"
@@ -331,7 +331,7 @@ jobs:
     name: Core Android AAR build
     needs: scope
     if: needs.scope.outputs.core_mobile == 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 25
     env:
       GOMOBILE_VERSION: v0.1.13
@@ -433,7 +433,7 @@ jobs:
           SETUP_NDK: ${{ steps.setup_ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           gm_bin="$cache_root/tools/gomobile-${GOMOBILE_VERSION}/bin"
           mkdir -p "$gm_bin"
           if [ "$RUNNER_ENV" = "self-hosted" ]; then
@@ -462,15 +462,15 @@ jobs:
           fi
           printf '%s\n' "$gm_bin" >> "$GITHUB_PATH"
 
-      - name: Build and verify liboro.aar
+      - name: Build and verify libtsubasax.aar
         shell: bash
         run: |
           set -euo pipefail
           short_sha="${GITHUB_SHA:0:7}"
-          (cd core && go run ./cmd/build-liboro -target android -platform android -version "${short_sha:-dev}")
-          test -s core/dist/liboro.aar
-          aar_entries="$(unzip -Z1 core/dist/liboro.aar)"
-          for expected in AndroidManifest.xml classes.jar jni/arm64-v8a/liboro.so jni/armeabi-v7a/liboro.so jni/x86_64/liboro.so; do
+          (cd core && go run ./cmd/build-libtsubasax -target android -platform android -version "${short_sha:-dev}")
+          test -s core/dist/libtsubasax.aar
+          aar_entries="$(unzip -Z1 core/dist/libtsubasax.aar)"
+          for expected in AndroidManifest.xml classes.jar jni/arm64-v8a/libtsubasax.so jni/armeabi-v7a/libtsubasax.so jni/x86_64/libtsubasax.so; do
             grep -Fxq "$expected" <<< "$aar_entries"
           done
 
@@ -478,7 +478,7 @@ jobs:
     name: Rust check (linux-x64)
     needs: scope
     if: needs.scope.outputs.desktop == 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 25
     env:
       CARGO_TERM_COLOR: always
@@ -498,7 +498,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           mkdir -p "$cache_root/cargo-home/bin" "$cache_root/sccache"
           if [ -x "$cache_root/cargo-home/bin/sccache" ]; then
             "$cache_root/cargo-home/bin/sccache" --stop-server >/dev/null 2>&1 || true
@@ -565,7 +565,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $baseCache = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { $env:RUNNER_TEMP }
-          $cacheRoot = Join-Path (Join-Path $baseCache 'oro-proxy') $env:RUNNER_NAME
+          $cacheRoot = Join-Path (Join-Path $baseCache 'tsubasax') $env:RUNNER_NAME
           $cargoHome = Join-Path $cacheRoot 'cargo-home'
           $cargoBin = Join-Path $cargoHome 'bin'
           $sccacheDir = Join-Path $cacheRoot 'sccache'
@@ -615,7 +615,7 @@ jobs:
     name: Rust check (macos-arm64 helper & ipc)
     needs: scope
     if: needs.scope.outputs.desktop == 'true'
-    runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
+    runs-on: ${{ vars.CI_MACOS_RUNNER || 'tsubasax-macos-arm64' }}
     timeout-minutes: 25
     env:
       CARGO_TERM_COLOR: always
@@ -635,7 +635,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           mkdir -p "$cache_root/cargo-home/bin"
           printf '%s\n' "$cache_root/cargo-home/bin" >> "$GITHUB_PATH"
           printf 'CARGO_HOME=%s\n' "$cache_root/cargo-home" >> "$GITHUB_ENV"
@@ -645,21 +645,21 @@ jobs:
         with:
           workspaces: desktop
 
-      - name: Run macOS Clippy on oro-logging, oro-ipc and oro-helper
+      - name: Run macOS Clippy on tsubasax-logging, tsubasax-ipc and tsubasax-helper
         working-directory: desktop
-        run: cargo clippy -p oro-logging -p oro-ipc -p oro-helper --all-targets -- -D warnings
+        run: cargo clippy -p tsubasax-logging -p tsubasax-ipc -p tsubasax-helper --all-targets -- -D warnings
 
-      - name: Run macOS Rust tests on oro-logging, oro-ipc and oro-helper
+      - name: Run macOS Rust tests on tsubasax-logging, tsubasax-ipc and tsubasax-helper
         working-directory: desktop
         env:
           TMPDIR: /tmp
-        run: cargo test -p oro-logging -p oro-ipc -p oro-helper
+        run: cargo test -p tsubasax-logging -p tsubasax-ipc -p tsubasax-helper
 
   apple-check:
     name: Apple Swift format, lint, tests and macOS app build
     needs: scope
     if: needs.scope.outputs.apple == 'true'
-    runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
+    runs-on: ${{ vars.CI_MACOS_RUNNER || 'tsubasax-macos-arm64' }}
     timeout-minutes: 20
     env:
       SWIFTFORMAT_VERSION: '0.64.8'
@@ -674,7 +674,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           sf_dir="$cache_root/tools/swiftformat-${SWIFTFORMAT_VERSION}"
           sl_dir="$cache_root/tools/swiftlint-${SWIFTLINT_VERSION}"
           sl_cache="$cache_root/swiftlint-${SWIFTLINT_VERSION}"
@@ -754,7 +754,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m py_compile deploy/scripts/build-macos-dmg.py
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           xg_dir="$cache_root/tools/xcodegen-${XCODEGEN_VERSION}"
           if [ ! -x "$xg_dir/bin/xcodegen" ]; then
             mkdir -p "$cache_root/tools"
@@ -774,10 +774,10 @@ jobs:
           export PATH="$xg_dir/bin:$PATH"
           (cd apple && xcodegen generate --spec project-macos.yml)
 
-          derived_mac="${RUNNER_TEMP}/oro-macos-derived"
+          derived_mac="${RUNNER_TEMP}/tsubasax-macos-derived"
           xcodebuild build \
-            -project apple/OroProxyMac.xcodeproj \
-            -scheme OroProxyMac \
+            -project apple/TsubasaXMac.xcodeproj \
+            -scheme TsubasaXMac \
             -configuration Debug \
             -destination 'platform=macOS,arch=arm64' \
             -derivedDataPath "$derived_mac" \
@@ -794,7 +794,7 @@ jobs:
     name: Android Kotlin checks
     needs: scope
     if: needs.scope.outputs.android == 'true'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -827,7 +827,7 @@ jobs:
       - apple-check
       - android-check
     if: ${{ always() && !cancelled() }}
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 5
     steps:
       - name: Evaluate upstream job outcomes

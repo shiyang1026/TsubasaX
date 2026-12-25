@@ -159,7 +159,7 @@ func TestJSONOutputRedactsSecretsErrorsGroupsAndPreservesCallerSource(t *testing
 		Format:    logging.FormatAuto,
 		Level:     slog.LevelInfo,
 		AddSource: true,
-		Component: "oro-core",
+		Component: "tsubasax-core",
 	})
 	require.NoError(t, err)
 
@@ -199,7 +199,7 @@ func TestJSONOutputRedactsSecretsErrorsGroupsAndPreservesCallerSource(t *testing
 		assert.NotContains(t, raw, leaked)
 	}
 
-	assert.Equal(t, "oro-core", record["component"])
+	assert.Equal(t, "tsubasax-core", record["component"])
 	assert.Equal(t, "jp-tokyo-01", record["node_id"])
 	assert.Equal(t, logging.RedactedPlaceholder, record["psk"])
 	assert.Equal(t, logging.RedactedPlaceholder, record["subToken"])
@@ -220,7 +220,7 @@ func TestDynamicLevelAndPrettyMode(t *testing.T) {
 		Level:     slog.LevelWarn,
 		AddSource: false,
 		NoColor:   true,
-		Component: "oro-node",
+		Component: "tsubasax-node",
 	})
 	require.NoError(t, err)
 
@@ -284,7 +284,7 @@ func TestRedactURIEdgeCases(t *testing.T) {
 		},
 		{
 			name:  "subscription path token redacted",
-			input: `Get "https://control.example.com/sub/oros_123456_secretvalue?format=base64": dial tcp timeout`,
+			input: `Get "https://control.example.com/sub/tsxs_123456_secretvalue?format=base64": dial tcp timeout`,
 			want:  `Get "https://control.example.com/sub/[REDACTED]?format=base64": dial tcp timeout`,
 		},
 	}

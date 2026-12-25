@@ -51,7 +51,7 @@ func TestDownloadAndVerifyChecksumAndRollbackBackup(t *testing.T) {
 		case "/bin":
 			_, _ = w.Write(payload)
 		case "/sums":
-			_, _ = w.Write([]byte(sumHex + "  oro-node-v2-linux-amd64\n"))
+			_, _ = w.Write([]byte(sumHex + "  tsubasax-node-v2-linux-amd64\n"))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -62,7 +62,7 @@ func TestDownloadAndVerifyChecksumAndRollbackBackup(t *testing.T) {
 	require.NoError(t, err)
 	parsed, err := system.ParseChecksums(rawSums)
 	require.NoError(t, err)
-	assert.Equal(t, sumHex, parsed["oro-node-v2-linux-amd64"])
+	assert.Equal(t, sumHex, parsed["tsubasax-node-v2-linux-amd64"])
 
 	dir := t.TempDir()
 	staged := filepath.Join(dir, "staged-bin")
@@ -81,7 +81,7 @@ func TestDownloadAndVerifyChecksumAndRollbackBackup(t *testing.T) {
 	assert.Contains(t, err.Error(), "insecure plain http")
 
 	// Replace with backup and verify rollback restores v1, then cleanup removes .bak.
-	target := filepath.Join(dir, "oro-node")
+	target := filepath.Join(dir, "tsubasax-node")
 	require.NoError(t, os.WriteFile(target, []byte("old-v1"), 0o755))
 
 	rollback, cleanup, err := system.ReplaceBinaryWithBackup(staged, target, 0o755)
@@ -106,21 +106,21 @@ func TestDownloadAndVerifyChecksumAndRollbackBackup(t *testing.T) {
 func TestRenderSystemdUnitsIncludeHardeningDirectives(t *testing.T) {
 	mainUnit := system.RenderMainService(system.MainUnitOptions{
 		TsubasaBin:     "/usr/local/bin/tsubasa-tun",
-		ServerTOMLPath: "/etc/oro-node/server.toml",
+		ServerTOMLPath: "/etc/tsubasax-node/server.toml",
 		GoMemLimit:     "307MiB",
 	})
 	assert.Contains(t, mainUnit, `Environment="GOMEMLIMIT=307MiB"`)
-	assert.Contains(t, mainUnit, "RuntimeDirectory=oro-node")
+	assert.Contains(t, mainUnit, "RuntimeDirectory=tsubasax-node")
 	assert.Contains(t, mainUnit, "RuntimeDirectoryMode=0750")
 	assert.Contains(t, mainUnit, "ProtectSystem=strict")
 	assert.Contains(t, mainUnit, "ProtectKernelTunables=yes")
 	assert.Contains(t, mainUnit, "DeviceAllow=/dev/net/tun rw")
 	assert.Contains(t, mainUnit, "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE")
 
-	nftUnit := system.RenderNFTService("/usr/sbin/nft", "/etc/oro-node/nftables.nft", "oro_node")
+	nftUnit := system.RenderNFTService("/usr/sbin/nft", "/etc/tsubasax-node/nftables.nft", "tsubasax_node")
 	assert.Contains(t, nftUnit, "Type=oneshot")
 	assert.Contains(t, nftUnit, "RemainAfterExit=yes")
-	assert.Contains(t, nftUnit, "ExecStop=-/usr/sbin/nft delete table inet oro_node")
+	assert.Contains(t, nftUnit, "ExecStop=-/usr/sbin/nft delete table inet tsubasax_node")
 
 	timer := system.RenderRenewTimer()
 	assert.Contains(t, timer, "RandomizedDelaySec=1h")

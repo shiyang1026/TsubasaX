@@ -64,7 +64,7 @@ func Run(ctx context.Context, opts Options) error {
 
 	cfg, err := config.Load(paths.NodeJSONPath())
 	if err != nil {
-		return fmt.Errorf("load node config (run `oro-node install --mode docker` first): %w", err)
+		return fmt.Errorf("load node config (run `tsubasax-node install --mode docker` first): %w", err)
 	}
 
 	if !opts.SkipIPForwardCheck {

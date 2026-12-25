@@ -1,0 +1,10 @@
+[Unit]
+Description=TsubasaX Node ACME Certificate Renewal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tsubasax-node cert renew --config-dir /etc/tsubasax-node --state-dir /var/lib/tsubasax-node --log-format json
+NoNewPrivileges=yes
+PrivateTmp=yes

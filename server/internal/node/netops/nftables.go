@@ -10,10 +10,10 @@ import (
 	"github.com/shiyang1026/TsubasaX/server/internal/node/system"
 )
 
-const NFTTableName = "oro_node"
+const NFTTableName = "tsubasax_node"
 
-// RenderNFTables generates a standalone inet table for oro-node that coexists with
-// Docker, UFW, and firewalld. It uses `table inet oro_node; delete table inet oro_node`
+// RenderNFTables generates a standalone inet table for tsubasax-node that coexists with
+// Docker, UFW, and firewalld. It uses `table inet tsubasax_node; delete table inet tsubasax_node`
 // before re-creating the table so reloads are atomic and idempotent across all nftables
 // versions (including nft < 1.0.7 where `destroy table` is unavailable).
 func RenderNFTables(cfg config.NodeConfig) (string, error) {
@@ -37,7 +37,7 @@ func RenderNFTables(cfg config.NodeConfig) (string, error) {
 
 	var b strings.Builder
 	b.WriteString("#!/usr/sbin/nft -f\n")
-	b.WriteString("# Managed by oro-node. Isolated table: never flushes host ruleset.\n")
+	b.WriteString("# Managed by tsubasax-node. Isolated table: never flushes host ruleset.\n")
 	fmt.Fprintf(&b, "table inet %s\n", NFTTableName)
 	fmt.Fprintf(&b, "delete table inet %s\n\n", NFTTableName)
 	fmt.Fprintf(&b, "table inet %s {\n", NFTTableName)

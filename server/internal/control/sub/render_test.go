@@ -26,7 +26,7 @@ func TestRenderPlainBase64FilterAndETag(t *testing.T) {
 			TCPPort:    443,
 			TLSMode:    nodeconfig.TLSModeSelfSigned,
 			TLSPin:     pin,
-			SNI:        "la.oro.local",
+			SNI:        "la.tsubasax.local",
 			Obfs:       true,
 			ObfsPrefix: "tls",
 		},
@@ -87,7 +87,7 @@ func TestRenderPlainBase64FilterAndETag(t *testing.T) {
 	u1, err := url.Parse(lines[1])
 	require.NoError(t, err)
 	require.Equal(t, pin, u1.Query().Get("pin"))
-	require.Equal(t, "la.oro.local", u1.Query().Get("sni"))
+	require.Equal(t, "la.tsubasax.local", u1.Query().Get("sni"))
 	require.Equal(t, "US-LA", u1.Fragment)
 
 	// Base64 output decodes back to exact plain output.

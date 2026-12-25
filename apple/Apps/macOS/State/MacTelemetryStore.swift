@@ -1,7 +1,7 @@
 import Foundation
 import Observation
-import OroDesktopCore
-import OroShared
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 // Isolated 1Hz telemetry store so oscilloscope ticks and menu bar speeds never trigger
 // SwiftUI body recomputation in Rules, Policies, Connections, Logs, or Settings views.

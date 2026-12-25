@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct ConnectionDetailSheet: View {
     @Environment(AppState.self) private var appState
@@ -40,28 +40,28 @@ struct ConnectionDetailSheet: View {
                             .multilineTextAlignment(.center)
                             .textSelection(.enabled)
                         HStack(spacing: 6) {
-                            OroCapabilityBadge(
+                            TsubasaXCapabilityBadge(
                                 conn.network.uppercased(),
-                                tint: OroPalette.downloadChart(for: colorScheme)
+                                tint: TsubasaXPalette.downloadChart(for: colorScheme)
                             )
-                            OroCapabilityBadge(
+                            TsubasaXCapabilityBadge(
                                 OutboundDisplayName.displayName(for: conn.primaryOutbound),
-                                tint: OroPalette.brand(for: colorScheme)
+                                tint: TsubasaXPalette.brand(for: colorScheme)
                             )
                         }
                     }
-                    .padding(.top, OroSpacing.sm)
+                    .padding(.top, TsubasaXSpacing.sm)
 
-                    HStack(spacing: OroSpacing.sm) {
+                    HStack(spacing: TsubasaXSpacing.sm) {
                         actionTile(
                             title: "代理",
                             symbol: "arrow.up.right",
-                            tint: OroPalette.brand(for: colorScheme),
+                            tint: TsubasaXPalette.brand(for: colorScheme),
                             isDisabled: !hasTarget
                         ) {
                             appState.addQuickDomainRule(
                                 host: targetHost,
-                                outbound: OroConstants.groupDefault,
+                                outbound: TsubasaXConstants.groupDefault,
                                 reject: false
                             )
                             dismiss()
@@ -69,12 +69,12 @@ struct ConnectionDetailSheet: View {
                         actionTile(
                             title: "直连",
                             symbol: "arrow.forward",
-                            tint: OroPalette.connected(for: colorScheme),
+                            tint: TsubasaXPalette.connected(for: colorScheme),
                             isDisabled: !hasTarget
                         ) {
                             appState.addQuickDomainRule(
                                 host: targetHost,
-                                outbound: OroConstants.outboundDirect,
+                                outbound: TsubasaXConstants.outboundDirect,
                                 reject: false
                             )
                             dismiss()
@@ -82,12 +82,12 @@ struct ConnectionDetailSheet: View {
                         actionTile(
                             title: "拦截",
                             symbol: "hand.raised.fill",
-                            tint: OroPalette.danger(for: colorScheme),
+                            tint: TsubasaXPalette.danger(for: colorScheme),
                             isDisabled: !hasTarget
                         ) {
                             appState.addQuickDomainRule(
                                 host: targetHost,
-                                outbound: OroConstants.outboundBlock,
+                                outbound: TsubasaXConstants.outboundBlock,
                                 reject: true
                             )
                             dismiss()
@@ -105,8 +105,8 @@ struct ConnectionDetailSheet: View {
                         }
                     }
 
-                    OroSurfaceCard {
-                        HStack(spacing: OroSpacing.lg) {
+                    TsubasaXSurfaceCard {
+                        HStack(spacing: TsubasaXSpacing.lg) {
                             statBlock(
                                 label: "下载",
                                 value: ByteRateFormatter.formatDecimalBytes(UInt64(max(0, conn.download)))
@@ -118,7 +118,7 @@ struct ConnectionDetailSheet: View {
                         }
                     }
 
-                    OroSurfaceCard(padding: 0) {
+                    TsubasaXSurfaceCard(padding: 0) {
                         VStack(spacing: 0) {
                             detailRow("策略", OutboundDisplayName.displayName(for: conn.primaryOutbound))
                             Divider().padding(.leading, 16)
@@ -130,10 +130,10 @@ struct ConnectionDetailSheet: View {
                         }
                     }
                 }
-                .padding(.horizontal, OroSpacing.lg)
-                .padding(.bottom, OroSpacing.xl)
+                .padding(.horizontal, TsubasaXSpacing.lg)
+                .padding(.bottom, TsubasaXSpacing.xl)
             }
-            .background(OroPalette.canvasBackground(for: colorScheme))
+            .background(TsubasaXPalette.canvasBackground(for: colorScheme))
             .navigationTitle("连接详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -164,11 +164,11 @@ struct ConnectionDetailSheet: View {
             .frame(maxWidth: .infinity, minHeight: 54)
             .padding(.vertical, 8)
             .background(
-                OroPalette.cardSurface(for: colorScheme),
-                in: RoundedRectangle(cornerRadius: OroRadius.tile, style: .continuous)
+                TsubasaXPalette.cardSurface(for: colorScheme),
+                in: RoundedRectangle(cornerRadius: TsubasaXRadius.tile, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: OroRadius.tile, style: .continuous)
+                RoundedRectangle(cornerRadius: TsubasaXRadius.tile, style: .continuous)
                     .strokeBorder(
                         colorScheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.04),
                         lineWidth: 0.5
@@ -176,7 +176,7 @@ struct ConnectionDetailSheet: View {
             )
             .opacity(isDisabled ? 0.5 : 1)
         }
-        .buttonStyle(OroCardPressButtonStyle())
+        .buttonStyle(TsubasaXCardPressButtonStyle())
         .disabled(isDisabled)
     }
 
@@ -205,7 +205,7 @@ struct ConnectionDetailSheet: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
-        .padding(.horizontal, OroSpacing.lg)
+        .padding(.horizontal, TsubasaXSpacing.lg)
         .padding(.vertical, 12)
     }
 }

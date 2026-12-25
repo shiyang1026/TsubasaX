@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct RuleEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -11,7 +11,7 @@ struct RuleEditorSheet: View {
 
     @State private var kind: RuleMatcherKind = .domainSuffix
     @State private var pattern = ""
-    @State private var outbound = OroConstants.groupDefault
+    @State private var outbound = TsubasaXConstants.groupDefault
     @State private var reject = false
     @State private var note = ""
     @State private var errorMessage: String?
@@ -43,7 +43,7 @@ struct RuleEditorSheet: View {
 
                 if let errorMessage {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: errorMessage)
+                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }

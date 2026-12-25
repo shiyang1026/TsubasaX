@@ -1,7 +1,7 @@
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 struct OverviewView: View {
     @Environment(\.colorScheme) private var scheme
@@ -168,7 +168,7 @@ extension OverviewView {
         if appState.isActive {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 11))
-                .foregroundStyle(OroPalette.statusColor(for: appState.lifecycleState, colorScheme: scheme))
+                .foregroundStyle(TsubasaXPalette.statusColor(for: appState.lifecycleState, colorScheme: scheme))
         } else {
             Circle()
                 .fill(appState.isTransitioning ? MacPalette.brand(scheme) : MacPalette.tertiaryText(scheme))
@@ -197,7 +197,7 @@ extension OverviewView {
             MacPalette.subtleFill(scheme)
         }
         let iconColor: Color = if isActive {
-            scheme == .dark ? OroPalette.powerIconOnWhite() : .white
+            scheme == .dark ? TsubasaXPalette.powerIconOnWhite() : .white
         } else {
             canStart ? .white : MacPalette.tertiaryText(scheme)
         }
@@ -227,7 +227,7 @@ extension OverviewView {
             }
             .contentShape(Circle())
         }
-        .buttonStyle(OroPowerButtonStyle())
+        .buttonStyle(TsubasaXPowerButtonStyle())
         .disabled(appState.isTransitioning || (!isActive && !canStart))
         .help(isActive ? "停止代理 (⌘K)" : "启动代理 (⌘K)")
         .accessibilityLabel(isActive ? "停止代理" : "启动代理")

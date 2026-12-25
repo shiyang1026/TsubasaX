@@ -12,7 +12,7 @@ import (
 	"github.com/shiyang1026/TsubasaX/server/internal/node/system"
 )
 
-const ufwManagedComment = "oro-node"
+const ufwManagedComment = "tsubasax-node"
 
 func DetectFirewall(ctx context.Context, runner system.Runner) string {
 	if runner == nil {
@@ -496,7 +496,7 @@ func OpenACMEChallengePort(ctx context.Context, runner system.Runner, backend st
 		if ParseUFWAddedRules(res.Stdout)[rule].Present {
 			return func() {}, nil
 		}
-		if _, aerr := runner.Run(ctx, "ufw", "allow", portSpec, "comment", "oro-node-acme"); aerr != nil {
+		if _, aerr := runner.Run(ctx, "ufw", "allow", portSpec, "comment", "tsubasax-node-acme"); aerr != nil {
 			return nil, fmt.Errorf("open ufw port %s for acme: %w", portSpec, aerr)
 		}
 		return func() {

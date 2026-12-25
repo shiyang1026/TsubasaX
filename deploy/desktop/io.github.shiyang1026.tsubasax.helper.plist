@@ -5,17 +5,17 @@
     <key>Label</key>
     <string>io.github.shiyang1026.tsubasax.helper</string>
     <key>BundleProgram</key>
-    <string>Contents/Library/HelperTools/oro-helper</string>
+    <string>Contents/Library/HelperTools/tsubasax-helper</string>
     <key>ProgramArguments</key>
     <array>
-        <string>Contents/Library/HelperTools/oro-helper</string>
+        <string>Contents/Library/HelperTools/tsubasax-helper</string>
         <string>--service</string>
         <string>--endpoint</string>
-        <string>/var/run/oro-proxy/oro-helper.sock</string>
+        <string>/var/run/tsubasax/tsubasax-helper.sock</string>
         <string>--state-dir</string>
-        <string>/Library/Application Support/OroProxy/state</string>
+        <string>/Library/Application Support/TsubasaX/state</string>
         <string>--allowed-root</string>
-        <string>/Library/Application Support/OroProxy</string>
+        <string>/Library/Application Support/TsubasaX</string>
         <string>--log-format</string>
         <string>json</string>
     </array>
@@ -31,6 +31,6 @@
         <string>io.github.shiyang1026.tsubasax</string>
     </array>
     <key>StandardErrorPath</key>
-    <string>/Library/Logs/OroProxy/oro-helper.log</string>
+    <string>/Library/Logs/TsubasaX/tsubasax-helper.log</string>
 </dict>
 </plist>

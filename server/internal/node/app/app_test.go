@@ -68,10 +68,10 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (system
 		return system.CommandResult{}, nil
 	case line == "nft list tables":
 		if f.nftActive {
-			return system.CommandResult{Stdout: "table inet oro_node\n"}, nil
+			return system.CommandResult{Stdout: "table inet tsubasax_node\n"}, nil
 		}
 		return system.CommandResult{}, nil
-	case line == "nft delete table inet oro_node":
+	case line == "nft delete table inet tsubasax_node":
 		f.nftActive = false
 		return system.CommandResult{}, nil
 	case name == "systemctl" && len(args) >= 3 && args[0] == "enable" && args[2] == system.UnitMainService:
@@ -109,10 +109,10 @@ func newTestApp(t *testing.T, runner *fakeRunner) (*app.App, string) {
 	t.Helper()
 	root := t.TempDir()
 	tsBin := filepath.Join(root, "tsubasa-tun")
-	oroBin := filepath.Join(root, "oro-node")
+	nodeBin := filepath.Join(root, "tsubasax-node")
 	tunDev := filepath.Join(root, "tun")
 	require.NoError(t, os.WriteFile(tsBin, []byte("tsubasa-v1"), 0o755))
-	require.NoError(t, os.WriteFile(oroBin, []byte("oro-v1"), 0o755))
+	require.NoError(t, os.WriteFile(nodeBin, []byte("node-v1"), 0o755))
 	require.NoError(t, os.WriteFile(tunDev, []byte{}, 0o600))
 
 	a := app.New(config.Paths{
@@ -120,10 +120,10 @@ func newTestApp(t *testing.T, runner *fakeRunner) (*app.App, string) {
 		StateDir:  filepath.Join(root, "var"),
 	}, nil)
 	a.SystemdDir = filepath.Join(root, "systemd")
-	a.SysctlPath = filepath.Join(root, "sysctl.d", "99-oro-node.conf")
-	a.ModulesLoadPath = filepath.Join(root, "modules-load.d", "oro-node.conf")
+	a.SysctlPath = filepath.Join(root, "sysctl.d", "99-tsubasax-node.conf")
+	a.ModulesLoadPath = filepath.Join(root, "modules-load.d", "tsubasax-node.conf")
 	a.LicenseDir = filepath.Join(root, "licenses")
-	a.OroNodeBin = oroBin
+	a.NodeBin = nodeBin
 	a.Runner = runner
 	a.TotalRAMBytes = func() uint64 { return 512 * 1024 * 1024 }
 	a.BBRAvailable = func() bool { return true }
@@ -141,7 +141,7 @@ func buildTestBundleTarGz(t *testing.T, files map[string][]byte) []byte {
 	tw := tar.NewWriter(gz)
 	for name, content := range files {
 		hdr := &tar.Header{
-			Name:     "oro-node-tsubasa-noncommercial-v0.2.0-linux-amd64/" + name,
+			Name:     "tsubasax-node-tsubasa-noncommercial-v0.2.0-linux-amd64/" + name,
 			Mode:     0o755,
 			Size:     int64(len(content)),
 			Typeflag: tar.TypeReg,
@@ -226,7 +226,7 @@ func TestInstallLifecycleStatusDoctorPeersLinkAndIdempotentUninstall(t *testing.
 func TestInstallRollsBackCompletelyOnSystemdStartFailure(t *testing.T) {
 	runner := &fakeRunner{
 		ufwActive:   true,
-		failOnMatch: "enable --now oro-node.service",
+		failOnMatch: "enable --now tsubasax-node.service",
 	}
 	a, tsBin := newTestApp(t, runner)
 
@@ -392,7 +392,7 @@ func TestReinstallFailureRollsBackBeforeRestartingPriorService(t *testing.T) {
 	require.NoError(t, err)
 
 	// Reinstall fails after restarting the service: rollback must restore files/nftables
-	// and restart the original service LAST without disabling oro-node or removing nftables.
+	// and restart the original service LAST without disabling tsubasax-node or removing nftables.
 	runner.calls = nil
 	runner.svcCrashLoop = true
 	runner.svcActive = true
@@ -424,11 +424,11 @@ func TestReinstallFailureRollsBackBeforeRestartingPriorService(t *testing.T) {
 	lastDaemonReload := -1
 	lastRestart := -1
 	for i, call := range runner.calls {
-		assert.NotContains(t, call, "disable --now oro-node.service")
+		assert.NotContains(t, call, "disable --now tsubasax-node.service")
 		if call == "systemctl daemon-reload" {
 			lastDaemonReload = i
 		}
-		if call == "systemctl restart oro-node.service" {
+		if call == "systemctl restart tsubasax-node.service" {
 			lastRestart = i
 		}
 	}
@@ -516,17 +516,17 @@ func TestUpgradeVerifiesChecksumsAndRollsBackOnUnhealthyService(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	oroV2 := []byte("oro-v2-binary")
+	nodeV2 := []byte("node-v2-binary")
 	tsV2 := []byte("tsubasa-v2-binary")
 	bundleBytes := buildTestBundleTarGz(t, map[string][]byte{
-		"oro-node":                 oroV2,
+		"tsubasax-node":            nodeV2,
 		"tsubasa-tun":              tsV2,
 		"LICENSE":                  []byte("PolyForm-Noncommercial-1.0.0"),
 		"NOTICE":                   []byte("Required Notice: Copyright 2026 AFK-in-RL"),
 		"THIRD-PARTY-LICENSES.txt": []byte("Go stdlib"),
 	})
 	bundleSum := sha256.Sum256(bundleBytes)
-	bundleName := "oro-node-tsubasa-noncommercial-v0.2.0-linux-amd64.tar.gz"
+	bundleName := "tsubasax-node-tsubasa-noncommercial-v0.2.0-linux-amd64.tar.gz"
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -542,16 +542,16 @@ func TestUpgradeVerifiesChecksumsAndRollsBackOnUnhealthyService(t *testing.T) {
 	a.HTTPClient = srv.Client()
 
 	// Inject service restart failure -> binaries must roll back to v1!
-	runner.failOnMatch = "systemctl restart oro-node.service"
+	runner.failOnMatch = "systemctl restart tsubasax-node.service"
 	_, err = a.Upgrade(context.Background(), app.UpgradeOptions{
 		Version:        "v0.2.0",
 		ReleaseBaseURL: srv.URL,
 		Arch:           "amd64",
 	})
 	require.Error(t, err)
-	gotOro, _ := os.ReadFile(a.OroNodeBin)
+	gotNode, _ := os.ReadFile(a.NodeBin)
 	gotTS, _ := os.ReadFile(tsBin)
-	assert.Equal(t, []byte("oro-v1"), gotOro)
+	assert.Equal(t, []byte("node-v1"), gotNode)
 	assert.Equal(t, []byte("tsubasa-v1"), gotTS)
 
 	// Clear injected failure -> upgrade succeeds, installs license notices, and cleans up .bak.
@@ -563,11 +563,11 @@ func TestUpgradeVerifiesChecksumsAndRollsBackOnUnhealthyService(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "v0.2.0", upRes.Version)
-	gotOro, _ = os.ReadFile(a.OroNodeBin)
+	gotNode, _ = os.ReadFile(a.NodeBin)
 	gotTS, _ = os.ReadFile(tsBin)
-	assert.Equal(t, oroV2, gotOro)
+	assert.Equal(t, nodeV2, gotNode)
 	assert.Equal(t, tsV2, gotTS)
-	_, bakErr := os.Stat(a.OroNodeBin + ".bak")
+	_, bakErr := os.Stat(a.NodeBin + ".bak")
 	assert.True(t, errors.Is(bakErr, os.ErrNotExist))
 	_, licErr := os.Stat(filepath.Join(a.LicenseDir, "NOTICE"))
 	require.NoError(t, licErr)
@@ -610,8 +610,8 @@ func TestCertRenewTLSALPN01RestoresServiceOnCancelledContext(t *testing.T) {
 	runner.mu.Lock()
 	calls = append([]string(nil), runner.calls...)
 	runner.mu.Unlock()
-	assert.Contains(t, calls, "systemctl stop oro-node.service")
-	assert.Contains(t, calls, "systemctl start oro-node.service")
+	assert.Contains(t, calls, "systemctl stop tsubasax-node.service")
+	assert.Contains(t, calls, "systemctl start tsubasax-node.service")
 }
 
 func TestBBRAndHotReload(t *testing.T) {
@@ -706,7 +706,7 @@ func TestBBRAndHotReload(t *testing.T) {
 	runner.mu.Lock()
 	afterHotCalls := append([]string(nil), runner.calls...)
 	runner.mu.Unlock()
-	assert.NotContains(t, afterHotCalls, "systemctl restart oro-node.service")
+	assert.NotContains(t, afterHotCalls, "systemctl restart tsubasax-node.service")
 
 	// When the control endpoint returns an error, PeersRevoke falls back to systemctl restart.
 	reloadStatus.Store(http.StatusInternalServerError)
@@ -715,7 +715,7 @@ func TestBBRAndHotReload(t *testing.T) {
 	runner.mu.Lock()
 	afterFallbackCalls := append([]string(nil), runner.calls...)
 	runner.mu.Unlock()
-	assert.Contains(t, afterFallbackCalls, "systemctl restart oro-node.service")
+	assert.Contains(t, afterFallbackCalls, "systemctl restart tsubasax-node.service")
 
 	// Cancelled caller context must return context.Canceled without falling back to systemctl restart.
 	runner.mu.Lock()
@@ -728,7 +728,7 @@ func TestBBRAndHotReload(t *testing.T) {
 	runner.mu.Lock()
 	afterCancelCalls := append([]string(nil), runner.calls...)
 	runner.mu.Unlock()
-	assert.NotContains(t, afterCancelCalls, "systemctl restart oro-node.service")
+	assert.NotContains(t, afterCancelCalls, "systemctl restart tsubasax-node.service")
 
 	// Uninstall cleans up modules-load.d file alongside sysctl.
 	require.NoError(t, a.Uninstall(context.Background(), true))

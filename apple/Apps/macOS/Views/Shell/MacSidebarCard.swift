@@ -1,7 +1,7 @@
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 struct MacSidebarCard: View {
     @Environment(\.colorScheme) private var scheme
@@ -86,7 +86,7 @@ struct MacSidebarCard: View {
     private var statusDotColor: Color {
         appState.lifecycleState == .disconnected
             ? MacPalette.tertiaryText(scheme)
-            : OroPalette.statusColor(for: appState.lifecycleState, colorScheme: scheme)
+            : TsubasaXPalette.statusColor(for: appState.lifecycleState, colorScheme: scheme)
     }
 
     private var statusSubtitle: String {

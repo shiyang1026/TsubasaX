@@ -269,7 +269,7 @@ func Render(list []Peer) ([]byte, error) {
 		return nil, err
 	}
 	var b strings.Builder
-	b.WriteString("# Managed by oro-node. Do not edit manually; use `oro-node peers`.\n")
+	b.WriteString("# Managed by tsubasax-node. Do not edit manually; use `tsubasax-node peers`.\n")
 	for _, p := range list {
 		b.WriteByte('\n')
 		b.WriteByte('[')

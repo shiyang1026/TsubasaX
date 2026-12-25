@@ -693,7 +693,7 @@ func TestInteropTCPStreamsBBRThroughMixedInboundAndTelemetry(t *testing.T) {
 	conn := socks5Dial(t, fmt.Sprintf("127.0.0.1:%d", mixedPort), "echo.interop.test", 80)
 	defer conn.Close()
 
-	payload := bytes.Repeat([]byte("oro-proxy-tsubasa-streams-bbr-"), 2048)
+	payload := bytes.Repeat([]byte("tsubasax-tsubasa-streams-bbr-"), 2048)
 	errCh := make(chan error, 1)
 	go func() {
 		_, werr := conn.Write(payload)

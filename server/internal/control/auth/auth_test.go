@@ -41,14 +41,14 @@ func TestTokenGenerateParseAndVerify(t *testing.T) {
 
 	_, ok = ParseToken("invalid-token")
 	require.False(t, ok)
-	_, ok = ParseToken("oros_id_short")
+	_, ok = ParseToken("tsxs_id_short")
 	require.False(t, ok)
 }
 
 func TestSanitizeLogPath(t *testing.T) {
-	require.Equal(t, "/sub/[REDACTED]", SanitizeLogPath("/sub/oros_123456_secretvalue"))
-	require.Equal(t, "/sub/[REDACTED]", SanitizeLogPath("//sub/oros_123456_secretvalue"))
-	require.Equal(t, "/sub/[REDACTED]", SanitizeLogPath("/./SUB/oros_123456_secretvalue"))
+	require.Equal(t, "/sub/[REDACTED]", SanitizeLogPath("/sub/tsxs_123456_secretvalue"))
+	require.Equal(t, "/sub/[REDACTED]", SanitizeLogPath("//sub/tsxs_123456_secretvalue"))
+	require.Equal(t, "/sub/[REDACTED]", SanitizeLogPath("/./SUB/tsxs_123456_secretvalue"))
 	require.Equal(t, "/api/v1/nodes", SanitizeLogPath("/api/v1/nodes"))
 }
 

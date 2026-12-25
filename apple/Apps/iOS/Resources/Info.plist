@@ -49,10 +49,10 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描节点或订阅二维码以快速导入配置</string>
-	<key>OROAppGroupID</key>
-	<string>$(ORO_APP_GROUP_ID)</string>
-	<key>OROTunnelBundleID</key>
-	<string>$(ORO_TUNNEL_BUNDLE_ID)</string>
+	<key>TsubasaXAppGroupID</key>
+	<string>$(TSUBASAX_APP_GROUP_ID)</string>
+	<key>TsubasaXTunnelBundleID</key>
+	<string>$(TSUBASAX_TUNNEL_BUNDLE_ID)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

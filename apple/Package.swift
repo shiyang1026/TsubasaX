@@ -3,7 +3,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "OroApple",
+    name: "TsubasaXApple",
     defaultLocalization: "zh-Hans",
     platforms: [
         .iOS(.v17),
@@ -11,50 +11,50 @@ let package = Package(
     ],
     products: [
         .library(
-            name: "OroShared",
-            targets: ["OroShared"]
+            name: "TsubasaXShared",
+            targets: ["TsubasaXShared"]
         ),
         .library(
-            name: "OroDesignSystem",
-            targets: ["OroDesignSystem"]
+            name: "TsubasaXDesignSystem",
+            targets: ["TsubasaXDesignSystem"]
         ),
         .library(
-            name: "OroCoreBridge",
-            targets: ["OroCoreBridge"]
+            name: "TsubasaXCoreBridge",
+            targets: ["TsubasaXCoreBridge"]
         ),
         .library(
-            name: "OroDesktopCore",
-            targets: ["OroDesktopCore"]
+            name: "TsubasaXDesktopCore",
+            targets: ["TsubasaXDesktopCore"]
         ),
     ],
     targets: [
         .target(
-            name: "OroShared",
-            path: "Sources/OroShared"
+            name: "TsubasaXShared",
+            path: "Sources/TsubasaXShared"
         ),
         .target(
-            name: "OroDesignSystem",
-            dependencies: ["OroShared"],
-            path: "Sources/OroDesignSystem"
+            name: "TsubasaXDesignSystem",
+            dependencies: ["TsubasaXShared"],
+            path: "Sources/TsubasaXDesignSystem"
         ),
         .target(
-            name: "OroCoreBridge",
-            dependencies: ["OroShared"],
-            path: "Sources/OroCoreBridge"
+            name: "TsubasaXCoreBridge",
+            dependencies: ["TsubasaXShared"],
+            path: "Sources/TsubasaXCoreBridge"
         ),
         .target(
-            name: "OroDesktopCore",
-            dependencies: ["OroShared"],
-            path: "Sources/OroDesktopCore"
+            name: "TsubasaXDesktopCore",
+            dependencies: ["TsubasaXShared"],
+            path: "Sources/TsubasaXDesktopCore"
         ),
         .testTarget(
-            name: "OroSharedTests",
+            name: "TsubasaXSharedTests",
             dependencies: [
-                "OroShared",
-                "OroCoreBridge",
-                "OroDesktopCore",
+                "TsubasaXShared",
+                "TsubasaXCoreBridge",
+                "TsubasaXDesktopCore",
             ],
-            path: "Tests/OroSharedTests"
+            path: "Tests/TsubasaXSharedTests"
         ),
     ]
 )

@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct NetworkAndDNSSettingsView: View {
     @Environment(AppState.self) private var appState
@@ -75,7 +75,7 @@ struct NetworkAndDNSSettingsView: View {
 
             if let errorMessage {
                 Section {
-                    OroInlineNoticeRow(style: .error, message: errorMessage)
+                    TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                 }
             }
 
@@ -87,11 +87,11 @@ struct NetworkAndDNSSettingsView: View {
                     remoteServer = defaultDNS.remoteServer
                     directServer = defaultDNS.directServer
                     bootstrapServer = defaultDNS.bootstrapServer
-                    urlTestURL = OroConstants.defaultURLTest
+                    urlTestURL = TsubasaXConstants.defaultURLTest
                     errorMessage = nil
                     appState.config.settings.dns = defaultDNS
                     appState.config.settings.mobileNetwork = defaultMobile
-                    appState.config.settings.urlTestURL = OroConstants.defaultURLTest
+                    appState.config.settings.urlTestURL = TsubasaXConstants.defaultURLTest
                     appState.config.settings.logLevel = AppSettings.defaultLogLevel
                     appState.saveConfig(requiresReconnect: true)
                 }
@@ -148,7 +148,7 @@ struct NetworkAndDNSSettingsView: View {
         appState.config.settings.dns.remoteServer = trimmedRemote
         appState.config.settings.dns.directServer = trimmedDirect
         appState.config.settings.dns.bootstrapServer = trimmedBootstrap
-        appState.config.settings.urlTestURL = trimmedTestURL.isEmpty ? OroConstants.defaultURLTest : trimmedTestURL
+        appState.config.settings.urlTestURL = trimmedTestURL.isEmpty ? TsubasaXConstants.defaultURLTest : trimmedTestURL
         appState.saveConfig(requiresReconnect: true)
         dismiss()
     }

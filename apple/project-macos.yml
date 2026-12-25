@@ -1,4 +1,4 @@
-name: OroProxyMac
+name: TsubasaXMac
 options:
   bundleIdPrefix: io.github.shiyang1026
   deploymentTarget:
@@ -18,19 +18,19 @@ settings:
     ENABLE_HARDENED_RUNTIME: YES
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     COMBINE_HIDPI_IMAGES: YES
-    ORO_MAC_BUNDLE_ID: "io.github.shiyang1026.tsubasax.macos"
-    ORO_SPARKLE_FEED_URL: "https://github.com/shiyang1026/TsubasaX/releases/download/macos-appcast/appcast.xml"
-    ORO_SPARKLE_PUBLIC_ED_KEY: ""
+    TSUBASAX_MAC_BUNDLE_ID: "io.github.shiyang1026.tsubasax.macos"
+    TSUBASAX_SPARKLE_FEED_URL: "https://github.com/shiyang1026/TsubasaX/releases/download/macos-appcast/appcast.xml"
+    TSUBASAX_SPARKLE_PUBLIC_ED_KEY: ""
 
 packages:
-  OroApple:
+  TsubasaXApple:
     path: .
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
     from: "2.7.0"
 
 targets:
-  OroProxyMac:
+  TsubasaXMac:
     type: application
     platform: macOS
     deploymentTarget: "14.0"
@@ -38,7 +38,7 @@ targets:
       - path: Apps/macOS
         excludes:
           - "Resources/Info.plist"
-          - "Resources/OroProxyMac.entitlements"
+          - "Resources/TsubasaXMac.entitlements"
           - "Resources/LaunchDaemons/**"
       - path: Apps/macOS/Resources/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist
         buildPhase:
@@ -48,31 +48,31 @@ targets:
     settings:
       base:
         PRODUCT_NAME: "TsubasaX"
-        PRODUCT_BUNDLE_IDENTIFIER: "$(ORO_MAC_BUNDLE_ID)"
+        PRODUCT_BUNDLE_IDENTIFIER: "$(TSUBASAX_MAC_BUNDLE_ID)"
         INFOPLIST_FILE: Apps/macOS/Resources/Info.plist
-        CODE_SIGN_ENTITLEMENTS: Apps/macOS/Resources/OroProxyMac.entitlements
+        CODE_SIGN_ENTITLEMENTS: Apps/macOS/Resources/TsubasaXMac.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../Frameworks"
     dependencies:
-      - package: OroApple
-        product: OroShared
-      - package: OroApple
-        product: OroDesignSystem
-      - package: OroApple
-        product: OroDesktopCore
+      - package: TsubasaXApple
+        product: TsubasaXShared
+      - package: TsubasaXApple
+        product: TsubasaXDesignSystem
+      - package: TsubasaXApple
+        product: TsubasaXDesktopCore
       - package: Sparkle
         product: Sparkle
         embed: true
     postBuildScripts:
-      - name: Embed Bundled oro-core and oro-helper Binaries
+      - name: Embed Bundled tsubasax-core and tsubasax-helper Binaries
         basedOnDependencyAnalysis: false
         script: |
           set -euo pipefail
           BIN_DST="${TARGET_BUILD_DIR}/${EXECUTABLE_FOLDER_PATH}"
           STAGE_DIR="${SRCROOT}/dist/macos-stage"
-          for bin_name in oro-core oro-helper; do
+          for bin_name in tsubasax-core tsubasax-helper; do
             if [ -x "${STAGE_DIR}/${bin_name}" ]; then
               cp -f "${STAGE_DIR}/${bin_name}" "${BIN_DST}/${bin_name}"
               chmod 755 "${BIN_DST}/${bin_name}"
@@ -80,10 +80,10 @@ targets:
           done
 
 schemes:
-  OroProxyMac:
+  TsubasaXMac:
     build:
       targets:
-        OroProxyMac: all
+        TsubasaXMac: all
     run:
       config: Debug
     archive:

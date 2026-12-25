@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build a minimalist Retina macOS DMG installer for OroProxy.app via dmgbuild and Pillow.
+"""Build a minimalist Retina macOS DMG installer for TsubasaX.app via dmgbuild and Pillow.
 
 Visual layout matches the approved design spec:
 - 620x340 pt Finder window, zero-text Glacier Blue minimal drag-arrow canvas
 - @1x (620x340) + @2x (1240x680 @ 144 DPI) Retina background via Pillow
-- OroProxy.app at (168, 170) -> Applications symlink at (452, 170), icon size 112 pt
+- TsubasaX.app at (168, 170) -> Applications symlink at (452, 170), icon size 112 pt
 """
 
 from __future__ import annotations
@@ -100,8 +100,8 @@ def build_multires_tiff(bg_1x: Path, bg_2x: Path, output_tiff: Path) -> Path:
 def build_volume_icns(source_png: Path, output_icns: Path) -> Path | None:
     if not source_png.is_file() or not shutil.which("sips") or not shutil.which("iconutil"):
         return None
-    with tempfile.TemporaryDirectory(prefix="oro-volicon-") as tmp:
-        iconset = Path(tmp) / "OroVolume.iconset"
+    with tempfile.TemporaryDirectory(prefix="tsubasax-volicon-") as tmp:
+        iconset = Path(tmp) / "TsubasaXVolume.iconset"
         iconset.mkdir(parents=True)
         sizes = [
             (16, "icon_16x16.png"),
@@ -136,7 +136,7 @@ def run_dmgbuild(
     volume_icns: Path | None,
     dmgbuild_bin: str,
 ) -> None:
-    with tempfile.TemporaryDirectory(prefix="oro-dmgbuild-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tsubasax-dmgbuild-") as tmp:
         settings_py = Path(tmp) / "dmg_settings.py"
         badge_line = f"icon = {str(volume_icns)!r}\n" if volume_icns else ""
         settings_content = (
@@ -173,14 +173,14 @@ def run_dmgbuild(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build Retina DMG installer for OroProxy.app")
-    parser.add_argument("--app", required=True, type=Path, help="Path to signed/unsigned OroProxy.app")
+    parser = argparse.ArgumentParser(description="Build Retina DMG installer for TsubasaX.app")
+    parser.add_argument("--app", required=True, type=Path, help="Path to signed/unsigned TsubasaX.app")
     parser.add_argument("--output", required=True, type=Path, help="Destination .dmg file path")
     parser.add_argument("--volume-name", default="TsubasaX", help="Mounted DMG volume name")
     parser.add_argument(
         "--brand-icon",
         type=Path,
-        default=Path("assets/brand/oro-proxy-icon-1024.png"),
+        default=Path("assets/brand/tsubasax-icon-1024.png"),
         help="Optional 1024px brand icon for .VolumeIcon.icns",
     )
     parser.add_argument("--dmgbuild", default="dmgbuild", help="Path to dmgbuild executable")
@@ -208,14 +208,14 @@ def main() -> int:
         print(f"ERROR: dmgbuild executable not found: {args.dmgbuild}", file=sys.stderr)
         return 2
 
-    with tempfile.TemporaryDirectory(prefix="oro-dmg-assets-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tsubasax-dmg-assets-") as tmp:
         tmp_dir = Path(tmp)
         bg_1x = tmp_dir / "bg_1x.png"
         bg_2x = tmp_dir / "bg_2x.png"
         render_dmg_background(bg_1x, scale=1)
         render_dmg_background(bg_2x, scale=2)
         background = build_multires_tiff(bg_1x, bg_2x, tmp_dir / "background.tiff")
-        volume_icns = build_volume_icns(args.brand_icon, tmp_dir / "OroVolume.icns")
+        volume_icns = build_volume_icns(args.brand_icon, tmp_dir / "TsubasaXVolume.icns")
         run_dmgbuild(
             app_path=app_path,
             output_dmg=args.output.resolve(),

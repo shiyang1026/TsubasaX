@@ -1,38 +1,38 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 enum MacPalette {
     static func brand(_ scheme: ColorScheme) -> Color {
-        OroPalette.brand(for: scheme)
+        TsubasaXPalette.brand(for: scheme)
     }
 
     static func prominentFill(_ scheme: ColorScheme) -> Color {
-        OroPalette.prominentBrandFill(for: scheme)
+        TsubasaXPalette.prominentBrandFill(for: scheme)
     }
 
     static func connected(_ scheme: ColorScheme) -> Color {
-        OroPalette.connected(for: scheme)
+        TsubasaXPalette.connected(for: scheme)
     }
 
     static func warning(_ scheme: ColorScheme) -> Color {
-        OroPalette.warning(for: scheme)
+        TsubasaXPalette.warning(for: scheme)
     }
 
     static func danger(_ scheme: ColorScheme) -> Color {
-        OroPalette.danger(for: scheme)
+        TsubasaXPalette.danger(for: scheme)
     }
 
     static func downloadChart(_ scheme: ColorScheme) -> Color {
-        OroPalette.downloadChart(for: scheme)
+        TsubasaXPalette.downloadChart(for: scheme)
     }
 
     static func uploadChart(_ scheme: ColorScheme) -> Color {
-        OroPalette.uploadChart(for: scheme)
+        TsubasaXPalette.uploadChart(for: scheme)
     }
 
     static func latency(_ delayMS: Int?, _ scheme: ColorScheme) -> Color {
-        OroPalette.latencyColor(for: LatencyTier.classify(delayMS), colorScheme: scheme)
+        TsubasaXPalette.latencyColor(for: LatencyTier.classify(delayMS), colorScheme: scheme)
     }
 
     static func canvas(_ scheme: ColorScheme) -> Color {

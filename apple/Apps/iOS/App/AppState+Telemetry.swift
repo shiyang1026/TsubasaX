@@ -1,6 +1,6 @@
 import Foundation
 import NetworkExtension
-import OroShared
+import TsubasaXShared
 
 extension AppState {
     func handleNEStatusChange(_ neStatus: NEVPNStatus) {

@@ -253,7 +253,7 @@ func TestManagerControlRoutesAndCadenceParsing(t *testing.T) {
 
 	routes := mgr.ControlRoutes(nil)
 	recList := httptest.NewRecorder()
-	routes["/oro/rulesets"].ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/oro/rulesets", nil))
+	routes["/tsubasax/rulesets"].ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/tsubasax/rulesets", nil))
 	assert.Equal(t, http.StatusOK, recList.Code)
 
 	var listBody struct {
@@ -266,12 +266,12 @@ func TestManagerControlRoutesAndCadenceParsing(t *testing.T) {
 	assert.Equal(t, ruleset.OriginBaseline, listBody.Rulesets[0].Origin)
 
 	recUpd := httptest.NewRecorder()
-	routes["/oro/rulesets/update"].ServeHTTP(recUpd, httptest.NewRequest(http.MethodPost, "/oro/rulesets/update?tag=geosite-cn", nil))
+	routes["/tsubasax/rulesets/update"].ServeHTTP(recUpd, httptest.NewRequest(http.MethodPost, "/tsubasax/rulesets/update?tag=geosite-cn", nil))
 	assert.Equal(t, http.StatusOK, recUpd.Code)
 	assert.Equal(t, ruleset.OriginRemote, mgr.Snapshot()[0].Origin)
 
 	recNotFound := httptest.NewRecorder()
-	routes["/oro/rulesets/update"].ServeHTTP(recNotFound, httptest.NewRequest(http.MethodPost, "/oro/rulesets/update?tag=missing", nil))
+	routes["/tsubasax/rulesets/update"].ServeHTTP(recNotFound, httptest.NewRequest(http.MethodPost, "/tsubasax/rulesets/update?tag=missing", nil))
 	assert.Equal(t, http.StatusNotFound, recNotFound.Code)
 
 	mgr.Start(context.Background())

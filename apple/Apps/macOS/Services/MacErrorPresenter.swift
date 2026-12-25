@@ -1,7 +1,7 @@
 import Foundation
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 enum MacConfigValidationError: LocalizedError {
     case missingNodeCredentials([String])
@@ -17,7 +17,7 @@ enum MacConfigValidationError: LocalizedError {
 }
 
 enum MacErrorDisposition {
-    case toast(OroToastStyle, String)
+    case toast(TsubasaXToastStyle, String)
     case floatingAction(MacActionBanner)
 }
 
@@ -29,7 +29,7 @@ enum MacErrorPresenter {
         context: String? = nil,
         requestedMode: DesktopInboundMode? = nil
     ) -> MacErrorDisposition {
-        if let ipcErr = error as? OroIPCClientError, ipcErr.isAdminPrivilegeRequired {
+        if let ipcErr = error as? TsubasaXIPCClientError, ipcErr.isAdminPrivilegeRequired {
             return .floatingAction(
                 MacActionBanner(
                     kind: .adminPrivilegeRequired,
@@ -73,7 +73,7 @@ enum MacErrorPresenter {
         return extractStructuredCoreError(from: raw) ?? raw
     }
 
-    // oro-core check emits structured slog JSON; surface the inner `err` message instead of raw JSON.
+    // tsubasax-core check emits structured slog JSON; surface the inner `err` message instead of raw JSON.
     private static func extractStructuredCoreError(from raw: String) -> String? {
         guard let start = raw.firstIndex(of: "{"),
               let end = raw.lastIndex(of: "}"),

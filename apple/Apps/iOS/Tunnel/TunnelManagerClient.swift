@@ -1,6 +1,6 @@
 import Foundation
 @preconcurrency import NetworkExtension
-import OroShared
+import TsubasaXShared
 
 public enum TunnelManagerError: LocalizedError {
     case permissionDenied
@@ -32,7 +32,7 @@ final class TunnelManagerClient {
 
     var onStatusChange: (@MainActor (NEVPNStatus) -> Void)?
 
-    init(tunnelBundleID: String = OroConstants.resolvedTunnelBundleID()) {
+    init(tunnelBundleID: String = TsubasaXConstants.resolvedTunnelBundleID()) {
         self.tunnelBundleID = tunnelBundleID
         let enc = AtomicFileStore.makeDefaultEncoder()
         enc.outputFormatting = [.sortedKeys]

@@ -1,7 +1,7 @@
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 private enum PoliciesSegment: String, CaseIterable, Identifiable {
     case groups
@@ -30,7 +30,7 @@ struct PoliciesView: View {
     let appState: MacAppState
 
     @State private var segment: PoliciesSegment = .groups
-    @State private var selectedGroupTag = OroConstants.groupDefault
+    @State private var selectedGroupTag = TsubasaXConstants.groupDefault
     @State private var nodeFilterText = ""
     @State private var sortByLatency = false
     @State private var showAddSubscription = false
@@ -152,23 +152,30 @@ struct PoliciesView: View {
             }
         }
         let activeNodes = appState.config.activeNodes
-        let defaultMembers = MacOutboundNaming.defaultMembers(for: OroConstants.groupDefault, activeNodes: activeNodes)
+        let defaultMembers = MacOutboundNaming.defaultMembers(
+            for: TsubasaXConstants.groupDefault,
+            activeNodes: activeNodes
+        )
         let selected = appState.config.selectedMembers
         return [
             PolicyGroupCardModel(
-                tag: OroConstants.groupDefault,
-                now: selected[OroConstants.groupDefault] ?? defaultMembers.first ?? OroConstants.outboundDirect,
+                tag: TsubasaXConstants.groupDefault,
+                now: selected[TsubasaXConstants.groupDefault] ?? defaultMembers.first ?? TsubasaXConstants
+                    .outboundDirect,
                 members: defaultMembers
             ),
             PolicyGroupCardModel(
-                tag: OroConstants.groupAI,
-                now: selected[OroConstants.groupAI] ?? OroConstants.groupDefault,
-                members: MacOutboundNaming.defaultMembers(for: OroConstants.groupAI, activeNodes: activeNodes)
+                tag: TsubasaXConstants.groupAI,
+                now: selected[TsubasaXConstants.groupAI] ?? TsubasaXConstants.groupDefault,
+                members: MacOutboundNaming.defaultMembers(for: TsubasaXConstants.groupAI, activeNodes: activeNodes)
             ),
             PolicyGroupCardModel(
-                tag: OroConstants.groupDirectCN,
-                now: selected[OroConstants.groupDirectCN] ?? OroConstants.outboundDirect,
-                members: MacOutboundNaming.defaultMembers(for: OroConstants.groupDirectCN, activeNodes: activeNodes)
+                tag: TsubasaXConstants.groupDirectCN,
+                now: selected[TsubasaXConstants.groupDirectCN] ?? TsubasaXConstants.outboundDirect,
+                members: MacOutboundNaming.defaultMembers(
+                    for: TsubasaXConstants.groupDirectCN,
+                    activeNodes: activeNodes
+                )
             ),
         ]
     }
@@ -203,7 +210,7 @@ struct PoliciesView: View {
             )
             .contentShape(shape)
         }
-        .buttonStyle(OroCardPressButtonStyle())
+        .buttonStyle(TsubasaXCardPressButtonStyle())
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

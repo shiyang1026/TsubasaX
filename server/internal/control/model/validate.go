@@ -203,9 +203,9 @@ func ValidateSSHConfig(cfg SSHConfig) error {
 			return fmt.Errorf("ssh state_dir: %w", err)
 		}
 	}
-	if cfg.OroNodeBin != "" {
-		if err := ValidateSafeRemotePath(cfg.OroNodeBin); err != nil {
-			return fmt.Errorf("ssh oro_node_bin: %w", err)
+	if cfg.NodeBin != "" {
+		if err := ValidateSafeRemotePath(cfg.NodeBin); err != nil {
+			return fmt.Errorf("ssh tsubasax_node_bin: %w", err)
 		}
 	}
 	if cfg.DockerContainer != "" {

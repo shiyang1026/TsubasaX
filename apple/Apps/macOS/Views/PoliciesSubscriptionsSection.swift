@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct PoliciesSubscriptionsSection: View {
     @Environment(\.colorScheme) private var scheme
@@ -100,7 +100,7 @@ struct PoliciesSubscriptionsSection: View {
                             .help(err)
                     }
                 }
-                Text(OroLogging.redactText(sub.url))
+                Text(TsubasaXLogging.redactText(sub.url))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(MacPalette.secondaryText(scheme))
                     .lineLimit(1)

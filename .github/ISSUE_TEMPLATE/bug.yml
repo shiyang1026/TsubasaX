@@ -13,9 +13,9 @@ body:
     attributes:
       label: Component / 所属模块
       options:
-        - Core (oro-core / outbound)
-        - Server (oro-node / oro-control / oro-ctl)
-        - Desktop (oro-helper / Windows & Linux UI)
+        - Core (tsubasax-core / outbound)
+        - Server (tsubasax-node / tsubasax-control / tsubasax-ctl)
+        - Desktop (tsubasax-helper / Windows & Linux UI)
         - Apple (macOS / iOS / PacketTunnel)
         - Android (Compose UI / VpnService)
         - CI/CD

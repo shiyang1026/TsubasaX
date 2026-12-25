@@ -125,7 +125,7 @@ func FetchBytes(ctx context.Context, client *http.Client, rawURL string, maxByte
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "oro-node")
+	req.Header.Set("User-Agent", "tsubasax-node")
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", rawURL, err)
@@ -159,7 +159,7 @@ func DownloadAndVerify(ctx context.Context, client *http.Client, rawURL, expecte
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "oro-node")
+	req.Header.Set("User-Agent", "tsubasax-node")
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("download %s: %w", rawURL, err)

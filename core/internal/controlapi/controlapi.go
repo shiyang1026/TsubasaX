@@ -19,13 +19,13 @@ import (
 	sgroup "github.com/sagernet/sing-box/protocol/group"
 	N "github.com/sagernet/sing/common/network"
 
-	orogroup "github.com/shiyang1026/TsubasaX/core/internal/group"
+	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
 const (
-	ExtensionPrefix  = "/oro/"
+	ExtensionPrefix  = "/tsubasax/"
 	bearerTokenBytes = 32
-	groupsRoutePath  = "/oro/groups"
+	groupsRoutePath  = "/tsubasax/groups"
 )
 
 type RouteProvider func(outbounds adapter.OutboundManager) map[string]http.Handler
@@ -216,7 +216,7 @@ func BuildGroupInfo(ob adapter.Outbound, outbounds adapter.OutboundManager, hist
 		if selected := typed.Selected(N.NetworkTCP); selected != nil {
 			now = selected.Tag()
 		}
-	case orogroup.Inspector:
+	case tsubasaxgroup.Inspector:
 		all = typed.All()
 		now = typed.Now(N.NetworkTCP)
 		strategy = typed.Strategy()
@@ -227,7 +227,7 @@ func BuildGroupInfo(ob adapter.Outbound, outbounds adapter.OutboundManager, hist
 	info := GroupInfo{
 		Tag:         ob.Tag(),
 		Type:        ob.Type(),
-		DisplayType: orogroup.DisplayName(ob.Type()),
+		DisplayType: tsubasaxgroup.DisplayName(ob.Type()),
 		Now:         now,
 		All:         all,
 		UDP:         slices.Contains(ob.Network(), N.NetworkUDP),
@@ -354,4 +354,4 @@ func writeUnauthorized(w http.ResponseWriter) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"message": "Unauthorized"})
 }
 
-var ErrExtensionPrefix = errors.New("control api extension route must start with /oro/")
+var ErrExtensionPrefix = errors.New("control api extension route must start with /tsubasax/")

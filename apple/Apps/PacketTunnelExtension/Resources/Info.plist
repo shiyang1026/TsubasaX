@@ -20,8 +20,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
-	<key>OROAppGroupID</key>
-	<string>$(ORO_APP_GROUP_ID)</string>
+	<key>TsubasaXAppGroupID</key>
+	<string>$(TSUBASAX_APP_GROUP_ID)</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>

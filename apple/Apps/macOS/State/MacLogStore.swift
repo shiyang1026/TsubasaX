@@ -1,7 +1,7 @@
 import Foundation
 import Observation
-import OroDesktopCore
-import OroShared
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 enum LogFilterLevel: String, CaseIterable, Identifiable {
     case all
@@ -81,12 +81,12 @@ final class MacLogStore {
 
     func append(event: StreamLogEvent, now: Date = Date()) {
         guard !isPaused else { return }
-        let scrubbed = OroLogging.redactText(event.payload)
+        let scrubbed = TsubasaXLogging.redactText(event.payload)
         appendRaw(level: event.level, message: scrubbed, now: now)
     }
 
     func appendAppEvent(level: String, message: String, now: Date = Date()) {
-        let scrubbed = OroLogging.redactText(message)
+        let scrubbed = TsubasaXLogging.redactText(message)
         appendRaw(level: level, message: scrubbed, now: now)
     }
 

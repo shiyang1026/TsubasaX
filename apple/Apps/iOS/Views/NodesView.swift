@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 private enum NodesTabMode: String, CaseIterable, Identifiable {
     case policies = "策略组"
@@ -124,7 +124,7 @@ extension NodesView {
                             activeSheet = .addSubscription
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(OroPalette.prominentBrandFill(for: colorScheme))
+                        .tint(TsubasaXPalette.prominentBrandFill(for: colorScheme))
                     }
                     .padding(.top, 48)
                 } else {
@@ -133,7 +133,7 @@ extension NodesView {
                         NavigationLink {
                             PolicyGroupDetailView(group: group)
                         } label: {
-                            OroPolicyGroupCard(
+                            TsubasaXPolicyGroupCard(
                                 title: group.tag,
                                 chainText: chainLabel(for: group),
                                 typeLabel: OutboundDisplayName.groupTypeTitle(for: group.type),
@@ -141,7 +141,7 @@ extension NodesView {
                                 isCustom: custom != nil
                             )
                         }
-                        .buttonStyle(OroCardPressButtonStyle())
+                        .buttonStyle(TsubasaXCardPressButtonStyle())
                         .contextMenu {
                             if appState.isTunnelActive {
                                 Button("测速该组", systemImage: "speedometer") {
@@ -160,12 +160,12 @@ extension NodesView {
                     }
                 }
             }
-            .padding(.horizontal, OroSpacing.lg)
-            .padding(.top, OroSpacing.xs)
-            .padding(.bottom, OroSpacing.xxl)
-            .oroReadableWidth(OroLayout.compactReadableMaxWidth)
+            .padding(.horizontal, TsubasaXSpacing.lg)
+            .padding(.top, TsubasaXSpacing.xs)
+            .padding(.bottom, TsubasaXSpacing.xxl)
+            .tsubasaxReadableWidth(TsubasaXLayout.compactReadableMaxWidth)
         }
-        .background(OroPalette.canvasBackground(for: colorScheme))
+        .background(TsubasaXPalette.canvasBackground(for: colorScheme))
         .refreshable {
             let ok = await appState.refreshAllSubscriptions()
             await appState.refreshGroups()
@@ -230,7 +230,7 @@ extension NodesView {
         ToolbarItemGroup(placement: .topBarTrailing) {
             if appState.config.hasActiveNodes {
                 Button {
-                    Task { await appState.testGroupDelay(groupTag: OroConstants.groupDefault) }
+                    Task { await appState.testGroupDelay(groupTag: TsubasaXConstants.groupDefault) }
                 } label: {
                     Image(systemName: "speedometer")
                 }
@@ -337,7 +337,7 @@ extension NodesView {
 
     private func chainLabel(for group: GroupSnapshotInfo) -> String {
         let nowDisplay = OutboundDisplayName.displayName(for: group.now)
-        if group.tag == OroConstants.groupDefault,
+        if group.tag == TsubasaXConstants.groupDefault,
            appState.isTunnelActive,
            !appState.telemetry.resolvedDefaultNode.isEmpty,
            appState.telemetry.resolvedDefaultNode != group.now
@@ -349,7 +349,7 @@ extension NodesView {
     }
 
     private func resolvedDelay(for group: GroupSnapshotInfo) -> Int? {
-        if group.tag == OroConstants.groupDefault,
+        if group.tag == TsubasaXConstants.groupDefault,
            !appState.telemetry.resolvedDefaultNode.isEmpty,
            let delay = appState.telemetry.nodeDelays[appState.telemetry.resolvedDefaultNode]
         {
@@ -443,29 +443,32 @@ extension NodesView {
         guard appState.config.hasActiveNodes else { return [] }
         let names = appState.config.activeNodes.map(\.name)
         let validTags = Set(names)
-            .union([OroConstants.groupAuto, OroConstants.groupFallback, OroConstants.outboundDirect])
+            .union([TsubasaXConstants.groupAuto, TsubasaXConstants.groupFallback, TsubasaXConstants.outboundDirect])
             .union(appState.config.customGroups.map(\.tag))
         var built: [GroupSnapshotInfo] = [
             GroupSnapshotInfo(
-                tag: OroConstants.groupDefault,
+                tag: TsubasaXConstants.groupDefault,
                 type: "selector",
                 displayType: "手动选择",
-                now: appState.config.selectedMembers[OroConstants.groupDefault] ?? OroConstants.groupAuto,
-                all: [OroConstants.groupAuto, OroConstants.groupFallback] + names + [OroConstants.outboundDirect]
+                now: appState.config.selectedMembers[TsubasaXConstants.groupDefault] ?? TsubasaXConstants.groupAuto,
+                all: [TsubasaXConstants.groupAuto, TsubasaXConstants.groupFallback] + names +
+                    [TsubasaXConstants.outboundDirect]
             ),
             GroupSnapshotInfo(
-                tag: OroConstants.groupAI,
+                tag: TsubasaXConstants.groupAI,
                 type: "selector",
                 displayType: "手动选择",
-                now: appState.config.selectedMembers[OroConstants.groupAI] ?? OroConstants.groupDefault,
-                all: [OroConstants.groupDefault, OroConstants.groupAuto, OroConstants.groupFallback] + names
+                now: appState.config.selectedMembers[TsubasaXConstants.groupAI] ?? TsubasaXConstants.groupDefault,
+                all: [TsubasaXConstants.groupDefault, TsubasaXConstants.groupAuto, TsubasaXConstants.groupFallback] +
+                    names
             ),
             GroupSnapshotInfo(
-                tag: OroConstants.groupDirectCN,
+                tag: TsubasaXConstants.groupDirectCN,
                 type: "selector",
                 displayType: "手动选择",
-                now: appState.config.selectedMembers[OroConstants.groupDirectCN] ?? OroConstants.outboundDirect,
-                all: [OroConstants.outboundDirect, OroConstants.groupDefault]
+                now: appState.config.selectedMembers[TsubasaXConstants.groupDirectCN] ?? TsubasaXConstants
+                    .outboundDirect,
+                all: [TsubasaXConstants.outboundDirect, TsubasaXConstants.groupDefault]
             ),
         ]
         for grp in appState.config.customGroups {

@@ -30,7 +30,7 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	return fmt.Sprintf("oro-control API HTTP %d: %s", e.StatusCode, e.Message)
+	return fmt.Sprintf("tsubasax-control API HTTP %d: %s", e.StatusCode, e.Message)
 }
 
 type Client struct {

@@ -285,7 +285,7 @@ func dockerContainerName(node model.Node) string {
 	if node.SSH.DockerContainer != "" {
 		return node.SSH.DockerContainer
 	}
-	return "oro-node"
+	return "tsubasax-node"
 }
 
 func (o *Operator) reloadService(ctx context.Context, sess RemoteSession, node model.Node) error {
@@ -298,24 +298,24 @@ func (o *Operator) reloadService(ctx context.Context, sess RemoteSession, node m
 		}
 		return nil
 	default:
-		res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "systemctl", "restart", "oro-node.service"), nil)
+		res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "systemctl", "restart", "tsubasax-node.service"), nil)
 		if err != nil {
-			return fmt.Errorf("systemctl restart oro-node.service failed: %w (%s)", err, summarizeStderr(res.Stderr))
+			return fmt.Errorf("systemctl restart tsubasax-node.service failed: %w (%s)", err, summarizeStderr(res.Stderr))
 		}
 		return nil
 	}
 }
 
-func (o *Operator) buildOroNodeCommand(node model.Node, subArgs ...string) string {
-	oroBin := node.SSH.EffectiveOroNodeBin()
+func (o *Operator) buildNodeCommand(node model.Node, subArgs ...string) string {
+	nodeBin := node.SSH.EffectiveNodeBin()
 	if node.EffectiveDeployMode() == nodeconfig.DeployModeDocker {
 		args := make([]string, 0, len(subArgs)+4)
-		args = append(args, "docker", "exec", dockerContainerName(node), oroBin)
+		args = append(args, "docker", "exec", dockerContainerName(node), nodeBin)
 		args = append(args, subArgs...)
 		return BuildCommand(node.SSH.Sudo, args...)
 	}
 	args := make([]string, 0, len(subArgs)+1)
-	args = append(args, oroBin)
+	args = append(args, nodeBin)
 	args = append(args, subArgs...)
 	return BuildCommand(node.SSH.Sudo, args...)
 }
@@ -341,14 +341,14 @@ func (o *Operator) reloadAndVerify(ctx context.Context, sess RemoteSession, node
 			return fmt.Errorf("docker container %s unhealthy after reload (running=%q)", container, strings.TrimSpace(string(res.Stdout)))
 		}
 	} else {
-		res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "systemctl", "is-active", "oro-node.service"), nil)
+		res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "systemctl", "is-active", "tsubasax-node.service"), nil)
 		state := strings.TrimSpace(string(res.Stdout))
 		if err != nil || state != "active" {
-			return fmt.Errorf("oro-node.service unhealthy after reload (state=%q)", state)
+			return fmt.Errorf("tsubasax-node.service unhealthy after reload (state=%q)", state)
 		}
 	}
 
-	cmd := o.buildOroNodeCommand(node,
+	cmd := o.buildNodeCommand(node,
 		"doctor",
 		"--config-dir", node.SSH.EffectiveConfigDir(),
 		"--state-dir", node.SSH.EffectiveStateDir(),
@@ -359,13 +359,13 @@ func (o *Operator) reloadAndVerify(ctx context.Context, sess RemoteSession, node
 		var rep nodeapp.DoctorReport
 		if jerr := json.Unmarshal(res.Stdout, &rep); jerr == nil {
 			if !rep.Healthy {
-				return fmt.Errorf("oro-node doctor reported unhealthy after reload: %s", failedDoctorChecks(rep))
+				return fmt.Errorf("tsubasax-node doctor reported unhealthy after reload: %s", failedDoctorChecks(rep))
 			}
 			return nil
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("oro-node doctor failed after reload: %w (%s)", err, summarizeStderr(res.Stderr))
+		return fmt.Errorf("tsubasax-node doctor failed after reload: %w (%s)", err, summarizeStderr(res.Stderr))
 	}
 	return nil
 }
@@ -382,7 +382,7 @@ func (o *Operator) ProbeNode(ctx context.Context, node model.Node) (ProbeResult,
 	stateDir := node.SSH.EffectiveStateDir()
 
 	var out ProbeResult
-	statusCmd := o.buildOroNodeCommand(node, "status", "--config-dir", cfgDir, "--state-dir", stateDir, "--json")
+	statusCmd := o.buildNodeCommand(node, "status", "--config-dir", cfgDir, "--state-dir", stateDir, "--json")
 	if res, serr := sess.Run(ctx, statusCmd, nil); serr == nil && len(res.Stdout) > 0 {
 		var rep nodeapp.StatusReport
 		if jerr := json.Unmarshal(res.Stdout, &rep); jerr == nil {
@@ -390,7 +390,7 @@ func (o *Operator) ProbeNode(ctx context.Context, node model.Node) (ProbeResult,
 		}
 	}
 
-	doctorCmd := o.buildOroNodeCommand(node, "doctor", "--config-dir", cfgDir, "--state-dir", stateDir, "--json")
+	doctorCmd := o.buildNodeCommand(node, "doctor", "--config-dir", cfgDir, "--state-dir", stateDir, "--json")
 	docRes, docErr := sess.Run(ctx, doctorCmd, nil)
 	if len(docRes.Stdout) > 0 {
 		var rep nodeapp.DoctorReport
@@ -401,14 +401,14 @@ func (o *Operator) ProbeNode(ctx context.Context, node model.Node) (ProbeResult,
 	out.Latency = time.Since(start)
 	if out.Status == nil && out.Doctor == nil {
 		if docErr != nil {
-			return out, fmt.Errorf("probe node %s via oro-node: %w (%s)", node.ID, docErr, summarizeStderr(docRes.Stderr))
+			return out, fmt.Errorf("probe node %s via tsubasax-node: %w (%s)", node.ID, docErr, summarizeStderr(docRes.Stderr))
 		}
 		return out, fmt.Errorf("probe node %s returned empty diagnostics", node.ID)
 	}
 	return out, nil
 }
 
-// EnsureNodeInstalled checks if node.json exists remotely; if missing, runs `oro-node install --json`.
+// EnsureNodeInstalled checks if node.json exists remotely; if missing, runs `tsubasax-node install --json`.
 func (o *Operator) EnsureNodeInstalled(ctx context.Context, node model.Node) (nodeconfig.NodeConfig, bool, error) {
 	sess, err := o.Dialer.Dial(ctx, node)
 	if err != nil {
@@ -429,7 +429,7 @@ func (o *Operator) EnsureNodeInstalled(ctx context.Context, node model.Node) (no
 
 func (o *Operator) installWithSession(ctx context.Context, sess RemoteSession, node model.Node) (nodeconfig.NodeConfig, error) {
 	args := []string{
-		node.SSH.EffectiveOroNodeBin(),
+		node.SSH.EffectiveNodeBin(),
 		"install",
 		"--config-dir", node.SSH.EffectiveConfigDir(),
 		"--state-dir", node.SSH.EffectiveStateDir(),
@@ -464,7 +464,7 @@ func (o *Operator) installWithSession(ctx context.Context, sess RemoteSession, n
 
 	res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, args...), nil)
 	if err != nil {
-		return nodeconfig.NodeConfig{}, fmt.Errorf("remote oro-node install on %s failed: %w (%s)", node.ID, err, summarizeStderr(res.Stderr))
+		return nodeconfig.NodeConfig{}, fmt.Errorf("remote tsubasax-node install on %s failed: %w (%s)", node.ID, err, summarizeStderr(res.Stderr))
 	}
 	var inst nodeapp.InstallResult
 	if err := json.Unmarshal(res.Stdout, &inst); err != nil {

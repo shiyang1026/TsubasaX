@@ -20,31 +20,31 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
     go build -trimpath \
       -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION} -X main.buildCommit=${BUILD_COMMIT}" \
-      -o /out/oro-control ./cmd/oro-control && \
+      -o /out/tsubasax-control ./cmd/tsubasax-control && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
     go build -trimpath \
       -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION} -X main.buildCommit=${BUILD_COMMIT}" \
-      -o /out/oro-ctl ./cmd/oro-ctl
+      -o /out/tsubasax-ctl ./cmd/tsubasax-ctl
 
 FROM debian:bookworm-slim AS runtime
 
-LABEL org.opencontainers.image.title="oro-control" \
+LABEL org.opencontainers.image.title="tsubasax-control" \
       org.opencontainers.image.description="TsubasaX multi-node control plane (Web UI, REST API, health aggregation, and subscription server)" \
       org.opencontainers.image.source="https://github.com/shiyang1026/TsubasaX"
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
-    useradd --system --uid 10001 --home-dir /var/lib/oro-control --shell /usr/sbin/nologin oro-control && \
-    mkdir -p /var/lib/oro-control && \
-    chown -R oro-control:oro-control /var/lib/oro-control
+    useradd --system --uid 10001 --home-dir /var/lib/tsubasax-control --shell /usr/sbin/nologin tsubasax-control && \
+    mkdir -p /var/lib/tsubasax-control && \
+    chown -R tsubasax-control:tsubasax-control /var/lib/tsubasax-control
 
-COPY --from=builder /out/oro-control /usr/local/bin/oro-control
-COPY --from=builder /out/oro-ctl /usr/local/bin/oro-ctl
+COPY --from=builder /out/tsubasax-control /usr/local/bin/tsubasax-control
+COPY --from=builder /out/tsubasax-ctl /usr/local/bin/tsubasax-ctl
 
 USER 10001:10001
-VOLUME ["/var/lib/oro-control"]
+VOLUME ["/var/lib/tsubasax-control"]
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/oro-control"]
-CMD ["serve", "--listen", "0.0.0.0:8080", "--state-file", "/var/lib/oro-control/state.json", "--log-format", "json"]
+ENTRYPOINT ["/usr/local/bin/tsubasax-control"]
+CMD ["serve", "--listen", "0.0.0.0:8080", "--state-file", "/var/lib/tsubasax-control/state.json", "--log-format", "json"]

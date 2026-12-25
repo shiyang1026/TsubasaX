@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	PrefixAPIAdmin    = "oroc_adm_"
-	PrefixAPIReadOnly = "oroc_ro_"
-	PrefixSubToken    = "oros_"
+	PrefixAPIAdmin    = "tsxc_adm_"
+	PrefixAPIReadOnly = "tsxc_ro_"
+	PrefixSubToken    = "tsxs_"
 
 	tokenIDBytes     = 9  // 12 base64url chars
 	tokenSecretBytes = 32 // 43 base64url chars (~256 bits entropy)

@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct SettingsView: View {
     @Environment(AppState.self) private var appState
@@ -54,7 +54,7 @@ struct SettingsView: View {
                 UserRulesView()
             } label: {
                 HStack(spacing: 12) {
-                    OroIconBadge("list.bullet.rectangle.fill", tint: OroPalette.badgeBlue(for: colorScheme))
+                    TsubasaXIconBadge("list.bullet.rectangle.fill", tint: TsubasaXPalette.badgeBlue(for: colorScheme))
                     Text("自定义规则")
                     Spacer()
                     Text("\(appState.config.userRules.count)")
@@ -67,7 +67,7 @@ struct SettingsView: View {
                 RulesetsSettingsView()
             } label: {
                 HStack(spacing: 12) {
-                    OroIconBadge("square.stack.3d.up.fill", tint: OroPalette.badgeGreen(for: colorScheme))
+                    TsubasaXIconBadge("square.stack.3d.up.fill", tint: TsubasaXPalette.badgeGreen(for: colorScheme))
                     Text("规则集")
                     Spacer()
                     Text(ByteRateFormatter.formatDecimalBytes(appState.rulesetCachedBytes))
@@ -82,7 +82,7 @@ struct SettingsView: View {
         Section("网络") {
             Toggle(isOn: onDemandBinding) {
                 HStack(spacing: 12) {
-                    OroIconBadge("bolt.fill", tint: OroPalette.badgeBlue(for: colorScheme))
+                    TsubasaXIconBadge("bolt.fill", tint: TsubasaXPalette.badgeBlue(for: colorScheme))
                     Text("按需连接")
                 }
             }
@@ -91,7 +91,7 @@ struct SettingsView: View {
                 NetworkAndDNSSettingsView()
             } label: {
                 HStack(spacing: 12) {
-                    OroIconBadge("globe", tint: OroPalette.badgeOrange(for: colorScheme))
+                    TsubasaXIconBadge("globe", tint: TsubasaXPalette.badgeOrange(for: colorScheme))
                     Text("DNS 与高级网络")
                         .layoutPriority(1)
                     Spacer()
@@ -113,7 +113,7 @@ struct SettingsView: View {
                 }
             } label: {
                 HStack(spacing: 12) {
-                    OroIconBadge("circle.lefthalf.filled", tint: .indigo)
+                    TsubasaXIconBadge("circle.lefthalf.filled", tint: .indigo)
                     Text("外观")
                 }
             }
@@ -122,7 +122,7 @@ struct SettingsView: View {
                 showDiagnosticSheet = true
             } label: {
                 HStack(spacing: 12) {
-                    OroIconBadge("doc.zipper", tint: .teal)
+                    TsubasaXIconBadge("doc.zipper", tint: .teal)
                     Text("导出诊断包")
                         .foregroundStyle(.primary)
                 }
@@ -136,7 +136,7 @@ struct SettingsView: View {
                 showClearCacheConfirmation = true
             } label: {
                 HStack(spacing: 12) {
-                    OroIconBadge("eraser.fill", tint: .gray)
+                    TsubasaXIconBadge("eraser.fill", tint: .gray)
                     Text("清理缓存与日志")
                         .foregroundStyle(.primary)
                 }
@@ -147,7 +147,7 @@ struct SettingsView: View {
                 showClearAllConfirmation = true
             } label: {
                 HStack(spacing: 12) {
-                    OroIconBadge("trash.fill", tint: OroPalette.badgeRed(for: colorScheme))
+                    TsubasaXIconBadge("trash.fill", tint: TsubasaXPalette.badgeRed(for: colorScheme))
                     Text("重置全部数据")
                 }
             }

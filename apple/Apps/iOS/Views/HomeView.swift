@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct HomeView: View {
     enum ActiveSheet: Identifiable {
@@ -49,11 +49,11 @@ struct HomeView: View {
     var body: some View {
         NavigationStack {
             ZStack(alignment: .top) {
-                OroPalette.canvasBackground(for: colorScheme)
+                TsubasaXPalette.canvasBackground(for: colorScheme)
                     .ignoresSafeArea()
 
                 RadialGradient(
-                    colors: OroPalette.ambientGradientColors(
+                    colors: TsubasaXPalette.ambientGradientColors(
                         state: appState.lifecycleState,
                         isTCPFallback: appState.effectiveIsTCPFallbackActive,
                         colorScheme: colorScheme
@@ -97,10 +97,10 @@ struct HomeView: View {
                             )
                         }
                     }
-                    .padding(.horizontal, OroSpacing.lg)
-                    .padding(.top, OroSpacing.xs)
-                    .padding(.bottom, OroSpacing.xxl)
-                    .oroReadableWidth(OroLayout.compactReadableMaxWidth)
+                    .padding(.horizontal, TsubasaXSpacing.lg)
+                    .padding(.top, TsubasaXSpacing.xs)
+                    .padding(.bottom, TsubasaXSpacing.xxl)
+                    .tsubasaxReadableWidth(TsubasaXLayout.compactReadableMaxWidth)
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -174,7 +174,7 @@ private struct HomeTopBarSection: View {
             ? appState.telemetry.displayedRTTMS
             : nil
 
-        OroHomeTopBar(
+        TsubasaXHomeTopBar(
             state: appState.lifecycleState,
             isTCPFallback: appState.effectiveIsTCPFallbackActive,
             outboundTitle: title,
@@ -195,14 +195,14 @@ private struct HomeControlBarSection: View {
 
     var body: some View {
         let isDirectPath = appState.isDirectPath
-        let indicator: OroChannelIndicator? = (appState.isTunnelActive && !isDirectPath)
+        let indicator: TsubasaXChannelIndicator? = (appState.isTunnelActive && !isDirectPath)
             ? appState.telemetry.channelIndicator
             : nil
         let elevatedLoss = appState.isTunnelActive
             && !isDirectPath
             && appState.telemetry.hasElevatedLoss
 
-        OroTunnelStatusBar(
+        TsubasaXTunnelStatusBar(
             state: appState.lifecycleState,
             isTCPFallback: appState.effectiveIsTCPFallbackActive,
             connectedSince: appState.connectedSince,
@@ -254,7 +254,7 @@ private struct HomeActivitySection: View {
     @Environment(AppState.self) private var appState
 
     var body: some View {
-        OroActivityPulseCard(
+        TsubasaXActivityPulseCard(
             samples: appState.telemetry.trafficSamples,
             downloadTotal: UInt64(max(0, appState.telemetry.coreStatus.downloadTotal)),
             uploadTotal: UInt64(max(0, appState.telemetry.coreStatus.uploadTotal)),
@@ -273,7 +273,7 @@ private struct HomeTopologySection: View {
         let isDirectPath = appState.isDirectPath
         let displayTelemetry = isDirectPath ? nil : appState.telemetry.coreStatus.primaryTsubasaTelemetry
 
-        OroRouteTopologyCard(
+        TsubasaXRouteTopologyCard(
             isActive: appState.isTunnelActive,
             outboundMode: appState.config.settings.outboundMode,
             outboundLabel: appState.config.settings.outboundMode == .direct
@@ -286,7 +286,7 @@ private struct HomeTopologySection: View {
             linkHealth: isDirectPath ? .healthy : appState.telemetry.linkHealth,
             memoryStats: appState.telemetry.coreStatus.memory
         ) {
-            Task { await appState.testGroupDelay(groupTag: OroConstants.groupDefault) }
+            Task { await appState.testGroupDelay(groupTag: TsubasaXConstants.groupDefault) }
         }
     }
 }
@@ -298,10 +298,10 @@ private struct HomeStoppedSection: View {
     var body: some View {
         VStack(spacing: 14) {
             if let summary = appState.telemetry.lastSessionSummary {
-                OroLastSessionCard(summary: summary, relativeReference: appState.lastForegroundDate)
+                TsubasaXLastSessionCard(summary: summary, relativeReference: appState.lastForegroundDate)
             }
 
-            OroDefaultOutboundRowCard(
+            TsubasaXDefaultOutboundRowCard(
                 outboundLabel: appState.config.settings.outboundMode == .direct
                     ? "直连"
                     : OutboundDisplayName.displayName(for: appState.selectedDefaultMember),
@@ -324,7 +324,7 @@ private struct HomeEmptyImportDeck: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            OroTunnelStatusBar(
+            TsubasaXTunnelStatusBar(
                 state: .disconnected,
                 isTCPFallback: false,
                 connectedSince: nil,
@@ -333,26 +333,26 @@ private struct HomeEmptyImportDeck: View {
                 onToggle: {}
             )
 
-            OroSurfaceCard(padding: 0) {
+            TsubasaXSurfaceCard(padding: 0) {
                 VStack(spacing: 0) {
                     importRow(
                         title: "扫描二维码",
                         symbol: "qrcode.viewfinder",
-                        tint: OroPalette.badgeBlue(for: colorScheme),
+                        tint: TsubasaXPalette.badgeBlue(for: colorScheme),
                         action: onScanQR
                     )
                     Divider().padding(.leading, 54)
                     importRow(
                         title: "添加订阅链接",
                         symbol: "icloud.and.arrow.down.fill",
-                        tint: OroPalette.prominentBrandFill(for: colorScheme),
+                        tint: TsubasaXPalette.prominentBrandFill(for: colorScheme),
                         action: onAddSubscription
                     )
                     Divider().padding(.leading, 54)
                     importRow(
                         title: "粘贴节点链接",
                         symbol: "link",
-                        tint: OroPalette.badgeGreen(for: colorScheme),
+                        tint: TsubasaXPalette.badgeGreen(for: colorScheme),
                         action: onImportURI
                     )
                     Divider().padding(.leading, 54)
@@ -365,9 +365,9 @@ private struct HomeEmptyImportDeck: View {
                 }
             }
 
-            OroSurfaceCard(padding: 12) {
+            TsubasaXSurfaceCard(padding: 12) {
                 HStack {
-                    OroIconBadge("doc.on.clipboard.fill", tint: OroPalette.badgeBlue(for: colorScheme))
+                    TsubasaXIconBadge("doc.on.clipboard.fill", tint: TsubasaXPalette.badgeBlue(for: colorScheme))
                     Text("剪贴板导入")
                         .font(.subheadline.weight(.medium))
                     Spacer()
@@ -381,7 +381,7 @@ private struct HomeEmptyImportDeck: View {
                         }
                         .labelStyle(.titleOnly)
                         .buttonBorderShape(.capsule)
-                        .tint(OroPalette.prominentBrandFill(for: colorScheme))
+                        .tint(TsubasaXPalette.prominentBrandFill(for: colorScheme))
                     }
                 }
             }
@@ -396,7 +396,7 @@ private struct HomeEmptyImportDeck: View {
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                OroIconBadge(symbol, tint: tint)
+                TsubasaXIconBadge(symbol, tint: tint)
                 Text(title)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
@@ -409,7 +409,7 @@ private struct HomeEmptyImportDeck: View {
             .padding(.vertical, 12)
             .contentShape(Rectangle())
         }
-        .buttonStyle(OroCardPressButtonStyle())
+        .buttonStyle(TsubasaXCardPressButtonStyle())
     }
 
     private func handleClipboardImport(_ raw: String) async {

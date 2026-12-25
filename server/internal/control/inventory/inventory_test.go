@@ -48,7 +48,7 @@ func (s *fakeRemoteSession) Run(_ context.Context, command string, stdin []byte)
 
 	switch {
 	case strings.Contains(command, `if [ ! -e "$target" ]; then`):
-		if strings.Contains(command, "'/etc/oro-node/peers.toml'") {
+		if strings.Contains(command, "'/etc/tsubasax-node/peers.toml'") {
 			if data, ok := s.peersData[s.nodeID]; ok {
 				return sshops.ExecResult{Stdout: bytes.Clone(data)}, nil
 			}

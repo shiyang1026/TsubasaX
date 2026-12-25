@@ -1,7 +1,7 @@
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 extension Notification.Name {
     static let toggleMacSidebar = Notification.Name("io.github.shiyang1026.tsubasax.toggleMacSidebar")
@@ -93,7 +93,7 @@ struct MacRootView: View {
     @ViewBuilder
     private var toastOverlay: some View {
         if let toast = appState.toast {
-            OroFloatingToast(toast: toast) {
+            TsubasaXFloatingToast(toast: toast) {
                 appState.dismissToast()
             }
             .padding(.top, 14)
@@ -104,7 +104,7 @@ struct MacRootView: View {
     @ViewBuilder
     private var bannerOverlay: some View {
         if let banner = appState.actionBanner {
-            OroActionBannerCard(
+            TsubasaXActionBannerCard(
                 style: banner.style,
                 title: banner.title,
                 detail: banner.detail,

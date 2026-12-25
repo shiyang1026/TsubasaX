@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	TrafficHistoryRoutePath = "/oro/traffic-history"
+	TrafficHistoryRoutePath = "/tsubasax/traffic-history"
 	trafficHistoryWindow    = 60
 	// 64 power-of-2 slots separate the 60 completed read buckets from the live
 	// in-progress second and turn slot indexing into a single bitmask operation.

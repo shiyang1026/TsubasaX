@@ -31,7 +31,7 @@ type Defaults struct {
 	Sudo              bool   `yaml:"sudo,omitempty"`
 	ConfigDir         string `yaml:"config_dir,omitempty"`
 	StateDir          string `yaml:"state_dir,omitempty"`
-	OroNodeBin        string `yaml:"oro_node_bin,omitempty"`
+	NodeBin           string `yaml:"tsubasax_node_bin,omitempty"`
 	Concurrency       int    `yaml:"concurrency,omitempty"`
 	RollbackOnFailure *bool  `yaml:"rollback_on_failure,omitempty"`
 }
@@ -157,8 +157,8 @@ func Load(inventoryPath, statePath string) (*Loaded, error) {
 			if sshCfg.StateDir == "" && f.Defaults.StateDir != "" {
 				sshCfg.StateDir = f.Defaults.StateDir
 			}
-			if sshCfg.OroNodeBin == "" && f.Defaults.OroNodeBin != "" {
-				sshCfg.OroNodeBin = f.Defaults.OroNodeBin
+			if sshCfg.NodeBin == "" && f.Defaults.NodeBin != "" {
+				sshCfg.NodeBin = f.Defaults.NodeBin
 			}
 		}
 

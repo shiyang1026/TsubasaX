@@ -1,8 +1,8 @@
 import AppKit
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 @MainActor
 enum MacBrandAssets {

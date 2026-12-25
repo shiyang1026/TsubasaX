@@ -1,6 +1,6 @@
 import Foundation
 import Observation
-import OroShared
+import TsubasaXShared
 
 // Isolates high-frequency polling telemetry from configuration and navigation state
 // and separates slowly-changing display fields so top/control bars skip redraws on traffic ticks.
@@ -11,7 +11,7 @@ final class TunnelTelemetryStore {
     var resolvedDefaultNode = ""
     var groups: [GroupSnapshotInfo] = []
     var connections = ConnectionsSnapshotEnvelope()
-    var logs: [OroLogEntry] = []
+    var logs: [TsubasaXLogEntry] = []
     var trafficSamples: [TrafficSample] = []
     var nodeDelays: [String: Int] = [:]
     var testingNodeTags: Set<String> = []
@@ -19,7 +19,7 @@ final class TunnelTelemetryStore {
     var isTCPFallbackActive = false
     var hasElevatedLoss = false
     var displayedRTTMS: Int?
-    var channelIndicator: OroChannelIndicator?
+    var channelIndicator: TsubasaXChannelIndicator?
     var lastSessionSummary: LastSessionSummary?
     var isIPCStale = false
 
@@ -71,7 +71,7 @@ final class TunnelTelemetryStore {
             resolvedDefaultNode = selected
         }
         let isDirectSnapshot = snapshot.mode.caseInsensitiveCompare("Direct") == .orderedSame
-            || snapshot.selectedDefault == OroConstants.outboundDirect
+            || snapshot.selectedDefault == TsubasaXConstants.outboundDirect
         if isDirectSnapshot {
             resetLinkHealthTracking()
             updateDisplayedHeaderMetrics(for: nil)
@@ -120,7 +120,7 @@ final class TunnelTelemetryStore {
         if displayedRTTMS != nextRTT {
             displayedRTTMS = nextRTT
         }
-        let nextChannel = OroChannelIndicator(telemetry: primary)
+        let nextChannel = TsubasaXChannelIndicator(telemetry: primary)
         if channelIndicator != nextChannel {
             channelIndicator = nextChannel
         }
@@ -198,7 +198,7 @@ final class TunnelTelemetryStore {
                 }
             }
         }
-        let defNow = incomingGroups.first(where: { $0.tag == OroConstants.groupDefault })?.now
+        let defNow = incomingGroups.first(where: { $0.tag == TsubasaXConstants.groupDefault })?.now
         return (defNow?.isEmpty == false) ? defNow : nil
     }
 
@@ -208,7 +208,7 @@ final class TunnelTelemetryStore {
         }
     }
 
-    func appendLiveLogs(_ incoming: [OroLogEntry]) {
+    func appendLiveLogs(_ incoming: [TsubasaXLogEntry]) {
         guard !incoming.isEmpty else { return }
         if let newest = incoming.last?.seq {
             lastLogSeq = max(lastLogSeq, newest)
@@ -219,7 +219,7 @@ final class TunnelTelemetryStore {
         }
     }
 
-    func replaceWithHistoricalLogs(_ entries: [OroLogEntry]) {
+    func replaceWithHistoricalLogs(_ entries: [TsubasaXLogEntry]) {
         logs = entries
     }
 

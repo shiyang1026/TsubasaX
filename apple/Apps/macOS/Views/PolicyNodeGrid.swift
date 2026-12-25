@@ -1,7 +1,7 @@
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 struct PolicyNodeGrid: View {
     @Environment(\.colorScheme) private var scheme
@@ -173,7 +173,7 @@ struct PolicyNodeGrid: View {
             )
             .contentShape(shape)
         }
-        .buttonStyle(OroCardPressButtonStyle())
+        .buttonStyle(TsubasaXCardPressButtonStyle())
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             if node != nil {
@@ -190,12 +190,12 @@ struct PolicyNodeGrid: View {
             return "\(node.transport.uppercased()) · \(DesktopServerAddress.host(of: node.server))"
         }
         switch member {
-        case OroConstants.groupAuto:
-            let best = appState.groups.first(where: { $0.tag == OroConstants.groupAuto })?.now ?? ""
+        case TsubasaXConstants.groupAuto:
+            let best = appState.groups.first(where: { $0.tag == TsubasaXConstants.groupAuto })?.now ?? ""
             return best.isEmpty ? "自动选择最低延迟" : "最低延迟 · \(best)"
-        case OroConstants.groupFallback:
+        case TsubasaXConstants.groupFallback:
             return "按序自动切换"
-        case OroConstants.outboundDirect, "direct":
+        case TsubasaXConstants.outboundDirect, "direct":
             return "Direct"
         default:
             let nested = appState.groups.first(where: { $0.tag == member })?.now ?? ""

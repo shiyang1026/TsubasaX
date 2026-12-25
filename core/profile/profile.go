@@ -11,7 +11,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 
-	orogroup "github.com/shiyang1026/TsubasaX/core/internal/group"
+	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 	"github.com/shiyang1026/TsubasaX/core/ruleset"
 )
 
@@ -445,7 +445,7 @@ func buildOutbounds(platform Platform, cfg Config) ([]any, map[string]struct{}, 
 				"tolerance": 50,
 			},
 			map[string]any{
-				"type":      orogroup.TypeFallback,
+				"type":      tsubasaxgroup.TypeFallback,
 				"tag":       GroupFallback,
 				"outbounds": slices.Clone(nodeTags),
 				"url":       testURL,
@@ -552,7 +552,7 @@ func buildOutbounds(platform Platform, cfg Config) ([]any, map[string]struct{}, 
 			if cg.IdleTimeout != "" {
 				entry["idle_timeout"] = cg.IdleTimeout
 			}
-		case orogroup.TypeFallback:
+		case tsubasaxgroup.TypeFallback:
 			if cg.URL != "" {
 				entry["url"] = cg.URL
 			} else {
@@ -564,7 +564,7 @@ func buildOutbounds(platform Platform, cfg Config) ([]any, map[string]struct{}, 
 			if cg.IdleTimeout != "" {
 				entry["idle_timeout"] = cg.IdleTimeout
 			}
-		case orogroup.TypeLoadBalance:
+		case tsubasaxgroup.TypeLoadBalance:
 			if cg.URL != "" {
 				entry["url"] = cg.URL
 			} else {
@@ -578,7 +578,7 @@ func buildOutbounds(platform Platform, cfg Config) ([]any, map[string]struct{}, 
 			}
 			strategy := strings.ToLower(strings.TrimSpace(cg.Strategy))
 			if strategy != "" {
-				if strategy != orogroup.StrategyRoundRobin && strategy != orogroup.StrategyConsistentHashing {
+				if strategy != tsubasaxgroup.StrategyRoundRobin && strategy != tsubasaxgroup.StrategyConsistentHashing {
 					return nil, nil, fmt.Errorf("custom group %q unsupported loadbalance strategy %q", tag, cg.Strategy)
 				}
 				entry["strategy"] = strategy

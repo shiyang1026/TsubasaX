@@ -50,7 +50,7 @@ func BuildNodeURI(n model.Node, user model.User, transportOverride string) (Rend
 	}
 
 	// Reuse server/internal/node/link.Build for standard udp/tcp/auto nodes without look/via overrides
-	// so oro-node, oro-control, and oro-ctl produce identical URIs.
+	// so tsubasax-node, tsubasax-control, and tsubasax-ctl produce identical URIs.
 	if n.Look == "" && n.Via == "" && (effectiveTransport == "" || effectiveTransport == "udp" || effectiveTransport == "tcp" || effectiveTransport == "auto") {
 		cfg := toNodeConfig(n)
 		sh, err := link.Build(cfg, peers.Peer{Name: nodeconfig.DefaultPeerName, Password: user.Password}, effectiveTransport)

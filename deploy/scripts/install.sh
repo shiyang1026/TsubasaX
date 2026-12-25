@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Oro Node Linux VPS installer (zero on-host compilation, SHA-256 verified).
-# Downloads precompiled oro-node + tsubasa-tun noncommercial bundle (PolyForm-Noncommercial-1.0.0),
-# verifies SHA256SUMS, installs atomically into /usr/local/bin, and invokes `oro-node install`.
+# TsubasaX Node Linux VPS installer (zero on-host compilation, SHA-256 verified).
+# Downloads precompiled tsubasax-node + tsubasa-tun noncommercial bundle (PolyForm-Noncommercial-1.0.0),
+# verifies SHA256SUMS, installs atomically into /usr/local/bin, and invokes `tsubasax-node install`.
 
-REPO="${ORO_REPO:-shiyang1026/TsubasaX}"
-VERSION="${ORO_VERSION:-latest}"
-BASE_URL="${ORO_RELEASE_BASE_URL:-}"
-WEB_URL="${ORO_GITHUB_WEB_URL:-https://github.com}"
-API_URL="${ORO_GITHUB_API_URL:-https://api.github.com}"
-GITHUB_TOKEN_VAL="${ORO_GITHUB_TOKEN:-${GITHUB_TOKEN:-${GH_TOKEN:-}}}"
-BIN_DIR="${ORO_BIN_DIR:-/usr/local/bin}"
-LICENSE_DIR="${ORO_LICENSE_DIR:-/usr/share/licenses/oro-node}"
-TAG_PREFIX="${ORO_SERVER_TAG_PREFIX:-server-v}"
+REPO="${TSUBASAX_REPO:-shiyang1026/TsubasaX}"
+VERSION="${TSUBASAX_VERSION:-latest}"
+BASE_URL="${TSUBASAX_RELEASE_BASE_URL:-}"
+WEB_URL="${TSUBASAX_GITHUB_WEB_URL:-https://github.com}"
+API_URL="${TSUBASAX_GITHUB_API_URL:-https://api.github.com}"
+GITHUB_TOKEN_VAL="${TSUBASAX_GITHUB_TOKEN:-${GITHUB_TOKEN:-${GH_TOKEN:-}}}"
+BIN_DIR="${TSUBASAX_BIN_DIR:-/usr/local/bin}"
+LICENSE_DIR="${TSUBASAX_LICENSE_DIR:-/usr/share/licenses/tsubasax-node}"
+TAG_PREFIX="${TSUBASAX_SERVER_TAG_PREFIX:-server-v}"
 INCLUDE_PRERELEASE=0
 SKIP_INSTALL_CMD=0
 UNINSTALL_MODE=0
@@ -22,19 +22,19 @@ PASSTHROUGH_ARGS=()
 
 usage() {
 	cat <<'EOF'
-Usage: install.sh [installer options] [-- oro-node install options]
+Usage: install.sh [installer options] [-- tsubasax-node install options]
 
 Installer options:
   --version <ver>       Release version tag (default: latest server-v* release)
   --prerelease          Allow resolving prerelease server-v* tags when --version is latest
   --base-url <url>      Custom release artifact base URL (e.g. Cloudflare R2 / mirror)
   --token <token>       GitHub token for private repository releases (prefer env GITHUB_TOKEN / GH_TOKEN)
-  --binaries-only       Install verified binaries without running `oro-node install`
-  --uninstall           Uninstall oro-node service, nftables, and sysctl
-  --purge               With --uninstall, also remove /etc/oro-node, /var/lib/oro-node, and binaries
+  --binaries-only       Install verified binaries without running `tsubasax-node install`
+  --uninstall           Uninstall tsubasax-node service, nftables, and sysctl
+  --purge               With --uninstall, also remove /etc/tsubasax-node, /var/lib/tsubasax-node, and binaries
   -h, --help            Show this help message
 
-Any unrecognized arguments are forwarded directly to `oro-node install` (or `oro-node uninstall` with --uninstall).
+Any unrecognized arguments are forwarded directly to `tsubasax-node install` (or `tsubasax-node uninstall` with --uninstall).
 EOF
 }
 
@@ -114,25 +114,25 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$(id -u)" -ne 0 ]; then
-	echo "oro-node install.sh must be run as root (use sudo)." >&2
+	echo "tsubasax-node install.sh must be run as root (use sudo)." >&2
 	exit 1
 fi
 
 if [ "$(uname -s)" != "Linux" ]; then
-	echo "oro-node install.sh supports Linux hosts only." >&2
+	echo "tsubasax-node install.sh supports Linux hosts only." >&2
 	exit 1
 fi
 
 if [ "$UNINSTALL_MODE" -eq 1 ]; then
-	if [ -x "${BIN_DIR}/oro-node" ]; then
+	if [ -x "${BIN_DIR}/tsubasax-node" ]; then
 		if [ "$PURGE_MODE" -eq 1 ]; then
-			"${BIN_DIR}/oro-node" uninstall --purge ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}
+			"${BIN_DIR}/tsubasax-node" uninstall --purge ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}
 		else
-			"${BIN_DIR}/oro-node" uninstall ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}
+			"${BIN_DIR}/tsubasax-node" uninstall ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}
 		fi
 	fi
 	if [ "$PURGE_MODE" -eq 1 ]; then
-		rm -f "${BIN_DIR}/oro-node" "${BIN_DIR}/tsubasa-tun"
+		rm -f "${BIN_DIR}/tsubasax-node" "${BIN_DIR}/tsubasa-tun"
 		rm -rf "${LICENSE_DIR}"
 	fi
 	exit 0
@@ -164,9 +164,9 @@ if [ -z "$BASE_URL" ]; then
 	validate_version "$VERSION"
 fi
 
-tmp_dir="$(umask 077 && mktemp -d /tmp/oro-node-install.XXXXXX)"
+tmp_dir="$(umask 077 && mktemp -d /tmp/tsubasax-node-install.XXXXXX)"
 cleanup() {
-	rm -rf "${tmp_dir:-}" "${BIN_DIR}/.oro-node.new" "${BIN_DIR}/.tsubasa-tun.new"
+	rm -rf "${tmp_dir:-}" "${BIN_DIR}/.tsubasax-node.new" "${BIN_DIR}/.tsubasa-tun.new"
 }
 trap cleanup EXIT
 
@@ -384,7 +384,7 @@ archive_name="$(awk -v arch="$ARCH" '
 		if (substr(name, 1, 1) == "*") {
 			name = substr(name, 2)
 		}
-		prefix = "oro-node-tsubasa-noncommercial-"
+		prefix = "tsubasax-node-tsubasa-noncommercial-"
 		suffix = "-linux-" arch ".tar.gz"
 		if (index(name, prefix) == 1 && length(name) > length(prefix) + length(suffix) &&
 			substr(name, length(name) - length(suffix) + 1) == suffix) {
@@ -419,17 +419,17 @@ extract_dir="${tmp_dir}/extract"
 mkdir -p "$extract_dir"
 tar --no-same-owner --no-same-permissions -xzf "$archive_path" -C "$extract_dir"
 
-oro_bin_src="$(find "$extract_dir" -type f -name 'oro-node' -print -quit)"
+node_bin_src="$(find "$extract_dir" -type f -name 'tsubasax-node' -print -quit)"
 ts_bin_src="$(find "$extract_dir" -type f -name 'tsubasa-tun' -print -quit)"
-if [ -z "$oro_bin_src" ] || [ -z "$ts_bin_src" ]; then
-	echo "archive ${archive_name} is missing oro-node or tsubasa-tun binary" >&2
+if [ -z "$node_bin_src" ] || [ -z "$ts_bin_src" ]; then
+	echo "archive ${archive_name} is missing tsubasax-node or tsubasa-tun binary" >&2
 	exit 1
 fi
 
 install -d -m 0755 "$BIN_DIR" "$LICENSE_DIR"
-install -m 0755 "$oro_bin_src" "${BIN_DIR}/.oro-node.new"
+install -m 0755 "$node_bin_src" "${BIN_DIR}/.tsubasax-node.new"
 install -m 0755 "$ts_bin_src" "${BIN_DIR}/.tsubasa-tun.new"
-mv -f "${BIN_DIR}/.oro-node.new" "${BIN_DIR}/oro-node"
+mv -f "${BIN_DIR}/.tsubasax-node.new" "${BIN_DIR}/tsubasax-node"
 mv -f "${BIN_DIR}/.tsubasa-tun.new" "${BIN_DIR}/tsubasa-tun"
 
 for lic in LICENSE NOTICE THIRD-PARTY-LICENSES.txt; do
@@ -439,7 +439,7 @@ for lic in LICENSE NOTICE THIRD-PARTY-LICENSES.txt; do
 	fi
 done
 
-echo "Installed verified binaries to ${BIN_DIR}/oro-node and ${BIN_DIR}/tsubasa-tun."
+echo "Installed verified binaries to ${BIN_DIR}/tsubasax-node and ${BIN_DIR}/tsubasa-tun."
 
 if [ "$SKIP_INSTALL_CMD" -eq 1 ]; then
 	exit 0
@@ -448,4 +448,4 @@ fi
 # `exec` replaces the shell process and bypasses EXIT traps; remove temp files (including curl auth config) first.
 cleanup
 trap - EXIT
-exec "${BIN_DIR}/oro-node" install ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}
+exec "${BIN_DIR}/tsubasax-node" install ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}

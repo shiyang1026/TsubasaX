@@ -16,7 +16,7 @@ import (
 
 func localControlEndpoint(t *testing.T) (listenAddr string, dial func(ctx context.Context, network, addr string) (net.Conn, error), verifyPerms func(t *testing.T)) {
 	t.Helper()
-	sockPath := filepath.Join(t.TempDir(), "oro-control.sock")
+	sockPath := filepath.Join(t.TempDir(), "tsubasax-control.sock")
 	listenAddr = "unix://" + sockPath
 	dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer

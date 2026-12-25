@@ -685,8 +685,8 @@ func (m *Manager) RuleSetOptions() []option.RuleSet {
 
 func (m *Manager) ControlRoutes(_ adapter.OutboundManager) map[string]http.Handler {
 	return map[string]http.Handler{
-		"/oro/rulesets":        http.HandlerFunc(m.handleList),
-		"/oro/rulesets/update": http.HandlerFunc(m.handleUpdate),
+		"/tsubasax/rulesets":        http.HandlerFunc(m.handleList),
+		"/tsubasax/rulesets/update": http.HandlerFunc(m.handleUpdate),
 	}
 }
 

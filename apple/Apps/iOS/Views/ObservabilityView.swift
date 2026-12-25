@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 import UIKit
 
 struct ObservabilityView: View {
@@ -30,7 +30,7 @@ struct ObservabilityView: View {
 
                 if appState.isTunnelActive, appState.hasPendingConfigChanges {
                     Section {
-                        OroActionBannerCard(
+                        TsubasaXActionBannerCard(
                             style: .info,
                             symbol: "arrow.clockwise",
                             title: "配置已更新",
@@ -218,7 +218,7 @@ private struct SurgeConnectionRow: View {
         let up = ByteRateFormatter.formatDecimalBytes(UInt64(max(0, conn.upload)))
 
         HStack(spacing: 10) {
-            OroIconBadge(symbolForOutbound(conn.primaryOutbound), tint: outboundTint, size: 28)
+            TsubasaXIconBadge(symbolForOutbound(conn.primaryOutbound), tint: outboundTint, size: 28)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("↓\(down)  ↑\(up)  ·  \(OutboundDisplayName.displayName(for: conn.primaryOutbound))")
@@ -232,11 +232,11 @@ private struct SurgeConnectionRow: View {
                     .lineLimit(1)
 
                 HStack(spacing: 6) {
-                    OroCapabilityBadge(
+                    TsubasaXCapabilityBadge(
                         conn.network.uppercased(),
                         tint: conn.network.lowercased() == "udp"
-                            ? OroPalette.uploadChart(for: colorScheme)
-                            : OroPalette.downloadChart(for: colorScheme)
+                            ? TsubasaXPalette.uploadChart(for: colorScheme)
+                            : TsubasaXPalette.downloadChart(for: colorScheme)
                     )
                     Text(conn.rule)
                         .font(.caption2)
@@ -258,9 +258,9 @@ private struct SurgeConnectionRow: View {
 
     private func symbolForOutbound(_ tag: String) -> String {
         switch tag {
-        case OroConstants.outboundDirect:
+        case TsubasaXConstants.outboundDirect:
             return "arrow.forward"
-        case OroConstants.outboundBlock:
+        case TsubasaXConstants.outboundBlock:
             return "hand.raised.fill"
         default:
             return "arrow.up.right"
@@ -269,12 +269,12 @@ private struct SurgeConnectionRow: View {
 
     private func colorForOutbound(_ tag: String) -> Color {
         switch tag {
-        case OroConstants.outboundDirect:
-            return OroPalette.badgeGreen(for: colorScheme)
-        case OroConstants.outboundBlock:
-            return OroPalette.badgeRed(for: colorScheme)
+        case TsubasaXConstants.outboundDirect:
+            return TsubasaXPalette.badgeGreen(for: colorScheme)
+        case TsubasaXConstants.outboundBlock:
+            return TsubasaXPalette.badgeRed(for: colorScheme)
         default:
-            return OroPalette.badgeBlue(for: colorScheme)
+            return TsubasaXPalette.badgeBlue(for: colorScheme)
         }
     }
 }
@@ -314,12 +314,12 @@ private struct LogsListSection: View {
 private struct LogEntryRow: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
-    let entry: OroLogEntry
+    let entry: TsubasaXLogEntry
 
     var body: some View {
-        VStack(alignment: .leading, spacing: OroSpacing.xs) {
+        VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
             HStack(spacing: 6) {
-                OroCapabilityBadge(entry.level.uppercased(), tint: levelColor)
+                TsubasaXCapabilityBadge(entry.level.uppercased(), tint: levelColor)
                 Text(entry.event)
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
@@ -346,9 +346,9 @@ private struct LogEntryRow: View {
     private var levelColor: Color {
         switch entry.level {
         case "error", "fatal":
-            return OroPalette.danger(for: colorScheme)
+            return TsubasaXPalette.danger(for: colorScheme)
         case "warn":
-            return OroPalette.warning(for: colorScheme)
+            return TsubasaXPalette.warning(for: colorScheme)
         default:
             return .secondary
         }

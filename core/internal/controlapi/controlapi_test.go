@@ -18,22 +18,22 @@ func TestBuildExtensionMuxValidatesRoutes(t *testing.T) {
 		_, _ = w.Write([]byte("ok"))
 	})
 
-	t.Run("registers valid /oro/ route", func(t *testing.T) {
+	t.Run("registers valid /tsubasax/ route", func(t *testing.T) {
 		mux, err := controlapi.BuildExtensionMux(nil, []controlapi.RouteProvider{
 			func(adapter.OutboundManager) map[string]http.Handler {
-				return map[string]http.Handler{"/oro/test/ping": okHandler}
+				return map[string]http.Handler{"/tsubasax/test/ping": okHandler}
 			},
 		})
 		require.NoError(t, err)
 
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "/oro/test/ping", nil)
+		req := httptest.NewRequest(http.MethodGet, "/tsubasax/test/ping", nil)
 		mux.ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Equal(t, "ok", rec.Body.String())
 	})
 
-	t.Run("rejects route outside /oro/ prefix", func(t *testing.T) {
+	t.Run("rejects route outside /tsubasax/ prefix", func(t *testing.T) {
 		_, err := controlapi.BuildExtensionMux(nil, []controlapi.RouteProvider{
 			func(adapter.OutboundManager) map[string]http.Handler {
 				return map[string]http.Handler{"/proxies": okHandler}
@@ -45,7 +45,7 @@ func TestBuildExtensionMuxValidatesRoutes(t *testing.T) {
 	t.Run("rejects nil handler", func(t *testing.T) {
 		_, err := controlapi.BuildExtensionMux(nil, []controlapi.RouteProvider{
 			func(adapter.OutboundManager) map[string]http.Handler {
-				return map[string]http.Handler{"/oro/test/nil": nil}
+				return map[string]http.Handler{"/tsubasax/test/nil": nil}
 			},
 		})
 		require.Error(t, err)
@@ -53,7 +53,7 @@ func TestBuildExtensionMuxValidatesRoutes(t *testing.T) {
 
 	t.Run("rejects duplicate route registration", func(t *testing.T) {
 		provider := func(adapter.OutboundManager) map[string]http.Handler {
-			return map[string]http.Handler{"/oro/test/dup": okHandler}
+			return map[string]http.Handler{"/tsubasax/test/dup": okHandler}
 		}
 		_, err := controlapi.BuildExtensionMux(nil, []controlapi.RouteProvider{provider, provider})
 		require.Error(t, err)
@@ -74,24 +74,24 @@ func TestAuthMiddleware(t *testing.T) {
 	}{
 		{
 			name:   "missing authorization rejected",
-			target: "/oro/tsubasa/telemetry",
+			target: "/tsubasax/tsubasa/telemetry",
 			want:   http.StatusUnauthorized,
 		},
 		{
 			name:   "wrong bearer token rejected",
-			target: "/oro/tsubasa/telemetry",
+			target: "/tsubasax/tsubasa/telemetry",
 			header: map[string]string{"Authorization": "Bearer wrong-token"},
 			want:   http.StatusUnauthorized,
 		},
 		{
 			name:   "non-bearer scheme rejected",
-			target: "/oro/tsubasa/telemetry",
+			target: "/tsubasax/tsubasa/telemetry",
 			header: map[string]string{"Authorization": "Basic super-secret-token"},
 			want:   http.StatusUnauthorized,
 		},
 		{
 			name:   "valid bearer token accepted",
-			target: "/oro/tsubasa/telemetry",
+			target: "/tsubasax/tsubasa/telemetry",
 			header: map[string]string{"Authorization": "Bearer super-secret-token"},
 			want:   http.StatusOK,
 		},
@@ -132,8 +132,8 @@ func TestAuthMiddleware(t *testing.T) {
 			want: http.StatusOK,
 		},
 		{
-			name:   "websocket query token rejected on /oro extension path",
-			target: "/oro/tsubasa/telemetry?token=super-secret-token",
+			name:   "websocket query token rejected on /tsubasax extension path",
+			target: "/tsubasax/tsubasa/telemetry?token=super-secret-token",
 			header: map[string]string{"Upgrade": "websocket", "Connection": "Upgrade"},
 			want:   http.StatusUnauthorized,
 		},
@@ -172,10 +172,10 @@ func TestParseControllerAddrSecurityBoundaries(t *testing.T) {
 		{raw: "127.0.0.1:0", wantKind: controlapi.TransportTCP},
 		{raw: "[::1]:9090", wantKind: controlapi.TransportTCP},
 		{raw: "localhost:9090", wantKind: controlapi.TransportTCP},
-		{raw: "unix:///tmp/oro-core.sock", wantKind: controlapi.TransportUnix},
-		{raw: "/tmp/oro-core.sock", wantKind: controlapi.TransportUnix},
-		{raw: `\\.\pipe\oro-core-control`, wantKind: controlapi.TransportNamedPipe},
-		{raw: `npipe://\\.\pipe\oro-core-control`, wantKind: controlapi.TransportNamedPipe},
+		{raw: "unix:///tmp/tsubasax-core.sock", wantKind: controlapi.TransportUnix},
+		{raw: "/tmp/tsubasax-core.sock", wantKind: controlapi.TransportUnix},
+		{raw: `\\.\pipe\tsubasax-core-control`, wantKind: controlapi.TransportNamedPipe},
+		{raw: `npipe://\\.\pipe\tsubasax-core-control`, wantKind: controlapi.TransportNamedPipe},
 	}
 	for _, tc := range valid {
 		kind, _, err := controlapi.ParseControllerAddr(tc.raw)

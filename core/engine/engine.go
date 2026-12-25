@@ -158,7 +158,7 @@ func FullVersion() string {
 		tags = strings.Join(caps.BuildTags, ",")
 	}
 	return fmt.Sprintf(
-		"oro-core %s (sing-box %s, %s %s/%s, tags: %s)",
+		"tsubasax-core %s (sing-box %s, %s %s/%s, tags: %s)",
 		Version,
 		SingBoxVersion(),
 		runtime.Version(),

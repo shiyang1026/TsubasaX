@@ -496,42 +496,42 @@ func (a *Aggregator) RenderPrometheus() string {
 	snap := a.MetricsSnapshot()
 	var b strings.Builder
 
-	b.WriteString("# HELP oro_control_up Control plane process liveness (1 = up).\n")
-	b.WriteString("# TYPE oro_control_up gauge\n")
-	fmt.Fprintf(&b, "oro_control_up %d\n", snap.ControlUp)
+	b.WriteString("# HELP tsubasax_control_up Control plane process liveness (1 = up).\n")
+	b.WriteString("# TYPE tsubasax_control_up gauge\n")
+	fmt.Fprintf(&b, "tsubasax_control_up %d\n", snap.ControlUp)
 
-	b.WriteString("# HELP oro_control_nodes_total Managed nodes grouped by health status.\n")
-	b.WriteString("# TYPE oro_control_nodes_total gauge\n")
-	fmt.Fprintf(&b, "oro_control_nodes_total{status=\"healthy\"} %d\n", snap.Cluster.HealthyNodes)
-	fmt.Fprintf(&b, "oro_control_nodes_total{status=\"degraded\"} %d\n", snap.Cluster.Degraded)
-	fmt.Fprintf(&b, "oro_control_nodes_total{status=\"unhealthy\"} %d\n", snap.Cluster.Unhealthy)
-	fmt.Fprintf(&b, "oro_control_nodes_total{status=\"unknown\"} %d\n", snap.Cluster.Unknown)
+	b.WriteString("# HELP tsubasax_control_nodes_total Managed nodes grouped by health status.\n")
+	b.WriteString("# TYPE tsubasax_control_nodes_total gauge\n")
+	fmt.Fprintf(&b, "tsubasax_control_nodes_total{status=\"healthy\"} %d\n", snap.Cluster.HealthyNodes)
+	fmt.Fprintf(&b, "tsubasax_control_nodes_total{status=\"degraded\"} %d\n", snap.Cluster.Degraded)
+	fmt.Fprintf(&b, "tsubasax_control_nodes_total{status=\"unhealthy\"} %d\n", snap.Cluster.Unhealthy)
+	fmt.Fprintf(&b, "tsubasax_control_nodes_total{status=\"unknown\"} %d\n", snap.Cluster.Unknown)
 
-	b.WriteString("# HELP oro_control_users_total Managed users grouped by state.\n")
-	b.WriteString("# TYPE oro_control_users_total gauge\n")
-	fmt.Fprintf(&b, "oro_control_users_total{status=\"enabled\"} %d\n", snap.UsersEnabled)
-	fmt.Fprintf(&b, "oro_control_users_total{status=\"disabled\"} %d\n", snap.UsersDisabled)
+	b.WriteString("# HELP tsubasax_control_users_total Managed users grouped by state.\n")
+	b.WriteString("# TYPE tsubasax_control_users_total gauge\n")
+	fmt.Fprintf(&b, "tsubasax_control_users_total{status=\"enabled\"} %d\n", snap.UsersEnabled)
+	fmt.Fprintf(&b, "tsubasax_control_users_total{status=\"disabled\"} %d\n", snap.UsersDisabled)
 
-	b.WriteString("# HELP oro_control_tokens_active Active non-revoked tokens grouped by type.\n")
-	b.WriteString("# TYPE oro_control_tokens_active gauge\n")
-	fmt.Fprintf(&b, "oro_control_tokens_active{type=\"api\"} %d\n", snap.APITokensActive)
-	fmt.Fprintf(&b, "oro_control_tokens_active{type=\"sub\"} %d\n", snap.SubTokensActive)
+	b.WriteString("# HELP tsubasax_control_tokens_active Active non-revoked tokens grouped by type.\n")
+	b.WriteString("# TYPE tsubasax_control_tokens_active gauge\n")
+	fmt.Fprintf(&b, "tsubasax_control_tokens_active{type=\"api\"} %d\n", snap.APITokensActive)
+	fmt.Fprintf(&b, "tsubasax_control_tokens_active{type=\"sub\"} %d\n", snap.SubTokensActive)
 
-	b.WriteString("# HELP oro_control_sync_runs_total Total fleet sync runs grouped by outcome.\n")
-	b.WriteString("# TYPE oro_control_sync_runs_total counter\n")
-	fmt.Fprintf(&b, "oro_control_sync_runs_total{result=\"succeeded\"} %d\n", snap.SyncRunsSucceeded)
-	fmt.Fprintf(&b, "oro_control_sync_runs_total{result=\"rolled_back\"} %d\n", snap.SyncRunsRolledBack)
-	fmt.Fprintf(&b, "oro_control_sync_runs_total{result=\"failed\"} %d\n", snap.SyncRunsFailed)
+	b.WriteString("# HELP tsubasax_control_sync_runs_total Total fleet sync runs grouped by outcome.\n")
+	b.WriteString("# TYPE tsubasax_control_sync_runs_total counter\n")
+	fmt.Fprintf(&b, "tsubasax_control_sync_runs_total{result=\"succeeded\"} %d\n", snap.SyncRunsSucceeded)
+	fmt.Fprintf(&b, "tsubasax_control_sync_runs_total{result=\"rolled_back\"} %d\n", snap.SyncRunsRolledBack)
+	fmt.Fprintf(&b, "tsubasax_control_sync_runs_total{result=\"failed\"} %d\n", snap.SyncRunsFailed)
 
-	b.WriteString("# HELP oro_control_subscription_requests_total Total subscription endpoint requests grouped by outcome.\n")
-	b.WriteString("# TYPE oro_control_subscription_requests_total counter\n")
-	fmt.Fprintf(&b, "oro_control_subscription_requests_total{outcome=\"ok\"} %d\n", snap.SubscriptionRequests["ok"])
-	fmt.Fprintf(&b, "oro_control_subscription_requests_total{outcome=\"not_modified\"} %d\n", snap.SubscriptionRequests["not_modified"])
-	fmt.Fprintf(&b, "oro_control_subscription_requests_total{outcome=\"denied\"} %d\n", snap.SubscriptionRequests["denied"])
+	b.WriteString("# HELP tsubasax_control_subscription_requests_total Total subscription endpoint requests grouped by outcome.\n")
+	b.WriteString("# TYPE tsubasax_control_subscription_requests_total counter\n")
+	fmt.Fprintf(&b, "tsubasax_control_subscription_requests_total{outcome=\"ok\"} %d\n", snap.SubscriptionRequests["ok"])
+	fmt.Fprintf(&b, "tsubasax_control_subscription_requests_total{outcome=\"not_modified\"} %d\n", snap.SubscriptionRequests["not_modified"])
+	fmt.Fprintf(&b, "tsubasax_control_subscription_requests_total{outcome=\"denied\"} %d\n", snap.SubscriptionRequests["denied"])
 
 	if len(snap.Cluster.Nodes) > 0 {
-		b.WriteString("# HELP oro_node_up Managed node health (1 = healthy or degraded, 0 = unhealthy/unknown).\n")
-		b.WriteString("# TYPE oro_node_up gauge\n")
+		b.WriteString("# HELP tsubasax_node_up Managed node health (1 = healthy or degraded, 0 = unhealthy/unknown).\n")
+		b.WriteString("# TYPE tsubasax_node_up gauge\n")
 		for _, n := range snap.Cluster.Nodes {
 			if !n.Enabled {
 				continue
@@ -540,32 +540,32 @@ func (a *Aggregator) RenderPrometheus() string {
 			if n.Status == model.HealthHealthy || n.Status == model.HealthDegraded {
 				up = 1
 			}
-			fmt.Fprintf(&b, "oro_node_up{node=\"%s\",region=\"%s\"} %d\n",
+			fmt.Fprintf(&b, "tsubasax_node_up{node=\"%s\",region=\"%s\"} %d\n",
 				escapeLabel(n.NodeID), escapeLabel(n.Region), up)
 		}
 
-		b.WriteString("# HELP oro_node_probe_latency_seconds Last health probe latency in seconds.\n")
-		b.WriteString("# TYPE oro_node_probe_latency_seconds gauge\n")
+		b.WriteString("# HELP tsubasax_node_probe_latency_seconds Last health probe latency in seconds.\n")
+		b.WriteString("# TYPE tsubasax_node_probe_latency_seconds gauge\n")
 		for _, n := range snap.Cluster.Nodes {
-			fmt.Fprintf(&b, "oro_node_probe_latency_seconds{node=\"%s\"} %.6f\n",
+			fmt.Fprintf(&b, "tsubasax_node_probe_latency_seconds{node=\"%s\"} %.6f\n",
 				escapeLabel(n.NodeID), float64(n.LatencyMS)/1000.0)
 		}
 
-		b.WriteString("# HELP oro_node_peers_count Observed peers count on managed node.\n")
-		b.WriteString("# TYPE oro_node_peers_count gauge\n")
+		b.WriteString("# HELP tsubasax_node_peers_count Observed peers count on managed node.\n")
+		b.WriteString("# TYPE tsubasax_node_peers_count gauge\n")
 		for _, n := range snap.Cluster.Nodes {
-			fmt.Fprintf(&b, "oro_node_peers_count{node=\"%s\"} %d\n",
+			fmt.Fprintf(&b, "tsubasax_node_peers_count{node=\"%s\"} %d\n",
 				escapeLabel(n.NodeID), n.PeerCount)
 		}
 
-		b.WriteString("# HELP oro_node_last_sync_success Whether the last sync succeeded (1 = yes, 0 = no).\n")
-		b.WriteString("# TYPE oro_node_last_sync_success gauge\n")
+		b.WriteString("# HELP tsubasax_node_last_sync_success Whether the last sync succeeded (1 = yes, 0 = no).\n")
+		b.WriteString("# TYPE tsubasax_node_last_sync_success gauge\n")
 		for _, n := range snap.Cluster.Nodes {
 			ok := 1
 			if n.LastSyncError != "" {
 				ok = 0
 			}
-			fmt.Fprintf(&b, "oro_node_last_sync_success{node=\"%s\"} %d\n",
+			fmt.Fprintf(&b, "tsubasax_node_last_sync_success{node=\"%s\"} %d\n",
 				escapeLabel(n.NodeID), ok)
 		}
 
@@ -573,11 +573,11 @@ func (a *Aggregator) RenderPrometheus() string {
 		for _, n := range snap.Cluster.Nodes {
 			if n.CertDaysLeft != nil {
 				if !hasCert {
-					b.WriteString("# HELP oro_node_cert_expiry_seconds Remaining TLS certificate lifetime in seconds.\n")
-					b.WriteString("# TYPE oro_node_cert_expiry_seconds gauge\n")
+					b.WriteString("# HELP tsubasax_node_cert_expiry_seconds Remaining TLS certificate lifetime in seconds.\n")
+					b.WriteString("# TYPE tsubasax_node_cert_expiry_seconds gauge\n")
 					hasCert = true
 				}
-				fmt.Fprintf(&b, "oro_node_cert_expiry_seconds{node=\"%s\"} %.0f\n",
+				fmt.Fprintf(&b, "tsubasax_node_cert_expiry_seconds{node=\"%s\"} %.0f\n",
 					escapeLabel(n.NodeID), *n.CertDaysLeft*86400)
 			}
 		}

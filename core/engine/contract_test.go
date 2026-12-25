@@ -302,18 +302,18 @@ func TestContractRulePriorityModeSwitchAndHotReloadSRS(t *testing.T) {
 
 	// 4. Failed/corrupted remote .srs update via Control API must preserve baseline.
 	remoteMode.Store(0)
-	code, _ = authedJSONRequest(t, client, http.MethodPost, baseURL+"/oro/rulesets/update?tag="+ruleset.TagGeositeAI, token, nil)
+	code, _ = authedJSONRequest(t, client, http.MethodPost, baseURL+"/tsubasax/rulesets/update?tag="+ruleset.TagGeositeAI, token, nil)
 	assert.Equal(t, http.StatusBadGateway, code)
 	assert.Equal(t, "VIA:node-ai", proxyConnectAndReadBanner(t, proxyAddr, "openai.com:443", nil))
 
 	remoteMode.Store(1)
-	code, _ = authedJSONRequest(t, client, http.MethodPost, baseURL+"/oro/rulesets/update?tag="+ruleset.TagGeositeAI, token, nil)
+	code, _ = authedJSONRequest(t, client, http.MethodPost, baseURL+"/tsubasax/rulesets/update?tag="+ruleset.TagGeositeAI, token, nil)
 	assert.Equal(t, http.StatusBadGateway, code)
 	assert.Equal(t, "VIA:node-ai", proxyConnectAndReadBanner(t, proxyAddr, "openai.com:443", nil))
 
 	// 5. Valid remote .srs update atomically replaces file and triggers fswatch hot reload.
 	remoteMode.Store(2)
-	code, _ = authedJSONRequest(t, client, http.MethodPost, baseURL+"/oro/rulesets/update?tag="+ruleset.TagGeositeAI, token, nil)
+	code, _ = authedJSONRequest(t, client, http.MethodPost, baseURL+"/tsubasax/rulesets/update?tag="+ruleset.TagGeositeAI, token, nil)
 	require.Equal(t, http.StatusOK, code)
 
 	require.Eventually(t, func() bool {
@@ -473,7 +473,7 @@ func TestContractControlAPIAuthIsolationStreamingAndDisconnect(t *testing.T) {
 		baseURL := "http://" + inst.ControlAPIAddr()
 		client := &http.Client{Timeout: 5 * time.Second}
 
-		for _, ep := range []string{"/version", "/connections", "/proxies", "/configs", "/oro/groups"} {
+		for _, ep := range []string{"/version", "/connections", "/proxies", "/configs", "/tsubasax/groups"} {
 			code, _ := authedJSONRequest(t, client, http.MethodGet, baseURL+ep, "", nil)
 			assert.Equal(t, http.StatusUnauthorized, code, "unauthenticated GET %s must be rejected", ep)
 
@@ -544,8 +544,8 @@ func TestContractControlAPIAuthIsolationStreamingAndDisconnect(t *testing.T) {
 		code, _ := authedJSONRequest(t, localClient, http.MethodGet, "http://control/version", "", nil)
 		require.Equal(t, http.StatusOK, code)
 
-		// Verify /oro/groups reports accurate display types for Selector, URLTest, Fallback, and LoadBalance.
-		code, grpBody := authedJSONRequest(t, localClient, http.MethodGet, "http://control/oro/groups", "", nil)
+		// Verify /tsubasax/groups reports accurate display types for Selector, URLTest, Fallback, and LoadBalance.
+		code, grpBody := authedJSONRequest(t, localClient, http.MethodGet, "http://control/tsubasax/groups", "", nil)
 		require.Equal(t, http.StatusOK, code)
 		var grpResp struct {
 			Groups []struct {

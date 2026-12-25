@@ -1,8 +1,8 @@
 import AppKit
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 private enum ConnectionSortColumn: Equatable {
     case process
@@ -328,15 +328,19 @@ private struct ConnectionContextMenu: View {
         let target = ConnectionRuleTarget.forHost(of: connection)
         if let target {
             Button("为「\(target.displayLabel)」创建代理规则") {
-                addRule(kind: target.kind, pattern: target.pattern, outbound: OroConstants.groupDefault)
+                addRule(kind: target.kind, pattern: target.pattern, outbound: TsubasaXConstants.groupDefault)
             }
             Button("为「\(target.displayLabel)」创建直连规则") {
-                addRule(kind: target.kind, pattern: target.pattern, outbound: OroConstants.outboundDirect)
+                addRule(kind: target.kind, pattern: target.pattern, outbound: TsubasaXConstants.outboundDirect)
             }
         }
         if connection.displayProcess != "—" {
             Button("为进程「\(connection.displayProcess)」创建代理规则") {
-                addRule(kind: .processName, pattern: connection.displayProcess, outbound: OroConstants.groupDefault)
+                addRule(
+                    kind: .processName,
+                    pattern: connection.displayProcess,
+                    outbound: TsubasaXConstants.groupDefault
+                )
             }
         }
         Divider()

@@ -29,12 +29,12 @@ func TestCorePackagesRemainIsolatedFromTsubasa(t *testing.T) {
 			args: []string{"list", "-deps", "./", "../profile", "../ruleset", "../internal/..."},
 		},
 		{
-			name: "oro-core without with_tsubasa tag has zero tsubasa dependency",
-			args: []string{"list", "-deps", "-tags", "with_gvisor,with_quic,with_wireguard,with_clash_api,http2legacy", "../cmd/oro-core"},
+			name: "tsubasax-core without with_tsubasa tag has zero tsubasa dependency",
+			args: []string{"list", "-deps", "-tags", "with_gvisor,with_quic,with_wireguard,with_clash_api,http2legacy", "../cmd/tsubasax-core"},
 		},
 		{
-			name: "liboro without with_tsubasa tag has zero tsubasa dependency",
-			args: []string{"list", "-deps", "-tags", "with_gvisor,with_quic,with_wireguard,with_clash_api,with_low_memory,http2legacy", "../liboro"},
+			name: "libtsubasax without with_tsubasa tag has zero tsubasa dependency",
+			args: []string{"list", "-deps", "-tags", "with_gvisor,with_quic,with_wireguard,with_clash_api,with_low_memory,http2legacy", "../libtsubasax"},
 		},
 	}
 
@@ -61,7 +61,7 @@ func TestControlAPIGatewayServesPluginRoutesAndClashAPI(t *testing.T) {
 	plugin := newStubPlugin("stub-telemetry")
 	plugin.ControlRoutes = func(adapter.OutboundManager) map[string]http.Handler {
 		return map[string]http.Handler{
-			"/oro/stub/status": http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			"/tsubasax/stub/status": http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 			}),
@@ -101,7 +101,7 @@ func TestControlAPIGatewayServesPluginRoutesAndClashAPI(t *testing.T) {
 	baseURL := "http://" + addr
 
 	// Unauthenticated requests must be rejected on plugin, Clash API, and traversal paths.
-	for _, path := range []string{"/oro/stub/status", "/version", "/ui/../version"} {
+	for _, path := range []string{"/tsubasax/stub/status", "/version", "/ui/../version"} {
 		req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+path, nil)
 		require.NoError(t, reqErr)
 		resp, doErr := http.DefaultClient.Do(req)
@@ -132,7 +132,7 @@ func TestControlAPIGatewayServesPluginRoutesAndClashAPI(t *testing.T) {
 		return resp.StatusCode, body, resp.Header
 	}
 
-	code, body, hdr := doAuthedGet("/oro/stub/status")
+	code, body, hdr := doAuthedGet("/tsubasax/stub/status")
 	assert.Equal(t, http.StatusOK, code)
 	assert.JSONEq(t, `{"status":"ok"}`, string(body))
 	assert.Len(t, hdr.Values("Access-Control-Allow-Origin"), 1)
@@ -154,7 +154,7 @@ func TestControlAPIHandlerWorksWithoutClashAPIConfig(t *testing.T) {
 	plugin := newStubPlugin("stub-inproc")
 	plugin.ControlRoutes = func(adapter.OutboundManager) map[string]http.Handler {
 		return map[string]http.Handler{
-			"/oro/stub/inproc": http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			"/tsubasax/stub/inproc": http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]string{"mode": "in-process"})
 			}),
@@ -181,7 +181,7 @@ func TestControlAPIHandlerWorksWithoutClashAPIConfig(t *testing.T) {
 	require.NotNil(t, handler)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/oro/stub/inproc", nil)
+	req := httptest.NewRequest(http.MethodGet, "/tsubasax/stub/inproc", nil)
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.JSONEq(t, `{"mode":"in-process"}`, rec.Body.String())

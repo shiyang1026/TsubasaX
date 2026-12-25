@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import Observation
-import OroDesktopCore
+import TsubasaXDesktopCore
 
 enum ConnectionsFilterScope: String, CaseIterable, Identifiable {
     case all

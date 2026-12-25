@@ -1,10 +1,10 @@
 import Darwin
 import Foundation
 
-#if canImport(Liboro)
-import Liboro
+#if canImport(Libtsubasax)
+import Libtsubasax
 
-final class StringListIterator: NSObject, LiboroStringIteratorProtocol {
+final class StringListIterator: NSObject, LibtsubasaxStringIteratorProtocol {
     private let values: [String]
     private var index = 0
 
@@ -28,11 +28,11 @@ final class StringListIterator: NSObject, LiboroStringIteratorProtocol {
     }
 }
 
-final class NetworkInterfaceListIterator: NSObject, LiboroNetworkInterfaceIteratorProtocol {
-    private let items: [LiboroNetworkInterface]
+final class NetworkInterfaceListIterator: NSObject, LibtsubasaxNetworkInterfaceIteratorProtocol {
+    private let items: [LibtsubasaxNetworkInterface]
     private var index = 0
 
-    init(_ items: [LiboroNetworkInterface]) {
+    init(_ items: [LibtsubasaxNetworkInterface]) {
         self.items = items
     }
 
@@ -40,7 +40,7 @@ final class NetworkInterfaceListIterator: NSObject, LiboroNetworkInterfaceIterat
         index < items.count
     }
 
-    func next() -> LiboroNetworkInterface? {
+    func next() -> LibtsubasaxNetworkInterface? {
         guard index < items.count else { return nil }
         let item = items[index]
         index += 1
@@ -49,7 +49,7 @@ final class NetworkInterfaceListIterator: NSObject, LiboroNetworkInterfaceIterat
 }
 
 enum SystemInterfaceEnumerator {
-    static func enumerate(expensiveInterfaceName: String?) -> [LiboroNetworkInterface] {
+    static func enumerate(expensiveInterfaceName: String?) -> [LibtsubasaxNetworkInterface] {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
             return []
@@ -79,11 +79,11 @@ enum SystemInterfaceEnumerator {
             }
         }
 
-        var result: [LiboroNetworkInterface] = []
+        var result: [LibtsubasaxNetworkInterface] = []
         for (name, flags) in flagsByName {
             let idx = Int32(clamping: if_nametoindex(name))
             guard idx > 0 else { continue }
-            let item = LiboroNetworkInterface()
+            let item = LibtsubasaxNetworkInterface()
             item.index = idx
             item.name = name
             item.flags = flags
@@ -98,12 +98,12 @@ enum SystemInterfaceEnumerator {
 
     private static func classifyInterfaceType(name: String) -> Int32 {
         if name.hasPrefix("pdp_ip") {
-            return LiboroInterfaceTypeCellular
+            return LibtsubasaxInterfaceTypeCellular
         }
         if name.hasPrefix("en") {
-            return LiboroInterfaceTypeWIFI
+            return LibtsubasaxInterfaceTypeWIFI
         }
-        return LiboroInterfaceTypeOther
+        return LibtsubasaxInterfaceTypeOther
     }
 
     private static func formatAddressCIDR(

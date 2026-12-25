@@ -5,15 +5,15 @@
 	<key>Label</key>
 	<string>io.github.shiyang1026.tsubasax.helper</string>
 	<key>BundleProgram</key>
-	<string>Contents/MacOS/oro-helper</string>
+	<string>Contents/MacOS/tsubasax-helper</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>Contents/MacOS/oro-helper</string>
+		<string>Contents/MacOS/tsubasax-helper</string>
 		<string>--service</string>
 		<string>--endpoint</string>
-		<string>/var/run/oro-proxy/oro-helper.sock</string>
+		<string>/var/run/tsubasax/tsubasax-helper.sock</string>
 		<string>--state-dir</string>
-		<string>/Library/Application Support/OroProxy/state</string>
+		<string>/Library/Application Support/TsubasaX/state</string>
 		<string>--ui-crash-policy</string>
 		<string>rollback:15</string>
 	</array>

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Oro Control Plane</title>
+  <title>TsubasaX Control Plane</title>
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
   <link rel="stylesheet" href="/assets/app.css">
 </head>
@@ -11,7 +11,7 @@
   <header class="topbar">
     <div class="brand">
       <img src="/assets/logo.svg" alt="TsubasaX" width="28" height="28" style="border-radius:6px;display:block">
-      <h1>Oro Control</h1>
+      <h1>TsubasaX Control</h1>
       <span class="badge" id="version-badge">{{.Version}}</span>
     </div>
     <div class="topbar-actions" id="session-bar" hidden>
@@ -27,7 +27,7 @@
       <p class="muted">输入管理或只读 API 令牌登录。会话采用 HttpOnly Cookie 管理，不写入本地存储。</p>
       <form id="login-form">
         <label for="token-input">API 令牌</label>
-        <input id="token-input" name="token" type="password" autocomplete="off" required placeholder="oroc_adm_... 或引导令牌">
+        <input id="token-input" name="token" type="password" autocomplete="off" required placeholder="tsxc_adm_... 或引导令牌">
         <button type="submit" class="btn btn-primary">登录</button>
       </form>
       <p class="error" id="login-error" hidden></p>

@@ -32,11 +32,11 @@ func TestGenerateAndInspectSelfSignedCert(t *testing.T) {
 	certPath := filepath.Join(dir, "fullchain.pem")
 	keyPath := filepath.Join(dir, "privkey.pem")
 
-	certPEM, keyPEM, info, err := tlsutil.GenerateSelfSigned("node.oro.local", "203.0.113.10", 365*24*time.Hour)
+	certPEM, keyPEM, info, err := tlsutil.GenerateSelfSigned("node.tsubasax.local", "203.0.113.10", 365*24*time.Hour)
 	require.NoError(t, err)
 	assert.True(t, info.SelfSigned)
 	assert.Len(t, info.SHA256Pin, 64)
-	assert.Contains(t, info.DNSNames, "node.oro.local")
+	assert.Contains(t, info.DNSNames, "node.tsubasax.local")
 	assert.Contains(t, info.IPAddresses, "203.0.113.10")
 	assert.Greater(t, info.DaysRemaining, 360.0)
 

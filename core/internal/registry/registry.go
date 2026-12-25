@@ -31,7 +31,7 @@ import (
 	"github.com/sagernet/sing-box/service/oomkiller"
 
 	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
-	orogroup "github.com/shiyang1026/TsubasaX/core/internal/group"
+	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
 type MemoryPressureLevel uint8
@@ -207,9 +207,9 @@ func OutboundRegistry(plugins ...OutboundPlugin) *outbound.Registry {
 	direct.RegisterOutbound(r)
 	block.RegisterOutbound(r)
 	group.RegisterSelector(r)
-	orogroup.RegisterURLTest(r)
-	orogroup.RegisterFallback(r)
-	orogroup.RegisterLoadBalance(r)
+	tsubasaxgroup.RegisterURLTest(r)
+	tsubasaxgroup.RegisterFallback(r)
+	tsubasaxgroup.RegisterLoadBalance(r)
 	for _, plugin := range plugins {
 		if plugin.Register != nil {
 			plugin.Register(r)
@@ -258,8 +258,8 @@ func InspectCapabilities(extraPlugins ...OutboundPlugin) Capabilities {
 		C.TypeBlock,
 		C.TypeSelector,
 		C.TypeURLTest,
-		orogroup.TypeFallback,
-		orogroup.TypeLoadBalance,
+		tsubasaxgroup.TypeFallback,
+		tsubasaxgroup.TypeLoadBalance,
 	}
 
 	var endpoints []string

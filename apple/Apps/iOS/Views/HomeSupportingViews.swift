@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct HomePriorityBannerSlot: View {
     @Environment(AppState.self) private var appState
@@ -42,7 +42,7 @@ struct HomePriorityBannerSlot: View {
     private func bannerStrip(for banner: HomeBannerKind) -> some View {
         switch banner {
         case let .circuitBreakerTripped(remaining, _):
-            OroActionBannerCard(
+            TsubasaXActionBannerCard(
                 style: .error,
                 symbol: "bolt.slash.fill",
                 title: "已暂停自动重连",
@@ -51,7 +51,7 @@ struct HomePriorityBannerSlot: View {
                 action: onRequestResetCircuit
             )
         case .crashDetected:
-            OroActionBannerCard(
+            TsubasaXActionBannerCard(
                 style: .warning,
                 symbol: "exclamationmark.triangle.fill",
                 title: "上次连接异常中断",
@@ -60,7 +60,7 @@ struct HomePriorityBannerSlot: View {
                 dismissAction: { appState.dismissAndResetCrashWarning() }
             )
         case .vpnPermissionDenied:
-            OroActionBannerCard(
+            TsubasaXActionBannerCard(
                 style: .warning,
                 symbol: "lock.shield.fill",
                 title: "未授予系统 VPN 权限",
@@ -68,7 +68,7 @@ struct HomePriorityBannerSlot: View {
                 action: { Task { await appState.connect() } }
             )
         case let .lastError(message):
-            OroActionBannerCard(
+            TsubasaXActionBannerCard(
                 style: .error,
                 symbol: "xmark.octagon.fill",
                 title: "操作未完成",
@@ -81,7 +81,7 @@ struct HomePriorityBannerSlot: View {
                 dismissAction: { appState.lastErrorMessage = nil }
             )
         case .pendingConfigChanges:
-            OroActionBannerCard(
+            TsubasaXActionBannerCard(
                 style: .info,
                 symbol: "arrow.clockwise",
                 title: "配置已更新",
@@ -90,7 +90,7 @@ struct HomePriorityBannerSlot: View {
                 action: { Task { await appState.reconnectToApplyChanges() } }
             )
         case .ipcStale:
-            OroActionBannerCard(
+            TsubasaXActionBannerCard(
                 style: .warning,
                 symbol: "wifi.exclamationmark",
                 title: "状态同步超时",
@@ -120,11 +120,11 @@ struct QuickOutboundPickerSheet: View {
                         Button {
                             selectionCounter += 1
                             Task {
-                                await appState.selectOutbound(group: OroConstants.groupDefault, outbound: member)
+                                await appState.selectOutbound(group: TsubasaXConstants.groupDefault, outbound: member)
                                 dismiss()
                             }
                         } label: {
-                            OroNodeGridTile(
+                            TsubasaXNodeGridTile(
                                 name: OutboundDisplayName.displayName(for: member),
                                 subtitle: tileSubtitle(for: member),
                                 delayMS: appState.telemetry.nodeDelays[member],
@@ -133,19 +133,19 @@ struct QuickOutboundPickerSheet: View {
                                 isDisabled: !appState.isTunnelActive
                             )
                         }
-                        .buttonStyle(OroCardPressButtonStyle())
+                        .buttonStyle(TsubasaXCardPressButtonStyle())
                     }
                 }
-                .padding(OroSpacing.lg)
+                .padding(TsubasaXSpacing.lg)
             }
-            .background(OroPalette.canvasBackground(for: colorScheme))
+            .background(TsubasaXPalette.canvasBackground(for: colorScheme))
             .navigationTitle("默认出口")
             .navigationBarTitleDisplayMode(.inline)
             .sensoryFeedback(.selection, trigger: selectionCounter)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        Task { await appState.testGroupDelay(groupTag: OroConstants.groupDefault) }
+                        Task { await appState.testGroupDelay(groupTag: TsubasaXConstants.groupDefault) }
                     } label: {
                         Image(systemName: "speedometer")
                     }
@@ -167,13 +167,13 @@ struct QuickOutboundPickerSheet: View {
         {
             return OutboundDisplayName.displayName(for: appState.telemetry.resolvedDefaultNode)
         }
-        if member == OroConstants.groupAuto {
+        if member == TsubasaXConstants.groupAuto {
             return "自动优选"
         }
-        if member == OroConstants.groupFallback {
+        if member == TsubasaXConstants.groupFallback {
             return "自动故障转移"
         }
-        if member == OroConstants.outboundDirect {
+        if member == TsubasaXConstants.outboundDirect {
             return "直连网络"
         }
         if let node = appState.config.nodes.first(where: { $0.name == member }) {
@@ -184,12 +184,13 @@ struct QuickOutboundPickerSheet: View {
 
     private var defaultGroupMembers: [String] {
         if appState.isTunnelActive,
-           let group = appState.telemetry.groups.first(where: { $0.tag == OroConstants.groupDefault })
+           let group = appState.telemetry.groups.first(where: { $0.tag == TsubasaXConstants.groupDefault })
         {
             return group.all
         }
         let activeNames = appState.config.activeNodes.map(\.name)
-        guard !activeNames.isEmpty else { return [OroConstants.outboundDirect] }
-        return [OroConstants.groupAuto, OroConstants.groupFallback] + activeNames + [OroConstants.outboundDirect]
+        guard !activeNames.isEmpty else { return [TsubasaXConstants.outboundDirect] }
+        return [TsubasaXConstants.groupAuto, TsubasaXConstants.groupFallback] + activeNames +
+            [TsubasaXConstants.outboundDirect]
     }
 }

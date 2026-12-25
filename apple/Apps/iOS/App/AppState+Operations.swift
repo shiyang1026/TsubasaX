@@ -1,6 +1,6 @@
 import Foundation
-import OroCoreBridge
-import OroShared
+import TsubasaXCoreBridge
+import TsubasaXShared
 
 struct ManualNodeDraft {
     let name: String
@@ -199,8 +199,8 @@ extension AppState {
                 hasPendingConfigChanges = true
             }
             for oldID in staleNodeIDs {
-                keychain.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: oldID))
-                keychain.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: oldID))
+                keychain.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: oldID))
+                keychain.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: oldID))
             }
             recordAppLog(
                 level: "info",
@@ -220,8 +220,8 @@ extension AppState {
 
     func deleteNode(id: UUID) {
         config.nodes.removeAll { $0.id == id }
-        keychain.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: id))
-        keychain.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: id))
+        keychain.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: id))
+        keychain.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id))
         config.disableOrphanedUserRules()
         syncSelectedDefaultMember()
         saveConfig(requiresReconnect: true)
@@ -229,8 +229,8 @@ extension AppState {
 
     func deleteSubscription(id: UUID) {
         for node in config.nodes where node.subscriptionID == id {
-            keychain.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: node.id))
-            keychain.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id))
+            keychain.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: node.id))
+            keychain.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: node.id))
         }
         config.nodes.removeAll { $0.subscriptionID == id }
         config.subscriptions.removeAll { $0.id == id }
@@ -342,12 +342,12 @@ extension AppState {
         for pair in derivedNodes {
             try? keychain.setSecret(
                 pair.password,
-                account: OroKeychainStore.nodePasswordAccount(nodeID: pair.node.id)
+                account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: pair.node.id)
             )
             if !pair.viaPassword.isEmpty {
                 try? keychain.setSecret(
                     pair.viaPassword,
-                    account: OroKeychainStore.nodeViaPasswordAccount(nodeID: pair.node.id)
+                    account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: pair.node.id)
                 )
             }
         }
@@ -406,12 +406,12 @@ extension AppState {
         var missing: [PendingPSKDerivation] = []
         for idx in config.nodes.indices where config.nodes[idx].enabled && config.nodes[idx].derivedPSK.isEmpty {
             let nodeID = config.nodes[idx].id
-            guard let pw = keychain.getSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: nodeID)),
+            guard let pw = keychain.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: nodeID)),
                   !pw.isEmpty
             else {
                 throw ProfileGeneratorError.missingDerivedPSK(config.nodes[idx].name)
             }
-            let via = keychain.getSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: nodeID)) ?? ""
+            let via = keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: nodeID)) ?? ""
             missing.append(PendingPSKDerivation(index: idx, password: pw, viaPassword: via))
         }
         guard !missing.isEmpty else { return }

@@ -1,6 +1,6 @@
 import Foundation
-import OroDesktopCore
-import OroShared
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 extension MacAppState {
     func reconcileLiveSubscriptions() {
@@ -75,7 +75,7 @@ extension MacAppState {
     }
 
     func refreshControlCredentialsAndOverview() async {
-        let client: OroIPCClient? = if let active = helperManager.currentActiveClient() {
+        let client: TsubasaXIPCClient? = if let active = helperManager.currentActiveClient() {
             active
         } else {
             await helperManager.probeExistingHelperIfAvailable()?.client
@@ -271,7 +271,7 @@ extension MacAppState {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { credentialRefreshTask = nil }
-            let client: OroIPCClient? = if let active = helperManager.currentActiveClient() {
+            let client: TsubasaXIPCClient? = if let active = helperManager.currentActiveClient() {
                 active
             } else {
                 await helperManager.probeExistingHelperIfAvailable()?.client

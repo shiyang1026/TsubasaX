@@ -1,70 +1,7 @@
 import AppKit
 import Foundation
-import OroDesktopCore
 import ServiceManagement
-
-enum HelperRunMode: Equatable {
-    case userMode
-    case privilegedDaemon
-
-    var displayLabel: String {
-        switch self {
-        case .userMode:
-            return "用户态 Helper（免提权）"
-        case .privilegedDaemon:
-            return "系统特权服务（支持 TUN）"
-        }
-    }
-}
-
-enum HelperDaemonState: Equatable {
-    case notRegistered
-    case enabled
-    case requiresApproval
-    case notFound
-
-    var displayLabel: String {
-        switch self {
-        case .notRegistered:
-            return "未安装（按需启用）"
-        case .enabled:
-            return "已启用"
-        case .requiresApproval:
-            return "等待系统设置批准"
-        case .notFound:
-            return "未找到服务配置"
-        }
-    }
-}
-
-enum HelperLifecycleError: LocalizedError {
-    case bundledBinaryMissing(String)
-    case userHelperLaunchFailed(String)
-    case daemonApprovalRequired
-    case daemonRegistrationFailed(String)
-    case daemonTimeout
-
-    var errorDescription: String? {
-        switch self {
-        case let .bundledBinaryMissing(name):
-            return "应用包内缺少组件 \(name)，请重新安装 TsubasaX"
-        case let .userHelperLaunchFailed(reason):
-            return "无法启动本地代理辅助进程：\(reason)"
-        case .daemonApprovalRequired:
-            return "请在「系统设置 → 通用 → 登录项与扩展」中允许 TsubasaX 后台特权服务"
-        case let .daemonRegistrationFailed(reason):
-            return "注册系统特权服务失败：\(reason)"
-        case .daemonTimeout:
-            return "连接后台服务超时，请重试或检查系统设置"
-        }
-    }
-}
-
-struct HelperConnection {
-    let client: OroIPCClient
-    let mode: HelperRunMode
-    let handshake: HandshakeAck
-}
+import TsubasaXDesktopCore
 
 @MainActor
 final class HelperLifecycleManager {
@@ -75,7 +12,9 @@ final class HelperLifecycleManager {
     private let paths: MacAppPaths
     private let appVersion: String
     private var userHelperProcess: Process?
-    private var activeClient: OroIPCClient?
+    private var activeClient: TsubasaXIPCClient?
+    private var lifecycleLockBusy = false
+    private var lifecycleWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var currentMode: HelperRunMode = .userMode
 
     init(paths: MacAppPaths) {
@@ -122,69 +61,36 @@ final class HelperLifecycleManager {
         SMAppService.openSystemSettingsLoginItems()
     }
 
-    func currentActiveClient() -> OroIPCClient? {
+    func currentActiveClient() -> TsubasaXIPCClient? {
         activeClient
     }
 
     func ensureClient(preferPrivileged: Bool) async throws -> HelperConnection {
-        let daemonStatus = queryDaemonState()
-        if preferPrivileged || daemonStatus == .enabled {
-            if let existing = activeClient, currentMode == .privilegedDaemon,
-               let ack = try? await existing.connectAndHandshake()
-            {
-                return HelperConnection(client: existing, mode: .privilegedDaemon, handshake: ack)
-            }
-            if daemonStatus == .enabled {
-                if let (client, ack) = try? await connectDaemonWithRetry(attempts: 8) {
-                    await stopUserModeCoreAndProcess()
-                    activeClient = client
-                    currentMode = .privilegedDaemon
-                    return HelperConnection(client: client, mode: .privilegedDaemon, handshake: ack)
-                }
-            }
-            if preferPrivileged {
-                return try await registerAndConnectPrivilegedDaemon()
-            }
+        try await withSerializedLifecycle {
+            try await ensureClientUnlocked(preferPrivileged: preferPrivileged)
         }
-
-        if let existing = activeClient, currentMode == .userMode,
-           let ack = try? await existing.connectAndHandshake()
-        {
-            return HelperConnection(client: existing, mode: .userMode, handshake: ack)
-        }
-        return try await launchAndConnectUserModeHelper()
     }
 
-    func registerAndConnectPrivilegedDaemon() async throws -> HelperConnection {
-        await stopUserModeCoreAndProcess()
-        do {
-            try daemonService.register()
-        } catch {
-            if daemonService.status == .requiresApproval {
-                throw HelperLifecycleError.daemonApprovalRequired
-            }
-            throw HelperLifecycleError.daemonRegistrationFailed(error.localizedDescription)
+    func registerAndConnectPrivilegedDaemon(
+        retryTransientRegistration: Bool = false
+    ) async throws -> HelperConnection {
+        try await withSerializedLifecycle {
+            try await registerAndConnectPrivilegedDaemonUnlocked(
+                retryTransientRegistration: retryTransientRegistration
+            )
         }
-
-        if daemonService.status == .requiresApproval {
-            throw HelperLifecycleError.daemonApprovalRequired
-        }
-
-        let (client, ack) = try await connectDaemonWithRetry(attempts: 25)
-        activeClient = client
-        currentMode = .privilegedDaemon
-        return HelperConnection(client: client, mode: .privilegedDaemon, handshake: ack)
     }
 
     func waitForDaemonApprovalAndConnect(maxWaitSeconds: Int = 60) async throws -> HelperConnection {
         for _ in 0..<maxWaitSeconds {
             try Task.checkCancellation()
             if queryDaemonState() == .enabled {
-                await stopUserModeCoreAndProcess()
-                let (client, ack) = try await connectDaemonWithRetry(attempts: 20)
-                activeClient = client
-                currentMode = .privilegedDaemon
-                return HelperConnection(client: client, mode: .privilegedDaemon, handshake: ack)
+                return try await withSerializedLifecycle {
+                    await stopUserModeCoreAndProcess()
+                    let (client, ack) = try await connectDaemonWithRetry(attempts: 20)
+                    await replaceActiveClient(client, mode: .privilegedDaemon)
+                    return HelperConnection(client: client, mode: .privilegedDaemon, handshake: ack)
+                }
             }
             try await Task.sleep(for: .seconds(1))
         }
@@ -200,44 +106,44 @@ final class HelperLifecycleManager {
             return HelperConnection(client: existing, mode: currentMode, handshake: ack)
         }
         if queryDaemonState() == .enabled {
-            let probe = OroIPCClient(
-                socketPath: OroIPCConstants.macOSDaemonSocketPath,
+            let probe = TsubasaXIPCClient(
+                socketPath: TsubasaXIPCConstants.macOSDaemonSocketPath,
                 clientVersion: appVersion,
                 ioTimeoutSeconds: Self.probeTimeoutSeconds
             )
             if await (try? probe.connectAndHandshake()) != nil {
                 await probe.disconnect()
-                let fullClient = OroIPCClient(
-                    socketPath: OroIPCConstants.macOSDaemonSocketPath,
+                let fullClient = TsubasaXIPCClient(
+                    socketPath: TsubasaXIPCConstants.macOSDaemonSocketPath,
                     clientVersion: appVersion,
                     ioTimeoutSeconds: Self.activeTimeoutSeconds
                 )
                 if let ack = try? await fullClient.connectAndHandshake() {
-                    activeClient = fullClient
-                    currentMode = .privilegedDaemon
+                    await replaceActiveClient(fullClient, mode: .privilegedDaemon)
                     return HelperConnection(client: fullClient, mode: .privilegedDaemon, handshake: ack)
                 }
+                await fullClient.disconnect()
             } else {
                 await probe.disconnect()
             }
         }
-        let userProbe = OroIPCClient(
+        let userProbe = TsubasaXIPCClient(
             socketPath: paths.userHelperSocketPath,
             clientVersion: appVersion,
             ioTimeoutSeconds: Self.probeTimeoutSeconds
         )
         if await (try? userProbe.connectAndHandshake()) != nil {
             await userProbe.disconnect()
-            let fullClient = OroIPCClient(
+            let fullClient = TsubasaXIPCClient(
                 socketPath: paths.userHelperSocketPath,
                 clientVersion: appVersion,
                 ioTimeoutSeconds: Self.activeTimeoutSeconds
             )
             if let ack = try? await fullClient.connectAndHandshake() {
-                activeClient = fullClient
-                currentMode = .userMode
+                await replaceActiveClient(fullClient, mode: .userMode)
                 return HelperConnection(client: fullClient, mode: .userMode, handshake: ack)
             }
+            await fullClient.disconnect()
         } else {
             await userProbe.disconnect()
         }
@@ -249,32 +155,29 @@ final class HelperLifecycleManager {
         return handshake.helperVersion != appVersion
     }
 
-    func reregisterPrivilegedDaemon() async throws -> HelperConnection {
-        if let client = activeClient {
-            _ = try? await client.stopCore()
-            await client.disconnect()
-            activeClient = nil
+    func reregisterPrivilegedDaemon(stopRunningDaemonCore: Bool = true) async throws -> HelperConnection {
+        try await withSerializedLifecycle {
+            try await reregisterPrivilegedDaemonUnlocked(stopRunningDaemonCore: stopRunningDaemonCore)
         }
-        try? await daemonService.unregister()
-        try await Task.sleep(for: .milliseconds(300))
-        return try await registerAndConnectPrivilegedDaemon()
     }
 
     func removePrivilegedService() async throws {
-        if let client = activeClient {
-            _ = try? await client.stopCore()
-            _ = try? await client.recoverNetwork(force: true)
-            await client.disconnect()
-            activeClient = nil
+        try await withSerializedLifecycle {
+            if let client = activeClient {
+                _ = try? await client.stopCore()
+                _ = try? await client.recoverNetwork(force: true)
+                await client.disconnect()
+                activeClient = nil
+            }
+            if queryDaemonState() != .notRegistered {
+                try await daemonService.unregister()
+            }
+            if isLaunchAtLoginEnabled() {
+                try? await loginItemService.unregister()
+            }
+            await stopUserModeHelperProcessAsync()
+            currentMode = .userMode
         }
-        if queryDaemonState() != .notRegistered {
-            try await daemonService.unregister()
-        }
-        if isLaunchAtLoginEnabled() {
-            try? await loginItemService.unregister()
-        }
-        await stopUserModeHelperProcessAsync()
-        currentMode = .userMode
     }
 
     func shutdownForAppTermination() async {
@@ -295,24 +198,158 @@ final class HelperLifecycleManager {
 }
 
 extension HelperLifecycleManager {
+    private func withSerializedLifecycle<T>(_ operation: () async throws -> T) async throws -> T {
+        while lifecycleLockBusy {
+            await withCheckedContinuation { continuation in
+                lifecycleWaiters.append(continuation)
+            }
+        }
+        lifecycleLockBusy = true
+        defer {
+            lifecycleLockBusy = false
+            if !lifecycleWaiters.isEmpty {
+                let next = lifecycleWaiters.removeFirst()
+                next.resume()
+            }
+        }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+
+    private func replaceActiveClient(_ newClient: TsubasaXIPCClient, mode: HelperRunMode) async {
+        if let existing = activeClient, existing !== newClient {
+            await existing.disconnect()
+        }
+        activeClient = newClient
+        currentMode = mode
+    }
+
+    private func ensureClientUnlocked(preferPrivileged: Bool) async throws -> HelperConnection {
+        let daemonStatus = queryDaemonState()
+        if preferPrivileged || daemonStatus == .enabled {
+            if let existing = activeClient, currentMode == .privilegedDaemon {
+                do {
+                    let ack = try await existing.connectAndHandshake()
+                    return HelperConnection(client: existing, mode: .privilegedDaemon, handshake: ack)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    await existing.disconnect()
+                    activeClient = nil
+                }
+            }
+            if daemonStatus == .enabled {
+                do {
+                    let (client, ack) = try await connectDaemonWithRetry(attempts: 8)
+                    await stopUserModeCoreAndProcess()
+                    await replaceActiveClient(client, mode: .privilegedDaemon)
+                    return HelperConnection(client: client, mode: .privilegedDaemon, handshake: ack)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch HelperLifecycleError.daemonApprovalRequired {
+                    throw HelperLifecycleError.daemonApprovalRequired
+                } catch {
+                    if preferPrivileged {
+                        // An enabled SMAppService daemon that cannot be reached typically indicates a
+                        // stale process left behind after an in-place app update; unregister + register
+                        // forces launchd to restart the daemon from the current app bundle.
+                        return try await reregisterPrivilegedDaemonUnlocked(stopRunningDaemonCore: false)
+                    }
+                }
+            } else if preferPrivileged {
+                return try await registerAndConnectPrivilegedDaemonUnlocked(
+                    retryTransientRegistration: false
+                )
+            }
+        }
+
+        if let existing = activeClient, currentMode == .userMode {
+            do {
+                let ack = try await existing.connectAndHandshake()
+                return HelperConnection(client: existing, mode: .userMode, handshake: ack)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                await existing.disconnect()
+                activeClient = nil
+            }
+        }
+        return try await launchAndConnectUserModeHelper()
+    }
+
+    private func registerAndConnectPrivilegedDaemonUnlocked(
+        retryTransientRegistration: Bool
+    ) async throws -> HelperConnection {
+        try Task.checkCancellation()
+        await stopUserModeCoreAndProcess()
+        try await registerDaemonService(retryTransient: retryTransientRegistration)
+
+        if daemonService.status == .requiresApproval {
+            throw HelperLifecycleError.daemonApprovalRequired
+        }
+
+        let (client, ack) = try await connectDaemonWithRetry(attempts: 25)
+        await replaceActiveClient(client, mode: .privilegedDaemon)
+        return HelperConnection(client: client, mode: .privilegedDaemon, handshake: ack)
+    }
+
+    private func reregisterPrivilegedDaemonUnlocked(
+        stopRunningDaemonCore: Bool
+    ) async throws -> HelperConnection {
+        try Task.checkCancellation()
+        await stopUserModeCoreAndProcess()
+        if let client = activeClient {
+            if stopRunningDaemonCore {
+                _ = try? await client.stopCore()
+            }
+            await client.disconnect()
+            activeClient = nil
+        }
+        try? await daemonService.unregister()
+        try await Task.sleep(for: .milliseconds(500))
+        return try await registerAndConnectPrivilegedDaemonUnlocked(retryTransientRegistration: true)
+    }
+
+    private func registerDaemonService(retryTransient: Bool) async throws {
+        do {
+            try daemonService.register()
+        } catch {
+            if daemonService.status == .requiresApproval {
+                throw HelperLifecycleError.daemonApprovalRequired
+            }
+            guard retryTransient else {
+                throw HelperLifecycleError.daemonRegistrationFailed(error.localizedDescription)
+            }
+            // BTM / launchd teardown after unregister() can briefly reject immediate register() with EPERM.
+            try await Task.sleep(for: .milliseconds(600))
+            do {
+                try daemonService.register()
+            } catch {
+                if daemonService.status == .requiresApproval {
+                    throw HelperLifecycleError.daemonApprovalRequired
+                }
+                throw HelperLifecycleError.daemonRegistrationFailed(error.localizedDescription)
+            }
+        }
+    }
+
     private func launchAndConnectUserModeHelper() async throws -> HelperConnection {
         let fm = FileManager.default
         guard fm.isExecutableFile(atPath: paths.bundledHelperURL.path) else {
-            throw HelperLifecycleError.bundledBinaryMissing("oro-helper")
+            throw HelperLifecycleError.bundledBinaryMissing("tsubasax-helper")
         }
         guard fm.isExecutableFile(atPath: paths.bundledCoreURL.path) else {
-            throw HelperLifecycleError.bundledBinaryMissing("oro-core")
+            throw HelperLifecycleError.bundledBinaryMissing("tsubasax-core")
         }
         paths.ensureDirectoriesExist()
 
-        let existingClient = OroIPCClient(
+        let existingClient = TsubasaXIPCClient(
             socketPath: paths.userHelperSocketPath,
             clientVersion: appVersion,
             ioTimeoutSeconds: Self.activeTimeoutSeconds
         )
         if let ack = try? await existingClient.connectAndHandshake() {
-            activeClient = existingClient
-            currentMode = .userMode
+            await replaceActiveClient(existingClient, mode: .userMode)
             return HelperConnection(client: existingClient, mode: .userMode, handshake: ack)
         }
         await existingClient.disconnect()
@@ -341,41 +378,69 @@ extension HelperLifecycleManager {
         }
         userHelperProcess = proc
 
-        let client = OroIPCClient(
+        let client = TsubasaXIPCClient(
             socketPath: paths.userHelperSocketPath,
             clientVersion: appVersion,
             ioTimeoutSeconds: Self.activeTimeoutSeconds
         )
+        var lastError: String?
         for _ in 0..<25 {
             try Task.checkCancellation()
             if !proc.isRunning {
                 throw HelperLifecycleError.userHelperLaunchFailed("辅助进程提前退出（退出码 \(proc.terminationStatus)）")
             }
-            if let ack = try? await client.connectAndHandshake() {
-                activeClient = client
-                currentMode = .userMode
+            do {
+                let ack = try await client.connectAndHandshake()
+                await replaceActiveClient(client, mode: .userMode)
                 return HelperConnection(client: client, mode: .userMode, handshake: ack)
+            } catch is CancellationError {
+                await client.disconnect()
+                throw CancellationError()
+            } catch {
+                lastError = error.localizedDescription
             }
             try await Task.sleep(for: .milliseconds(120))
         }
-        throw HelperLifecycleError.daemonTimeout
+        await client.disconnect()
+        throw HelperLifecycleError.daemonTimeout(lastError)
     }
 
-    private func connectDaemonWithRetry(attempts: Int) async throws -> (OroIPCClient, HandshakeAck) {
-        let client = OroIPCClient(
-            socketPath: OroIPCConstants.macOSDaemonSocketPath,
+    private func connectDaemonWithRetry(attempts: Int) async throws -> (TsubasaXIPCClient, HandshakeAck) {
+        let probe = TsubasaXIPCClient(
+            socketPath: TsubasaXIPCConstants.macOSDaemonSocketPath,
             clientVersion: appVersion,
-            ioTimeoutSeconds: Self.activeTimeoutSeconds
+            ioTimeoutSeconds: Self.probeTimeoutSeconds
         )
+        var lastError: String?
         for _ in 0..<attempts {
             try Task.checkCancellation()
-            if let ack = try? await client.connectAndHandshake() {
-                return (client, ack)
+            do {
+                _ = try await probe.connectAndHandshake()
+                await probe.disconnect()
+                let fullClient = TsubasaXIPCClient(
+                    socketPath: TsubasaXIPCConstants.macOSDaemonSocketPath,
+                    clientVersion: appVersion,
+                    ioTimeoutSeconds: Self.activeTimeoutSeconds
+                )
+                let ack = try await fullClient.connectAndHandshake()
+                return (fullClient, ack)
+            } catch is CancellationError {
+                await probe.disconnect()
+                throw CancellationError()
+            } catch {
+                if daemonService.status == .requiresApproval {
+                    await probe.disconnect()
+                    throw HelperLifecycleError.daemonApprovalRequired
+                }
+                lastError = error.localizedDescription
             }
             try await Task.sleep(for: .milliseconds(200))
         }
-        await client.disconnect()
-        throw HelperLifecycleError.daemonTimeout
+        await probe.disconnect()
+        if daemonService.status == .requiresApproval {
+            throw HelperLifecycleError.daemonApprovalRequired
+        }
+        throw HelperLifecycleError.daemonTimeout(lastError)
     }
 
     private func stopUserModeCoreAndProcess() async {

@@ -73,7 +73,7 @@ func GenerateSelfSigned(sni, publicHost string, validFor time.Duration) ([]byte,
 		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   sni,
-			Organization: []string{"oro-node"},
+			Organization: []string{"tsubasax-node"},
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(validFor),

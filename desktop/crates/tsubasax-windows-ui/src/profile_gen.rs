@@ -1,0 +1,871 @@
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+use thiserror::Error;
+
+use crate::model::{
+    AppConfig, DirectDnsProtocol, GROUP_AI, GROUP_AUTO, GROUP_DEFAULT, GROUP_DIRECT_CN,
+    GROUP_FALLBACK, OUTBOUND_BLOCK, OUTBOUND_DIRECT, RemoteDnsProtocol, RuleMatcherKind,
+    TsubasaNode, UiInboundMode, UserRule, is_reserved_tag,
+};
+
+pub const DNS_SERVER_BOOTSTRAP: &str = "dns-bootstrap";
+pub const DNS_SERVER_LOCAL: &str = "dns-local";
+pub const DNS_SERVER_DIRECT: &str = "dns-direct";
+pub const DNS_SERVER_REMOTE: &str = "dns-remote";
+pub const DNS_SERVER_FAKEIP: &str = "dns-fakeip";
+pub const DEFAULT_FAKEIP_TTL: u32 = 1;
+pub const LOCAL_DOMAIN_SUFFIXES: &[&str] = &[
+    "localhost",
+    "local",
+    "lan",
+    "home.arpa",
+    "internal",
+    "localdomain",
+    "home",
+    "corp",
+    "intranet",
+    "private",
+];
+
+pub const RULESET_GEOSITE_CN: &str = "geosite-cn";
+pub const RULESET_GEOIP_CN: &str = "geoip-cn";
+pub const RULESET_GEOSITE_AI: &str = "geosite-ai";
+
+#[derive(Debug, Error)]
+pub enum ProfileGenError {
+    #[error("节点名称冲突或无效: {0}")]
+    InvalidNodeTag(String),
+    #[error("自定义策略组无效: {0}")]
+    InvalidCustomGroup(String),
+    #[error("自定义规则无效: {0}")]
+    InvalidUserRule(String),
+    #[error("DNS 配置无效: {0}")]
+    InvalidDns(String),
+    #[error("JSON 序列化失败: {0}")]
+    Serialize(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct ProfileRenderPaths {
+    pub cache_file_path: Option<String>,
+    pub ruleset_dir: Option<String>,
+}
+
+/// Generates a desktop `tsubasax-core` JSON configuration compatible with `core/profile/profile.go`
+/// and `tsubasax-helper::config_render`.
+pub fn generate_core_profile_json(
+    cfg: &AppConfig,
+    paths: &ProfileRenderPaths,
+) -> Result<String, ProfileGenError> {
+    let value = build_core_profile_value(cfg, paths)?;
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
+/// Generates a zero-inbound ephemeral `tsubasax-core` JSON config used solely for offline
+/// node URL-Test latency probing without modifying system proxy or TUN interfaces.
+///
+/// Only includes the requested target nodes (or all active nodes when `target_nodes` is empty)
+/// and omits `urltest`/`fallback`/custom groups so `tsubasax-core` does not trigger `PostStart`
+/// background probe storms across the entire subscription.
+pub fn generate_delay_probe_profile_json(
+    cfg: &AppConfig,
+    target_nodes: &[String],
+    control_addr: &str,
+    bearer_token: &str,
+) -> Result<String, ProfileGenError> {
+    let target_filter: BTreeSet<&str> = target_nodes.iter().map(String::as_str).collect();
+    let mut outbounds = Vec::new();
+    let mut declared = BTreeSet::new();
+    let mut node_tags = Vec::new();
+
+    for node in cfg.active_nodes() {
+        let tag = node.name.trim();
+        if tag.is_empty() || is_reserved_tag(tag) {
+            continue;
+        }
+        if !target_filter.is_empty() && !target_filter.contains(tag) {
+            continue;
+        }
+        if declared.insert(tag.to_string()) {
+            node_tags.push(tag.to_string());
+            outbounds.push(build_tsubasa_outbound(node, tag));
+        }
+    }
+
+    outbounds.push(json!({"type": "direct", "tag": OUTBOUND_DIRECT}));
+    outbounds.push(json!({"type": "block", "tag": OUTBOUND_BLOCK}));
+
+    let mut selector_members = Vec::with_capacity(node_tags.len() + 1);
+    selector_members.extend(node_tags);
+    selector_members.push(OUTBOUND_DIRECT.to_string());
+    outbounds.push(json!({
+        "type": "selector",
+        "tag": GROUP_DEFAULT,
+        "outbounds": selector_members,
+        "default": OUTBOUND_DIRECT
+    }));
+
+    let strategy = if cfg.settings.dns.enable_ipv6 {
+        "prefer_ipv4"
+    } else {
+        "ipv4_only"
+    };
+    let value = json!({
+        "log": {
+            "level": "error",
+            "timestamp": false
+        },
+        "dns": {
+            "servers": [
+                {
+                    "tag": "local",
+                    "type": "local"
+                }
+            ],
+            "final": "local",
+            "strategy": strategy
+        },
+        "inbounds": [],
+        "outbounds": outbounds,
+        "route": {
+            "final": OUTBOUND_DIRECT,
+            "default_domain_resolver": "local"
+        },
+        "experimental": {
+            "clash_api": {
+                "external_controller": control_addr,
+                "secret": bearer_token,
+                "default_mode": "rule"
+            }
+        }
+    });
+    Ok(serde_json::to_string(&value)?)
+}
+
+pub fn build_core_profile_value(
+    cfg: &AppConfig,
+    paths: &ProfileRenderPaths,
+) -> Result<Value, ProfileGenError> {
+    let (outbounds, declared_tags) = build_outbounds(cfg)?;
+    let (rule_sets, rule_set_tags) = build_local_rulesets(paths.ruleset_dir.as_deref());
+    let inbounds = build_inbounds(cfg);
+    let (dns, local_dns_tag) = build_dns(cfg, &rule_set_tags)?;
+    let route = build_route(
+        cfg,
+        &declared_tags,
+        &rule_sets,
+        &rule_set_tags,
+        local_dns_tag,
+    )?;
+    let experimental = build_experimental(cfg, paths.cache_file_path.as_deref());
+
+    let log_level = if cfg.settings.log_level.trim().is_empty() {
+        "info"
+    } else {
+        cfg.settings.log_level.trim()
+    };
+
+    Ok(json!({
+        "log": {
+            "level": log_level,
+            "timestamp": true
+        },
+        "dns": dns,
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": route,
+        "experimental": experimental
+    }))
+}
+
+fn build_inbounds(cfg: &AppConfig) -> Vec<Value> {
+    let mut inbounds = Vec::with_capacity(2);
+    // Keep set_system_proxy=false; tsubasax-helper manages Windows WinINet proxy atomically.
+    inbounds.push(json!({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": "127.0.0.1",
+        "listen_port": cfg.settings.mixed_port,
+        "set_system_proxy": false
+    }));
+
+    if cfg.settings.inbound_mode == UiInboundMode::Tun {
+        let mut addrs = vec![cfg.settings.tun.ipv4_address.clone()];
+        if cfg.settings.dns.enable_ipv6 && !cfg.settings.tun.ipv6_address.trim().is_empty() {
+            addrs.push(cfg.settings.tun.ipv6_address.clone());
+        }
+        let mut tun = Map::new();
+        tun.insert("type".to_string(), json!("tun"));
+        tun.insert("tag".to_string(), json!("tun-in"));
+        tun.insert("address".to_string(), json!(addrs));
+        tun.insert("dns_mode".to_string(), json!("hijack"));
+        tun.insert("auto_route".to_string(), json!(cfg.settings.tun.auto_route));
+        tun.insert("stack".to_string(), json!(cfg.settings.tun.stack));
+        if cfg.settings.tun.strict_route {
+            tun.insert("strict_route".to_string(), json!(true));
+        }
+        if !cfg.settings.tun.interface_name.trim().is_empty() {
+            tun.insert(
+                "interface_name".to_string(),
+                json!(cfg.settings.tun.interface_name.trim()),
+            );
+        }
+        if cfg.settings.tun.mtu > 0 {
+            tun.insert("mtu".to_string(), json!(cfg.settings.tun.mtu));
+        }
+        inbounds.push(Value::Object(tun));
+    }
+
+    inbounds
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_outbounds(cfg: &AppConfig) -> Result<(Vec<Value>, BTreeSet<String>), ProfileGenError> {
+    let mut outbounds = Vec::new();
+    let mut declared = BTreeSet::new();
+    let mut node_tags = Vec::new();
+
+    for node in cfg.active_nodes() {
+        let tag = node.name.trim();
+        if tag.is_empty() || is_reserved_tag(tag) {
+            return Err(ProfileGenError::InvalidNodeTag(node.name.clone()));
+        }
+        if !declared.insert(tag.to_string()) {
+            return Err(ProfileGenError::InvalidNodeTag(format!("重复节点: {tag}")));
+        }
+        node_tags.push(tag.to_string());
+        outbounds.push(build_tsubasa_outbound(node, tag));
+    }
+
+    outbounds.push(json!({"type": "direct", "tag": OUTBOUND_DIRECT}));
+    outbounds.push(json!({"type": "block", "tag": OUTBOUND_BLOCK}));
+    declared.insert(OUTBOUND_DIRECT.to_string());
+    declared.insert(OUTBOUND_BLOCK.to_string());
+
+    let test_url = if cfg.settings.url_test_url.trim().is_empty() {
+        crate::model::DEFAULT_URL_TEST
+    } else {
+        cfg.settings.url_test_url.trim()
+    };
+
+    if node_tags.is_empty() {
+        outbounds.push(json!({
+            "type": "selector",
+            "tag": GROUP_DEFAULT,
+            "outbounds": [OUTBOUND_DIRECT],
+            "default": OUTBOUND_DIRECT
+        }));
+        outbounds.push(json!({
+            "type": "selector",
+            "tag": GROUP_AI,
+            "outbounds": [GROUP_DEFAULT, OUTBOUND_DIRECT],
+            "default": GROUP_DEFAULT
+        }));
+        outbounds.push(json!({
+            "type": "selector",
+            "tag": GROUP_DIRECT_CN,
+            "outbounds": [OUTBOUND_DIRECT, GROUP_DEFAULT],
+            "default": OUTBOUND_DIRECT
+        }));
+    } else {
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": GROUP_AUTO,
+            "outbounds": node_tags,
+            "url": test_url,
+            "interval": "3m",
+            "tolerance": 50
+        }));
+        outbounds.push(json!({
+            "type": "fallback",
+            "tag": GROUP_FALLBACK,
+            "outbounds": node_tags,
+            "url": test_url,
+            "interval": "3m"
+        }));
+        declared.insert(GROUP_AUTO.to_string());
+        declared.insert(GROUP_FALLBACK.to_string());
+
+        let mut default_members = Vec::with_capacity(node_tags.len() + 3);
+        default_members.push(GROUP_AUTO.to_string());
+        default_members.push(GROUP_FALLBACK.to_string());
+        default_members.extend(node_tags.iter().cloned());
+        default_members.push(OUTBOUND_DIRECT.to_string());
+
+        let default_selected = cfg
+            .selected_members
+            .get(GROUP_DEFAULT)
+            .filter(|m| default_members.contains(m))
+            .map_or(GROUP_AUTO, String::as_str);
+
+        let mut ai_members = Vec::with_capacity(node_tags.len() + 3);
+        ai_members.push(GROUP_DEFAULT.to_string());
+        ai_members.push(GROUP_AUTO.to_string());
+        ai_members.push(GROUP_FALLBACK.to_string());
+        ai_members.extend(node_tags.iter().cloned());
+
+        let ai_selected = cfg
+            .selected_members
+            .get(GROUP_AI)
+            .filter(|m| ai_members.contains(m))
+            .map_or(GROUP_DEFAULT, String::as_str);
+
+        let cn_members = vec![OUTBOUND_DIRECT.to_string(), GROUP_DEFAULT.to_string()];
+        let cn_selected = cfg
+            .selected_members
+            .get(GROUP_DIRECT_CN)
+            .filter(|m| cn_members.contains(m))
+            .map_or(OUTBOUND_DIRECT, String::as_str);
+
+        outbounds.push(json!({
+            "type": "selector",
+            "tag": GROUP_DEFAULT,
+            "outbounds": default_members,
+            "default": default_selected
+        }));
+        outbounds.push(json!({
+            "type": "selector",
+            "tag": GROUP_AI,
+            "outbounds": ai_members,
+            "default": ai_selected
+        }));
+        outbounds.push(json!({
+            "type": "selector",
+            "tag": GROUP_DIRECT_CN,
+            "outbounds": cn_members,
+            "default": cn_selected
+        }));
+    }
+
+    declared.insert(GROUP_DEFAULT.to_string());
+    declared.insert(GROUP_AI.to_string());
+    declared.insert(GROUP_DIRECT_CN.to_string());
+
+    for group in &cfg.custom_groups {
+        let tag = group.tag.trim();
+        if tag.is_empty() || declared.contains(tag) {
+            return Err(ProfileGenError::InvalidCustomGroup(group.tag.clone()));
+        }
+        let valid_members: Vec<String> = group
+            .outbounds
+            .iter()
+            .filter(|m| m.as_str() != tag && declared.contains(m.as_str()))
+            .cloned()
+            .collect();
+        if valid_members.is_empty() {
+            return Err(ProfileGenError::InvalidCustomGroup(format!(
+                "策略组 {tag} 无有效成员"
+            )));
+        }
+        declared.insert(tag.to_string());
+        let mut obj = Map::new();
+        obj.insert("type".to_string(), json!(group.group_type.as_core_type()));
+        obj.insert("tag".to_string(), json!(tag));
+        obj.insert("outbounds".to_string(), json!(valid_members));
+        if group.interrupt_exist_connections {
+            obj.insert("interrupt_exist_connections".to_string(), json!(true));
+        }
+        match group.group_type {
+            crate::model::CustomGroupType::Selector => {
+                if let Some(def) = group
+                    .default_member
+                    .as_deref()
+                    .filter(|m| valid_members.iter().any(|v| v == m))
+                {
+                    obj.insert("default".to_string(), json!(def));
+                }
+            }
+            crate::model::CustomGroupType::Urltest => {
+                obj.insert(
+                    "url".to_string(),
+                    json!(group.url.as_deref().unwrap_or(test_url)),
+                );
+                if let Some(interval) = group.interval.as_deref() {
+                    obj.insert("interval".to_string(), json!(interval));
+                }
+                if let Some(tol) = group.tolerance_ms {
+                    obj.insert("tolerance".to_string(), json!(tol));
+                }
+            }
+            crate::model::CustomGroupType::Fallback => {
+                obj.insert(
+                    "url".to_string(),
+                    json!(group.url.as_deref().unwrap_or(test_url)),
+                );
+                if let Some(interval) = group.interval.as_deref() {
+                    obj.insert("interval".to_string(), json!(interval));
+                }
+            }
+            crate::model::CustomGroupType::Loadbalance => {
+                obj.insert(
+                    "url".to_string(),
+                    json!(group.url.as_deref().unwrap_or(test_url)),
+                );
+                if let Some(interval) = group.interval.as_deref() {
+                    obj.insert("interval".to_string(), json!(interval));
+                }
+                if let Some(strategy) = group.strategy.as_deref() {
+                    obj.insert("strategy".to_string(), json!(strategy));
+                }
+            }
+        }
+        outbounds.push(Value::Object(obj));
+    }
+
+    Ok((outbounds, declared))
+}
+
+fn build_tsubasa_outbound(node: &TsubasaNode, tag: &str) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".to_string(), json!("tsubasa"));
+    obj.insert("tag".to_string(), json!(tag));
+    obj.insert("server".to_string(), json!(node.server));
+    obj.insert("password".to_string(), json!(node.password));
+    if !node.transport.is_empty() {
+        obj.insert("transport".to_string(), json!(node.transport));
+    }
+    obj.insert("obfs".to_string(), json!(node.obfs));
+    if !node.obfs_prefix.is_empty() {
+        obj.insert("obfs_prefix".to_string(), json!(node.obfs_prefix));
+    }
+    if !node.sni.is_empty() {
+        obj.insert("sni".to_string(), json!(node.sni));
+    }
+    if !node.pin.is_empty() {
+        obj.insert("tls_pin".to_string(), json!(node.pin));
+    }
+    if !node.look.is_empty() {
+        obj.insert("look".to_string(), json!(node.look));
+    }
+    if !node.via.is_empty() {
+        obj.insert("via_password".to_string(), json!(node.via));
+    }
+    Value::Object(obj)
+}
+
+fn build_local_rulesets(ruleset_dir: Option<&str>) -> (Vec<Value>, BTreeSet<String>) {
+    let mut sets = Vec::new();
+    let mut tags = BTreeSet::new();
+    let Some(dir) = ruleset_dir.filter(|s| !s.trim().is_empty()) else {
+        return (sets, tags);
+    };
+    let base = Path::new(dir);
+    for (tag, file) in [
+        (RULESET_GEOSITE_CN, "geosite-cn.srs"),
+        (RULESET_GEOIP_CN, "geoip-cn.srs"),
+        (RULESET_GEOSITE_AI, "geosite-ai.srs"),
+    ] {
+        let candidate = base.join(file);
+        if candidate.is_file() {
+            sets.push(json!({
+                "type": "local",
+                "tag": tag,
+                "format": "binary",
+                "path": candidate.to_string_lossy()
+            }));
+            tags.insert(tag.to_string());
+        }
+    }
+    (sets, tags)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_dns(
+    cfg: &AppConfig,
+    rule_set_tags: &BTreeSet<String>,
+) -> Result<(Value, &'static str), ProfileGenError> {
+    let dns = &cfg.settings.dns;
+    let mut servers = Vec::with_capacity(5);
+
+    let bootstrap = dns.bootstrap_server.trim();
+    if bootstrap.is_empty() {
+        servers.push(json!({
+            "type": "local",
+            "tag": DNS_SERVER_BOOTSTRAP
+        }));
+    } else {
+        if bootstrap.parse::<IpAddr>().is_err() {
+            return Err(ProfileGenError::InvalidDns(format!(
+                "Bootstrap DNS 必须为 IP 地址: {bootstrap}"
+            )));
+        }
+        servers.push(json!({
+            "type": "udp",
+            "tag": DNS_SERVER_BOOTSTRAP,
+            "server": bootstrap
+        }));
+    }
+
+    servers.push(build_direct_dns_server(dns));
+    let local_dns_tag = if bootstrap.is_empty() {
+        DNS_SERVER_BOOTSTRAP
+    } else if matches!(dns.direct_protocol, DirectDnsProtocol::Local) {
+        DNS_SERVER_DIRECT
+    } else {
+        // Ensure LAN/mDNS domains still resolve via OS/local DNS when bootstrap is an explicit IP.
+        servers.push(json!({
+            "type": "local",
+            "tag": DNS_SERVER_LOCAL
+        }));
+        DNS_SERVER_LOCAL
+    };
+    servers.push(build_remote_dns_server(dns));
+
+    let fakeip_enabled = !dns.disable_fakeip;
+    if fakeip_enabled {
+        let mut fakeip = Map::new();
+        fakeip.insert("type".to_string(), json!("fakeip"));
+        fakeip.insert("tag".to_string(), json!(DNS_SERVER_FAKEIP));
+        fakeip.insert("inet4_range".to_string(), json!(dns.fakeip_v4_range));
+        if dns.enable_ipv6 {
+            fakeip.insert("inet6_range".to_string(), json!(dns.fakeip_v6_range));
+        }
+        servers.push(Value::Object(fakeip));
+    }
+
+    let query_types = if dns.enable_ipv6 {
+        json!(["A", "AAAA"])
+    } else {
+        json!(["A"])
+    };
+
+    let mut rules = Vec::with_capacity(9 + cfg.user_rules.len());
+    if local_dns_tag != DNS_SERVER_DIRECT {
+        rules.push(json!({
+            "clash_mode": "Direct",
+            "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+            "server": local_dns_tag
+        }));
+    }
+    rules.push(json!({
+        "clash_mode": "Direct",
+        "server": DNS_SERVER_DIRECT
+    }));
+    // Keep localhost and LAN/mDNS domains local even in Global mode.
+    rules.push(json!({
+        "clash_mode": "Global",
+        "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+        "server": local_dns_tag
+    }));
+
+    if fakeip_enabled {
+        rules.push(json!({
+            "clash_mode": "Global",
+            "query_type": query_types,
+            "server": DNS_SERVER_FAKEIP,
+            "rewrite_ttl": DEFAULT_FAKEIP_TTL
+        }));
+        rules.push(json!({
+            "clash_mode": "Global",
+            "server": DNS_SERVER_REMOTE
+        }));
+    } else {
+        rules.push(json!({
+            "clash_mode": "Global",
+            "server": DNS_SERVER_REMOTE
+        }));
+    }
+
+    for rule in cfg.user_rules.iter().filter(|r| r.enabled) {
+        if !is_domain_rule(rule.kind) || rule.pattern.trim().is_empty() {
+            continue;
+        }
+        let mut matcher = Map::new();
+        insert_rule_matcher(&mut matcher, rule);
+        if rule.reject {
+            matcher.insert("action".to_string(), json!("reject"));
+            rules.push(Value::Object(matcher));
+        } else if rule.outbound == OUTBOUND_DIRECT || rule.outbound == GROUP_DIRECT_CN {
+            matcher.insert("server".to_string(), json!(DNS_SERVER_DIRECT));
+            rules.push(Value::Object(matcher));
+        } else if fakeip_enabled {
+            let mut fake_entry = matcher.clone();
+            fake_entry.insert("query_type".to_string(), query_types.clone());
+            fake_entry.insert("server".to_string(), json!(DNS_SERVER_FAKEIP));
+            fake_entry.insert("rewrite_ttl".to_string(), json!(DEFAULT_FAKEIP_TTL));
+            matcher.insert("server".to_string(), json!(DNS_SERVER_REMOTE));
+            rules.push(Value::Object(fake_entry));
+            rules.push(Value::Object(matcher));
+        } else {
+            matcher.insert("server".to_string(), json!(DNS_SERVER_REMOTE));
+            rules.push(Value::Object(matcher));
+        }
+    }
+
+    // Resolve LAN/mDNS domains via OS/local DNS so they avoid FakeIP and public resolvers.
+    rules.push(json!({
+        "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+        "server": local_dns_tag
+    }));
+
+    if rule_set_tags.contains(RULESET_GEOSITE_CN) {
+        rules.push(json!({
+            "rule_set": [RULESET_GEOSITE_CN],
+            "server": DNS_SERVER_DIRECT
+        }));
+    }
+    if fakeip_enabled {
+        rules.push(json!({
+            "query_type": query_types,
+            "server": DNS_SERVER_FAKEIP,
+            "rewrite_ttl": DEFAULT_FAKEIP_TTL
+        }));
+    }
+
+    let strategy = if dns.enable_ipv6 {
+        "prefer_ipv4"
+    } else {
+        "ipv4_only"
+    };
+
+    Ok((
+        json!({
+            "servers": servers,
+            "rules": rules,
+            "final": DNS_SERVER_REMOTE,
+            "strategy": strategy,
+            "reverse_mapping": true
+        }),
+        local_dns_tag,
+    ))
+}
+
+fn build_direct_dns_server(dns: &crate::model::DnsSettings) -> Value {
+    let host = if dns.direct_server.trim().is_empty() {
+        "223.5.5.5"
+    } else {
+        dns.direct_server.trim()
+    };
+    let mut obj = Map::new();
+    obj.insert("tag".to_string(), json!(DNS_SERVER_DIRECT));
+    match dns.direct_protocol {
+        DirectDnsProtocol::Local => {
+            obj.insert("type".to_string(), json!("local"));
+        }
+        DirectDnsProtocol::Udp => {
+            obj.insert("type".to_string(), json!("udp"));
+            obj.insert("server".to_string(), json!(host));
+            attach_domain_resolver_if_needed(&mut obj, host);
+        }
+        DirectDnsProtocol::Dot => {
+            obj.insert("type".to_string(), json!("tls"));
+            obj.insert("server".to_string(), json!(host));
+            attach_domain_resolver_if_needed(&mut obj, host);
+        }
+        DirectDnsProtocol::Doh => {
+            obj.insert("type".to_string(), json!("https"));
+            obj.insert("server".to_string(), json!(host));
+            obj.insert("path".to_string(), json!("/dns-query"));
+            attach_domain_resolver_if_needed(&mut obj, host);
+        }
+    }
+    Value::Object(obj)
+}
+
+fn build_remote_dns_server(dns: &crate::model::DnsSettings) -> Value {
+    let default_host = match dns.remote_protocol {
+        RemoteDnsProtocol::Doq => "dns.adguard-dns.com",
+        RemoteDnsProtocol::Doh | RemoteDnsProtocol::Dot => "1.1.1.1",
+    };
+    let host = if dns.remote_server.trim().is_empty() {
+        default_host
+    } else {
+        dns.remote_server.trim()
+    };
+    let mut obj = Map::new();
+    obj.insert("tag".to_string(), json!(DNS_SERVER_REMOTE));
+    obj.insert("server".to_string(), json!(host));
+    obj.insert("detour".to_string(), json!(GROUP_DEFAULT));
+    match dns.remote_protocol {
+        RemoteDnsProtocol::Doh => {
+            obj.insert("type".to_string(), json!("https"));
+            obj.insert("path".to_string(), json!("/dns-query"));
+        }
+        RemoteDnsProtocol::Dot => {
+            obj.insert("type".to_string(), json!("tls"));
+        }
+        RemoteDnsProtocol::Doq => {
+            obj.insert("type".to_string(), json!("quic"));
+        }
+    }
+    attach_domain_resolver_if_needed(&mut obj, host);
+    Value::Object(obj)
+}
+
+fn attach_domain_resolver_if_needed(obj: &mut Map<String, Value>, host: &str) {
+    if host.parse::<IpAddr>().is_err() {
+        obj.insert("domain_resolver".to_string(), json!(DNS_SERVER_BOOTSTRAP));
+    }
+}
+
+fn build_base_route_rules(local_dns_tag: &'static str) -> Vec<Value> {
+    // Resolve local/LAN domain targets (e.g. mixed-in) via local_dns_tag so explicit bootstrap
+    // IPs do not hijack LAN resolution when routing directly.
+    vec![
+        json!({
+            "action": "sniff",
+            "sniffer": ["tls", "http", "quic", "dns"]
+        }),
+        json!({
+            "protocol": "dns",
+            "action": "hijack-dns"
+        }),
+        json!({
+            "clash_mode": "Direct",
+            "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+            "action": "resolve",
+            "server": local_dns_tag
+        }),
+        json!({
+            "clash_mode": "Direct",
+            "outbound": OUTBOUND_DIRECT
+        }),
+        json!({
+            "clash_mode": "Global",
+            "ip_is_private": true,
+            "outbound": OUTBOUND_DIRECT
+        }),
+        json!({
+            "clash_mode": "Global",
+            "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+            "action": "resolve",
+            "server": local_dns_tag
+        }),
+        json!({
+            "clash_mode": "Global",
+            "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+            "outbound": OUTBOUND_DIRECT
+        }),
+        json!({
+            "clash_mode": "Global",
+            "outbound": GROUP_DEFAULT
+        }),
+    ]
+}
+
+fn build_route(
+    cfg: &AppConfig,
+    declared_outbounds: &BTreeSet<String>,
+    rule_sets: &[Value],
+    rule_set_tags: &BTreeSet<String>,
+    local_dns_tag: &'static str,
+) -> Result<Value, ProfileGenError> {
+    let mut rules = build_base_route_rules(local_dns_tag);
+
+    // User rules precede ip_is_private and community .srs rule-sets.
+    for rule in cfg.user_rules.iter().filter(|r| r.enabled) {
+        if rule.pattern.trim().is_empty() {
+            return Err(ProfileGenError::InvalidUserRule(
+                "规则匹配值不能为空".to_string(),
+            ));
+        }
+        let mut entry = Map::new();
+        insert_rule_matcher(&mut entry, rule);
+        if rule.reject {
+            entry.insert("action".to_string(), json!("reject"));
+        } else {
+            let target = rule.outbound.trim();
+            if target.is_empty() || !declared_outbounds.contains(target) {
+                return Err(ProfileGenError::InvalidUserRule(format!(
+                    "未知出站策略: {target}"
+                )));
+            }
+            entry.insert("outbound".to_string(), json!(target));
+        }
+        rules.push(Value::Object(entry));
+    }
+
+    rules.push(json!({
+        "ip_is_private": true,
+        "outbound": OUTBOUND_DIRECT
+    }));
+    rules.push(json!({
+        "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+        "action": "resolve",
+        "server": local_dns_tag
+    }));
+    rules.push(json!({
+        "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
+        "outbound": OUTBOUND_DIRECT
+    }));
+
+    if rule_set_tags.contains(RULESET_GEOSITE_AI) {
+        rules.push(json!({
+            "rule_set": [RULESET_GEOSITE_AI],
+            "outbound": GROUP_AI
+        }));
+    }
+
+    let mut cn_sets = Vec::with_capacity(2);
+    if rule_set_tags.contains(RULESET_GEOSITE_CN) {
+        cn_sets.push(RULESET_GEOSITE_CN);
+    }
+    if rule_set_tags.contains(RULESET_GEOIP_CN) {
+        cn_sets.push(RULESET_GEOIP_CN);
+    }
+    if !cn_sets.is_empty() {
+        rules.push(json!({
+            "rule_set": cn_sets,
+            "outbound": GROUP_DIRECT_CN
+        }));
+    }
+
+    let mut route = Map::new();
+    route.insert("rules".to_string(), json!(rules));
+    route.insert("final".to_string(), json!(GROUP_DEFAULT));
+    route.insert(
+        "default_domain_resolver".to_string(),
+        json!(DNS_SERVER_BOOTSTRAP),
+    );
+    route.insert("find_process".to_string(), json!(true));
+    route.insert("auto_detect_interface".to_string(), json!(true));
+    if !rule_sets.is_empty() {
+        route.insert("rule_set".to_string(), json!(rule_sets));
+    }
+    Ok(Value::Object(route))
+}
+
+fn build_experimental(cfg: &AppConfig, cache_file_path: Option<&str>) -> Value {
+    let mut cache_file = Map::new();
+    cache_file.insert("enabled".to_string(), json!(true));
+    cache_file.insert(
+        "store_fakeip".to_string(),
+        json!(!cfg.settings.dns.disable_fakeip),
+    );
+    if let Some(path) = cache_file_path.filter(|s| !s.trim().is_empty()) {
+        cache_file.insert("path".to_string(), json!(path));
+    }
+
+    json!({
+        "cache_file": Value::Object(cache_file),
+        "clash_api": {
+            "default_mode": cfg.settings.outbound_mode.as_clash_mode()
+        }
+    })
+}
+
+const fn is_domain_rule(kind: RuleMatcherKind) -> bool {
+    matches!(
+        kind,
+        RuleMatcherKind::Domain
+            | RuleMatcherKind::DomainSuffix
+            | RuleMatcherKind::DomainKeyword
+            | RuleMatcherKind::DomainRegex
+    )
+}
+
+fn insert_rule_matcher(entry: &mut Map<String, Value>, rule: &UserRule) {
+    let value = rule.pattern.trim();
+    let key = match rule.kind {
+        RuleMatcherKind::Domain => "domain",
+        RuleMatcherKind::DomainSuffix => "domain_suffix",
+        RuleMatcherKind::DomainKeyword => "domain_keyword",
+        RuleMatcherKind::DomainRegex => "domain_regex",
+        RuleMatcherKind::IpCidr => "ip_cidr",
+        RuleMatcherKind::ProcessName => "process_name",
+    };
+    entry.insert(key.to_string(), json!([value]));
+}

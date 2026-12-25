@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct DiagnosticExportSheet: View {
     @Environment(AppState.self) private var appState
@@ -17,7 +17,7 @@ struct DiagnosticExportSheet: View {
 
                 if let err = appState.diagnosticExportError, !err.isEmpty {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: err)
+                        TsubasaXInlineNoticeRow(style: .error, message: err)
                     }
                 }
 
@@ -28,7 +28,7 @@ struct DiagnosticExportSheet: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(OroPalette.prominentBrandFill(for: colorScheme))
+                        .tint(TsubasaXPalette.prominentBrandFill(for: colorScheme))
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
 
@@ -48,7 +48,7 @@ struct DiagnosticExportSheet: View {
                         Button {
                             Task { await appState.exportDiagnosticBundleAsync() }
                         } label: {
-                            HStack(spacing: OroSpacing.sm) {
+                            HStack(spacing: TsubasaXSpacing.sm) {
                                 if appState.isExportingDiagnostic {
                                     ProgressView()
                                         .tint(.white)
@@ -60,7 +60,7 @@ struct DiagnosticExportSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        .tint(OroPalette.prominentBrandFill(for: colorScheme))
+                        .tint(TsubasaXPalette.prominentBrandFill(for: colorScheme))
                         .disabled(appState.isExportingDiagnostic)
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))

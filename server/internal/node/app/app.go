@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	DefaultLicenseDir         = "/usr/share/licenses/oro-node"
+	DefaultLicenseDir         = "/usr/share/licenses/tsubasax-node"
 	DefaultReleaseRepo        = "shiyang1026/TsubasaX"
 	defaultRestartVerifyDelay = 1500 * time.Millisecond
 )
@@ -36,7 +36,7 @@ type App struct {
 	SysctlPath         string
 	ModulesLoadPath    string
 	LicenseDir         string
-	OroNodeBin         string
+	NodeBin            string
 	Runner             system.Runner
 	HTTPClient         *http.Client
 	Logger             *slog.Logger
@@ -63,7 +63,7 @@ func New(paths config.Paths, logger *slog.Logger) *App {
 		SysctlPath:         netops.DefaultSysctlPath,
 		ModulesLoadPath:    netops.DefaultModulesLoadPath,
 		LicenseDir:         DefaultLicenseDir,
-		OroNodeBin:         config.DefaultOroNodeBin,
+		NodeBin:            config.DefaultNodeBin,
 		Runner:             system.OSRunner{},
 		HTTPClient:         &http.Client{Timeout: 60 * time.Second},
 		Logger:             logger,
@@ -325,7 +325,7 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 		}
 		if len(stale) > 0 && prevCfg.FirewallBackend != "" && prevCfg.FirewallBackend != config.FirewallNone {
 			if cerr := netops.ApplyFirewallCloseRules(ctx, a.Runner, prevCfg.FirewallBackend, stale); cerr != nil {
-				a.logger().Warn("failed to close obsolete oro-node firewall rules after reinstall",
+				a.logger().Warn("failed to close obsolete tsubasax-node firewall rules after reinstall",
 					logging.KeyEvent, "firewall_stale_cleanup_warning",
 					"backend", prevCfg.FirewallBackend,
 					logging.KeyErr, cerr,
@@ -338,7 +338,7 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 	if err != nil {
 		return InstallResult{}, err
 	}
-	a.logger().Info("oro-node installed successfully",
+	a.logger().Info("tsubasax-node installed successfully",
 		logging.KeyEvent, "install_succeeded",
 		"mode", cfg.DeployMode,
 		"udp_port", cfg.UDPPort,
@@ -547,7 +547,7 @@ func (a *App) ensureInitialPeer(store *peers.Store, p config.Paths, peerName, pa
 	if fileExists(p.PeersTOMLPath()) {
 		if existing, err := store.Get(peerName); err == nil {
 			if strings.TrimSpace(password) != "" && existing.Password != strings.TrimSpace(password) {
-				return peers.Peer{}, fmt.Errorf("peer %q already exists with a different password; use `oro-node peers rotate %s` to change it", peerName, peerName)
+				return peers.Peer{}, fmt.Errorf("peer %q already exists with a different password; use `tsubasax-node peers rotate %s` to change it", peerName, peerName)
 			}
 			return existing, nil
 		}
@@ -633,14 +633,14 @@ func (a *App) verifyMainServiceActive(ctx context.Context) error {
 		return err
 	}
 	if active {
-		a.logger().Info("verified oro-node service is active",
+		a.logger().Info("verified tsubasax-node service is active",
 			logging.KeyEvent, "service_verified_active",
 			"unit", system.UnitMainService,
 		)
 		return nil
 	}
 	recent := system.JournalRecentLines(ctx, a.Runner, system.UnitMainService, 10)
-	a.logger().Error("oro-node service failed post-start liveness check",
+	a.logger().Error("tsubasax-node service failed post-start liveness check",
 		logging.KeyEvent, "service_verify_failed",
 		"unit", system.UnitMainService,
 		"state", state,
@@ -808,7 +808,7 @@ func (a *App) applySystemdHostSetup(
 	if cfg.TLSMode == config.TLSModeACME {
 		renewSvcPath := system.UnitPath(a.SystemdDir, system.UnitRenewService)
 		renewTimerPath := system.UnitPath(a.SystemdDir, system.UnitRenewTimer)
-		if err := a.writeManagedFile(renewSvcPath, []byte(system.RenderRenewService(a.OroNodeBin, p.ConfigDir, p.StateDir)), 0o644, tx); err != nil {
+		if err := a.writeManagedFile(renewSvcPath, []byte(system.RenderRenewService(a.NodeBin, p.ConfigDir, p.StateDir)), 0o644, tx); err != nil {
 			return err
 		}
 		if err := a.writeManagedFile(renewTimerPath, []byte(system.RenderRenewTimer()), 0o644, tx); err != nil {
@@ -877,7 +877,7 @@ type UpgradeResult struct {
 	Version    string `json:"version"`
 	Arch       string `json:"arch"`
 	Archive    string `json:"archive"`
-	OroNodeBin string `json:"oro_node_bin"`
+	NodeBin    string `json:"tsubasax_node_bin"`
 	TsubasaBin string `json:"tsubasa_bin"`
 	DryRun     bool   `json:"dry_run"`
 }
@@ -913,14 +913,14 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 		checksumsURL = baseURL + "/SHA256SUMS"
 	}
 
-	archiveName := fmt.Sprintf("oro-node-tsubasa-noncommercial-%s-linux-%s.tar.gz", version, arch)
+	archiveName := fmt.Sprintf("tsubasax-node-tsubasa-noncommercial-%s-linux-%s.tar.gz", version, arch)
 
 	if opts.DryRun {
 		return UpgradeResult{
 			Version:    version,
 			Arch:       arch,
 			Archive:    archiveName,
-			OroNodeBin: a.OroNodeBin,
+			NodeBin:    a.NodeBin,
 			TsubasaBin: cfg.TsubasaBin,
 			DryRun:     true,
 		}, nil
@@ -939,7 +939,7 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 		return UpgradeResult{}, fmt.Errorf("checksum missing for %s", archiveName)
 	}
 
-	stageDir, err := os.MkdirTemp("", "oro-node-upgrade-*")
+	stageDir, err := os.MkdirTemp("", "tsubasax-node-upgrade-*")
 	if err != nil {
 		return UpgradeResult{}, err
 	}
@@ -950,21 +950,21 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 		return UpgradeResult{}, derr
 	}
 
-	stagedOro := filepath.Join(stageDir, "oro-node")
+	stagedNode := filepath.Join(stageDir, "tsubasax-node")
 	stagedTS := filepath.Join(stageDir, "tsubasa-tun")
 	stagedLicense := filepath.Join(stageDir, "LICENSE")
 	stagedNotice := filepath.Join(stageDir, "NOTICE")
 	stagedThirdParty := filepath.Join(stageDir, "THIRD-PARTY-LICENSES.txt")
 
 	wanted := map[string]string{
-		"oro-node":                 stagedOro,
+		"tsubasax-node":            stagedNode,
 		"tsubasa-tun":              stagedTS,
 		"LICENSE":                  stagedLicense,
 		"NOTICE":                   stagedNotice,
 		"THIRD-PARTY-LICENSES.txt": stagedThirdParty,
 	}
 	perms := map[string]fs.FileMode{
-		"oro-node":                 0o755,
+		"tsubasax-node":            0o755,
 		"tsubasa-tun":              0o755,
 		"LICENSE":                  0o644,
 		"NOTICE":                   0o644,
@@ -974,15 +974,15 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 	if err != nil {
 		return UpgradeResult{}, err
 	}
-	for _, reqName := range []string{"oro-node", "tsubasa-tun", "LICENSE", "NOTICE"} {
+	for _, reqName := range []string{"tsubasax-node", "tsubasa-tun", "LICENSE", "NOTICE"} {
 		if !extracted[reqName] {
 			return UpgradeResult{}, fmt.Errorf("release archive %s missing required file %q", archiveName, reqName)
 		}
 	}
 
 	if !a.SkipBinaryVerify && runtime.GOOS == "linux" && runtime.GOARCH == arch {
-		if _, verr := a.Runner.Run(ctx, stagedOro, "version", "--json"); verr != nil {
-			return UpgradeResult{}, fmt.Errorf("verify staged oro-node binary: %w", verr)
+		if _, verr := a.Runner.Run(ctx, stagedNode, "version", "--json"); verr != nil {
+			return UpgradeResult{}, fmt.Errorf("verify staged tsubasax-node binary: %w", verr)
 		}
 		if _, verr := a.Runner.Run(ctx, stagedTS, "-version"); verr != nil {
 			return UpgradeResult{}, fmt.Errorf("verify staged tsubasa-tun binary: %w", verr)
@@ -997,11 +997,11 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 		}
 	}()
 
-	rbOro, cleanOro, err := system.ReplaceBinaryWithBackup(stagedOro, a.OroNodeBin, 0o755)
+	rbNode, cleanNode, err := system.ReplaceBinaryWithBackup(stagedNode, a.NodeBin, 0o755)
 	if err != nil {
 		return UpgradeResult{}, err
 	}
-	tx.AddRollback("restore_oro_node_bin", rbOro)
+	tx.AddRollback("restore_tsubasax_node_bin", rbNode)
 
 	rbTS, cleanTS, err := system.ReplaceBinaryWithBackup(stagedTS, cfg.TsubasaBin, 0o755)
 	if err != nil {
@@ -1059,10 +1059,10 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 
 	tx.Commit()
 	committed = true
-	cleanOro()
+	cleanNode()
 	cleanTS()
 
-	a.logger().Info("oro-node binaries upgraded",
+	a.logger().Info("tsubasax-node binaries upgraded",
 		logging.KeyEvent, "upgrade_succeeded",
 		"version", version,
 		"arch", arch,
@@ -1071,7 +1071,7 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 		Version:    version,
 		Arch:       arch,
 		Archive:    archiveName,
-		OroNodeBin: a.OroNodeBin,
+		NodeBin:    a.NodeBin,
 		TsubasaBin: cfg.TsubasaBin,
 	}, nil
 }
@@ -1510,7 +1510,7 @@ func (a *App) Uninstall(ctx context.Context, purge bool) error {
 		}
 	}
 
-	a.logger().Info("oro-node uninstalled",
+	a.logger().Info("tsubasax-node uninstalled",
 		logging.KeyEvent, "uninstall_completed",
 		"purge", purge,
 	)

@@ -33,7 +33,7 @@ on:
         required: false
         default: ''
       without_tsubasa:
-        description: 'Build commercial-clean liboro without PolyForm-Noncommercial tsubasa'
+        description: 'Build commercial-clean libtsubasax without PolyForm-Noncommercial tsubasa'
         required: false
         default: false
         type: boolean
@@ -53,7 +53,7 @@ concurrency:
 jobs:
   build-ios:
     name: Build iOS IPA and validate App Store Connect
-    runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
+    runs-on: ${{ vars.CI_MACOS_RUNNER || 'tsubasax-macos-arm64' }}
     timeout-minutes: 40
     env:
       GOMOBILE_VERSION: v0.1.13
@@ -77,7 +77,7 @@ jobs:
           RUNNER_ENV: ${{ runner.environment }}
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           gm_bin="$cache_root/tools/gomobile-${GOMOBILE_VERSION}/bin"
           mkdir -p "$gm_bin"
           if [ "$RUNNER_ENV" = "self-hosted" ]; then
@@ -194,7 +194,7 @@ jobs:
               out.write(f"upload_testflight={'true' if upload_tf else 'false'}\n")
           PY
 
-      - name: Build liboro.xcframework for iOS device
+      - name: Build libtsubasax.xcframework for iOS device
         shell: bash
         env:
           WITHOUT_TSUBASA: ${{ steps.cfg.outputs.without_tsubasa }}
@@ -206,14 +206,14 @@ jobs:
           if [ "$WITHOUT_TSUBASA" = "true" ]; then
             ts_flag="-tsubasa=false"
           fi
-          (cd core && go run ./cmd/build-liboro -target ios -platform ios "$ts_flag" -version "${MARKETING_VERSION}+${short_sha:-dev}")
-          test -f core/dist/liboro.xcframework/Info.plist
+          (cd core && go run ./cmd/build-libtsubasax -target ios -platform ios "$ts_flag" -version "${MARKETING_VERSION}+${short_sha:-dev}")
+          test -f core/dist/libtsubasax.xcframework/Info.plist
 
       - name: Install XcodeGen and generate Xcode project
         shell: bash
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           xg_dir="$cache_root/tools/xcodegen-${XCODEGEN_VERSION}"
           if [ ! -x "$xg_dir/bin/xcodegen" ]; then
             mkdir -p "$cache_root/tools"
@@ -249,7 +249,7 @@ jobs:
           IOS_APPSTORE_EXT_PROFILE: ${{ secrets.IOS_APPSTORE_EXT_PROFILE }}
         run: |
           set -euo pipefail
-          keychain="$RUNNER_TEMP/oro-ios-signing.keychain-db"
+          keychain="$RUNNER_TEMP/tsubasax-ios-signing.keychain-db"
           keychain_pw="$(openssl rand -hex 24)"
           security create-keychain -p "$keychain_pw" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
@@ -327,7 +327,7 @@ jobs:
           set -euo pipefail
           out_dir="apple/dist/ios-arm64"
           mkdir -p "$out_dir"
-          archive_path="$RUNNER_TEMP/OroProxy.xcarchive"
+          archive_path="$RUNNER_TEMP/TsubasaX.xcarchive"
           export_dir="$RUNNER_TEMP/ipa-export"
           rm -rf "$archive_path" "$export_dir"
 
@@ -337,7 +337,7 @@ jobs:
 
           group_id = os.environ["APP_GROUP_ID"]
           for path in (
-              "apple/Apps/iOS/Resources/OroProxy.entitlements",
+              "apple/Apps/iOS/Resources/TsubasaX.entitlements",
               "apple/Apps/PacketTunnelExtension/Resources/PacketTunnelExtension.entitlements",
           ):
               with open(path, "rb") as f:
@@ -349,19 +349,19 @@ jobs:
 
           if [ "$SIGNED" = "true" ]; then
             xcodebuild archive \
-              -project apple/OroProxy.xcodeproj \
-              -scheme OroProxy \
+              -project apple/TsubasaX.xcodeproj \
+              -scheme TsubasaX \
               -configuration Release \
               -destination 'generic/platform=iOS' \
               -archivePath "$archive_path" \
               DEVELOPMENT_TEAM="$TEAM_ID" \
               CODE_SIGN_STYLE=Manual \
               CODE_SIGN_IDENTITY="$SIGN_ID" \
-              ORO_APP_PROFILE_SPECIFIER="$APP_UUID" \
-              ORO_EXT_PROFILE_SPECIFIER="$EXT_UUID" \
-              ORO_APP_BUNDLE_ID="$BUNDLE_ID" \
-              ORO_TUNNEL_BUNDLE_ID="$EXT_BUNDLE_ID" \
-              ORO_APP_GROUP_ID="$APP_GROUP_ID" \
+              TSUBASAX_APP_PROFILE_SPECIFIER="$APP_UUID" \
+              TSUBASAX_EXT_PROFILE_SPECIFIER="$EXT_UUID" \
+              TSUBASAX_APP_BUNDLE_ID="$BUNDLE_ID" \
+              TSUBASAX_TUNNEL_BUNDLE_ID="$EXT_BUNDLE_ID" \
+              TSUBASAX_APP_GROUP_ID="$APP_GROUP_ID" \
               MARKETING_VERSION="$MARKETING_VERSION" \
               CURRENT_PROJECT_VERSION="$BUILD_NUM"
 
@@ -403,17 +403,17 @@ jobs:
 
             built_ipa="$(find "$export_dir" -maxdepth 1 -name '*.ipa' | head -n 1)"
             test -f "$built_ipa"
-            cp "$built_ipa" "$out_dir/OroProxy-${MARKETING_VERSION}-${DIST_MODE}-b${BUILD_NUM}.ipa"
+            cp "$built_ipa" "$out_dir/TsubasaX-${MARKETING_VERSION}-${DIST_MODE}-b${BUILD_NUM}.ipa"
           else
             xcodebuild archive \
-              -project apple/OroProxy.xcodeproj \
-              -scheme OroProxy \
+              -project apple/TsubasaX.xcodeproj \
+              -scheme TsubasaX \
               -configuration Release \
               -destination 'generic/platform=iOS' \
               -archivePath "$archive_path" \
-              ORO_APP_BUNDLE_ID="$BUNDLE_ID" \
-              ORO_TUNNEL_BUNDLE_ID="$EXT_BUNDLE_ID" \
-              ORO_APP_GROUP_ID="$APP_GROUP_ID" \
+              TSUBASAX_APP_BUNDLE_ID="$BUNDLE_ID" \
+              TSUBASAX_TUNNEL_BUNDLE_ID="$EXT_BUNDLE_ID" \
+              TSUBASAX_APP_GROUP_ID="$APP_GROUP_ID" \
               MARKETING_VERSION="$MARKETING_VERSION" \
               CURRENT_PROJECT_VERSION="$BUILD_NUM" \
               CODE_SIGNING_ALLOWED=NO \
@@ -423,8 +423,8 @@ jobs:
             work_dir="$RUNNER_TEMP/unsigned-ipa"
             rm -rf "$work_dir"
             mkdir -p "$work_dir/Payload"
-            cp -R "$archive_path/Products/Applications/OroProxy.app" "$work_dir/Payload/"
-            abs_out="$(cd "$out_dir" && pwd)/OroProxy-${MARKETING_VERSION}-unsigned-b${BUILD_NUM}.ipa"
+            cp -R "$archive_path/Products/Applications/TsubasaX.app" "$work_dir/Payload/"
+            abs_out="$(cd "$out_dir" && pwd)/TsubasaX-${MARKETING_VERSION}-unsigned-b${BUILD_NUM}.ipa"
             (cd "$work_dir" && ditto -c -k --sequesterRsrc --keepParent Payload "$abs_out")
           fi
 
@@ -444,15 +444,15 @@ jobs:
           mkdir -p "$tmp_inspect"
           unzip -q "$ipa" -d "$tmp_inspect"
 
-          app="$tmp_inspect/Payload/OroProxy.app"
+          app="$tmp_inspect/Payload/TsubasaX.app"
           ext="$app/PlugIns/PacketTunnelExtension.appex"
           test -d "$app"
           test -d "$ext"
           test -f "$app/PrivacyInfo.xcprivacy"
           test -f "$ext/PrivacyInfo.xcprivacy"
-          app_group_plist="$(plutil -extract OROAppGroupID raw "$app/Info.plist")"
-          ext_group_plist="$(plutil -extract OROAppGroupID raw "$ext/Info.plist")"
-          echo "Resolved Info.plist OROAppGroupID: app=${app_group_plist}, ext=${ext_group_plist}"
+          app_group_plist="$(plutil -extract TsubasaXAppGroupID raw "$app/Info.plist")"
+          ext_group_plist="$(plutil -extract TsubasaXAppGroupID raw "$ext/Info.plist")"
+          echo "Resolved Info.plist TsubasaXAppGroupID: app=${app_group_plist}, ext=${ext_group_plist}"
           test "$app_group_plist" = "$EXPECTED_APP_GROUP_ID"
           test "$ext_group_plist" = "$EXPECTED_APP_GROUP_ID"
           du -sh "$app" "$ext"
@@ -463,7 +463,7 @@ jobs:
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OroProxy-iOS-${{ steps.cfg.outputs.dist }}-b${{ steps.cfg.outputs.build_number }}
+          name: TsubasaX-iOS-${{ steps.cfg.outputs.dist }}-b${{ steps.cfg.outputs.build_number }}
           path: apple/dist/ios-arm64/*.ipa
           retention-days: 30
 
@@ -508,7 +508,7 @@ jobs:
           APP_UUID: ${{ steps.sign.outputs.app_uuid }}
           EXT_UUID: ${{ steps.sign.outputs.ext_uuid }}
         run: |
-          keychain="$RUNNER_TEMP/oro-ios-signing.keychain-db"
+          keychain="$RUNNER_TEMP/tsubasax-ios-signing.keychain-db"
           if [ -f "$keychain" ]; then
             security delete-keychain "$keychain" || true
           fi

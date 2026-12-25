@@ -34,7 +34,7 @@ func TestRenderNFTablesIsolatedDualStackAndSafeCoexistence(t *testing.T) {
 	assert.NotContains(t, rules, "destroy table")
 
 	// Cross-version atomic idempotent header.
-	assert.Contains(t, rules, "table inet oro_node\ndelete table inet oro_node\n")
+	assert.Contains(t, rules, "table inet tsubasax_node\ndelete table inet tsubasax_node\n")
 	assert.Contains(t, rules, `iifname "eth0" udp dport 20000-50000 counter redirect to :443`)
 	assert.Contains(t, rules, `ip saddr 10.9.0.0/24 oifname "eth0" masquerade`)
 	assert.Contains(t, rules, `ip6 saddr fd09::/64 oifname "eth0" masquerade`)
@@ -156,9 +156,9 @@ func TestFirewallOpenAndCloseCommands(t *testing.T) {
 
 	ufwOpen := netops.FirewallOpenCommands(config.FirewallUFW, cfg)
 	assert.Len(t, ufwOpen, 5)
-	assert.Equal(t, []string{"ufw", "allow", "20000:50000/udp", "comment", "oro-node"}, ufwOpen[2])
-	assert.Equal(t, []string{"ufw", "route", "allow", "in", "on", "tsub0", "comment", "oro-node"}, ufwOpen[3])
-	assert.Equal(t, []string{"ufw", "route", "allow", "out", "on", "tsub0", "comment", "oro-node"}, ufwOpen[4])
+	assert.Equal(t, []string{"ufw", "allow", "20000:50000/udp", "comment", "tsubasax-node"}, ufwOpen[2])
+	assert.Equal(t, []string{"ufw", "route", "allow", "in", "on", "tsub0", "comment", "tsubasax-node"}, ufwOpen[3])
+	assert.Equal(t, []string{"ufw", "route", "allow", "out", "on", "tsub0", "comment", "tsubasax-node"}, ufwOpen[4])
 
 	ufwClose := netops.FirewallCloseCommands(config.FirewallUFW, cfg)
 	assert.Len(t, ufwClose, 5)
@@ -225,8 +225,8 @@ func TestParseUFWAddedRulesAndHostRuleProtection(t *testing.T) {
 		"ufw allow in on docker0 to any port 8446 proto tcp",
 		"ufw allow from any port 8447 to any proto tcp",
 		"ufw allow proto tcp from any to any port 8448",
-		"ufw allow 20000:50000/udp comment 'oro-node'",
-		"ufw route allow in on tsub0 comment 'oro-node'",
+		"ufw allow 20000:50000/udp comment 'tsubasax-node'",
+		"ufw route allow in on tsub0 comment 'tsubasax-node'",
 	}, "\n")
 
 	parsed := netops.ParseUFWAddedRules(added)

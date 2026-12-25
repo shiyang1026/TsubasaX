@@ -11,7 +11,7 @@ on:
         required: true
         default: 'dev'
       push_image:
-        description: 'Push multi-arch Docker images (oro-node-noncommercial, oro-control) to GHCR'
+        description: 'Push multi-arch Docker images (tsubasax-node-noncommercial, tsubasax-control) to GHCR'
         type: boolean
         default: false
 
@@ -26,7 +26,7 @@ jobs:
     name: Build precompiled linux-amd64 and linux-arm64 server artifacts
     permissions:
       contents: read
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 20
     outputs:
       tag_name: ${{ steps.meta.outputs.tag_name }}
@@ -93,7 +93,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           mkdir -p "$cache_root/go-build" "$cache_root/go-mod"
           {
             printf 'GOCACHE=%s\n' "$cache_root/go-build"
@@ -113,10 +113,10 @@ jobs:
 
           bash deploy/scripts/build-server-artifacts.sh "$RELEASE_VERSION" server/dist
           for arch in amd64 arm64; do
-            test -s "server/dist/oro-node-${RELEASE_VERSION}-linux-${arch}.tar.gz"
-            test -s "server/dist/oro-node-tsubasa-noncommercial-${RELEASE_VERSION}-linux-${arch}.tar.gz"
-            test -s "server/dist/oro-control-${RELEASE_VERSION}-linux-${arch}.tar.gz"
-            test -s "server/dist/oro-ctl-${RELEASE_VERSION}-linux-${arch}.tar.gz"
+            test -s "server/dist/tsubasax-node-${RELEASE_VERSION}-linux-${arch}.tar.gz"
+            test -s "server/dist/tsubasax-node-tsubasa-noncommercial-${RELEASE_VERSION}-linux-${arch}.tar.gz"
+            test -s "server/dist/tsubasax-control-${RELEASE_VERSION}-linux-${arch}.tar.gz"
+            test -s "server/dist/tsubasax-ctl-${RELEASE_VERSION}-linux-${arch}.tar.gz"
           done
           test -s "server/dist/install.sh"
           test -s "server/dist/SHA256SUMS"
@@ -125,17 +125,17 @@ jobs:
       - name: Upload server release artifacts
         uses: actions/upload-artifact@v5
         with:
-          name: oro-node-server-artifacts
+          name: tsubasax-node-server-artifacts
           path: server/dist/
           if-no-files-found: error
 
   build-docker:
-    name: Build multi-arch Docker images (oro-node-noncommercial & oro-control)
+    name: Build multi-arch Docker images (tsubasax-node-noncommercial & tsubasax-control)
     needs: build-binaries
     permissions:
       contents: read
       packages: write
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -154,8 +154,8 @@ jobs:
         run: |
           set -euo pipefail
           owner_lc="${REPO_OWNER,,}"
-          node_image="ghcr.io/${owner_lc}/oro-node-noncommercial"
-          control_image="ghcr.io/${owner_lc}/oro-control"
+          node_image="ghcr.io/${owner_lc}/tsubasax-node-noncommercial"
+          control_image="ghcr.io/${owner_lc}/tsubasax-control"
           node_tags="${node_image}:${TAG_NAME}"
           control_tags="${control_image}:${TAG_NAME}"
           if [ -n "$SEMVER" ] && [ "$SEMVER" != "$TAG_NAME" ]; then
@@ -186,7 +186,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and optionally push oro-node-noncommercial image
+      - name: Build and optionally push tsubasax-node-noncommercial image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -199,7 +199,7 @@ jobs:
             BUILD_VERSION=${{ needs.build-binaries.outputs.tag_name }}
             BUILD_COMMIT=${{ needs.build-binaries.outputs.short_sha }}
 
-      - name: Build and optionally push oro-control image
+      - name: Build and optionally push tsubasax-control image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -217,12 +217,12 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/server-v')
     permissions:
       contents: write
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'oro-linux-x64' }}
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v5
         with:
-          name: oro-node-server-artifacts
+          name: tsubasax-node-server-artifacts
           path: server/dist
 
       - name: Generate Release Notes
@@ -240,13 +240,13 @@ jobs:
 
           ### Release Artifacts
           - **Installer script**: \`install.sh\` (supports public releases, private repo \`GITHUB_TOKEN\`, and custom \`--base-url\` mirrors such as Cloudflare R2)
-          - **Single-node noncommercial bundle**: \`oro-node-tsubasa-noncommercial-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\` (\`oro-node\` + \`tsubasa-tun\` + systemd units + license notices)
-          - **Standalone open-source archives**: \`oro-node-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\`, \`oro-control-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\`, \`oro-ctl-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\`
+          - **Single-node noncommercial bundle**: \`tsubasax-node-tsubasa-noncommercial-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\` (\`tsubasax-node\` + \`tsubasa-tun\` + systemd units + license notices)
+          - **Standalone open-source archives**: \`tsubasax-node-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\`, \`tsubasax-control-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\`, \`tsubasax-ctl-${TAG_NAME}-linux-{amd64,arm64}.tar.gz\`
           - **Checksums**: \`SHA256SUMS\`
 
           ### Container Images (GHCR, \`linux/amd64\` & \`linux/arm64\`)
-          - \`ghcr.io/${owner_lc}/oro-node-noncommercial:${TAG_NAME}\`
-          - \`ghcr.io/${owner_lc}/oro-control:${TAG_NAME}\`
+          - \`ghcr.io/${owner_lc}/tsubasax-node-noncommercial:${TAG_NAME}\`
+          - \`ghcr.io/${owner_lc}/tsubasax-control:${TAG_NAME}\`
 
           ### Quick Install (Linux VPS)
           \`\`\`bash
@@ -267,7 +267,7 @@ jobs:
           sha256sum -c SHA256SUMS
           \`\`\`
 
-          > Noncommercial bundle notice: \`oro-node-tsubasa-noncommercial-*\` and \`ghcr.io/${owner_lc}/oro-node-noncommercial\` include precompiled \`github.com/AFK-in-RL/tsubasa\` under \`PolyForm-Noncommercial-1.0.0\` (\`LICENSE\`, \`NOTICE\`, and \`THIRD-PARTY-LICENSES.txt\` are bundled inside the archive and container image).
+          > Noncommercial bundle notice: \`tsubasax-node-tsubasa-noncommercial-*\` and \`ghcr.io/${owner_lc}/tsubasax-node-noncommercial\` include precompiled \`github.com/AFK-in-RL/tsubasa\` under \`PolyForm-Noncommercial-1.0.0\` (\`LICENSE\`, \`NOTICE\`, and \`THIRD-PARTY-LICENSES.txt\` are bundled inside the archive and container image).
           EOF
 
       - name: Publish GitHub Release for server-v* tags
@@ -281,13 +281,13 @@ jobs:
           overwrite_files: true
           fail_on_unmatched_files: true
           files: |
-            server/dist/oro-node-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
-            server/dist/oro-node-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
-            server/dist/oro-node-tsubasa-noncommercial-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
-            server/dist/oro-node-tsubasa-noncommercial-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
-            server/dist/oro-control-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
-            server/dist/oro-control-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
-            server/dist/oro-ctl-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
-            server/dist/oro-ctl-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
+            server/dist/tsubasax-node-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
+            server/dist/tsubasax-node-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
+            server/dist/tsubasax-node-tsubasa-noncommercial-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
+            server/dist/tsubasax-node-tsubasa-noncommercial-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
+            server/dist/tsubasax-control-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
+            server/dist/tsubasax-control-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
+            server/dist/tsubasax-ctl-${{ needs.build-binaries.outputs.tag_name }}-linux-amd64.tar.gz
+            server/dist/tsubasax-ctl-${{ needs.build-binaries.outputs.tag_name }}-linux-arm64.tar.gz
             server/dist/install.sh
             server/dist/SHA256SUMS

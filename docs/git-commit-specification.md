@@ -76,6 +76,6 @@ Fixes #14
 ```text
 refactor(server)!: switch control api auth to bearer token
 
-BREAKING CHANGE: oro-ctl now requires --token or ORO_CONTROL_TOKEN when
-connecting to oro-control.
+BREAKING CHANGE: tsubasax-ctl now requires --token or TSUBASAX_CONTROL_TOKEN when
+connecting to tsubasax-control.
 ```

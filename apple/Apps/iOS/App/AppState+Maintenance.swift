@@ -1,13 +1,13 @@
 import Foundation
-import OroCoreBridge
-import OroShared
 import OSLog
+import TsubasaXCoreBridge
+import TsubasaXShared
 import UIKit
 
 extension AppState {
     func syncSelectedDefaultMember() {
-        let next = config.selectedMembers[OroConstants.groupDefault]
-            ?? (config.hasActiveNodes ? OroConstants.groupAuto : OroConstants.outboundDirect)
+        let next = config.selectedMembers[TsubasaXConstants.groupDefault]
+            ?? (config.hasActiveNodes ? TsubasaXConstants.groupAuto : TsubasaXConstants.outboundDirect)
         if selectedDefaultMember != next {
             selectedDefaultMember = next
         }
@@ -59,7 +59,7 @@ extension AppState {
         message: String,
         context: [String: String] = [:]
     ) {
-        let entry = OroLogEntry(
+        let entry = TsubasaXLogEntry(
             level: level,
             component: "ios-app",
             event: event,
@@ -67,7 +67,7 @@ extension AppState {
             context: context
         )
         appLogStore.append(entry)
-        let redacted = OroLogging.redactText(message)
+        let redacted = TsubasaXLogging.redactText(message)
         switch level {
         case "error", "fatal":
             logger.error("\(event, privacy: .public): \(redacted, privacy: .public)")
@@ -190,17 +190,17 @@ extension AppState {
     func loadPersistedLogsIfEmpty(forceReload: Bool = false) {
         guard forceReload || telemetry.logs.isEmpty else { return }
         let dec = AtomicFileStore.makeDefaultDecoder()
-        var merged: [OroLogEntry] = []
+        var merged: [TsubasaXLogEntry] = []
 
         let extTail = stateCoordinator.readExtensionLogTail()
         for line in extTail.split(separator: "\n") {
-            if let entry = try? dec.decode(OroLogEntry.self, from: Data(line.utf8)) {
+            if let entry = try? dec.decode(TsubasaXLogEntry.self, from: Data(line.utf8)) {
                 merged.append(entry)
             }
         }
         for chunk in appLogStore.readRecentEntries(maxBytes: 64 * 1024) {
             for line in chunk.split(separator: "\n") {
-                if let entry = try? dec.decode(OroLogEntry.self, from: Data(line.utf8)) {
+                if let entry = try? dec.decode(TsubasaXLogEntry.self, from: Data(line.utf8)) {
                     merged.append(entry)
                 }
             }
@@ -209,12 +209,12 @@ extension AppState {
         merged.sort { $0.timestamp < $1.timestamp }
         // Offset historical persisted IDs away from live extension sequences (1..N) to keep SwiftUI IDs unique.
         let historySeqBase: UInt64 = 1 << 62
-        var normalized: [OroLogEntry] = []
+        var normalized: [TsubasaXLogEntry] = []
         let recent = merged.suffix(300)
         normalized.reserveCapacity(recent.count)
         for (idx, item) in recent.enumerated() {
             normalized.append(
-                OroLogEntry(
+                TsubasaXLogEntry(
                     seq: historySeqBase + UInt64(idx + 1),
                     timestamp: item.timestamp,
                     level: item.level,
@@ -370,7 +370,7 @@ extension AppState {
         }.value
 
         config = AppConfig()
-        selectedDefaultMember = OroConstants.groupAuto
+        selectedDefaultMember = TsubasaXConstants.groupAuto
         telemetry.resetAll()
         refreshingSubscriptionIDs = []
         rulesets = []
@@ -400,7 +400,7 @@ extension AppState {
                 url: url,
                 etag: etag,
                 timeout: 30,
-                maxBytes: OroConstants.maxRulesetCacheBytes
+                maxBytes: TsubasaXConstants.maxRulesetCacheBytes
             )
         } catch let BoundedDownloadError.httpStatus(code) {
             throw RulesetStoreError.downloadFailed(code)

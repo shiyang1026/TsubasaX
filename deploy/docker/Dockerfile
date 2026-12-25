@@ -5,7 +5,7 @@ ARG TSUBASA_VERSION=v1.310.29
 ARG BUILD_VERSION=dev
 ARG BUILD_COMMIT=unknown
 
-FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS oro-builder
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS node-builder
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG BUILD_VERSION
@@ -21,7 +21,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
     go build -trimpath \
       -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION} -X main.buildCommit=${BUILD_COMMIT}" \
-      -o /out/oro-node ./cmd/oro-node
+      -o /out/tsubasax-node ./cmd/tsubasax-node
 
 # Isolated build stage for AFK-in-RL/tsubasa (PolyForm-Noncommercial-1.0.0).
 # Kept strictly separate from server/go.mod and bundled with required upstream notices.
@@ -55,7 +55,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM debian:bookworm-slim AS runtime
 
-LABEL org.opencontainers.image.title="oro-node-noncommercial" \
+LABEL org.opencontainers.image.title="tsubasax-node-noncommercial" \
       org.opencontainers.image.description="TsubasaX single-node server runtime bundling precompiled tsubasa-tun (PolyForm-Noncommercial-1.0.0)" \
       org.opencontainers.image.source="https://github.com/shiyang1026/TsubasaX" \
       org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0"
@@ -63,13 +63,13 @@ LABEL org.opencontainers.image.title="oro-node-noncommercial" \
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates iproute2 nftables && \
     rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /etc/oro-node /var/lib/oro-node /usr/share/licenses/tsubasa
+    mkdir -p /etc/tsubasax-node /var/lib/tsubasax-node /usr/share/licenses/tsubasa
 
-COPY --from=oro-builder /out/oro-node /usr/local/bin/oro-node
+COPY --from=node-builder /out/tsubasax-node /usr/local/bin/tsubasax-node
 COPY --from=tsubasa-builder /out/tsubasa-tun /usr/local/bin/tsubasa-tun
 COPY --from=tsubasa-builder /out/licenses/ /usr/share/licenses/tsubasa/
 
-VOLUME ["/etc/oro-node", "/var/lib/oro-node"]
+VOLUME ["/etc/tsubasax-node", "/var/lib/tsubasax-node"]
 
-ENTRYPOINT ["/usr/local/bin/oro-node"]
-CMD ["serve", "--config-dir", "/etc/oro-node", "--state-dir", "/var/lib/oro-node", "--log-format", "json"]
+ENTRYPOINT ["/usr/local/bin/tsubasax-node"]
+CMD ["serve", "--config-dir", "/etc/tsubasax-node", "--state-dir", "/var/lib/tsubasax-node", "--log-format", "json"]

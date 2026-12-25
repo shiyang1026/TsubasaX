@@ -102,7 +102,7 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 	cfg.ConnWindow = "16M"
 	cfg.ControlSocket = config.DefaultControlSocket
 
-	paths := config.Paths{ConfigDir: "/etc/oro-node", StateDir: "/var/lib/oro-node"}
+	paths := config.Paths{ConfigDir: "/etc/tsubasax-node", StateDir: "/var/lib/tsubasax-node"}
 	rendered, err := config.RenderServerTOML(cfg, paths)
 	require.NoError(t, err)
 
@@ -121,7 +121,7 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 	assert.Contains(t, rendered, `tcp-key = `)
 	assert.Contains(t, rendered, `max-rate = "200M"`)
 	assert.Contains(t, rendered, `conn-window = "16M"`)
-	assert.Contains(t, rendered, `control = "unix:/run/oro-node/control.sock"`)
+	assert.Contains(t, rendered, `control = "unix:/run/tsubasax-node/control.sock"`)
 }
 
 func TestParseHopRange(t *testing.T) {

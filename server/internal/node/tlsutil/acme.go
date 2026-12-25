@@ -115,7 +115,7 @@ func ObtainACMECert(ctx context.Context, rawCfg ACMEConfig) (CertInfo, error) {
 		Key:          acctKey,
 		DirectoryURL: cfg.DirectoryURL,
 		HTTPClient:   cfg.HTTPClient,
-		UserAgent:    "oro-node",
+		UserAgent:    "tsubasax-node",
 	}
 
 	acct := &acme.Account{}

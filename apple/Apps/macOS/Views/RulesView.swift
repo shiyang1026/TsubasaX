@@ -1,8 +1,8 @@
 import AppKit
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 import UniformTypeIdentifiers
 
 private enum RulesSegment: String, CaseIterable, Identifiable {
@@ -276,7 +276,8 @@ extension RulesView {
     }
 
     private func outboundLabel(for rule: UserRule) -> some View {
-        let isDirect = rule.outbound == OroConstants.outboundDirect || rule.outbound == OroConstants.groupDirectCN
+        let isDirect = rule.outbound == TsubasaXConstants.outboundDirect || rule.outbound == TsubasaXConstants
+            .groupDirectCN
         let dot: Color = if rule.reject {
             MacPalette.danger(scheme)
         } else if isDirect {
@@ -294,7 +295,7 @@ extension RulesView {
         let title = if rule.reject {
             "拦截"
         } else {
-            rule.outbound == OroConstants.outboundDirect ? "直连" : rule.outbound
+            rule.outbound == TsubasaXConstants.outboundDirect ? "直连" : rule.outbound
         }
         return HStack(spacing: 6) {
             Circle()
@@ -328,9 +329,9 @@ private struct RulesetsListView: View {
     let appState: MacAppState
 
     private let entries: [(String, String)] = [
-        (OroConstants.rulesetGeositeCN, "中国大陆常用域名直连"),
-        (OroConstants.rulesetGeoIPCN, "中国大陆 IP 段直连"),
-        (OroConstants.rulesetGeositeAI, "海外 AI 服务专线分流"),
+        (TsubasaXConstants.rulesetGeositeCN, "中国大陆常用域名直连"),
+        (TsubasaXConstants.rulesetGeoIPCN, "中国大陆 IP 段直连"),
+        (TsubasaXConstants.rulesetGeositeAI, "海外 AI 服务专线分流"),
     ]
 
     var body: some View {

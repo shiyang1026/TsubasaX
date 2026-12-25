@@ -1,10 +1,10 @@
 import AppKit
 import Foundation
-import OroDesktopCore
+import TsubasaXDesktopCore
 
 @MainActor
 enum MoveToApplicationsPrompt {
-    private static let suppressKey = "oro.macos.suppressMoveToApplicationsAlert"
+    private static let suppressKey = "tsubasax.macos.suppressMoveToApplicationsAlert"
 
     static func checkAndPromptIfNeeded() {
         guard !UserDefaults.standard.bool(forKey: suppressKey) else { return }

@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	sessionCookieName = "oro_control_session"
+	sessionCookieName = "tsubasax_control_session"
 	maxJSONBodyBytes  = 1 << 20 // 1 MiB
 	cspHeaderValue    = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
 )

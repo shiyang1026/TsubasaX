@@ -422,7 +422,7 @@ func TestSlogPlatformWriterRedactsSecrets(t *testing.T) {
 		Writer:    &buf,
 		Format:    logging.FormatJSON,
 		Level:     slog.LevelDebug,
-		Component: "oro-core",
+		Component: "tsubasax-core",
 	})
 	require.NoError(t, err)
 

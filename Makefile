@@ -68,7 +68,7 @@ else
   XCODE_CONFIG       := Debug
 endif
 
-CORE_BIN_PATH    := core/dist/oro-core-$(HOST_OS)-$(HOST_ARCH)$(EXE)
+CORE_BIN_PATH    := core/dist/tsubasax-core-$(HOST_OS)-$(HOST_ARCH)$(EXE)
 SERVER_BIN_DIR   := $(DEV_DIR)/bin
 DEV_CLIENT_DIR   := $(DEV_DIR)/client
 DEV_CONTROL_DIR  := $(DEV_DIR)/control
@@ -125,11 +125,11 @@ core/lint: ## Run golangci-lint in core/
 core/test: ## Run Go tests in core/
 	cd core && $(GO) test -race ./...
 
-core/build: ## Build oro-core binary for PLATFORM (default: host)
-	cd core && $(GO) run ./cmd/build-liboro -target desktop -platform $(PLATFORM) -version $(VERSION)
+core/build: ## Build tsubasax-core binary for PLATFORM (default: host)
+	cd core && $(GO) run ./cmd/build-libtsubasax -target desktop -platform $(PLATFORM) -version $(VERSION)
 
-core/build-ios: ## Build iOS liboro.xcframework (IOS_PLATFORMS=ios,iossimulator|ios)
-	cd core && $(GO) run ./cmd/build-liboro -target ios -platform $(IOS_PLATFORMS) -version $(VERSION)
+core/build-ios: ## Build iOS libtsubasax.xcframework (IOS_PLATFORMS=ios,iossimulator|ios)
+	cd core && $(GO) run ./cmd/build-libtsubasax -target ios -platform $(IOS_PLATFORMS) -version $(VERSION)
 
 core/clean: ## Remove core/dist build artifacts
 	rm -rf core/dist
@@ -149,8 +149,8 @@ desktop/lint: ## Run cargo clippy with -D warnings in desktop/
 desktop/test: ## Run Rust tests in desktop/ (uses cargo-nextest when installed)
 	cd desktop && if [ "$(NEXTEST)" = "1" ]; then $(CARGO) nextest run --workspace; else $(CARGO) test --workspace; fi
 
-desktop/build: ## Build oro-helper and oro-windows-ui (PROFILE=debug|release)
-	cd desktop && $(CARGO) build $(CARGO_PROFILE_FLAG) -p oro-helper -p oro-windows-ui
+desktop/build: ## Build tsubasax-helper and tsubasax-windows-ui (PROFILE=debug|release)
+	cd desktop && $(CARGO) build $(CARGO_PROFILE_FLAG) -p tsubasax-helper -p tsubasax-windows-ui
 
 desktop/clean: ## Clean Rust build artifacts in desktop/
 	cd desktop && $(CARGO) clean
@@ -170,23 +170,23 @@ apple/lint: ## Run SwiftLint strictly in apple/
 apple/test: ## Run SwiftPM unit tests in apple/
 	$(SWIFT) test --package-path apple
 
-apple/gen: ## Generate apple/OroProxy.xcodeproj from apple/project.yml
+apple/gen: ## Generate apple/TsubasaX.xcodeproj from apple/project.yml
 	cd apple && $(XCODEGEN) generate --spec project.yml
 
-apple/gen-macos: ## Generate apple/OroProxyMac.xcodeproj from apple/project-macos.yml
+apple/gen-macos: ## Generate apple/TsubasaXMac.xcodeproj from apple/project-macos.yml
 	cd apple && $(XCODEGEN) generate --spec project-macos.yml
 
-apple/stage-macos: core/build ## Stage oro-core and oro-helper binaries into apple/dist/macos-stage
-	cd desktop && ORO_HELPER_VERSION="$(VERSION)" $(CARGO) build $(CARGO_PROFILE_FLAG) -p oro-helper
+apple/stage-macos: core/build ## Stage tsubasax-core and tsubasax-helper binaries into apple/dist/macos-stage
+	cd desktop && TSUBASAX_HELPER_VERSION="$(VERSION)" $(CARGO) build $(CARGO_PROFILE_FLAG) -p tsubasax-helper
 	mkdir -p apple/dist/macos-stage
-	cp -f core/dist/oro-core-darwin-arm64 apple/dist/macos-stage/oro-core
-	cp -f $(CARGO_TARGET_DIR)/oro-helper apple/dist/macos-stage/oro-helper
-	chmod 755 apple/dist/macos-stage/oro-core apple/dist/macos-stage/oro-helper
+	cp -f core/dist/tsubasax-core-darwin-arm64 apple/dist/macos-stage/tsubasax-core
+	cp -f $(CARGO_TARGET_DIR)/tsubasax-helper apple/dist/macos-stage/tsubasax-helper
+	chmod 755 apple/dist/macos-stage/tsubasax-core apple/dist/macos-stage/tsubasax-helper
 
 apple/build: apple/gen ## Build iOS app + PacketTunnelExtension (PROFILE, IOS_DEST, ARGS)
 	$(XCODEBUILD) build \
-		-project apple/OroProxy.xcodeproj \
-		-scheme OroProxy \
+		-project apple/TsubasaX.xcodeproj \
+		-scheme TsubasaX \
 		-configuration $(XCODE_CONFIG) \
 		-destination '$(IOS_DEST)' \
 		-derivedDataPath '$(IOS_DERIVED_DIR)' \
@@ -194,8 +194,8 @@ apple/build: apple/gen ## Build iOS app + PacketTunnelExtension (PROFILE, IOS_DE
 
 apple/build-macos: apple/gen-macos ## Build macOS Apple Silicon app (PROFILE, ARGS)
 	$(XCODEBUILD) build \
-		-project apple/OroProxyMac.xcodeproj \
-		-scheme OroProxyMac \
+		-project apple/TsubasaXMac.xcodeproj \
+		-scheme TsubasaXMac \
 		-configuration $(XCODE_CONFIG) \
 		-destination 'platform=macOS,arch=arm64' \
 		-derivedDataPath '$(MAC_DERIVED_DIR)' \
@@ -210,11 +210,11 @@ apple/dmg: ## Package built macOS TsubasaX.app into Retina DMG via dmgbuild (seq
 
 apple/run: ## Install and launch built iOS .app on device (requires DEVICE=<id>)
 	@test -n "$(DEVICE)" || { echo "DEVICE is required (discover via: xcrun devicectl list devices)" >&2; exit 2; }
-	xcrun devicectl device install app --device "$(DEVICE)" "$(IOS_DERIVED_DIR)/Build/Products/$(XCODE_CONFIG)-iphoneos/OroProxy.app"
+	xcrun devicectl device install app --device "$(DEVICE)" "$(IOS_DERIVED_DIR)/Build/Products/$(XCODE_CONFIG)-iphoneos/TsubasaX.app"
 	xcrun devicectl device process launch --terminate-existing --console --device "$(DEVICE)" "$(IOS_BUNDLE_ID)"
 
 apple/clean: ## Remove apple SwiftPM, XcodeGen, and DerivedData outputs
-	rm -rf apple/.build apple/OroProxy.xcodeproj apple/OroProxyMac.xcodeproj "$(IOS_DERIVED_DIR)" "$(MAC_DERIVED_DIR)"
+	rm -rf apple/.build apple/TsubasaX.xcodeproj apple/TsubasaXMac.xcodeproj "$(IOS_DERIVED_DIR)" "$(MAC_DERIVED_DIR)"
 
 ##@ Control Plane & Node CLI (server/)
 
@@ -231,11 +231,11 @@ server/lint: ## Run golangci-lint in server/
 server/test: ## Run Go tests in server/
 	cd server && $(GO) test -race ./...
 
-server/build: ## Build oro-node, oro-control, and oro-ctl into $(DEV_DIR)/bin/
+server/build: ## Build tsubasax-node, tsubasax-control, and tsubasax-ctl into $(DEV_DIR)/bin/
 	mkdir -p $(SERVER_BIN_DIR)
-	cd server && $(GO) build -o ../$(SERVER_BIN_DIR)/oro-node$(EXE) ./cmd/oro-node
-	cd server && $(GO) build -o ../$(SERVER_BIN_DIR)/oro-control$(EXE) ./cmd/oro-control
-	cd server && $(GO) build -o ../$(SERVER_BIN_DIR)/oro-ctl$(EXE) ./cmd/oro-ctl
+	cd server && $(GO) build -o ../$(SERVER_BIN_DIR)/tsubasax-node$(EXE) ./cmd/tsubasax-node
+	cd server && $(GO) build -o ../$(SERVER_BIN_DIR)/tsubasax-control$(EXE) ./cmd/tsubasax-control
+	cd server && $(GO) build -o ../$(SERVER_BIN_DIR)/tsubasax-ctl$(EXE) ./cmd/tsubasax-ctl
 
 server/artifacts: ## Build linux-amd64 & linux-arm64 release tarballs + SHA256SUMS into server/dist/
 	bash deploy/scripts/build-server-artifacts.sh "$(VERSION)" server/dist
@@ -272,39 +272,39 @@ deploy/lint: ## Syntax-check and shellcheck deploy scripts
 .PHONY: dev/stage-client dev/client dev/install-wizard dev/uninstall-wizard dev/helper dev/control dev/ctl dev/clean
 dev/stage-client: core/build desktop/build ## Stage isolated portable desktop bundle into $(DEV_DIR)/client/
 	mkdir -p $(DEV_CLIENT_DIR)
-	cp -f $(CARGO_TARGET_DIR)/oro-windows-ui$(EXE) $(DEV_CLIENT_DIR)/oro-windows-ui$(EXE)
-	cp -f $(CARGO_TARGET_DIR)/oro-helper$(EXE) $(DEV_CLIENT_DIR)/oro-helper$(EXE)
-	cp -f $(CORE_BIN_PATH) $(DEV_CLIENT_DIR)/oro-core$(EXE)
-	cp -f assets/brand/oro-proxy.ico $(DEV_CLIENT_DIR)/oro-proxy.ico
+	cp -f $(CARGO_TARGET_DIR)/tsubasax-windows-ui$(EXE) $(DEV_CLIENT_DIR)/tsubasax-windows-ui$(EXE)
+	cp -f $(CARGO_TARGET_DIR)/tsubasax-helper$(EXE) $(DEV_CLIENT_DIR)/tsubasax-helper$(EXE)
+	cp -f $(CORE_BIN_PATH) $(DEV_CLIENT_DIR)/tsubasax-core$(EXE)
+	cp -f assets/brand/tsubasax.ico $(DEV_CLIENT_DIR)/tsubasax.ico
 	touch $(DEV_CLIENT_DIR)/.portable
 
 dev/client: dev/stage-client ## Launch portable desktop UI client in isolated sandbox
-	cd $(DEV_CLIENT_DIR) && RUST_LOG=$(LOG_LEVEL) ORO_LOG_FORMAT=$(LOG_FORMAT) ./oro-windows-ui$(EXE)
+	cd $(DEV_CLIENT_DIR) && RUST_LOG=$(LOG_LEVEL) TSUBASAX_LOG_FORMAT=$(LOG_FORMAT) ./tsubasax-windows-ui$(EXE)
 
 dev/install-wizard: dev/stage-client ## Launch Windows Install Wizard in isolated sandbox ($(DEV_DIR)/sandbox-install)
-	./$(DEV_CLIENT_DIR)/oro-windows-ui$(EXE) --install-wizard --sandbox --payload-dir "$(CURDIR)/$(DEV_CLIENT_DIR)" --install-dir "$(CURDIR)/$(DEV_DIR)/sandbox-install"
+	./$(DEV_CLIENT_DIR)/tsubasax-windows-ui$(EXE) --install-wizard --sandbox --payload-dir "$(CURDIR)/$(DEV_CLIENT_DIR)" --install-dir "$(CURDIR)/$(DEV_DIR)/sandbox-install"
 
 dev/uninstall-wizard: dev/stage-client ## Launch Windows Uninstall Wizard against sandbox install ($(DEV_DIR)/sandbox-install)
-	./$(DEV_CLIENT_DIR)/oro-windows-ui$(EXE) --uninstall-wizard --sandbox --install-dir "$(CURDIR)/$(DEV_DIR)/sandbox-install"
+	./$(DEV_CLIENT_DIR)/tsubasax-windows-ui$(EXE) --uninstall-wizard --sandbox --install-dir "$(CURDIR)/$(DEV_DIR)/sandbox-install"
 
-dev/helper: dev/stage-client ## Run oro-helper foreground daemon in isolated sandbox
+dev/helper: dev/stage-client ## Run tsubasax-helper foreground daemon in isolated sandbox
 	mkdir -p $(DEV_HELPER_DIR)/state
-	./$(DEV_CLIENT_DIR)/oro-helper$(EXE) \
-		--core-binary ./$(DEV_CLIENT_DIR)/oro-core$(EXE) \
+	./$(DEV_CLIENT_DIR)/tsubasax-helper$(EXE) \
+		--core-binary ./$(DEV_CLIENT_DIR)/tsubasax-core$(EXE) \
 		--state-dir ./$(DEV_HELPER_DIR)/state \
 		--log-level $(LOG_LEVEL) \
 		--log-format $(LOG_FORMAT)
 
-dev/control: server/build ## Run oro-control web/API/subscription server locally on $(CONTROL_ADDR)
+dev/control: server/build ## Run tsubasax-control web/API/subscription server locally on $(CONTROL_ADDR)
 	mkdir -p $(DEV_CONTROL_DIR)
-	ORO_CONTROL_ADMIN_TOKEN=$(CONTROL_TOKEN) ./$(SERVER_BIN_DIR)/oro-control$(EXE) serve \
+	TSUBASAX_CONTROL_ADMIN_TOKEN=$(CONTROL_TOKEN) ./$(SERVER_BIN_DIR)/tsubasax-control$(EXE) serve \
 		--listen $(CONTROL_ADDR) \
 		--state-file ./$(DEV_CONTROL_DIR)/state.json \
 		--log-level $(LOG_LEVEL) \
 		--log-format $(LOG_FORMAT)
 
-dev/ctl: server/build ## Run oro-ctl against local oro-control (usage: make dev/ctl ARGS="nodes list")
-	ORO_CONTROL_URL=http://$(CONTROL_ADDR) ORO_CONTROL_TOKEN=$(CONTROL_TOKEN) ./$(SERVER_BIN_DIR)/oro-ctl$(EXE) $(ARGS)
+dev/ctl: server/build ## Run tsubasax-ctl against local tsubasax-control (usage: make dev/ctl ARGS="nodes list")
+	TSUBASAX_CONTROL_URL=http://$(CONTROL_ADDR) TSUBASAX_CONTROL_TOKEN=$(CONTROL_TOKEN) ./$(SERVER_BIN_DIR)/tsubasax-ctl$(EXE) $(ARGS)
 
 dev/clean: ## Wipe isolated dev sandbox $(DEV_DIR)/
 	rm -rf $(DEV_DIR)

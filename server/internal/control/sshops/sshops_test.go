@@ -27,8 +27,8 @@ import (
 func TestShellQuotePreventsInjection(t *testing.T) {
 	q := ShellQuote("foo'; rm -rf / #")
 	require.Equal(t, `'foo'\''; rm -rf / #'`, q)
-	cmd := BuildCommand(true, "cat", "/etc/oro-node/peers.toml")
-	require.Equal(t, `sudo -n 'cat' '/etc/oro-node/peers.toml'`, cmd)
+	cmd := BuildCommand(true, "cat", "/etc/tsubasax-node/peers.toml")
+	require.Equal(t, `sudo -n 'cat' '/etc/tsubasax-node/peers.toml'`, cmd)
 }
 
 func startTestSSHServer(t *testing.T, authorizedPub ssh.PublicKey) (addr string, hostPub ssh.PublicKey, stop func()) {
@@ -203,10 +203,10 @@ func (f *fakeSession) Run(_ context.Context, command string, stdin []byte) (Exec
 	case strings.Contains(command, `if [ ! -e "$target" ]; then`):
 		var target string
 		switch {
-		case strings.Contains(command, "'/etc/oro-node/peers.toml'"):
-			target = "/etc/oro-node/peers.toml"
-		case strings.Contains(command, "'/etc/oro-node/node.json'"):
-			target = "/etc/oro-node/node.json"
+		case strings.Contains(command, "'/etc/tsubasax-node/peers.toml'"):
+			target = "/etc/tsubasax-node/peers.toml"
+		case strings.Contains(command, "'/etc/tsubasax-node/node.json'"):
+			target = "/etc/tsubasax-node/node.json"
 		}
 		if target != "" && target == f.failReadPath {
 			return ExecResult{ExitCode: 1, Stderr: []byte("sudo: a password is required")}, errors.New("exit 1")
@@ -217,7 +217,7 @@ func (f *fakeSession) Run(_ context.Context, command string, stdin []byte) (Exec
 		return ExecResult{ExitCode: remoteNotFoundExitCode}, errors.New("exit 44")
 	case strings.Contains(command, "mktemp"):
 		f.stdinWrites = append(f.stdinWrites, bytes.Clone(stdin))
-		f.files["/etc/oro-node/peers.toml"] = bytes.Clone(stdin)
+		f.files["/etc/tsubasax-node/peers.toml"] = bytes.Clone(stdin)
 		return ExecResult{}, nil
 	case strings.Contains(command, "systemctl") && strings.Contains(command, "restart"):
 		return ExecResult{}, nil
@@ -256,7 +256,7 @@ func TestSyncPeersAtomicRollsBackOnDoctorFailure(t *testing.T) {
 	require.NoError(t, err)
 
 	fs := &fakeSession{
-		files:      map[string][]byte{"/etc/oro-node/peers.toml": bytes.Clone(origPeers)},
+		files:      map[string][]byte{"/etc/tsubasax-node/peers.toml": bytes.Clone(origPeers)},
 		failDoctor: true,
 	}
 	op := NewOperator(fakeDialer{sess: fs})
@@ -274,7 +274,7 @@ func TestSyncPeersAtomicRollsBackOnDoctorFailure(t *testing.T) {
 	require.Contains(t, err.Error(), "rolled back")
 
 	// Remote peers.toml must be restored to original snapshot, and password must never appear in commands.
-	require.Equal(t, origPeers, fs.files["/etc/oro-node/peers.toml"])
+	require.Equal(t, origPeers, fs.files["/etc/tsubasax-node/peers.toml"])
 	for _, cmd := range fs.commands {
 		require.NotContains(t, cmd, "new-secret-password")
 		require.NotContains(t, cmd, "old-secret-password")
@@ -292,8 +292,8 @@ func TestSyncPeersAtomicAbortsOnSnapshotReadErrorWithoutOverwriting(t *testing.T
 	require.NoError(t, err)
 
 	fs := &fakeSession{
-		files:        map[string][]byte{"/etc/oro-node/peers.toml": bytes.Clone(origPeers)},
-		failReadPath: "/etc/oro-node/peers.toml",
+		files:        map[string][]byte{"/etc/tsubasax-node/peers.toml": bytes.Clone(origPeers)},
+		failReadPath: "/etc/tsubasax-node/peers.toml",
 	}
 	op := NewOperator(fakeDialer{sess: fs})
 	op.ReloadVerifyDelay = 0
@@ -307,7 +307,7 @@ func TestSyncPeersAtomicAbortsOnSnapshotReadErrorWithoutOverwriting(t *testing.T
 	_, _, err = op.SyncPeersAtomic(context.Background(), node, newPeers, true)
 	require.Error(t, err)
 	require.Empty(t, fs.stdinWrites)
-	require.Equal(t, origPeers, fs.files["/etc/oro-node/peers.toml"])
+	require.Equal(t, origPeers, fs.files["/etc/tsubasax-node/peers.toml"])
 }
 
 func TestSyncPeersAtomicDockerModeUsesDockerInspectAndExec(t *testing.T) {
@@ -325,13 +325,13 @@ func TestSyncPeersAtomicDockerModeUsesDockerInspectAndExec(t *testing.T) {
 	node := model.Node{
 		ID:         "dock-1",
 		DeployMode: "docker",
-		SSH:        model.SSHConfig{Host: "203.0.113.12", DockerContainer: "oro-node-eu"},
+		SSH:        model.SSHConfig{Host: "203.0.113.12", DockerContainer: "tsubasax-node-eu"},
 	}
 
 	_, _, err = op.SyncPeersAtomic(context.Background(), node, newPeers, true)
 	require.NoError(t, err)
 	joined := strings.Join(fs.commands, "\n")
-	require.Contains(t, joined, "'docker' 'restart' 'oro-node-eu'")
-	require.Contains(t, joined, "'docker' 'inspect' '-f' '{{.State.Running}}' 'oro-node-eu'")
-	require.Contains(t, joined, "'docker' 'exec' 'oro-node-eu' '/usr/local/bin/oro-node' 'doctor'")
+	require.Contains(t, joined, "'docker' 'restart' 'tsubasax-node-eu'")
+	require.Contains(t, joined, "'docker' 'inspect' '-f' '{{.State.Running}}' 'tsubasax-node-eu'")
+	require.Contains(t, joined, "'docker' 'exec' 'tsubasax-node-eu' '/usr/local/bin/tsubasax-node' 'doctor'")
 }

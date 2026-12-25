@@ -140,7 +140,7 @@ func TestParseURIValidCasesAndRoundTrip(t *testing.T) {
 		},
 		{
 			name: "auto fallback with self-signed tls pin",
-			raw:  "tsubasa://secret@198.51.100.42:443?transport=auto&obfs=tls&sni=node.oro.local&pin=SHA256:01:23:45:67:89:AB:CD:EF:0123456789abcdef0123456789abcdef0123456789abcdef#Pinned-Node",
+			raw:  "tsubasa://secret@198.51.100.42:443?transport=auto&obfs=tls&sni=node.tsubasax.local&pin=SHA256:01:23:45:67:89:AB:CD:EF:0123456789abcdef0123456789abcdef0123456789abcdef#Pinned-Node",
 			want: tsubasa.Node{
 				Name:       "Pinned-Node",
 				Server:     "198.51.100.42:443",
@@ -148,7 +148,7 @@ func TestParseURIValidCasesAndRoundTrip(t *testing.T) {
 				Transport:  "auto",
 				Obfs:       true,
 				ObfsPrefix: "tls",
-				SNI:        "node.oro.local",
+				SNI:        "node.tsubasax.local",
 				Pin:        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			},
 		},

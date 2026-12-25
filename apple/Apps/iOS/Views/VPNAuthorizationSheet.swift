@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct VPNAuthorizationSheet: View {
     @Environment(AppState.self) private var appState
@@ -10,13 +10,13 @@ struct VPNAuthorizationSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: OroSpacing.xl) {
-                    OroIconBadge(
+                VStack(spacing: TsubasaXSpacing.xl) {
+                    TsubasaXIconBadge(
                         "lock.shield.fill",
-                        tint: OroPalette.badgeBlue(for: colorScheme),
+                        tint: TsubasaXPalette.badgeBlue(for: colorScheme),
                         size: 56
                     )
-                    .padding(.top, OroSpacing.lg)
+                    .padding(.top, TsubasaXSpacing.lg)
 
                     VStack(spacing: 6) {
                         Text("启用 VPN 配置")
@@ -27,19 +27,19 @@ struct VPNAuthorizationSheet: View {
                     }
 
                     if appState.vpnPermissionDenied {
-                        OroInlineNoticeRow(
+                        TsubasaXInlineNoticeRow(
                             style: .warning,
                             message: "请在“设置 › 通用 › VPN 与设备管理”中允许"
                         )
                     } else if let err = appState.lastErrorMessage {
-                        OroInlineNoticeRow(style: .error, message: err)
+                        TsubasaXInlineNoticeRow(style: .error, message: err)
                     }
 
                     VStack(spacing: 10) {
                         Button {
                             Task { await appState.connect() }
                         } label: {
-                            HStack(spacing: OroSpacing.sm) {
+                            HStack(spacing: TsubasaXSpacing.sm) {
                                 if appState.isTransitioning {
                                     ProgressView()
                                         .tint(.white)
@@ -51,7 +51,7 @@ struct VPNAuthorizationSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        .tint(OroPalette.prominentBrandFill(for: colorScheme))
+                        .tint(TsubasaXPalette.prominentBrandFill(for: colorScheme))
                         .disabled(appState.isTransitioning)
 
                         Button("稍后") {
@@ -62,8 +62,8 @@ struct VPNAuthorizationSheet: View {
                         .padding(.top, 2)
                     }
                 }
-                .padding(.horizontal, OroSpacing.xl)
-                .padding(.bottom, OroSpacing.xl)
+                .padding(.horizontal, TsubasaXSpacing.xl)
+                .padding(.bottom, TsubasaXSpacing.xl)
             }
             .scrollBounceBehavior(.basedOnSize)
             .navigationBarTitleDisplayMode(.inline)

@@ -25,7 +25,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/service"
 
-	orogroup "github.com/shiyang1026/TsubasaX/core/internal/group"
+	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
 const (
@@ -243,7 +243,7 @@ func (s *GatewayServer) handleCustomGroupRequest(w http.ResponseWriter, r *http.
 	if !loaded {
 		return false
 	}
-	customGroup, ok := ob.(orogroup.DelayTestable)
+	customGroup, ok := ob.(tsubasaxgroup.DelayTestable)
 	if !ok {
 		return false
 	}
@@ -283,7 +283,7 @@ func (s *GatewayServer) refreshCustomGroups() {
 		return
 	}
 	for _, ob := range s.outbounds.Outbounds() {
-		if customGroup, ok := ob.(orogroup.DelayTestable); ok {
+		if customGroup, ok := ob.(tsubasaxgroup.DelayTestable); ok {
 			customGroup.PerformUpdateCheck()
 		}
 	}

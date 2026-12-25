@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct RulesetsSettingsView: View {
     @Environment(AppState.self) private var appState
@@ -50,7 +50,7 @@ struct RulesetsSettingsView: View {
         let isDownloaded = rec.size > 0 && rec.updatedAt > Date(timeIntervalSince1970: 0)
         let hasError = !(rec.lastError ?? "").isEmpty
 
-        return HStack(spacing: OroSpacing.sm) {
+        return HStack(spacing: TsubasaXSpacing.sm) {
             Image(systemName: statusSymbol(isDownloaded: isDownloaded, hasError: hasError))
                 .foregroundStyle(statusColor(isDownloaded: isDownloaded, hasError: hasError))
                 .font(.subheadline.weight(.semibold))
@@ -65,7 +65,7 @@ struct RulesetsSettingsView: View {
                 if let err = rec.lastError, !err.isEmpty {
                     Text(err)
                         .font(.caption2)
-                        .foregroundStyle(OroPalette.warning(for: colorScheme))
+                        .foregroundStyle(TsubasaXPalette.warning(for: colorScheme))
                         .lineLimit(2)
                 }
             }
@@ -83,7 +83,7 @@ struct RulesetsSettingsView: View {
                 Button("回滚") {
                     _ = appState.rollbackRuleset(tag: rec.tag)
                 }
-                .tint(OroPalette.warning(for: colorScheme))
+                .tint(TsubasaXPalette.warning(for: colorScheme))
             }
         }
         .contextMenu {
@@ -108,8 +108,8 @@ struct RulesetsSettingsView: View {
     }
 
     private func statusColor(isDownloaded: Bool, hasError: Bool) -> Color {
-        if hasError { return OroPalette.warning(for: colorScheme) }
-        return isDownloaded ? OroPalette.connected(for: colorScheme) : .secondary
+        if hasError { return TsubasaXPalette.warning(for: colorScheme) }
+        return isDownloaded ? TsubasaXPalette.connected(for: colorScheme) : .secondary
     }
 
     private var rulesetCadenceBinding: Binding<RulesetCadence> {

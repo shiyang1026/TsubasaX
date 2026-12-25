@@ -2,11 +2,11 @@ import Darwin
 import Foundation
 import Network
 import NetworkExtension
-import OroShared
 import OSLog
+import TsubasaXShared
 
-#if canImport(Liboro)
-import Liboro
+#if canImport(Libtsubasax)
+import Libtsubasax
 
 private final class SendableErrorBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -25,17 +25,17 @@ private final class SendableErrorBox: @unchecked Sendable {
     }
 }
 
-final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol, @unchecked Sendable {
+final class PlatformInterfaceAdapter: NSObject, LibtsubasaxPlatformInterfaceProtocol, @unchecked Sendable {
     private weak var provider: NEPacketTunnelProvider?
     private let metadata: SharedRuntimeMetadata
-    private let logBuffer: OroLogRingBuffer
-    private let logger = OroLogging.logger(category: "PlatformInterface")
+    private let logBuffer: TsubasaXLogRingBuffer
+    private let logger = TsubasaXLogging.logger(category: "PlatformInterface")
     private let monitorQueue = DispatchQueue(label: "io.github.shiyang1026.tsubasax.path-monitor", qos: .utility)
 
     private let stateLock = NSLock()
     private let listenerLock = NSLock()
     private var nwMonitor: NWPathMonitor?
-    private var activeListener: (any LiboroInterfaceUpdateListenerProtocol)?
+    private var activeListener: (any LibtsubasaxInterfaceUpdateListenerProtocol)?
     private var debounceWorkItem: DispatchWorkItem?
     private var debounceGeneration: UInt64 = 0
     private var planner = NetworkPathTransitionPlanner(debounceMilliseconds: 400)
@@ -47,7 +47,7 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
     init(
         provider: NEPacketTunnelProvider,
         metadata: SharedRuntimeMetadata,
-        logBuffer: OroLogRingBuffer
+        logBuffer: TsubasaXLogRingBuffer
     ) {
         self.provider = provider
         self.metadata = metadata
@@ -78,11 +78,11 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
         let levelName = mapCoreLogLevel(level)
         logBuffer.append(
             level: levelName,
-            component: "oro-core",
+            component: "tsubasax-core",
             event: "core_log",
             message: text
         )
-        let redacted = OroLogging.redactText(text)
+        let redacted = TsubasaXLogging.redactText(text)
         switch level {
         case ...2:
             logger.error("\(redacted, privacy: .public)")
@@ -95,7 +95,7 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
         }
     }
 
-    func getInterfaces() throws -> any LiboroNetworkInterfaceIteratorProtocol {
+    func getInterfaces() throws -> any LibtsubasaxNetworkInterfaceIteratorProtocol {
         stateLock.lock()
         let expensiveName = currentExpensiveInterfaceName
         stateLock.unlock()
@@ -104,7 +104,7 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
         )
     }
 
-    func openTun(_ options: (any LiboroTunOptionsProtocol)?, ret0_ ret0: UnsafeMutablePointer<Int32>?) throws {
+    func openTun(_ options: (any LibtsubasaxTunOptionsProtocol)?, ret0_ ret0: UnsafeMutablePointer<Int32>?) throws {
         guard let provider else {
             throw makeAdapterError(code: 2001, message: "PacketTunnelProvider 不可用")
         }
@@ -129,7 +129,7 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
             throw applyError
         }
 
-        var tunFD = LiboroGetTunnelFileDescriptor()
+        var tunFD = LibtsubasaxGetTunnelFileDescriptor()
         // Fallback to KVC only when the utun FD sits beyond the standard scan ceiling.
         if tunFD < 0,
            let kvcFD = provider.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32,
@@ -155,7 +155,7 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
         )
     }
 
-    func startDefaultInterfaceMonitor(_ listener: (any LiboroInterfaceUpdateListenerProtocol)?) throws {
+    func startDefaultInterfaceMonitor(_ listener: (any LibtsubasaxInterfaceUpdateListenerProtocol)?) throws {
         guard let listener else { return }
 
         // Exclude .other interfaces so the tunnel's own utun interface does not shadow physical path changes.
@@ -189,7 +189,7 @@ final class PlatformInterfaceAdapter: NSObject, LiboroPlatformInterfaceProtocol,
         commitStartupInterface(for: monitor)
     }
 
-    func closeDefaultInterfaceMonitor(_: (any LiboroInterfaceUpdateListenerProtocol)?) throws {
+    func closeDefaultInterfaceMonitor(_: (any LibtsubasaxInterfaceUpdateListenerProtocol)?) throws {
         stopPathMonitors()
     }
 }
@@ -357,7 +357,7 @@ extension PlatformInterfaceAdapter {
 
     private func notifyInterfaceChanged(
         _ resolved: ResolvedDefaultInterface,
-        listener: any LiboroInterfaceUpdateListenerProtocol
+        listener: any LibtsubasaxInterfaceUpdateListenerProtocol
     ) {
         logBuffer.append(
             level: "info",

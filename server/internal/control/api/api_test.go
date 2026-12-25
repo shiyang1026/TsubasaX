@@ -110,7 +110,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	var logBuf bytes.Buffer
-	cfg := logging.DefaultConfig("oro-control-test")
+	cfg := logging.DefaultConfig("tsubasax-control-test")
 	cfg.Writer = &logBuf
 	cfg.Format = logging.FormatJSON
 	logger, _, err := logging.New(cfg)
@@ -302,7 +302,7 @@ func TestSubscriptionTwoPhaseRotateRollbackMetricsAndLogRedaction(t *testing.T) 
 			TCPPort:    443,
 			TLSMode:    nodeconfig.TLSModeSelfSigned,
 			TLSPin:     pin,
-			SNI:        "n1.oro.local",
+			SNI:        "n1.tsubasax.local",
 			Obfs:       true,
 			ObfsPrefix: "tls",
 			SSH:        model.SSHConfig{Host: "203.0.113.10"},
@@ -318,7 +318,7 @@ func TestSubscriptionTwoPhaseRotateRollbackMetricsAndLogRedaction(t *testing.T) 
 			TCPPort:    443,
 			TLSMode:    nodeconfig.TLSModeSelfSigned,
 			TLSPin:     pin,
-			SNI:        "n2.oro.local",
+			SNI:        "n2.tsubasax.local",
 			Obfs:       true,
 			ObfsPrefix: "tls",
 			SSH:        model.SSHConfig{Host: "203.0.113.11"},
@@ -405,9 +405,9 @@ func TestSubscriptionTwoPhaseRotateRollbackMetricsAndLogRedaction(t *testing.T) 
 	resp, promBody := doReq(t, http.MethodGet, env.srv.URL+"/metrics", env.bootstrapToken, nil, nil)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, "text/plain; version=0.0.4; charset=utf-8", resp.Header.Get("Content-Type"))
-	require.Contains(t, string(promBody), "oro_control_up 1")
-	require.Contains(t, string(promBody), `oro_node_up{node="n1",region="ap-northeast"} 1`)
-	require.Contains(t, string(promBody), `oro_control_sync_runs_total{result="rolled_back"} 1`)
+	require.Contains(t, string(promBody), "tsubasax_control_up 1")
+	require.Contains(t, string(promBody), `tsubasax_node_up{node="n1",region="ap-northeast"} 1`)
+	require.Contains(t, string(promBody), `tsubasax_control_sync_runs_total{result="rolled_back"} 1`)
 
 	resp, jsonMetrics := doReq(t, http.MethodGet, env.srv.URL+"/metrics?format=json", env.bootstrapToken, nil, nil)
 	require.Equal(t, http.StatusOK, resp.StatusCode)

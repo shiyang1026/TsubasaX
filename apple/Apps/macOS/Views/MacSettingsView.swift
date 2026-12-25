@@ -1,7 +1,7 @@
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 struct MacSettingsView: View {
     @Bindable var appState: MacAppState
@@ -208,8 +208,8 @@ struct NetworkSettingsTab: View {
 
     private var daemonStatusDotColor: Color {
         switch appState.daemonState {
-        case .enabled: return OroPalette.connected(for: colorScheme)
-        case .requiresApproval: return OroPalette.warning(for: colorScheme)
+        case .enabled: return TsubasaXPalette.connected(for: colorScheme)
+        case .requiresApproval: return TsubasaXPalette.warning(for: colorScheme)
         case .notRegistered, .notFound: return .secondary
         }
     }
@@ -419,7 +419,7 @@ struct UpdateSettingsTab: View {
                         appState.updater.checkForUpdates()
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(OroPalette.prominentBrandFill(for: colorScheme))
+                    .tint(TsubasaXPalette.prominentBrandFill(for: colorScheme))
                     .disabled(!appState.updater.isConfigured)
                 }
                 .padding(.vertical, 4)

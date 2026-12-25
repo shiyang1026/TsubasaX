@@ -1,9 +1,9 @@
 import Foundation
 import NetworkExtension
 import Observation
-import OroCoreBridge
-import OroShared
 import SwiftUI
+import TsubasaXCoreBridge
+import TsubasaXShared
 import UIKit
 
 enum RootTab: String, CaseIterable, Hashable, Identifiable {
@@ -66,7 +66,7 @@ final class AppState {
     var pendingVPNAuthorizationPrompt = false
     var hasConfiguredVPNProfile = false
 
-    var selectedDefaultMember = OroConstants.groupAuto
+    var selectedDefaultMember = TsubasaXConstants.groupAuto
     var rulesets: [RulesetRecord] = []
     var rulesetCachedBytes: UInt64 = 0
     var rulesetBackupTags: Set<String> = []
@@ -80,7 +80,7 @@ final class AppState {
 
     var pendingExternalImport: PendingExternalImport?
     var crashHistory = CrashHistoryRecord()
-    var activeToast: OroToastItem?
+    var activeToast: TsubasaXToastItem?
     var lastHapticEvent: TunnelHapticEvent?
     var lastForegroundDate = Date()
     var lastErrorMessage: String?
@@ -88,16 +88,16 @@ final class AppState {
     var exportedDiagnosticURL: URL?
 
     let telemetry = TunnelTelemetryStore()
-    let paths: OroContainerPaths
+    let paths: TsubasaXContainerPaths
     let configStore: AppConfigStore
-    let keychain: OroKeychainStore
+    let keychain: TsubasaXKeychainStore
     let rulesetStore: RulesetStore
     let stateCoordinator: TunnelStateCoordinator
-    let appLogStore: OroRollingLogStore
+    let appLogStore: TsubasaXRollingLogStore
     let tunnelClient: TunnelManagerClient
     let coreRuntime: any CoreRuntimeProvider
 
-    let logger = OroLogging.logger(category: "AppState")
+    let logger = TsubasaXLogging.logger(category: "AppState")
     let decoder = AtomicFileStore.makeDefaultDecoder()
     var outcomeTracker = TunnelOutcomeTracker()
     var isConfiguringVPNPreferences = false
@@ -109,19 +109,19 @@ final class AppState {
     private var backgroundSaveTask: UIBackgroundTaskIdentifier = .invalid
 
     init() {
-        let resolvedPaths = OroContainerPaths.resolve()
+        let resolvedPaths = TsubasaXContainerPaths.resolve()
         paths = resolvedPaths
         configStore = AppConfigStore(
             configURL: resolvedPaths.appConfigURL,
             lastGoodURL: resolvedPaths.appLastGoodConfigURL
         )
-        keychain = OroKeychainStore()
+        keychain = TsubasaXKeychainStore()
         rulesetStore = RulesetStore(directory: resolvedPaths.sharedRulesetsDirectory)
         stateCoordinator = TunnelStateCoordinator(paths: resolvedPaths)
-        appLogStore = OroRollingLogStore(directory: resolvedPaths.appLogsDirectory, prefix: "oro-app")
+        appLogStore = TsubasaXRollingLogStore(directory: resolvedPaths.appLogsDirectory, prefix: "tsubasax-app")
         tunnelClient = TunnelManagerClient()
-        #if canImport(Liboro)
-        coreRuntime = LiveLiboroRuntime()
+        #if canImport(Libtsubasax)
+        coreRuntime = LiveLibtsubasaxRuntime()
         #else
         coreRuntime = UnavailableCoreRuntime()
         #endif
@@ -134,7 +134,7 @@ final class AppState {
 
         // Wait for NETunnelProviderManager.loadAllFromPreferences() before marking tunnel connected,
         // preventing a stale App Group snapshot from flashing an active state after an ungraceful exit.
-        selectedDefaultMember = config.selectedMembers[OroConstants.groupDefault] ?? OroConstants.groupAuto
+        selectedDefaultMember = config.selectedMembers[TsubasaXConstants.groupDefault] ?? TsubasaXConstants.groupAuto
         if let sharedSnap = stateCoordinator.readStatusSnapshot() {
             telemetry.seedFromSharedSnapshot(sharedSnap)
         }
@@ -166,7 +166,7 @@ final class AppState {
 
     var isDirectPath: Bool {
         config.settings.outboundMode == .direct
-            || currentSelectedDefaultOutbound == OroConstants.outboundDirect
+            || currentSelectedDefaultOutbound == TsubasaXConstants.outboundDirect
     }
 
     var effectiveIsTCPFallbackActive: Bool {
@@ -184,10 +184,10 @@ final class AppState {
         showVPNAuthorizationSheet = true
     }
 
-    func showToast(_ message: String, style: OroToastStyle = .success) {
+    func showToast(_ message: String, style: TsubasaXToastStyle = .success) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        activeToast = OroToastItem(style: style, message: trimmed)
+        activeToast = TsubasaXToastItem(style: style, message: trimmed)
     }
 
     func dismissToast(id: UUID? = nil) {
@@ -377,7 +377,7 @@ extension AppState {
 
     func selectOutbound(group: String, outbound: String) async {
         config.selectedMembers[group] = outbound
-        if group == OroConstants.groupDefault, selectedDefaultMember != outbound {
+        if group == TsubasaXConstants.groupDefault, selectedDefaultMember != outbound {
             selectedDefaultMember = outbound
         }
         saveConfig()
@@ -404,7 +404,7 @@ extension AppState {
 
     func persistConfigSafelyInBackground() {
         endBackgroundSaveTask()
-        backgroundSaveTask = UIApplication.shared.beginBackgroundTask(withName: "OroSaveConfig") { [weak self] in
+        backgroundSaveTask = UIApplication.shared.beginBackgroundTask(withName: "TsubasaXSaveConfig") { [weak self] in
             self?.endBackgroundSaveTask()
         }
         try? configStore.save(config)

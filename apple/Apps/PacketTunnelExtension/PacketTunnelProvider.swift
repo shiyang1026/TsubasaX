@@ -1,11 +1,11 @@
 import Foundation
 import NetworkExtension
-import OroCoreBridge
-import OroShared
 import OSLog
+import TsubasaXCoreBridge
+import TsubasaXShared
 
-#if canImport(Liboro)
-import Liboro
+#if canImport(Libtsubasax)
+import Libtsubasax
 #endif
 
 final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
@@ -19,15 +19,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         attributes: .concurrent
     )
     private let stateLock = NSLock()
-    private let logger = OroLogging.logger(category: "PacketTunnel")
-    private let logBuffer = OroLogRingBuffer(capacity: 512)
+    private let logger = TsubasaXLogging.logger(category: "PacketTunnel")
+    private let logBuffer = TsubasaXLogRingBuffer(capacity: 512)
 
-    private let containerPaths = OroContainerPaths.resolve()
+    private let containerPaths = TsubasaXContainerPaths.resolve()
 
     private lazy var stateCoordinator = TunnelStateCoordinator(paths: containerPaths)
-    private lazy var rollingLogs = OroRollingLogStore(
+    private lazy var rollingLogs = TsubasaXRollingLogStore(
         directory: containerPaths.extensionLogsDirectory,
-        prefix: "oro-extension"
+        prefix: "tsubasax-extension"
     )
 
     private var serviceHandle: (any CoreServiceHandle)?
@@ -38,9 +38,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var currentOutboundMode: OutboundMode = .rule
     private var currentSelectedDefault = ""
 
-    #if canImport(Liboro)
+    #if canImport(Libtsubasax)
     private var platformAdapter: PlatformInterfaceAdapter?
-    private let runtime = LiveLiboroRuntime()
+    private let runtime = LiveLibtsubasaxRuntime()
     #endif
 
     override func startTunnel(
@@ -79,7 +79,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             // Pause periodic timers and quiesce idle tsubasa sessions so cellular radio enters RRC Idle.
             stopMemorySampler()
             currentServiceHandle()?.closeIdleConnections()
-            #if canImport(Liboro)
+            #if canImport(Libtsubasax)
             runtime.freeOSMemory()
             #endif
             stateCoordinator.writeExtensionLogTail(logBuffer.snapshot(limit: 200))
@@ -93,7 +93,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             guard let self else { return }
             recordLog(level: "info", event: "tunnel_wake", message: "设备唤醒，正在复核底层网络路径")
             startMemorySampler()
-            #if canImport(Liboro)
+            #if canImport(Libtsubasax)
             if let adapter = platformAdapter {
                 adapter.refreshPathNow { [weak self] in
                     try? self?.currentServiceHandle()?.resetNetwork()
@@ -128,7 +128,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     self?.publishStatusSnapshot(state: .connected)
                 },
                 onSelectionChanged: { [weak self] group, outbound in
-                    if group == OroConstants.groupDefault {
+                    if group == TsubasaXConstants.groupDefault {
                         self?.updateSelectedDefault(outbound)
                         self?.publishStatusSnapshot(state: .connected)
                     }
@@ -199,8 +199,8 @@ extension PacketTunnelProvider {
             )
             updateOutboundMode(metadata.outboundMode)
 
-            #if canImport(Liboro)
-            try startLiboroCore(profileJSON: profileJSON, metadata: metadata)
+            #if canImport(Libtsubasax)
+            try startLibtsubasaxCore(profileJSON: profileJSON, metadata: metadata)
             #else
             throw CoreBridgeError.runtimeUnavailable
             #endif
@@ -217,7 +217,7 @@ extension PacketTunnelProvider {
             )
             completionHandler(nil)
         } catch {
-            let desc = OroLogging.redactText(error.localizedDescription)
+            let desc = TsubasaXLogging.redactText(error.localizedDescription)
             recordLog(level: "error", event: "tunnel_start_failed", message: desc)
             stateCoordinator.recordStartupFailure(reason: desc, lastFootprintBytes: currentFootprint())
             publishStatusSnapshot(state: .disconnected, lastError: desc)
@@ -226,11 +226,11 @@ extension PacketTunnelProvider {
         }
     }
 
-    #if canImport(Liboro)
-    private func startLiboroCore(profileJSON: String, metadata: SharedRuntimeMetadata) throws {
+    #if canImport(Libtsubasax)
+    private func startLibtsubasaxCore(profileJSON: String, metadata: SharedRuntimeMetadata) throws {
         try runtime.configure(
             paths: containerPaths,
-            memoryLimitBytes: OroConstants.extensionMemoryHardLimitBytes
+            memoryLimitBytes: TsubasaXConstants.extensionMemoryHardLimitBytes
         )
         let adapter = PlatformInterfaceAdapter(
             provider: self,
@@ -238,10 +238,10 @@ extension PacketTunnelProvider {
             logBuffer: logBuffer
         )
         var err: NSError?
-        guard let boxService = LiboroNewService(profileJSON, adapter, &err) else {
-            throw err ?? CoreBridgeError.coreFailure("创建 liboro 核心实例失败")
+        guard let boxService = LibtsubasaxNewService(profileJSON, adapter, &err) else {
+            throw err ?? CoreBridgeError.coreFailure("创建 libtsubasax 核心实例失败")
         }
-        let handle = LiveLiboroServiceHandle(service: boxService)
+        let handle = LiveLibtsubasaxServiceHandle(service: boxService)
         do {
             try handle.start()
         } catch {
@@ -261,7 +261,7 @@ extension PacketTunnelProvider {
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
 
-        #if canImport(Liboro)
+        #if canImport(Libtsubasax)
         platformAdapter?.stopPathMonitors()
         platformAdapter = nil
         #endif
@@ -336,12 +336,12 @@ extension PacketTunnelProvider {
     private func sampleMemoryFootprint() {
         let footprint = currentFootprint()
         stateCoordinator.updateRunningFootprint(footprint)
-        if footprint >= UInt64(OroConstants.extensionMemoryCriticalBytes) {
+        if footprint >= UInt64(TsubasaXConstants.extensionMemoryCriticalBytes) {
             triggerMemoryReclaim(
                 level: .critical,
                 origin: "footprint_threshold_critical"
             )
-        } else if footprint >= UInt64(OroConstants.extensionMemoryWarningBytes) {
+        } else if footprint >= UInt64(TsubasaXConstants.extensionMemoryWarningBytes) {
             triggerMemoryReclaim(
                 level: .warning,
                 origin: "footprint_threshold_warning"
@@ -386,7 +386,7 @@ extension PacketTunnelProvider {
     }
 
     private func currentMemoryStats() -> MemoryStatsSnapshot {
-        #if canImport(Liboro)
+        #if canImport(Libtsubasax)
         return runtime.readMemoryStats()
         #else
         return MemoryStatsSnapshot()
@@ -406,7 +406,7 @@ extension PacketTunnelProvider {
     }
 
     private func currentFootprint() -> UInt64 {
-        #if canImport(Liboro)
+        #if canImport(Libtsubasax)
         return runtime.readProcessFootprint()
         #else
         return 0

@@ -1,0 +1,17 @@
+[Unit]
+Description=TsubasaX Node Persistent nftables Rules (Port Hopping and TUN NAT)
+After=network-online.target firewalld.service ufw.service docker.service
+Wants=network-online.target
+Before=tsubasax-node.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/tsubasax-node/nftables.nft
+ExecStop=-/usr/sbin/nft delete table inet tsubasax_node
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,8 +1,8 @@
 import AppKit
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 struct MenuBarPopoverView: View {
     @Environment(\.colorScheme) private var scheme
@@ -121,19 +121,21 @@ struct MenuBarPopoverView: View {
     }
 
     private var defaultOutboundRow: some View {
-        let group = appState.groups.first(where: { $0.tag == OroConstants.groupDefault })
+        let group = appState.groups.first(where: { $0.tag == TsubasaXConstants.groupDefault })
         let members = group?.all ?? MacOutboundNaming.defaultMembers(
-            for: OroConstants.groupDefault,
+            for: TsubasaXConstants.groupDefault,
             activeNodes: appState.config.activeNodes
         )
         let selected = appState.defaultGroupSelectedLabel
         let resolved = appState.resolvedDefaultNodeName
-        let delay = MacOutboundNaming.delay(for: selected, groupTag: OroConstants.groupDefault, appState: appState)
+        let delay = MacOutboundNaming.delay(for: selected, groupTag: TsubasaXConstants.groupDefault, appState: appState)
 
         return Menu {
             ForEach(members, id: \.self) { member in
                 Button {
-                    Task { await appState.selectGroupMember(groupTag: OroConstants.groupDefault, memberTag: member) }
+                    Task {
+                        await appState.selectGroupMember(groupTag: TsubasaXConstants.groupDefault, memberTag: member)
+                    }
                 } label: {
                     if member == selected {
                         Label(MacOutboundNaming.display(member), systemImage: "checkmark")

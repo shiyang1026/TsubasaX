@@ -118,7 +118,7 @@ func (s *JSONStore) writeLocked(st model.State) error {
 	return nil
 }
 
-// Snapshot reloads state.json when external processes (such as `oro-control token revoke`)
+// Snapshot reloads state.json when external processes (such as `tsubasax-control token revoke`)
 // update the file on disk, ensuring revoked tokens take effect immediately.
 func (s *JSONStore) Snapshot() model.State {
 	s.mu.RLock()

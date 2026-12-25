@@ -5157,78 +5157,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oro-helper"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.4.4",
- "oro-ipc",
- "oro-logging",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "windows-service",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "oro-ipc"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-util",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "oro-logging"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "oro-windows-ui"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "futures-util",
- "gpui-kit",
- "hex",
- "oro-helper",
- "oro-ipc",
- "oro-logging",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tray-icon",
- "url",
- "uuid",
- "winreg",
- "zip",
-]
-
-[[package]]
 name = "pango"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7631,6 +7559,78 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "tsubasax-helper"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tsubasax-ipc",
+ "tsubasax-logging",
+ "windows-service",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "tsubasax-ipc"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "tsubasax-logging"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "tsubasax-windows-ui"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "gpui-kit",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tray-icon",
+ "tsubasax-helper",
+ "tsubasax-ipc",
+ "tsubasax-logging",
+ "url",
+ "uuid",
+ "winreg",
+ "zip",
+]
 
 [[package]]
 name = "ttf-parser"

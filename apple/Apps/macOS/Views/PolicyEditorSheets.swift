@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct AddSubscriptionSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -20,7 +20,7 @@ struct AddSubscriptionSheet: View {
                 }
                 if let errorMessage {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: errorMessage)
+                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -82,7 +82,7 @@ struct ImportURISheet: View {
                 )
 
             if let errorMessage {
-                OroInlineNoticeRow(style: .error, message: errorMessage)
+                TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
             }
 
             HStack {
@@ -160,7 +160,7 @@ struct ManualNodeEditorSheet: View {
 
                 if let errorMessage {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: errorMessage)
+                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }

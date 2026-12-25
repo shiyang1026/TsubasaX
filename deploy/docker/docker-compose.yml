@@ -1,7 +1,7 @@
 services:
-  oro-node:
-    image: ${ORO_NODE_IMAGE:-ghcr.io/shiyang1026/oro-node-noncommercial:latest}
-    container_name: oro-node
+  tsubasax-node:
+    image: ${TSUBASAX_NODE_IMAGE:-ghcr.io/shiyang1026/tsubasax-node-noncommercial:latest}
+    container_name: tsubasax-node
     restart: unless-stopped
     network_mode: host
     read_only: true
@@ -20,10 +20,10 @@ services:
     env_file:
       - .env
     volumes:
-      - ./data/etc:/etc/oro-node
-      - ./data/var:/var/lib/oro-node
+      - ./data/etc:/etc/tsubasax-node
+      - ./data/var:/var/lib/tsubasax-node
     healthcheck:
-      test: ["CMD", "/usr/local/bin/oro-node", "doctor", "--config-dir", "/etc/oro-node", "--state-dir", "/var/lib/oro-node", "--json"]
+      test: ["CMD", "/usr/local/bin/tsubasax-node", "doctor", "--config-dir", "/etc/tsubasax-node", "--state-dir", "/var/lib/tsubasax-node", "--json"]
       interval: 30s
       timeout: 5s
       retries: 3

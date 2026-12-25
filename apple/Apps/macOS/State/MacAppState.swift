@@ -2,9 +2,9 @@ import AppKit
 import Foundation
 import Network
 import Observation
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 struct MacActionBanner: Identifiable, Equatable {
     enum Kind: Equatable {
@@ -27,7 +27,7 @@ struct MacActionBanner: Identifiable, Equatable {
 final class MacAppState {
     let paths: MacAppPaths
     let secretStore: DesktopSecretFileStore
-    let rollingLogStore: OroRollingLogStore
+    let rollingLogStore: TsubasaXRollingLogStore
     let rulesetStore: RulesetStore
     let helperManager: HelperLifecycleManager
     let telemetryStore = MacTelemetryStore()
@@ -56,7 +56,7 @@ final class MacAppState {
     var isUpdatingRulesets = false
     var isTestingAllNodes = false
 
-    var toast: OroToastItem?
+    var toast: TsubasaXToastItem?
     var actionBanner: MacActionBanner?
 
     var isMainWindowVisible = true {
@@ -116,7 +116,7 @@ final class MacAppState {
         self.secretStore = secretStore ?? DesktopSecretFileStore(fileURL: paths.secretsURL)
         paths.ensureDirectoriesExist()
 
-        rollingLogStore = OroRollingLogStore(directory: paths.logsDirectory)
+        rollingLogStore = TsubasaXRollingLogStore(directory: paths.logsDirectory)
         rulesetStore = RulesetStore(directory: paths.rulesetsDirectory)
         helperManager = HelperLifecycleManager(paths: paths)
 
@@ -155,26 +155,26 @@ final class MacAppState {
     }
 
     var resolvedDefaultNodeName: String {
-        if let defaultGroup = groups.first(where: { $0.tag == OroConstants.groupDefault }) {
+        if let defaultGroup = groups.first(where: { $0.tag == TsubasaXConstants.groupDefault }) {
             let now = defaultGroup.now
             if let nested = groups.first(where: { $0.tag == now }), !nested.now.isEmpty {
                 return nested.now
             }
             return now
         }
-        return config.selectedMembers[OroConstants.groupDefault]
+        return config.selectedMembers[TsubasaXConstants.groupDefault]
             ?? config.activeNodes.first?.name
-            ?? OroConstants.outboundDirect
+            ?? TsubasaXConstants.outboundDirect
     }
 
     var defaultGroupSelectedLabel: String {
-        groups.first(where: { $0.tag == OroConstants.groupDefault })?.now
-            ?? config.selectedMembers[OroConstants.groupDefault]
-            ?? (config.hasActiveNodes ? OroConstants.groupAuto : OroConstants.outboundDirect)
+        groups.first(where: { $0.tag == TsubasaXConstants.groupDefault })?.now
+            ?? config.selectedMembers[TsubasaXConstants.groupDefault]
+            ?? (config.hasActiveNodes ? TsubasaXConstants.groupAuto : TsubasaXConstants.outboundDirect)
     }
 
-    var channelIndicator: OroChannelIndicator? {
-        OroChannelIndicator(telemetry: telemetryStore.tsubasaTelemetry)
+    var channelIndicator: TsubasaXChannelIndicator? {
+        TsubasaXChannelIndicator(telemetry: telemetryStore.tsubasaTelemetry)
     }
 
     var isTCPFallback: Bool {
@@ -214,9 +214,9 @@ final class MacAppState {
         }
     }
 
-    func showToast(_ message: String, style: OroToastStyle = .info) {
+    func showToast(_ message: String, style: TsubasaXToastStyle = .info) {
         toastDismissTask?.cancel()
-        toast = OroToastItem(style: style, message: message)
+        toast = TsubasaXToastItem(style: style, message: message)
         toastDismissTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(3.2))
             guard !Task.isCancelled else { return }
@@ -230,7 +230,7 @@ final class MacAppState {
     }
 
     func recordAppLog(level: String, message: String, event: String = "app_event") {
-        let safeMsg = OroLogging.redactText(message)
+        let safeMsg = TsubasaXLogging.redactText(message)
         logStore.appendAppEvent(level: level, message: safeMsg)
         let normalizedLevel = switch level.lowercased() {
         case "error", "fatal": "error"
@@ -239,7 +239,7 @@ final class MacAppState {
         default: "info"
         }
         rollingLogStore.append(
-            OroLogEntry(level: normalizedLevel, component: "oro-macos", event: event, message: safeMsg)
+            TsubasaXLogEntry(level: normalizedLevel, component: "tsubasax-macos", event: event, message: safeMsg)
         )
         logStore.diskUsageBytes = rollingLogStore.totalStorageBytes()
     }
@@ -304,8 +304,10 @@ extension MacAppState {
         var secrets: [UUID: NodeSecretCredentials] = [:]
         var missingSecretNodes: [String] = []
         for node in config.activeNodes {
-            let pass = secretStore.getSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: node.id)) ?? ""
-            let via = secretStore.getSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id)) ?? ""
+            let pass = secretStore.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: node.id)) ?? ""
+            let via = secretStore.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(
+                nodeID: node.id
+            )) ?? ""
             if pass.isEmpty, node.derivedPSK.isEmpty {
                 missingSecretNodes.append(node.name)
             }

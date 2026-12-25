@@ -1,0 +1,33 @@
+[Unit]
+Description=TsubasaX Control Plane (Web / API / Subscription Server)
+Documentation=https://github.com/shiyang1026/TsubasaX
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tsubasax-control
+Group=tsubasax-control
+StateDirectory=tsubasax-control
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/tsubasax-control/control.env
+ExecStart=/usr/local/bin/tsubasax-control serve --state-file /var/lib/tsubasax-control/state.json --log-format json
+Restart=on-failure
+RestartSec=3s
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+
+# Least-privilege sandboxing (no root or kernel capabilities required).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/tsubasax-control
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

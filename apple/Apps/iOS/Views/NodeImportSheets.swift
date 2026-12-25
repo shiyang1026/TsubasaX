@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct AddSubscriptionSheet: View {
     @Environment(AppState.self) private var appState
@@ -45,7 +45,7 @@ struct AddSubscriptionSheet: View {
 
                 if let errorMessage {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: errorMessage)
+                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -73,7 +73,7 @@ struct AddSubscriptionSheet: View {
     private func fillScannedOrPasted(_ payload: String) {
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         if let parsedURL = URL(string: trimmed),
-           let extracted = appState.extractOroProxySubscription(from: parsedURL)
+           let extracted = appState.extractTsubasaXSubscription(from: parsedURL)
         {
             url = extracted.url
             if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !extracted.name.isEmpty {
@@ -132,7 +132,7 @@ struct ImportURISheet: View {
 
                 if let errorMessage {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: errorMessage)
+                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -230,7 +230,7 @@ struct AddManualNodeSheet: View {
 
                 if let errorMessage {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: errorMessage)
+                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }

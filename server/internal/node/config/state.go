@@ -20,11 +20,11 @@ import (
 const (
 	SchemaVersion = 1
 
-	DefaultConfigDir     = "/etc/oro-node"
-	DefaultStateDir      = "/var/lib/oro-node"
-	DefaultControlSocket = "/run/oro-node/control.sock"
+	DefaultConfigDir     = "/etc/tsubasax-node"
+	DefaultStateDir      = "/var/lib/tsubasax-node"
+	DefaultControlSocket = "/run/tsubasax-node/control.sock"
 	DefaultTsubasaBin    = "/usr/local/bin/tsubasa-tun"
-	DefaultOroNodeBin    = "/usr/local/bin/oro-node"
+	DefaultNodeBin       = "/usr/local/bin/tsubasax-node"
 	DefaultUDPPort       = 443
 	DefaultTCPPort       = 443
 	DefaultHopStart      = 20000
@@ -34,9 +34,9 @@ const (
 	DefaultTunMTU        = 1380
 	DefaultIdleTimeout   = "2m"
 	DefaultObfsPrefix    = "tls"
-	DefaultSelfSignedSNI = "node.oro.local"
+	DefaultSelfSignedSNI = "node.tsubasax.local"
 	DefaultPeerName      = "default"
-	DefaultNodeName      = "oro-node"
+	DefaultNodeName      = "tsubasax-node"
 
 	DeployModeSystemd = "systemd"
 	DeployModeDocker  = "docker"

@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct SubscriptionHeaderRow: View {
     @Environment(AppState.self) private var appState
@@ -14,8 +14,8 @@ struct SubscriptionHeaderRow: View {
 
     var body: some View {
         let isRefreshing = appState.refreshingSubscriptionIDs.contains(sub.id)
-        VStack(alignment: .leading, spacing: OroSpacing.xs) {
-            HStack(spacing: OroSpacing.sm) {
+        VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
+            HStack(spacing: TsubasaXSpacing.sm) {
                 Button(action: onToggleCollapse) {
                     HStack(spacing: 6) {
                         Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
@@ -26,7 +26,7 @@ struct SubscriptionHeaderRow: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                         if !sub.enabled {
-                            OroCapabilityBadge("已暂停")
+                            TsubasaXCapabilityBadge("已暂停")
                         }
                         Spacer()
                         Text("\(visibleCount)")
@@ -63,7 +63,7 @@ struct SubscriptionHeaderRow: View {
             if let err = sub.lastError, !err.isEmpty {
                 Text(err)
                     .font(.caption2)
-                    .foregroundStyle(OroPalette.danger(for: colorScheme))
+                    .foregroundStyle(TsubasaXPalette.danger(for: colorScheme))
             }
         }
     }
@@ -89,7 +89,7 @@ struct NodePoolRowView: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         if !node.enabled {
-                            OroCapabilityBadge("停用")
+                            TsubasaXCapabilityBadge("停用")
                         }
                     }
                     Text("\(node.transport.uppercased()) · \(node.server)")
@@ -126,12 +126,12 @@ struct NodePoolRowView: View {
                 Button("测速") {
                     Task { await appState.testNodeDelay(tag: node.name) }
                 }
-                .tint(OroPalette.transitioning(for: colorScheme))
+                .tint(TsubasaXPalette.transitioning(for: colorScheme))
             }
             Button(node.enabled ? "停用" : "启用") {
                 appState.toggleNodeEnabled(id: node.id)
             }
-            .tint(OroPalette.warning(for: colorScheme))
+            .tint(TsubasaXPalette.warning(for: colorScheme))
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button("删除", role: .destructive, action: onRequestDelete)
@@ -176,7 +176,7 @@ struct PolicyGroupDetailView: View {
                             selectionCounter += 1
                             Task { await appState.selectOutbound(group: liveGroup.tag, outbound: member) }
                         } label: {
-                            OroNodeGridTile(
+                            TsubasaXNodeGridTile(
                                 name: OutboundDisplayName.displayName(for: member),
                                 subtitle: memberSubtitle(member),
                                 delayMS: appState.telemetry.nodeDelays[member],
@@ -185,15 +185,15 @@ struct PolicyGroupDetailView: View {
                                 isDisabled: !appState.isTunnelActive
                             )
                         }
-                        .buttonStyle(OroCardPressButtonStyle())
+                        .buttonStyle(TsubasaXCardPressButtonStyle())
                         .disabled(!canSelect)
                     }
                 }
             }
-            .padding(OroSpacing.lg)
-            .oroReadableWidth(OroLayout.compactReadableMaxWidth)
+            .padding(TsubasaXSpacing.lg)
+            .tsubasaxReadableWidth(TsubasaXLayout.compactReadableMaxWidth)
         }
-        .background(OroPalette.canvasBackground(for: colorScheme))
+        .background(TsubasaXPalette.canvasBackground(for: colorScheme))
         .navigationTitle(liveGroup.tag)
         .navigationBarTitleDisplayMode(.inline)
         .sensoryFeedback(.selection, trigger: selectionCounter)
@@ -211,9 +211,9 @@ struct PolicyGroupDetailView: View {
     }
 
     private func memberSubtitle(_ member: String) -> String {
-        if member == OroConstants.groupAuto { return "自动优选" }
-        if member == OroConstants.groupFallback { return "故障转移" }
-        if member == OroConstants.outboundDirect { return "直连" }
+        if member == TsubasaXConstants.groupAuto { return "自动优选" }
+        if member == TsubasaXConstants.groupFallback { return "故障转移" }
+        if member == TsubasaXConstants.outboundDirect { return "直连" }
         if let node = appState.config.nodes.first(where: { $0.name == member }) {
             return node.transport.uppercased()
         }

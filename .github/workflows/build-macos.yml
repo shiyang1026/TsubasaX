@@ -31,7 +31,7 @@ on:
         required: false
         default: ''
       without_tsubasa:
-        description: 'Build commercial-clean oro-core without PolyForm-Noncommercial tsubasa'
+        description: 'Build commercial-clean tsubasax-core without PolyForm-Noncommercial tsubasa'
         required: false
         default: false
         type: boolean
@@ -51,13 +51,13 @@ concurrency:
 jobs:
   build-macos:
     name: Build macOS arm64 App & Retina DMG
-    runs-on: ${{ vars.CI_MACOS_RUNNER || 'oro-macos-arm64' }}
+    runs-on: ${{ vars.CI_MACOS_RUNNER || 'tsubasax-macos-arm64' }}
     timeout-minutes: 45
     env:
       XCODEGEN_VERSION: 2.49.1
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: '0'
-      SIGNING_KEYCHAIN: oro-macos-${{ github.run_id }}-${{ github.run_attempt }}
+      SIGNING_KEYCHAIN: tsubasax-macos-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -83,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$RUNNER_ENV" = "self-hosted" ]; then
-            cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+            cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
             mkdir -p "$cache_root/go-build" "$cache_root/go-mod" "$cache_root/cargo-home/bin"
             {
               printf 'GOCACHE=%s\n' "$cache_root/go-build"
@@ -183,7 +183,7 @@ jobs:
           set -euo pipefail
           swift test --package-path apple
 
-      - name: Build oro-core (darwin/arm64)
+      - name: Build tsubasax-core (darwin/arm64)
         shell: bash
         env:
           WITHOUT_TSUBASA: ${{ steps.cfg.outputs.without_tsubasa }}
@@ -195,20 +195,20 @@ jobs:
           if [ "$WITHOUT_TSUBASA" = "true" ]; then
             ts_flag="-tsubasa=false"
           fi
-          (cd core && go run ./cmd/build-liboro -target desktop -platform darwin/arm64 "$ts_flag" -version "${MARKETING_VERSION}+${short_sha:-dev}")
-          test -s core/dist/oro-core-darwin-arm64
+          (cd core && go run ./cmd/build-libtsubasax -target desktop -platform darwin/arm64 "$ts_flag" -version "${MARKETING_VERSION}+${short_sha:-dev}")
+          test -s core/dist/tsubasax-core-darwin-arm64
 
-      - name: Build oro-helper (aarch64-apple-darwin)
+      - name: Build tsubasax-helper (aarch64-apple-darwin)
         working-directory: desktop
         shell: bash
         env:
-          ORO_HELPER_VERSION: ${{ steps.cfg.outputs.marketing_version }}
+          TSUBASAX_HELPER_VERSION: ${{ steps.cfg.outputs.marketing_version }}
           TMPDIR: /tmp
         run: |
           set -euo pipefail
-          cargo test -p oro-ipc -p oro-helper
-          cargo build --release --target aarch64-apple-darwin -p oro-helper
-          test -s target/aarch64-apple-darwin/release/oro-helper
+          cargo test -p tsubasax-ipc -p tsubasax-helper
+          cargo build --release --target aarch64-apple-darwin -p tsubasax-helper
+          test -s target/aarch64-apple-darwin/release/tsubasax-helper
 
       - name: Stage embedded binaries and configure LaunchDaemon code requirements
         shell: bash
@@ -219,9 +219,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p apple/dist/macos-stage
-          cp -f core/dist/oro-core-darwin-arm64 apple/dist/macos-stage/oro-core
-          cp -f desktop/target/aarch64-apple-darwin/release/oro-helper apple/dist/macos-stage/oro-helper
-          chmod 755 apple/dist/macos-stage/oro-core apple/dist/macos-stage/oro-helper
+          cp -f core/dist/tsubasax-core-darwin-arm64 apple/dist/macos-stage/tsubasax-core
+          cp -f desktop/target/aarch64-apple-darwin/release/tsubasax-helper apple/dist/macos-stage/tsubasax-helper
+          chmod 755 apple/dist/macos-stage/tsubasax-core apple/dist/macos-stage/tsubasax-helper
 
           if [ "$SIGNED" = "true" ]; then
             python3 - <<'PY'
@@ -259,7 +259,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           xg_dir="$cache_root/tools/xcodegen-${XCODEGEN_VERSION}"
           if [ ! -x "$xg_dir/bin/xcodegen" ]; then
             mkdir -p "$cache_root/tools"
@@ -362,21 +362,21 @@ jobs:
           SIGN_ID: ${{ steps.sign.outputs.sign_id }}
         run: |
           set -euo pipefail
-          archive_path="$RUNNER_TEMP/OroProxyMac.xcarchive"
+          archive_path="$RUNNER_TEMP/TsubasaXMac.xcarchive"
           rm -rf "$archive_path" apple/dist/macos-arm64
           mkdir -p apple/dist/macos-arm64
 
           xcodebuild archive \
-            -project apple/OroProxyMac.xcodeproj \
-            -scheme OroProxyMac \
+            -project apple/TsubasaXMac.xcodeproj \
+            -scheme TsubasaXMac \
             -configuration Release \
             -destination 'generic/platform=macOS' \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm" \
             -archivePath "$archive_path" \
             ARCHS=arm64 \
-            ORO_MAC_BUNDLE_ID="$BUNDLE_ID" \
-            ORO_SPARKLE_FEED_URL="$FEED_URL" \
-            ORO_SPARKLE_PUBLIC_ED_KEY="$SPARKLE_PUB" \
+            TSUBASAX_MAC_BUNDLE_ID="$BUNDLE_ID" \
+            TSUBASAX_SPARKLE_FEED_URL="$FEED_URL" \
+            TSUBASAX_SPARKLE_PUBLIC_ED_KEY="$SPARKLE_PUB" \
             MARKETING_VERSION="$MARKETING_VERSION" \
             CURRENT_PROJECT_VERSION="$BUILD_NUM" \
             CODE_SIGNING_ALLOWED=NO \
@@ -386,8 +386,8 @@ jobs:
           app_bundle="apple/dist/macos-arm64/TsubasaX.app"
           ditto "$archive_path/Products/Applications/TsubasaX.app" "$app_bundle"
 
-          test -x "$app_bundle/Contents/MacOS/oro-core"
-          test -x "$app_bundle/Contents/MacOS/oro-helper"
+          test -x "$app_bundle/Contents/MacOS/tsubasax-core"
+          test -x "$app_bundle/Contents/MacOS/tsubasax-helper"
           test -f "$app_bundle/Contents/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist"
 
           # Bundle PolyForm-Noncommercial license notice only in noncommercial builds.
@@ -403,8 +403,8 @@ jobs:
             sign_bin() {
               codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$@"
             }
-            sign_bin "$app_bundle/Contents/MacOS/oro-core"
-            sign_bin "$app_bundle/Contents/MacOS/oro-helper"
+            sign_bin "$app_bundle/Contents/MacOS/tsubasax-core"
+            sign_bin "$app_bundle/Contents/MacOS/tsubasax-helper"
 
             sparkle_fw="$app_bundle/Contents/Frameworks/Sparkle.framework"
             if [ -d "$sparkle_fw" ]; then
@@ -422,7 +422,7 @@ jobs:
               sign_bin "$sparkle_fw"
             fi
 
-            sign_bin --entitlements apple/Apps/macOS/Resources/OroProxyMac.entitlements "$app_bundle"
+            sign_bin --entitlements apple/Apps/macOS/Resources/TsubasaXMac.entitlements "$app_bundle"
             codesign --verify --deep --strict -vv "$app_bundle"
           fi
 
@@ -434,7 +434,7 @@ jobs:
           SIGN_ID: ${{ steps.sign.outputs.sign_id }}
         run: |
           set -euo pipefail
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           venv_dir="$cache_root/tools/dmgbuild-venv"
           if [ ! -x "$venv_dir/bin/dmgbuild" ] || ! "$venv_dir/bin/python" -c "import PIL" 2>/dev/null; then
             python3 -m venv "$venv_dir"
@@ -446,7 +446,7 @@ jobs:
             --app apple/dist/macos-arm64/TsubasaX.app \
             --output "$dmg_path" \
             --volume-name "TsubasaX" \
-            --brand-icon assets/brand/oro-proxy-icon-1024.png \
+            --brand-icon assets/brand/tsubasax-icon-1024.png \
             --dmgbuild "$venv_dir/bin/dmgbuild"
 
           test -s "$dmg_path"
@@ -508,7 +508,7 @@ jobs:
           import json
           from pathlib import Path
 
-          resolved = Path("apple/OroProxyMac.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+          resolved = Path("apple/TsubasaXMac.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
           if resolved.is_file():
               data = json.loads(resolved.read_text(encoding="utf-8"))
               for pin in data.get("pins", []):
@@ -521,7 +521,7 @@ jobs:
           PY
           )"
 
-          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/oro-proxy/${RUNNER_NAME}"
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
           sp_dir="$cache_root/tools/sparkle-${sparkle_version}"
           gen_appcast="$sp_dir/bin/generate_appcast"
           if [ ! -x "$gen_appcast" ]; then

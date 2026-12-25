@@ -25,7 +25,7 @@ import (
 
 const (
 	Type          = "tsubasa"
-	TelemetryPath = "/oro/tsubasa/telemetry"
+	TelemetryPath = "/tsubasax/tsubasa/telemetry"
 
 	defaultMTU             = 1452
 	defaultTunMTU          = 1380

@@ -30,7 +30,7 @@ import (
 	"github.com/sagernet/sing/service"
 
 	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
-	orogroup "github.com/shiyang1026/TsubasaX/core/internal/group"
+	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 	"github.com/shiyang1026/TsubasaX/core/internal/registry"
 )
 
@@ -513,7 +513,7 @@ func (i *Instance) URLTestGroup(groupTag, testURL string, timeout time.Duration)
 		perProbeTimeout = defaultControlURLTestTimeout
 	}
 
-	if testable, ok := ob.(orogroup.DelayTestable); ok {
+	if testable, ok := ob.(tsubasaxgroup.DelayTestable); ok {
 		groupBudget := min(max(perProbeTimeout*3, minDelegatedGroupBudget), maxGroupURLTestBudget)
 		groupCtx, cancel := context.WithTimeout(runCtx, groupBudget)
 		defer cancel()

@@ -51,8 +51,8 @@
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUFeedURL</key>
-	<string>$(ORO_SPARKLE_FEED_URL)</string>
+	<string>$(TSUBASAX_SPARKLE_FEED_URL)</string>
 	<key>SUPublicEDKey</key>
-	<string>$(ORO_SPARKLE_PUBLIC_ED_KEY)</string>
+	<string>$(TSUBASAX_SPARKLE_PUBLIC_ED_KEY)</string>
 </dict>
 </plist>

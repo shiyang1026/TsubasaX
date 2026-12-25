@@ -31,7 +31,7 @@ enum BoundedHTTPDownloader {
         maxBytes: UInt64
     ) async throws -> BoundedDownloadResult {
         var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.setValue("oro-ios", forHTTPHeaderField: "User-Agent")
+        request.setValue("tsubasax-ios", forHTTPHeaderField: "User-Agent")
         if let etag, !etag.isEmpty {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }

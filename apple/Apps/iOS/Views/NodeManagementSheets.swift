@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 import UIKit
 
 struct NodeDetailSheet: View {
@@ -50,7 +50,7 @@ struct NodeDetailSheet: View {
                 advancedConfigSection
                 if let errorMessage {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: errorMessage)
+                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -258,7 +258,7 @@ struct SubscriptionEditSheet: View {
 
                 if let errorMessage {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: errorMessage)
+                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -379,7 +379,7 @@ struct CustomGroupEditorSheet: View {
 
                 if let errorMessage {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: errorMessage)
+                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -405,9 +405,9 @@ struct CustomGroupEditorSheet: View {
     private var candidateMembers: [String] {
         var list = appState.config.activeNodes.map(\.name)
         if !list.isEmpty {
-            list.insert(contentsOf: [OroConstants.groupAuto, OroConstants.groupFallback], at: 0)
+            list.insert(contentsOf: [TsubasaXConstants.groupAuto, TsubasaXConstants.groupFallback], at: 0)
         }
-        list.append(OroConstants.outboundDirect)
+        list.append(TsubasaXConstants.outboundDirect)
         return list
     }
 
@@ -422,7 +422,7 @@ struct CustomGroupEditorSheet: View {
             .map(\.tag)
         let existingTags = Set(otherGroupTags)
             .union(appState.config.nodes.map(\.name))
-            .union(OroConstants.reservedOutboundTags)
+            .union(TsubasaXConstants.reservedOutboundTags)
         guard !existingTags.contains(trimmed) else {
             errorMessage = "策略组名称与现有节点或内置策略组冲突"
             return

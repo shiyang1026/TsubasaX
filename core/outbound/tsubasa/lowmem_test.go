@@ -281,11 +281,11 @@ func TestDerivePSKHexContract(t *testing.T) {
 	_, err := DerivePSKHex("")
 	require.Error(t, err)
 
-	derivedA, err := DerivePSKHex("oro-lowmem-kdf-test")
+	derivedA, err := DerivePSKHex("tsubasax-lowmem-kdf-test")
 	require.NoError(t, err)
 	assert.Len(t, derivedA, 64)
 
-	derivedB, err := DerivePSKHex("oro-lowmem-kdf-test")
+	derivedB, err := DerivePSKHex("tsubasax-lowmem-kdf-test")
 	require.NoError(t, err)
 	assert.Equal(t, derivedA, derivedB)
 
@@ -394,7 +394,7 @@ func TestLazyOriginatorAndHighConcurrencyStreamReclaim(t *testing.T) {
 
 	dst := M.ParseSocksaddr(echoAddr)
 	const parallelStreams = 24
-	payload := bytes.Repeat([]byte("oro-lowmem-stream-"), 128)
+	payload := bytes.Repeat([]byte("tsubasax-lowmem-stream-"), 128)
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, parallelStreams)

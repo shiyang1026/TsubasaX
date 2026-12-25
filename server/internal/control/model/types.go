@@ -101,7 +101,7 @@ type SSHConfig struct {
 	Sudo            bool   `json:"sudo,omitempty" yaml:"sudo,omitempty"`
 	ConfigDir       string `json:"config_dir,omitempty" yaml:"config_dir,omitempty"`
 	StateDir        string `json:"state_dir,omitempty" yaml:"state_dir,omitempty"`
-	OroNodeBin      string `json:"oro_node_bin,omitempty" yaml:"oro_node_bin,omitempty"`
+	NodeBin         string `json:"tsubasax_node_bin,omitempty" yaml:"tsubasax_node_bin,omitempty"`
 	DockerContainer string `json:"docker_container,omitempty" yaml:"docker_container,omitempty"`
 }
 
@@ -137,11 +137,11 @@ func (c SSHConfig) EffectiveStateDir() string {
 	return c.StateDir
 }
 
-func (c SSHConfig) EffectiveOroNodeBin() string {
-	if c.OroNodeBin == "" {
-		return nodeconfig.DefaultOroNodeBin
+func (c SSHConfig) EffectiveNodeBin() string {
+	if c.NodeBin == "" {
+		return nodeconfig.DefaultNodeBin
 	}
-	return c.OroNodeBin
+	return c.NodeBin
 }
 
 type Node struct {

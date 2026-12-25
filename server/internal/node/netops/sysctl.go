@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	DefaultSysctlPath      = "/etc/sysctl.d/99-oro-node.conf"
-	DefaultModulesLoadPath = "/etc/modules-load.d/oro-node.conf"
+	DefaultSysctlPath      = "/etc/sysctl.d/99-tsubasax-node.conf"
+	DefaultModulesLoadPath = "/etc/modules-load.d/tsubasax-node.conf"
 	kiB                    = 1024
 	miB                    = 1024 * 1024
 )
@@ -170,7 +170,7 @@ func RenderModulesLoadConf(p TuningProfile) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("# Managed by oro-node. Ensure kernel modules load before systemd-sysctl.\n")
+	b.WriteString("# Managed by tsubasax-node. Ensure kernel modules load before systemd-sysctl.\n")
 	for _, m := range mods {
 		b.WriteString(m)
 		b.WriteByte('\n')
@@ -180,7 +180,7 @@ func RenderModulesLoadConf(p TuningProfile) string {
 
 func RenderSysctlConf(p TuningProfile) string {
 	var b strings.Builder
-	b.WriteString("# Managed by oro-node. Do not edit manually.\n")
+	b.WriteString("# Managed by tsubasax-node. Do not edit manually.\n")
 	b.WriteString("net.ipv4.ip_forward = 1\n")
 	if p.EnableIPv6 {
 		b.WriteString("net.ipv6.conf.all.forwarding = 1\n")

@@ -1,7 +1,7 @@
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 struct OverviewQuickOutboundCard: View {
     @Environment(\.colorScheme) private var scheme
@@ -24,9 +24,9 @@ struct OverviewQuickOutboundCard: View {
                     }
                     .buttonStyle(.plain)
                 }
-                groupRow(tag: OroConstants.groupDefault)
-                groupRow(tag: OroConstants.groupAI)
-                groupRow(tag: OroConstants.groupDirectCN)
+                groupRow(tag: TsubasaXConstants.groupDefault)
+                groupRow(tag: TsubasaXConstants.groupAI)
+                groupRow(tag: TsubasaXConstants.groupDirectCN)
             }
         }
     }
@@ -40,7 +40,7 @@ struct OverviewQuickOutboundCard: View {
         let selected = group?.now
             ?? appState.config.selectedMembers[tag]
             ?? members.first
-            ?? OroConstants.outboundDirect
+            ?? TsubasaXConstants.outboundDirect
 
         return HStack(spacing: 8) {
             Text(tag)
@@ -215,7 +215,7 @@ struct MacLastSessionCard: View {
 
 enum MacOutboundNaming {
     static func isDirect(_ tag: String) -> Bool {
-        tag == OroConstants.outboundDirect || tag == "direct"
+        tag == TsubasaXConstants.outboundDirect || tag == "direct"
     }
 
     static func display(_ tag: String) -> String {
@@ -230,14 +230,15 @@ enum MacOutboundNaming {
     static func defaultMembers(for tag: String, activeNodes: [TsubasaNode]) -> [String] {
         let nodes = activeNodes.map(\.name)
         let raw: [String] = switch tag {
-        case OroConstants.groupDefault:
+        case TsubasaXConstants.groupDefault:
             nodes.isEmpty
-                ? [OroConstants.outboundDirect]
-                : [OroConstants.groupAuto, OroConstants.groupFallback] + nodes + [OroConstants.outboundDirect]
-        case OroConstants.groupAI:
-            [OroConstants.groupDefault] + nodes
+                ? [TsubasaXConstants.outboundDirect]
+                : [TsubasaXConstants.groupAuto, TsubasaXConstants.groupFallback] + nodes +
+                [TsubasaXConstants.outboundDirect]
+        case TsubasaXConstants.groupAI:
+            [TsubasaXConstants.groupDefault] + nodes
         default:
-            [OroConstants.outboundDirect, OroConstants.groupDefault]
+            [TsubasaXConstants.outboundDirect, TsubasaXConstants.groupDefault]
         }
         return deduplicated(raw)
     }

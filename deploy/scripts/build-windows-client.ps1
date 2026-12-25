@@ -119,7 +119,7 @@ function Invoke-OptionalCodeSign {
     }
 
     $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
-    $tempPfx = Join-Path $tempRoot ("oro-sign-" + [Guid]::NewGuid().ToString("N") + ".pfx")
+    $tempPfx = Join-Path $tempRoot ("tsubasax-sign-" + [Guid]::NewGuid().ToString("N") + ".pfx")
     $importedThumbprint = $null
 
     try {
@@ -181,40 +181,40 @@ New-Item -ItemType Directory -Force -Path $OutPath, $StagingDir, $PortableDir | 
 
 $WithTsubasa = -not $WithoutTsubasa
 $ArtifactPrefix = if ($WithTsubasa) {
-    "oro-proxy-tsubasa-noncommercial-$Version-windows-amd64"
+    "tsubasax-tsubasa-noncommercial-$Version-windows-amd64"
 } else {
-    "oro-proxy-$Version-windows-amd64"
+    "tsubasax-$Version-windows-amd64"
 }
 
 if (-not $SkipCoreBuild) {
-    Write-Host "[1/4] Building oro-core (windows/amd64, tsubasa=$WithTsubasa)..."
+    Write-Host "[1/4] Building tsubasax-core (windows/amd64, tsubasa=$WithTsubasa)..."
     Push-Location (Join-Path $RepoRoot "core")
     try {
         $tsFlag = if ($WithTsubasa) { "-tsubasa=true" } else { "-tsubasa=false" }
-        Invoke-Checked "go" @("run", "./cmd/build-liboro", "-target", "desktop", "-platform", "windows/amd64", "-version", $Version, $tsFlag)
+        Invoke-Checked "go" @("run", "./cmd/build-libtsubasax", "-target", "desktop", "-platform", "windows/amd64", "-version", $Version, $tsFlag)
     } finally {
         Pop-Location
     }
 }
 
-Write-Host "[2/4] Building oro-helper and oro-windows-ui (release, version=$Version)..."
-$prevAppVersion = $env:ORO_APP_VERSION
-$env:ORO_APP_VERSION = $Version
+Write-Host "[2/4] Building tsubasax-helper and tsubasax-windows-ui (release, version=$Version)..."
+$prevAppVersion = $env:TSUBASAX_APP_VERSION
+$env:TSUBASAX_APP_VERSION = $Version
 Push-Location (Join-Path $RepoRoot "desktop")
 try {
-    Invoke-Checked "cargo" @("build", "--release", "-p", "oro-helper", "-p", "oro-windows-ui")
+    Invoke-Checked "cargo" @("build", "--release", "-p", "tsubasax-helper", "-p", "tsubasax-windows-ui")
 } finally {
     Pop-Location
     if ($null -eq $prevAppVersion) {
-        Remove-Item Env:ORO_APP_VERSION -ErrorAction SilentlyContinue
+        Remove-Item Env:TSUBASAX_APP_VERSION -ErrorAction SilentlyContinue
     } else {
-        $env:ORO_APP_VERSION = $prevAppVersion
+        $env:TSUBASAX_APP_VERSION = $prevAppVersion
     }
 }
 
-$CoreExe = Join-Path $RepoRoot "core\dist\oro-core-windows-amd64.exe"
-$HelperExe = Join-Path $RepoRoot "desktop\target\release\oro-helper.exe"
-$UiExe = Join-Path $RepoRoot "desktop\target\release\oro-windows-ui.exe"
+$CoreExe = Join-Path $RepoRoot "core\dist\tsubasax-core-windows-amd64.exe"
+$HelperExe = Join-Path $RepoRoot "desktop\target\release\tsubasax-helper.exe"
+$UiExe = Join-Path $RepoRoot "desktop\target\release\tsubasax-windows-ui.exe"
 
 foreach ($bin in @($CoreExe, $HelperExe, $UiExe)) {
     if (-not (Test-Path $bin)) {
@@ -246,18 +246,18 @@ if (-not $WithTsubasa -and $hasTsubasaDep) {
 
 Write-Host "[3/4] Staging Installer and Portable ZIP..."
 Remove-Item -Force -Recurse (Join-Path $StagingDir "*") -ErrorAction SilentlyContinue
-Copy-Item -Force $CoreExe (Join-Path $StagingDir "oro-core.exe")
-Copy-Item -Force $HelperExe (Join-Path $StagingDir "oro-helper.exe")
-Copy-Item -Force $UiExe (Join-Path $StagingDir "oro-windows-ui.exe")
-$BrandIco = Join-Path $RepoRoot "assets\brand\oro-proxy.ico"
+Copy-Item -Force $CoreExe (Join-Path $StagingDir "tsubasax-core.exe")
+Copy-Item -Force $HelperExe (Join-Path $StagingDir "tsubasax-helper.exe")
+Copy-Item -Force $UiExe (Join-Path $StagingDir "tsubasax-windows-ui.exe")
+$BrandIco = Join-Path $RepoRoot "assets\brand\tsubasax.ico"
 if (Test-Path $BrandIco) {
-    Copy-Item -Force $BrandIco (Join-Path $StagingDir "oro-proxy.ico")
+    Copy-Item -Force $BrandIco (Join-Path $StagingDir "tsubasax.ico")
 }
 
 Invoke-OptionalCodeSign @(
-    (Join-Path $StagingDir "oro-core.exe"),
-    (Join-Path $StagingDir "oro-helper.exe"),
-    (Join-Path $StagingDir "oro-windows-ui.exe")
+    (Join-Path $StagingDir "tsubasax-core.exe"),
+    (Join-Path $StagingDir "tsubasax-helper.exe"),
+    (Join-Path $StagingDir "tsubasax-windows-ui.exe")
 )
 
 if ($WithTsubasa) {
@@ -285,7 +285,7 @@ if ($WithTsubasa) {
             "This bundle includes github.com/AFK-in-RL/tsubasa under PolyForm-Noncommercial-1.0.0.",
             "See LICENSE-TSUBASA.txt and NOTICE.txt in this directory.",
             "",
-            "==== Go module dependencies in oro-core.exe ===="
+            "==== Go module dependencies in tsubasax-core.exe ===="
         ) + $depLines.ToArray()
         Set-Content -Path (Join-Path $StagingDir "THIRD-PARTY-LICENSES.txt") -Value $thirdParty -Encoding UTF8
     } finally {
@@ -323,7 +323,7 @@ $Artifacts = @($PortableZip)
 $IsccPath = Find-Iscc
 if ($IsccPath) {
     Write-Host "[4/4] Compiling Inno Setup self-extracting installer ($IsccPath)..."
-    $IssFile = Join-Path $RepoRoot "deploy\windows\oro-proxy.iss"
+    $IssFile = Join-Path $RepoRoot "deploy\windows\tsubasax.iss"
     $SetupBaseName = "$ArtifactPrefix-setup"
     $WithTsubasaFlag = if ($WithTsubasa) { "1" } else { "0" }
     Invoke-Checked $IsccPath @(

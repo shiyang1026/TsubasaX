@@ -1,8 +1,8 @@
 import AppKit
 import Foundation
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 extension MacAppState {
     func toggleProxy() async {
@@ -20,6 +20,8 @@ extension MacAppState {
             return
         }
 
+        approvalPollTask?.cancel()
+        approvalPollTask = nil
         isTransitioning = true
         lifecycleState = .connecting
         actionBanner = nil
@@ -195,6 +197,8 @@ extension MacAppState {
 
     func enablePrivilegedServiceAndRetry() async {
         guard !isTransitioning else { return }
+        approvalPollTask?.cancel()
+        approvalPollTask = nil
         isTransitioning = true
         defer { isTransitioning = false }
 
@@ -212,7 +216,7 @@ extension MacAppState {
                 connectedSince = nil
                 lifecycleState = .disconnected
             }
-            let conn = try await helperManager.registerAndConnectPrivilegedDaemon()
+            let conn = try await helperManager.ensureClient(preferPrivileged: true)
             helperMode = conn.mode
             daemonState = helperManager.queryDaemonState()
             actionBanner = nil
@@ -302,7 +306,7 @@ extension MacAppState {
     func exportDiagnosticBundle() {
         let panel = NSSavePanel()
         panel.title = "导出脱敏诊断包"
-        panel.nameFieldStringValue = "oro-diagnostic-\(Int(Date().timeIntervalSince1970)).txt"
+        panel.nameFieldStringValue = "tsubasax-diagnostic-\(Int(Date().timeIntervalSince1970)).txt"
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let destination = panel.url else { return }
 
@@ -339,7 +343,7 @@ extension MacAppState {
         }
     }
 
-    func syncFromHelperStatus(client: OroIPCClient) async {
+    func syncFromHelperStatus(client: TsubasaXIPCClient) async {
         do {
             let status = try await client.getStatus()
             helperStatus = status
@@ -375,7 +379,7 @@ extension MacAppState {
         }
     }
 
-    private func resolveLiveHelperClient() async -> OroIPCClient? {
+    private func resolveLiveHelperClient() async -> TsubasaXIPCClient? {
         if let active = helperManager.currentActiveClient() {
             return active
         }
@@ -388,6 +392,11 @@ extension MacAppState {
     }
 
     private func updatePrivilegedDaemonVersion() async {
+        guard !isTransitioning else { return }
+        approvalPollTask?.cancel()
+        approvalPollTask = nil
+        isTransitioning = true
+        defer { isTransitioning = false }
         do {
             let conn = try await helperManager.reregisterPrivilegedDaemon()
             helperMode = conn.mode

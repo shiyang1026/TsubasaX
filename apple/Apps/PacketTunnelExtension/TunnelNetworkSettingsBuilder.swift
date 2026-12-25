@@ -1,9 +1,9 @@
 import Foundation
 import NetworkExtension
-import OroShared
+import TsubasaXShared
 
-#if canImport(Liboro)
-import Liboro
+#if canImport(Libtsubasax)
+import Libtsubasax
 
 enum TunnelNetworkSettingsBuilder {
     private struct RouteEntry {
@@ -19,13 +19,13 @@ enum TunnelNetworkSettingsBuilder {
     }
 
     static func build(
-        options: any LiboroTunOptionsProtocol,
+        options: any LibtsubasaxTunOptionsProtocol,
         metadata: SharedRuntimeMetadata
     ) throws -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         let effectiveMTU = metadata.conservativeMTU
-            ? Int(OroConstants.conservativeTunMTU)
-            : max(Int(OroConstants.conservativeTunMTU), Int(options.getMTU()))
+            ? Int(TsubasaXConstants.conservativeTunMTU)
+            : max(Int(TsubasaXConstants.conservativeTunMTU), Int(options.getMTU()))
         settings.mtu = NSNumber(value: effectiveMTU)
 
         settings.ipv4Settings = buildIPv4Settings(options: options, metadata: metadata)
@@ -57,7 +57,7 @@ enum TunnelNetworkSettingsBuilder {
     }
 
     private static func buildIPv4Settings(
-        options: any LiboroTunOptionsProtocol,
+        options: any LibtsubasaxTunOptionsProtocol,
         metadata: SharedRuntimeMetadata
     ) -> NEIPv4Settings {
         let prefixes = collectPrefixes(options.getInet4Address())
@@ -108,7 +108,7 @@ enum TunnelNetworkSettingsBuilder {
     }
 
     private static func buildIPv6Settings(
-        options: any LiboroTunOptionsProtocol,
+        options: any LibtsubasaxTunOptionsProtocol,
         metadata: SharedRuntimeMetadata
     ) -> NEIPv6Settings {
         if metadata.enableIPv6 {
@@ -175,7 +175,7 @@ enum TunnelNetworkSettingsBuilder {
                 cidr: IPv4CIDR(network: parsedIP, prefixLength: prefix)
             )
         }
-        let defaultParts = OroConstants.defaultTunIPv4.split(separator: "/", omittingEmptySubsequences: false)
+        let defaultParts = TsubasaXConstants.defaultTunIPv4.split(separator: "/", omittingEmptySubsequences: false)
         let defaultIP = defaultParts.first.map(String.init) ?? "172.19.0.1"
         let defaultPrefix = defaultParts.count == 2 ? (Int(defaultParts[1]) ?? 30) : 30
         let defaultCIDR = IPv4CIDR.parseIPv4(defaultIP).map { IPv4CIDR(network: $0, prefixLength: defaultPrefix) }
@@ -191,7 +191,7 @@ enum TunnelNetworkSettingsBuilder {
         if let parsed = IPv4CIDR.parseIPv4(fallback.address), parsed < UInt32.max {
             return IPv4CIDR.formatIPv4(parsed + 1)
         }
-        return OroConstants.defaultTunIPv4DNS
+        return TsubasaXConstants.defaultTunIPv4DNS
     }
 
     private static func parseIPv6AddressPrefix(_ cidr: String) -> (String, Int) {
@@ -204,13 +204,13 @@ enum TunnelNetworkSettingsBuilder {
         {
             return (String(parts[0]), prefix)
         }
-        let defaultParts = OroConstants.defaultTunIPv6.split(separator: "/", omittingEmptySubsequences: false)
+        let defaultParts = TsubasaXConstants.defaultTunIPv6.split(separator: "/", omittingEmptySubsequences: false)
         let defaultIP = defaultParts.first.map(String.init) ?? "fdfe:dcba:9876::1"
         let defaultPrefix = defaultParts.count == 2 ? (Int(defaultParts[1]) ?? 126) : 126
         return (defaultIP, defaultPrefix)
     }
 
-    private static func collectPrefixes(_ iterator: (any LiboroRoutePrefixIteratorProtocol)?) -> [RouteEntry] {
+    private static func collectPrefixes(_ iterator: (any LibtsubasaxRoutePrefixIteratorProtocol)?) -> [RouteEntry] {
         guard let iterator else { return [] }
         var out: [RouteEntry] = []
         while iterator.hasNext() {
@@ -221,7 +221,7 @@ enum TunnelNetworkSettingsBuilder {
         return out
     }
 
-    private static func collectStrings(_ iterator: (any LiboroStringIteratorProtocol)?) -> [String] {
+    private static func collectStrings(_ iterator: (any LibtsubasaxStringIteratorProtocol)?) -> [String] {
         guard let iterator else { return [] }
         var out: [String] = []
         while iterator.hasNext() {

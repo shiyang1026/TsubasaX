@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import OroDesktopCore
+import TsubasaXDesktopCore
 
 struct MacAppPaths {
     let appSupportRoot: URL
@@ -13,8 +13,8 @@ struct MacAppPaths {
         let cachesBase = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
 
-        let appSupportRoot = appSupportBase.appendingPathComponent("OroProxy", isDirectory: true)
-        let cachesRoot = cachesBase.appendingPathComponent("OroProxy", isDirectory: true)
+        let appSupportRoot = appSupportBase.appendingPathComponent("TsubasaX", isDirectory: true)
+        let cachesRoot = cachesBase.appendingPathComponent("TsubasaX", isDirectory: true)
         let socketPath = resolveShortUserSocketPath(appSupportRoot: appSupportRoot, fileManager: fileManager)
         return MacAppPaths(
             appSupportRoot: appSupportRoot,
@@ -73,12 +73,12 @@ struct MacAppPaths {
 
     var bundledHelperURL: URL {
         Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/oro-helper")
+            .appendingPathComponent("Contents/MacOS/tsubasax-helper")
     }
 
     var bundledCoreURL: URL {
         Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/oro-core")
+            .appendingPathComponent("Contents/MacOS/tsubasax-core")
     }
 
     func ensureDirectoriesExist(fileManager: FileManager = .default) {
@@ -112,15 +112,15 @@ struct MacAppPaths {
         let uid = geteuid()
         // Prefer Apple's private per-user $TMPDIR when within the 103-byte sun_path budget.
         let tempCandidate = fileManager.temporaryDirectory
-            .appendingPathComponent("oro-h-\(uid).sock").path
-        if tempCandidate.utf8.count <= OroIPCConstants.maxUnixSocketPathBytes {
+            .appendingPathComponent("tsubasax-h-\(uid).sock").path
+        if tempCandidate.utf8.count <= TsubasaXIPCConstants.maxUnixSocketPathBytes {
             return tempCandidate
         }
         let appSupportCandidate = appSupportRoot
             .appendingPathComponent("run/h.sock").path
-        if appSupportCandidate.utf8.count <= OroIPCConstants.maxUnixSocketPathBytes {
+        if appSupportCandidate.utf8.count <= TsubasaXIPCConstants.maxUnixSocketPathBytes {
             return appSupportCandidate
         }
-        return "/tmp/oro-u\(uid)/h.sock"
+        return "/tmp/tsubasax-u\(uid)/h.sock"
     }
 }

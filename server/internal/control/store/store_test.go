@@ -28,7 +28,7 @@ func TestJSONStoreReloadsExternalProcessMutationsWithoutClobber(t *testing.T) {
 	rev1 := daemonStore.Snapshot().Revision
 	require.Equal(t, uint64(1), rev1)
 
-	// Simulate an external CLI process (`oro-control token revoke`) opening the same file.
+	// Simulate an external CLI process (`tsubasax-control token revoke`) opening the same file.
 	cliStore, err := OpenJSON(path, nil)
 	require.NoError(t, err)
 	require.NoError(t, cliStore.Mutate(func(st *model.State) error {

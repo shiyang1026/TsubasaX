@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/oro-logging",
-    "crates/oro-ipc",
-    "crates/oro-helper",
-    "crates/oro-windows-ui",
+    "crates/tsubasax-logging",
+    "crates/tsubasax-ipc",
+    "crates/tsubasax-helper",
+    "crates/tsubasax-windows-ui",
 ]
 
 [workspace.package]
@@ -19,8 +19,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 getrandom = "0.4"
 gpui-kit = { version = "1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 hex = "0.4"
-oro-ipc = { path = "crates/oro-ipc" }
-oro-logging = { path = "crates/oro-logging" }
+tsubasax-ipc = { path = "crates/tsubasax-ipc" }
+tsubasax-logging = { path = "crates/tsubasax-logging" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 serde = { version = "1", features = ["derive"] }

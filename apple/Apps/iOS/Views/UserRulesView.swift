@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct UserRulesView: View {
     @Environment(AppState.self) private var appState
@@ -61,7 +61,7 @@ struct UserRulesView: View {
     }
 
     private func ruleRow(_ rule: UserRule) -> some View {
-        HStack(spacing: OroSpacing.sm) {
+        HStack(spacing: TsubasaXSpacing.sm) {
             Button {
                 editingRule = rule
             } label: {
@@ -156,7 +156,7 @@ private struct UserRuleEditorSheet: View {
         self.existing = existing
         _kind = State(initialValue: existing?.kind ?? .domainSuffix)
         _pattern = State(initialValue: existing?.pattern ?? "")
-        _outbound = State(initialValue: existing?.outbound ?? OroConstants.groupDefault)
+        _outbound = State(initialValue: existing?.outbound ?? TsubasaXConstants.groupDefault)
         _reject = State(initialValue: existing?.reject ?? false)
         _enabled = State(initialValue: existing?.enabled ?? true)
     }
@@ -189,7 +189,7 @@ private struct UserRuleEditorSheet: View {
 
                 if let errorMessage {
                     Section {
-                        OroInlineNoticeRow(style: .error, message: errorMessage)
+                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
                     }
                 }
             }
@@ -245,10 +245,10 @@ private struct UserRuleEditorSheet: View {
 
     private var availableOutbounds: [String] {
         var list = [
-            OroConstants.groupDefault,
-            OroConstants.groupAI,
-            OroConstants.groupDirectCN,
-            OroConstants.outboundDirect,
+            TsubasaXConstants.groupDefault,
+            TsubasaXConstants.groupAI,
+            TsubasaXConstants.groupDirectCN,
+            TsubasaXConstants.outboundDirect,
         ]
         list.append(contentsOf: appState.config.customGroups.map(\.tag))
         list.append(contentsOf: appState.config.activeNodes.map(\.name))

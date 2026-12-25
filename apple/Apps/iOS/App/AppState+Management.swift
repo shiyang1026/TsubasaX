@@ -1,6 +1,6 @@
 import Foundation
-import OroCoreBridge
-import OroShared
+import TsubasaXCoreBridge
+import TsubasaXShared
 
 struct SubscriptionUpdateDraft {
     let name: String
@@ -85,8 +85,8 @@ extension AppState {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw TsubasaURIError.emptyInput }
         let lower = trimmed.lowercased()
-        if lower.hasPrefix("oroproxy://"), let url = URL(string: trimmed) {
-            guard let parsed = extractOroProxySubscription(from: url) else {
+        if lower.hasPrefix("tsubasax://"), let url = URL(string: trimmed) {
+            guard let parsed = extractTsubasaXSubscription(from: url) else {
                 throw NSError(
                     domain: "io.github.shiyang1026.tsubasax",
                     code: 3003,
@@ -115,7 +115,7 @@ extension AppState {
         let trimmedLook = draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let trimmedSNI = draft.sni.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let existingPass = keychain.getSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: id)) ?? ""
+        let existingPass = keychain.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: id)) ?? ""
         let effectivePass = trimmedPass.isEmpty ? existingPass : trimmedPass
         let hasExistingVia = !draft.clearVia && trimmedVia.isEmpty && !config.nodes[idx].derivedViaPSK.isEmpty
         let effectiveVia = hasExistingVia ? "placeholder" : trimmedVia
@@ -133,7 +133,7 @@ extension AppState {
         )
         try TsubasaURIParser.validate(validationDraft)
 
-        let existingVia = keychain.getSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: id)) ?? ""
+        let existingVia = keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id)) ?? ""
         let derivedPSK = try await deriveUpdatedPSK(
             currentPSK: config.nodes[idx].derivedPSK,
             newPassword: trimmedPass,
@@ -148,12 +148,12 @@ extension AppState {
 
         guard let curIdx = config.nodes.firstIndex(where: { $0.id == id }) else { return }
         if !trimmedPass.isEmpty, trimmedPass != existingPass {
-            try? keychain.setSecret(trimmedPass, account: OroKeychainStore.nodePasswordAccount(nodeID: id))
+            try? keychain.setSecret(trimmedPass, account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: id))
         }
         if draft.clearVia {
-            keychain.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: id))
+            keychain.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id))
         } else if !trimmedVia.isEmpty, trimmedVia != existingVia {
-            try? keychain.setSecret(trimmedVia, account: OroKeychainStore.nodeViaPasswordAccount(nodeID: id))
+            try? keychain.setSecret(trimmedVia, account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id))
         }
 
         let oldName = config.nodes[curIdx].name
@@ -195,12 +195,12 @@ extension AppState {
 
     func exportNodeURI(id: UUID) -> String? {
         guard let node = config.nodes.first(where: { $0.id == id }),
-              let password = keychain.getSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: id)),
+              let password = keychain.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: id)),
               !password.isEmpty
         else {
             return nil
         }
-        let via = keychain.getSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: id)) ?? ""
+        let via = keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id)) ?? ""
         let item = ParsedTsubasaURI(
             name: node.name,
             server: node.server,
@@ -306,7 +306,7 @@ extension AppState {
             return
         }
 
-        if scheme == "oroproxy" {
+        if scheme == "tsubasax" {
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             if let subURL = components?.queryItems?.first(where: { $0.name == "url" })?.value,
                !subURL.isEmpty,
@@ -362,8 +362,8 @@ extension AppState {
         }
     }
 
-    func extractOroProxySubscription(from url: URL) -> (url: String, name: String)? {
-        guard (url.scheme ?? "").lowercased() == "oroproxy" else { return nil }
+    func extractTsubasaXSubscription(from url: URL) -> (url: String, name: String)? {
+        guard (url.scheme ?? "").lowercased() == "tsubasax" else { return nil }
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         guard let subURL = components?.queryItems?.first(where: { $0.name == "url" })?.value,
               !subURL.isEmpty

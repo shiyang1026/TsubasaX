@@ -11,10 +11,10 @@ import (
 const (
 	DefaultSystemdDir = "/etc/systemd/system"
 
-	UnitMainService  = "oro-node.service"
-	UnitNFTService   = "oro-node-nft.service"
-	UnitRenewService = "oro-node-renew.service"
-	UnitRenewTimer   = "oro-node-renew.timer"
+	UnitMainService  = "tsubasax-node.service"
+	UnitNFTService   = "tsubasax-node-nft.service"
+	UnitRenewService = "tsubasax-node-renew.service"
+	UnitRenewTimer   = "tsubasax-node-renew.timer"
 )
 
 type MainUnitOptions struct {
@@ -26,10 +26,10 @@ type MainUnitOptions struct {
 func RenderMainService(opts MainUnitOptions) string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
-	b.WriteString("Description=Oro Node Server (tsubasa-tun)\n")
+	b.WriteString("Description=TsubasaX Node Server (tsubasa-tun)\n")
 	b.WriteString("Documentation=https://github.com/shiyang1026/TsubasaX\n")
-	b.WriteString("After=network-online.target oro-node-nft.service\n")
-	b.WriteString("Wants=network-online.target oro-node-nft.service\n\n")
+	b.WriteString("After=network-online.target tsubasax-node-nft.service\n")
+	b.WriteString("Wants=network-online.target tsubasax-node-nft.service\n\n")
 
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=exec\n")
@@ -43,10 +43,10 @@ func RenderMainService(opts MainUnitOptions) string {
 	b.WriteString("KillSignal=SIGTERM\n")
 	b.WriteString("TimeoutStopSec=20s\n")
 	b.WriteString("LimitNOFILE=1048576\n")
-	b.WriteString("RuntimeDirectory=oro-node\n")
+	b.WriteString("RuntimeDirectory=tsubasax-node\n")
 	b.WriteString("RuntimeDirectoryMode=0750\n\n")
 
-	b.WriteString("# Least-privilege sandboxing: oro-node manages sysctl and nftables separately.\n")
+	b.WriteString("# Least-privilege sandboxing: tsubasax-node manages sysctl and nftables separately.\n")
 	b.WriteString("AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE\n")
 	b.WriteString("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE\n")
 	b.WriteString("DevicePolicy=closed\n")
@@ -72,10 +72,10 @@ func RenderNFTService(nftBin, nftFilePath, tableName string) string {
 	}
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
-	b.WriteString("Description=Oro Node Persistent nftables Rules (Port Hopping and TUN NAT)\n")
+	b.WriteString("Description=TsubasaX Node Persistent nftables Rules (Port Hopping and TUN NAT)\n")
 	b.WriteString("After=network-online.target firewalld.service ufw.service docker.service\n")
 	b.WriteString("Wants=network-online.target\n")
-	b.WriteString("Before=oro-node.service\n\n")
+	b.WriteString("Before=tsubasax-node.service\n\n")
 
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=oneshot\n")
@@ -91,17 +91,17 @@ func RenderNFTService(nftBin, nftFilePath, tableName string) string {
 	return b.String()
 }
 
-func RenderRenewService(oroNodeBin, configDir, stateDir string) string {
+func RenderRenewService(nodeBin, configDir, stateDir string) string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
-	b.WriteString("Description=Oro Node ACME Certificate Renewal\n")
+	b.WriteString("Description=TsubasaX Node ACME Certificate Renewal\n")
 	b.WriteString("After=network-online.target\n")
 	b.WriteString("Wants=network-online.target\n\n")
 
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=oneshot\n")
 	fmt.Fprintf(&b, "ExecStart=%s cert renew --config-dir %s --state-dir %s --log-format json\n",
-		oroNodeBin, configDir, stateDir)
+		nodeBin, configDir, stateDir)
 	b.WriteString("NoNewPrivileges=yes\n")
 	b.WriteString("PrivateTmp=yes\n")
 	return b.String()
@@ -110,7 +110,7 @@ func RenderRenewService(oroNodeBin, configDir, stateDir string) string {
 func RenderRenewTimer() string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
-	b.WriteString("Description=Oro Node ACME Certificate Renewal Timer\n\n")
+	b.WriteString("Description=TsubasaX Node ACME Certificate Renewal Timer\n\n")
 
 	b.WriteString("[Timer]\n")
 	b.WriteString("OnCalendar=*-*-* 03,15:00:00\n")

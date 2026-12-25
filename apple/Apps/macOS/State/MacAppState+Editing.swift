@@ -1,8 +1,8 @@
 import AppKit
 import Foundation
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 extension MacAppState {
     func copyShellExportCommand() {
@@ -50,7 +50,7 @@ extension MacAppState {
             testingNodes.subtract(names)
         }
 
-        let testURL = config.settings.urlTestURL.isEmpty ? OroConstants.defaultURLTest : config.settings.urlTestURL
+        let testURL = config.settings.urlTestURL.isEmpty ? TsubasaXConstants.defaultURLTest : config.settings.urlTestURL
         let results = await client.testNodesConcurrently(nodeNames: names, testURL: testURL)
         for (name, delay) in results {
             nodeDelays[name] = delay
@@ -69,7 +69,7 @@ extension MacAppState {
         testingNodes.insert(name)
         defer { testingNodes.remove(name) }
 
-        let testURL = config.settings.urlTestURL.isEmpty ? OroConstants.defaultURLTest : config.settings.urlTestURL
+        let testURL = config.settings.urlTestURL.isEmpty ? TsubasaXConstants.defaultURLTest : config.settings.urlTestURL
         let delay = try? await client.testProxyDelay(proxyName: name, testURL: testURL)
         nodeDelays[name] = delay
     }
@@ -111,7 +111,7 @@ extension MacAppState {
             await importRawText(url.absoluteString)
             return
         }
-        if scheme == "oroproxy",
+        if scheme == "tsubasax",
            let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
            let subURL = components.queryItems?.first(where: { $0.name == "url" })?.value
         {
@@ -173,8 +173,8 @@ extension MacAppState {
     func deleteSubscription(id: UUID) async {
         let removedNodeIDs = config.nodes.filter { $0.subscriptionID == id }.map(\.id)
         for nodeID in removedNodeIDs {
-            secretStore.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: nodeID))
-            secretStore.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: nodeID))
+            secretStore.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: nodeID))
+            secretStore.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: nodeID))
         }
         config.nodes.removeAll { $0.subscriptionID == id }
         config.subscriptions.removeAll { $0.id == id }
@@ -188,12 +188,12 @@ extension MacAppState {
     func saveManualNode(_ node: TsubasaNode, password: String, viaPassword: String) async {
         do {
             if !password.isEmpty {
-                try secretStore.setSecret(password, account: OroKeychainStore.nodePasswordAccount(nodeID: node.id))
+                try secretStore.setSecret(password, account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: node.id))
             }
             if !viaPassword.isEmpty {
                 try secretStore.setSecret(
                     viaPassword,
-                    account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id)
+                    account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: node.id)
                 )
             }
         } catch {
@@ -215,8 +215,8 @@ extension MacAppState {
     }
 
     func deleteNode(id: UUID) async {
-        secretStore.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: id))
-        secretStore.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: id))
+        secretStore.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: id))
+        secretStore.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id))
         config.nodes.removeAll { $0.id == id }
         config.disableOrphanedUserRules()
         persistConfig()
@@ -357,8 +357,8 @@ extension MacAppState {
                 let imported = try buildAndStoreNodes(parsed, subscriptionID: id)
                 config.replaceSubscriptionNodes(subscriptionID: id, imported: imported)
                 for oldID in oldIDs {
-                    secretStore.deleteSecret(account: OroKeychainStore.nodePasswordAccount(nodeID: oldID))
-                    secretStore.deleteSecret(account: OroKeychainStore.nodeViaPasswordAccount(nodeID: oldID))
+                    secretStore.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: oldID))
+                    secretStore.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: oldID))
                 }
                 config.subscriptions[idx].etag = etag
                 config.subscriptions[idx].lastUpdatedAt = Date()
@@ -387,9 +387,15 @@ extension MacAppState {
         nodes.reserveCapacity(parsed.count)
         for item in parsed {
             let node = item.toNode(derivedPSK: "", derivedViaPSK: "", subscriptionID: subscriptionID)
-            try secretStore.setSecret(item.password, account: OroKeychainStore.nodePasswordAccount(nodeID: node.id))
+            try secretStore.setSecret(
+                item.password,
+                account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: node.id)
+            )
             if !item.via.isEmpty {
-                try secretStore.setSecret(item.via, account: OroKeychainStore.nodeViaPasswordAccount(nodeID: node.id))
+                try secretStore.setSecret(
+                    item.via,
+                    account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: node.id)
+                )
             }
             nodes.append(node)
         }

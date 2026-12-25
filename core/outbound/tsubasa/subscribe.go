@@ -255,7 +255,7 @@ func FetchSubscription(ctx context.Context, client *http.Client, rawURL string) 
 	if err != nil {
 		return nil, fmt.Errorf("create subscription request: %w", err)
 	}
-	req.Header.Set("User-Agent", "oro-core")
+	req.Header.Set("User-Agent", "tsubasax-core")
 
 	var httpClient *http.Client
 	if client == nil {

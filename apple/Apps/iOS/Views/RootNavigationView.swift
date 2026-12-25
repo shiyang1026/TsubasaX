@@ -1,6 +1,6 @@
-import OroDesignSystem
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXShared
 
 struct RootNavigationView: View {
     @Environment(AppState.self) private var appState
@@ -18,7 +18,7 @@ struct RootNavigationView: View {
                 CompactTabNavigationView(selection: $state.selectedTab)
             }
         }
-        .tint(OroPalette.brand(for: colorScheme))
+        .tint(TsubasaXPalette.brand(for: colorScheme))
         .sensoryFeedback(trigger: appState.lastHapticEvent) { _, newValue in
             guard let outcome = newValue?.outcome else { return nil }
             switch outcome {
@@ -33,7 +33,7 @@ struct RootNavigationView: View {
         .overlay(alignment: .top) {
             ZStack {
                 if let toast = appState.activeToast {
-                    OroFloatingToast(toast: toast) {
+                    TsubasaXFloatingToast(toast: toast) {
                         appState.dismissToast(id: toast.id)
                     }
                     .id(toast.id)
@@ -178,7 +178,7 @@ private struct CompactTabNavigationView: View {
                 SettingsView()
             }
         }
-        .oroTabBarMinimizeOnScroll()
+        .tsubasaxTabBarMinimizeOnScroll()
     }
 
     private var legacyTabView: some View {

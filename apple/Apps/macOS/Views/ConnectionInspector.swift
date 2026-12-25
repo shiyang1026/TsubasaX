@@ -1,7 +1,7 @@
-import OroDesignSystem
-import OroDesktopCore
-import OroShared
 import SwiftUI
+import TsubasaXDesignSystem
+import TsubasaXDesktopCore
+import TsubasaXShared
 
 struct ConnectionInspectorPanel: View {
     @Environment(\.colorScheme) private var scheme
@@ -186,14 +186,14 @@ struct ConnectionInspectorPanel: View {
             Menu {
                 if let target = ConnectionRuleTarget.forHost(of: conn) {
                     Button(target.proxyActionTitle) {
-                        addRule(target.kind, target.pattern, OroConstants.groupDefault)
+                        addRule(target.kind, target.pattern, TsubasaXConstants.groupDefault)
                     }
                     Button(target.directActionTitle) {
-                        addRule(target.kind, target.pattern, OroConstants.outboundDirect)
+                        addRule(target.kind, target.pattern, TsubasaXConstants.outboundDirect)
                     }
                 }
                 if conn.displayProcess != "—" {
-                    Button("进程走代理") { addRule(.processName, conn.displayProcess, OroConstants.groupDefault) }
+                    Button("进程走代理") { addRule(.processName, conn.displayProcess, TsubasaXConstants.groupDefault) }
                 }
             } label: {
                 HStack(spacing: 4) {

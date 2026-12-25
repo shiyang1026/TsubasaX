@@ -23,8 +23,8 @@ target/
 *.xcframework/
 *.xcarchive/
 apple/.build/
-apple/OroProxy.xcodeproj/
-apple/OroProxyMac.xcodeproj/
+apple/TsubasaX.xcodeproj/
+apple/TsubasaXMac.xcodeproj/
 DerivedData/
 *-sources.jar
 *.AppImage
