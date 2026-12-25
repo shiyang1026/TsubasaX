@@ -40,14 +40,25 @@ public enum NodeFilterMode: String, Codable, Sendable, CaseIterable, Identifiabl
 }
 
 public enum OutboundDisplayName {
+    public static func logicalTag(for tag: String) -> String {
+        if tag.hasSuffix("::tsubasa") {
+            return String(tag.dropLast("::tsubasa".count))
+        }
+        if tag.hasSuffix("::anytls") {
+            return String(tag.dropLast("::anytls".count))
+        }
+        return tag
+    }
+
     public static func displayName(for tag: String) -> String {
-        switch tag {
+        let normalized = logicalTag(for: tag)
+        switch normalized {
         case TsubasaXConstants.outboundDirect:
             return "直连"
         case TsubasaXConstants.outboundBlock:
             return "拦截"
         default:
-            return tag
+            return normalized
         }
     }
 

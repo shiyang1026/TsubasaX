@@ -66,6 +66,60 @@ public final class LiveLibtsubasaxRuntime: CoreRuntimeProvider, @unchecked Senda
         }
     }
 
+    public func buildCoreProfileJSON(_ requestJSON: String) throws -> String {
+        var err: NSError?
+        let result = LibtsubasaxBuildCoreProfileJSON(requestJSON, &err)
+        if let err {
+            throw err
+        }
+        return result
+    }
+
+    public func buildDelayProbeProfileJSON(_ requestJSON: String) throws -> String {
+        var err: NSError?
+        let result = LibtsubasaxBuildDelayProbeProfileJSON(requestJSON, &err)
+        if let err {
+            throw err
+        }
+        return result
+    }
+
+    public func parseTsubasaURIJSON(_ raw: String) throws -> String {
+        var err: NSError?
+        let result = LibtsubasaxParseTsubasaURIJSON(raw, &err)
+        if let err {
+            throw err
+        }
+        return result
+    }
+
+    public func parseTsubasaSubscriptionJSON(_ data: Data) throws -> String {
+        var err: NSError?
+        let result = LibtsubasaxParseTsubasaSubscriptionJSON(data, &err)
+        if let err {
+            throw err
+        }
+        return result
+    }
+
+    public func validateTsubasaNodeJSON(_ nodeJSON: String) throws -> String {
+        var err: NSError?
+        let result = LibtsubasaxValidateTsubasaNodeJSON(nodeJSON, &err)
+        if let err {
+            throw err
+        }
+        return result
+    }
+
+    public func formatTsubasaURIJSON(_ nodeJSON: String) throws -> String {
+        var err: NSError?
+        let result = LibtsubasaxFormatTsubasaURIJSON(nodeJSON, &err)
+        if let err {
+            throw err
+        }
+        return result
+    }
+
     public func readProcessFootprint() -> UInt64 {
         UInt64(max(0, LibtsubasaxReadProcessFootprint()))
     }

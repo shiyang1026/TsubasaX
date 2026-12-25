@@ -7,7 +7,7 @@ public enum CoreMemoryPressureLevel: Int32, Sendable {
     case critical = 2
 }
 
-public enum CoreBridgeError: LocalizedError {
+public enum CoreBridgeError: LocalizedError, Equatable, Sendable {
     case runtimeUnavailable
     case invalidArguments(String)
     case coreFailure(String)
@@ -32,6 +32,12 @@ public protocol CoreRuntimeProvider: Sendable {
     func validateSRS(data: Data) throws
     func ensureBaselineRulesets(directory: String) throws -> String
     func checkConfig(_ json: String) throws
+    func buildCoreProfileJSON(_ requestJSON: String) throws -> String
+    func buildDelayProbeProfileJSON(_ requestJSON: String) throws -> String
+    func parseTsubasaURIJSON(_ raw: String) throws -> String
+    func parseTsubasaSubscriptionJSON(_ data: Data) throws -> String
+    func validateTsubasaNodeJSON(_ nodeJSON: String) throws -> String
+    func formatTsubasaURIJSON(_ nodeJSON: String) throws -> String
     func readProcessFootprint() -> UInt64
     func readMemoryStats() -> MemoryStatsSnapshot
     func freeOSMemory()
@@ -40,6 +46,30 @@ public protocol CoreRuntimeProvider: Sendable {
 public extension CoreRuntimeProvider {
     func readProcessFootprint() -> UInt64 {
         readMemoryStats().processFootprint
+    }
+
+    func buildCoreProfileJSON(_: String) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func buildDelayProbeProfileJSON(_: String) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func parseTsubasaURIJSON(_: String) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func parseTsubasaSubscriptionJSON(_: Data) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func validateTsubasaNodeJSON(_: String) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func formatTsubasaURIJSON(_: String) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
     }
 }
 

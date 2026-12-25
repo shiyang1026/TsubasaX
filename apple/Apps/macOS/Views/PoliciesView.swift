@@ -91,10 +91,13 @@ struct PoliciesView: View {
                     Task { await appState.refreshAllSubscriptions() }
                 }
                 .disabled(appState.isRefreshingSubscriptions)
-                MacGlassIconButton(systemImage: "speedometer", help: "全部节点测速 (⌘⇧T)") {
-                    Task { await appState.testAllNodesDelay() }
+                if segment == .subscriptions {
+                    let isTestingAny = appState.isTestingAllNodes || !appState.testingNodes.isEmpty
+                    MacGlassIconButton(systemImage: "bolt.fill", help: isTestingAny ? "正在测速…" : "延迟测试 (⌘⇧T)") {
+                        Task { await appState.testAllNodesDelay() }
+                    }
+                    .disabled(!appState.isActive || appState.config.activeNodes.isEmpty || isTestingAny)
                 }
-                .disabled(!appState.isActive || appState.isTestingAllNodes)
                 addMenu
             }
         }
@@ -183,6 +186,9 @@ struct PoliciesView: View {
     private func groupCard(_ group: PolicyGroupCardModel, isSelected: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let delay = MacOutboundNaming.delay(for: group.now, groupTag: group.tag, appState: appState)
+        let refreshTarget = MacOutboundNaming.delayRefreshTarget(for: group.now, appState: appState)
+        let testing = isDelayRefreshing(for: refreshTarget)
+        let refreshAction = delayRefreshAction(for: refreshTarget)
         return Button {
             selectedGroupTag = group.tag
         } label: {
@@ -192,7 +198,13 @@ struct PoliciesView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(MacPalette.primaryText(scheme))
                     Spacer(minLength: 6)
-                    PolicyDelayText(member: group.now, delayMS: delay, isTesting: false, directTitle: "直连")
+                    PolicyDelayText(
+                        member: group.now,
+                        delayMS: delay,
+                        isTesting: testing,
+                        directTitle: "直连"
+                    )
+                    .hidden()
                 }
                 Text(MacOutboundNaming.chain(group.now, groups: appState.groups))
                     .font(.system(size: 12))
@@ -212,6 +224,39 @@ struct PoliciesView: View {
         }
         .buttonStyle(TsubasaXCardPressButtonStyle())
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .overlay(alignment: .topTrailing) {
+            PolicyDelayText(
+                member: group.now,
+                delayMS: delay,
+                isTesting: testing,
+                directTitle: "直连",
+                onTap: refreshAction
+            )
+            .padding(.top, 11)
+            .padding(.trailing, 8)
+        }
+    }
+
+    private func delayRefreshAction(for target: MacDelayRefreshTarget?) -> (@MainActor () -> Void)? {
+        guard appState.isActive, let target else { return nil }
+        let state = appState
+        switch target {
+        case let .singleNode(name):
+            return { Task { @MainActor in await state.testSingleNodeDelay(name: name) } }
+        case .allNodes:
+            return { Task { @MainActor in await state.testAllNodesDelay() } }
+        }
+    }
+
+    private func isDelayRefreshing(for target: MacDelayRefreshTarget?) -> Bool {
+        switch target {
+        case let .singleNode(name):
+            return appState.testingNodes.contains(name)
+        case .allNodes:
+            return appState.isTestingAllNodes || !appState.testingNodes.isEmpty
+        case nil:
+            return false
+        }
     }
 }
 
@@ -223,12 +268,50 @@ enum PolicyTileStyle {
 
 struct PolicyDelayText: View {
     @Environment(\.colorScheme) private var scheme
+    @State private var isHovered = false
     let member: String
     let delayMS: Int?
     let isTesting: Bool
     var directTitle = "—"
+    var onTap: (@MainActor () -> Void)?
 
     var body: some View {
+        let interactive = onTap != nil && !isTesting && !MacOutboundNaming.isDirect(member)
+        Group {
+            if let onTap, interactive {
+                Button(action: onTap) {
+                    pillContent(highlighted: isHovered)
+                }
+                .buttonStyle(.plain)
+                .help("延迟测试")
+            } else {
+                pillContent(highlighted: false)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onHover { hovering in
+            isHovered = interactive ? hovering : false
+        }
+        .onChange(of: isTesting) { _, testing in
+            if testing {
+                isHovered = false
+            }
+        }
+    }
+
+    private func pillContent(highlighted: Bool) -> some View {
+        content
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(
+                highlighted ? MacPalette.subtleFill(scheme) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var content: some View {
         let font = Font.system(size: 11.5, weight: .semibold).monospacedDigit()
         if isTesting {
             ProgressView()

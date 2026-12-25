@@ -39,9 +39,10 @@ final class TsubasaURIParserTests: XCTestCase {
         XCTAssertThrowsError(try TsubasaURIParser.normalizeHostPortStrict("2001:db8::1"))
 
         let tls = try TsubasaURIParser.parseURI(
-            "tsubasa://secret@node.example.com:443?transport=tcp&look=tls&sni=www.example.com"
+            "tsubasa://secret@node.example.com:443?transport=faketcp&look=tls&sni=www.example.com"
         )
         XCTAssertEqual(tls.name, "node.example.com:443")
+        XCTAssertEqual(tls.transport, "faketcp")
         XCTAssertEqual(tls.look, "tls")
     }
 
@@ -55,6 +56,7 @@ final class TsubasaURIParserTests: XCTestCase {
             "tsubasa://pw@198.51.100.10:15300?transport=tcp&via=hop-secret",
             "tsubasa://pw@198.51.100.10:443?look=quic",
             "tsubasa://pw@198.51.100.10:443?look=quic&sni=a.com&obfs=tls",
+            "tsubasa://pw@198.51.100.10:443?transport=tcp&look=tls&sni=a.com",
             "tsubasa://pw@198.51.100.10:443?pin=deadbeef",
             "tsubasa://pw@198.51.100.10:443\ninjected",
         ]

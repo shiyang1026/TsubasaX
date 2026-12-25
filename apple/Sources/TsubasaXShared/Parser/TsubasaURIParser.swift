@@ -358,8 +358,8 @@ extension TsubasaURIParser {
             }
         case "tls":
             guard !sni.isEmpty else { throw TsubasaURIError.incompatibleLook("look=tls 需要 sni") }
-            guard ["tcp", "faketcp"].contains(transport) else {
-                throw TsubasaURIError.incompatibleLook("look=tls 不兼容 \(transport)")
+            guard transport == "faketcp" else {
+                throw TsubasaURIError.incompatibleLook("look=tls 仅兼容 faketcp 传输，不支持 \(transport)")
             }
         default:
             throw TsubasaURIError.incompatibleLook("不支持 look=\(look)")

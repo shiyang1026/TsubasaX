@@ -244,8 +244,8 @@ extension MacAppState {
     }
 
     private func applyTsubasaTelemetryList(_ list: [TsubasaOutboundTelemetry]) {
-        let selectedTag = resolvedDefaultNodeName
-        let match = list.first(where: { $0.tag == selectedTag })
+        let selectedTag = OutboundDisplayName.logicalTag(for: resolvedDefaultNodeName)
+        let match = list.first(where: { OutboundDisplayName.logicalTag(for: $0.tag) == selectedTag })
             ?? list.first(where: { !$0.quiesced })
             ?? list.first
         telemetryStore.updateTsubasaTelemetry(match)

@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Network
 import Observation
+import TsubasaXCoreBridge
 import TsubasaXDesignSystem
 import TsubasaXDesktopCore
 import TsubasaXShared
@@ -27,6 +28,7 @@ struct MacActionBanner: Identifiable, Equatable {
 final class MacAppState {
     let paths: MacAppPaths
     let secretStore: DesktopSecretFileStore
+    let ssotRuntime: any CoreRuntimeProvider
     let rollingLogStore: TsubasaXRollingLogStore
     let rulesetStore: RulesetStore
     let helperManager: HelperLifecycleManager
@@ -110,10 +112,12 @@ final class MacAppState {
 
     init(
         paths: MacAppPaths = .resolve(),
-        secretStore: DesktopSecretFileStore? = nil
+        secretStore: DesktopSecretFileStore? = nil,
+        ssotRuntime: (any CoreRuntimeProvider)? = nil
     ) {
         self.paths = paths
         self.secretStore = secretStore ?? DesktopSecretFileStore(fileURL: paths.secretsURL)
+        self.ssotRuntime = ssotRuntime ?? CoreCLISSOTRuntime(executableURL: paths.bundledCoreURL)
         paths.ensureDirectoriesExist()
 
         rollingLogStore = TsubasaXRollingLogStore(directory: paths.logsDirectory)
@@ -156,21 +160,27 @@ final class MacAppState {
 
     var resolvedDefaultNodeName: String {
         if let defaultGroup = groups.first(where: { $0.tag == TsubasaXConstants.groupDefault }) {
-            let now = defaultGroup.now
-            if let nested = groups.first(where: { $0.tag == now }), !nested.now.isEmpty {
-                return nested.now
+            var current = defaultGroup.now
+            var visited: Set<String> = [current]
+            while let nested = groups.first(where: { $0.tag == current }),
+                  !nested.now.isEmpty,
+                  visited.insert(nested.now).inserted
+            {
+                current = nested.now
             }
-            return now
+            return OutboundDisplayName.logicalTag(for: current)
         }
-        return config.selectedMembers[TsubasaXConstants.groupDefault]
+        let fallback = config.selectedMembers[TsubasaXConstants.groupDefault]
             ?? config.activeNodes.first?.name
             ?? TsubasaXConstants.outboundDirect
+        return OutboundDisplayName.logicalTag(for: fallback)
     }
 
     var defaultGroupSelectedLabel: String {
-        groups.first(where: { $0.tag == TsubasaXConstants.groupDefault })?.now
+        let raw = groups.first(where: { $0.tag == TsubasaXConstants.groupDefault })?.now
             ?? config.selectedMembers[TsubasaXConstants.groupDefault]
             ?? (config.hasActiveNodes ? TsubasaXConstants.groupAuto : TsubasaXConstants.outboundDirect)
+        return OutboundDisplayName.logicalTag(for: raw)
     }
 
     var channelIndicator: TsubasaXChannelIndicator? {
@@ -321,14 +331,15 @@ extension MacAppState {
         // Keep root daemon cache.db inside helper's root-owned workdir so dropping back to
         // unprivileged user-mode never encounters root-owned cache files under ~/Library/Caches.
         let cachePath = forPrivilegedDaemon ? "cache.db" : paths.userCacheDBURL.path
-        let rendered = try CoreProfileGenerator.generate(
+        let rendered = try CoreSSOTBridge.generateProfile(
             config: config,
             options: ProfileRenderOptions(
                 isIOS: false,
                 cacheFilePath: cachePath,
                 rulesetDirectory: nil,
                 nodeSecrets: secrets
-            )
+            ),
+            runtime: ssotRuntime
         )
         try AtomicFileStore.writeAtomic(Data(rendered.json.utf8), to: paths.coreBaseConfigURL)
         try? FileManager.default.setAttributes(

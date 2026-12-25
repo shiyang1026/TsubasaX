@@ -59,7 +59,8 @@ public struct LinkHealthEvaluator: Sendable, Equatable {
             return .healthy
         }
 
-        if telemetry.activeTransport == "tcp" || telemetry.activeTransport == "tcp_tls" {
+        let transport = telemetry.activeTransport
+        if transport == "tcp" || transport == "tcp_tls" || transport == "anytls" {
             consecutiveHighLossSamples = 0
             isSustainedLossDegraded = false
             consecutiveIdlePollsWhileDegraded = 0

@@ -21,14 +21,28 @@ extension AppState {
         await ensureBaselineRulesetsAsync()
         try await ensureAllActiveNodesHaveDerivedPSK()
 
+        var nodeSecrets: [UUID: NodeSecretCredentials] = [:]
+        for node in config.activeNodes {
+            let pass = keychain.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: node.id)) ?? ""
+            let via = keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: node.id)) ?? ""
+            if !pass.isEmpty || !via.isEmpty {
+                nodeSecrets[node.id] = NodeSecretCredentials(password: pass, viaPassword: via)
+            }
+        }
+
         // Use relative "cache.db" so sing-box resolves it inside the extension's private working directory
         // instead of the main app's sandbox container (which the extension cannot access).
         let renderOptions = ProfileRenderOptions(
             isIOS: true,
             cacheFilePath: "cache.db",
-            rulesetDirectory: paths.sharedRulesetsDirectory.path
+            rulesetDirectory: paths.sharedRulesetsDirectory.path,
+            nodeSecrets: nodeSecrets
         )
-        let rendered = try CoreProfileGenerator.generate(config: config, options: renderOptions)
+        let rendered = try CoreSSOTBridge.generateProfile(
+            config: config,
+            options: renderOptions,
+            runtime: coreRuntime
+        )
 
         let runtime = coreRuntime
         let jsonToCheck = rendered.json
@@ -77,8 +91,8 @@ extension AppState {
             look: draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
             via: draft.via.trimmingCharacters(in: .whitespacesAndNewlines)
         )
-        try TsubasaURIParser.validate(parsed)
-        try await addNode(from: parsed, subscriptionID: nil)
+        let validated = try CoreSSOTBridge.validateNode(parsed, runtime: coreRuntime)
+        try await addNode(from: validated, subscriptionID: nil)
     }
 
     func addSubscription(name: String, urlString: String, cadence: SubscriptionCadence) async throws {
@@ -105,7 +119,7 @@ extension AppState {
         guard let data = fetched.data else {
             throw TsubasaURIError.emptyInput
         }
-        let parsedNodes = try TsubasaURIParser.parseSubscription(data)
+        let parsedNodes = try CoreSSOTBridge.parseSubscription(data, runtime: coreRuntime)
         let subName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (url.host ?? "远端订阅")
             : name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -177,7 +191,7 @@ extension AppState {
                 }
                 return
             }
-            let parsedNodes = try TsubasaURIParser.parseSubscription(data)
+            let parsedNodes = try CoreSSOTBridge.parseSubscription(data, runtime: coreRuntime)
             let derivedNodes = try await deriveNodesOffMainActor(parsedNodes, subscriptionID: source.id)
 
             guard let curIdx = config.subscriptions.firstIndex(where: { $0.id == id }) else { return }
@@ -363,15 +377,18 @@ extension AppState {
             var result: [DerivedNodePair] = []
             result.reserveCapacity(items.count)
             for item in items {
+                let normalizedTransport = item.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let psk: String
-                if let hit = cache[item.password] {
+                if normalizedTransport == "tcp" {
+                    psk = ""
+                } else if let hit = cache[item.password] {
                     psk = hit
                 } else {
                     psk = try runtime.deriveTsubasaPSK(password: item.password)
                     cache[item.password] = psk
                 }
                 var viaPSK = ""
-                if !item.via.isEmpty {
+                if normalizedTransport != "tcp", !item.via.isEmpty {
                     if let hit = cache[item.via] {
                         viaPSK = hit
                     } else {
@@ -405,6 +422,10 @@ extension AppState {
     private func ensureAllActiveNodesHaveDerivedPSK() async throws {
         var missing: [PendingPSKDerivation] = []
         for idx in config.nodes.indices where config.nodes[idx].enabled && config.nodes[idx].derivedPSK.isEmpty {
+            let transport = config.nodes[idx].transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if transport == "tcp" {
+                continue
+            }
             let nodeID = config.nodes[idx].id
             guard let pw = keychain.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: nodeID)),
                   !pw.isEmpty

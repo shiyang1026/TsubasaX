@@ -213,13 +213,70 @@ struct MacLastSessionCard: View {
     }
 }
 
+enum MacDelayRefreshTarget: Equatable {
+    case singleNode(String)
+    case allNodes
+}
+
 enum MacOutboundNaming {
+    @MainActor
+    static func delayRefreshTarget(for member: String, appState: MacAppState) -> MacDelayRefreshTarget? {
+        let activeNames = Set(appState.config.activeNodes.map(\.name))
+        guard !activeNames.isEmpty else { return nil }
+
+        var current = member
+        var visited: Set<String> = [current]
+
+        while true {
+            if isDirect(current) {
+                return nil
+            }
+            let logical = OutboundDisplayName.logicalTag(for: current)
+            if activeNames.contains(logical) {
+                return .singleNode(logical)
+            }
+            if current == TsubasaXConstants.groupAuto || current == TsubasaXConstants.groupFallback {
+                return .allNodes
+            }
+            if let nested = appState.groups.first(where: { $0.tag == current }) {
+                if nested.type.lowercased() != "selector" {
+                    return .allNodes
+                }
+                if nested.now.isEmpty || !visited.insert(nested.now).inserted {
+                    return .allNodes
+                }
+                current = nested.now
+                continue
+            }
+            if let saved = appState.config.selectedMembers[current],
+               !saved.isEmpty,
+               visited.insert(saved).inserted
+            {
+                current = saved
+                continue
+            }
+            let fallbackNext: String? = switch current {
+            case TsubasaXConstants.groupDefault: TsubasaXConstants.groupAuto
+            case TsubasaXConstants.groupAI: TsubasaXConstants.groupDefault
+            case TsubasaXConstants.groupDirectCN: TsubasaXConstants.outboundDirect
+            default: nil
+            }
+            if let next = fallbackNext, visited.insert(next).inserted {
+                current = next
+                continue
+            }
+            return nil
+        }
+    }
+
     static func isDirect(_ tag: String) -> Bool {
-        tag == TsubasaXConstants.outboundDirect || tag == "direct"
+        let normalized = OutboundDisplayName.logicalTag(for: tag)
+        return normalized == TsubasaXConstants.outboundDirect || normalized == "direct"
     }
 
     static func display(_ tag: String) -> String {
-        tag == "direct" ? "Direct" : tag
+        let normalized = OutboundDisplayName.logicalTag(for: tag)
+        return normalized == "direct" ? "Direct" : normalized
     }
 
     static func deduplicated(_ items: [String]) -> [String] {
@@ -244,6 +301,7 @@ enum MacOutboundNaming {
     }
 
     static func chain(_ selected: String, groups: [GroupSnapshotInfo]) -> String {
+        let logicalSelected = OutboundDisplayName.logicalTag(for: selected)
         var current = selected
         var visited: Set<String> = [current]
         while let nested = groups.first(where: { $0.tag == current }),
@@ -252,8 +310,9 @@ enum MacOutboundNaming {
         {
             current = nested.now
         }
-        guard current != selected else { return display(selected) }
-        return "\(selected) › \(display(current))"
+        let logicalCurrent = OutboundDisplayName.logicalTag(for: current)
+        guard logicalCurrent != logicalSelected else { return display(logicalSelected) }
+        return "\(display(logicalSelected)) › \(display(logicalCurrent))"
     }
 
     @MainActor
@@ -261,14 +320,18 @@ enum MacOutboundNaming {
         var current = member
         var visited: Set<String> = [current]
         while true {
-            if let direct = appState.nodeDelays[current], let value = direct {
+            let logical = OutboundDisplayName.logicalTag(for: current)
+            if let direct = appState.nodeDelays[current] ?? appState.nodeDelays[logical], let value = direct {
                 return value
             }
             if let nested = appState.groups.first(where: { $0.tag == current }), !nested.now.isEmpty,
                visited.insert(nested.now).inserted
             {
-                if let nestedMS = nested.delays?[nested.now] {
-                    if let cached = appState.nodeDelays[nested.now], let value = cached {
+                let nestedLogical = OutboundDisplayName.logicalTag(for: nested.now)
+                if let nestedMS = nested.delays?[nested.now] ?? nested.delays?[nestedLogical] {
+                    if let cached = appState.nodeDelays[nested.now] ?? appState.nodeDelays[nestedLogical],
+                       let value = cached
+                    {
                         return value
                     }
                     return Int(nestedMS)
@@ -278,7 +341,10 @@ enum MacOutboundNaming {
             }
             break
         }
-        if let group = appState.groups.first(where: { $0.tag == groupTag }), let ms = group.delays?[member] {
+        let logicalMember = OutboundDisplayName.logicalTag(for: member)
+        if let group = appState.groups.first(where: { $0.tag == groupTag }),
+           let ms = group.delays?[member] ?? group.delays?[logicalMember]
+        {
             return Int(ms)
         }
         return nil

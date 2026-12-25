@@ -153,7 +153,7 @@ public enum TsubasaXChannelIndicator: Sendable, Equatable {
             self = .idle
         case "udp_streams_bbr", "udp_packet":
             self = .udp
-        case "tcp_tls", "tcp":
+        case "tcp_tls", "tcp", "anytls":
             self = .tcpFallback
         default:
             return nil

@@ -210,6 +210,11 @@ final class PresentationLogicTests: XCTestCase {
     }
 
     func testOutboundDisplayNameAndDecimalFormatter() {
+        XCTAssertEqual(OutboundDisplayName.logicalTag(for: "Edge::tsubasa"), "Edge")
+        XCTAssertEqual(OutboundDisplayName.logicalTag(for: "Edge::anytls"), "Edge")
+        XCTAssertEqual(OutboundDisplayName.logicalTag(for: "Edge"), "Edge")
+        XCTAssertEqual(OutboundDisplayName.displayName(for: "Edge::tsubasa"), "Edge")
+        XCTAssertEqual(OutboundDisplayName.displayName(for: "Edge::anytls"), "Edge")
         XCTAssertEqual(OutboundDisplayName.displayName(for: TsubasaXConstants.outboundDirect), "直连")
         XCTAssertEqual(OutboundDisplayName.displayName(for: TsubasaXConstants.outboundBlock), "拦截")
         XCTAssertEqual(OutboundDisplayName.displayName(for: "日本 01"), "日本 01")

@@ -61,6 +61,8 @@ targets:
       - package: TsubasaXApple
         product: TsubasaXDesignSystem
       - package: TsubasaXApple
+        product: TsubasaXCoreBridge
+      - package: TsubasaXApple
         product: TsubasaXDesktopCore
       - package: Sparkle
         product: Sparkle

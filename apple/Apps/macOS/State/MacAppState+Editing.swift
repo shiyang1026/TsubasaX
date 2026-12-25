@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import TsubasaXCoreBridge
 import TsubasaXDesignSystem
 import TsubasaXDesktopCore
 import TsubasaXShared
@@ -93,7 +94,7 @@ extension MacAppState {
             return
         }
         do {
-            let parsed = try TsubasaURIParser.parseSubscription(Data(trimmed.utf8))
+            let parsed = try CoreSSOTBridge.parseSubscription(Data(trimmed.utf8), runtime: ssotRuntime)
             try storeImportedNodes(parsed, subscriptionID: nil)
             persistConfig()
             showToast("已导入 \(parsed.count) 个节点", style: .success)
@@ -346,7 +347,11 @@ extension MacAppState {
         }
         let sub = config.subscriptions[idx]
         do {
-            let outcome = try await SubscriptionFetcher.fetch(rawURL: sub.url, etag: sub.etag)
+            let outcome = try await SubscriptionFetcher.fetch(
+                rawURL: sub.url,
+                etag: sub.etag,
+                ssotRuntime: ssotRuntime
+            )
             switch outcome {
             case .notModified:
                 config.subscriptions[idx].lastUpdatedAt = Date()

@@ -44,7 +44,10 @@ let package = Package(
         ),
         .target(
             name: "TsubasaXDesktopCore",
-            dependencies: ["TsubasaXShared"],
+            dependencies: [
+                "TsubasaXShared",
+                "TsubasaXCoreBridge",
+            ],
             path: "Sources/TsubasaXDesktopCore"
         ),
         .testTarget(

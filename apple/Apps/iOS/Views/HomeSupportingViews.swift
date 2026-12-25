@@ -124,10 +124,13 @@ struct QuickOutboundPickerSheet: View {
                                 dismiss()
                             }
                         } label: {
+                            let logical = OutboundDisplayName.logicalTag(for: member)
+                            let delayMS = appState.telemetry.nodeDelays[member]
+                                ?? appState.telemetry.nodeDelays[logical]
                             TsubasaXNodeGridTile(
                                 name: OutboundDisplayName.displayName(for: member),
                                 subtitle: tileSubtitle(for: member),
-                                delayMS: appState.telemetry.nodeDelays[member],
+                                delayMS: delayMS,
                                 isTesting: appState.telemetry.testingNodeTags.contains(member),
                                 isSelected: member == appState.selectedDefaultMember,
                                 isDisabled: !appState.isTunnelActive
@@ -160,12 +163,14 @@ struct QuickOutboundPickerSheet: View {
     }
 
     private func tileSubtitle(for member: String) -> String {
+        let logicalMember = OutboundDisplayName.logicalTag(for: member)
+        let resolvedLogical = OutboundDisplayName.logicalTag(for: appState.telemetry.resolvedDefaultNode)
         if appState.isTunnelActive,
            member == appState.selectedDefaultMember,
-           !appState.telemetry.resolvedDefaultNode.isEmpty,
-           appState.telemetry.resolvedDefaultNode != member
+           !resolvedLogical.isEmpty,
+           resolvedLogical != logicalMember
         {
-            return OutboundDisplayName.displayName(for: appState.telemetry.resolvedDefaultNode)
+            return OutboundDisplayName.displayName(for: resolvedLogical)
         }
         if member == TsubasaXConstants.groupAuto {
             return "自动优选"
@@ -176,7 +181,7 @@ struct QuickOutboundPickerSheet: View {
         if member == TsubasaXConstants.outboundDirect {
             return "直连网络"
         }
-        if let node = appState.config.nodes.first(where: { $0.name == member }) {
+        if let node = appState.config.nodes.first(where: { $0.name == logicalMember }) {
             return node.transport.uppercased()
         }
         return "策略"

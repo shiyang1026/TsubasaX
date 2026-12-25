@@ -163,7 +163,8 @@ struct MacRouteTopologyCard: View {
         }
         let transport = telemetry.activeTransport.lowercased()
         let proto = switch transport {
-        case "tcp": "TCP"
+        case "anytls": "AnyTLS"
+        case "tcp", "tcp_tls": "TCP"
         case "faketcp": "FakeTCP"
         default: "UDP · BBR"
         }

@@ -1,4 +1,5 @@
 import SwiftUI
+import TsubasaXCoreBridge
 import TsubasaXDesignSystem
 import TsubasaXShared
 
@@ -193,6 +194,10 @@ struct ManualNodeEditorSheet: View {
     private func save() {
         let cleanServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPassword = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVia = viaPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanLook = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let normalizedServer = try TsubasaURIParser.normalizeHostPortStrict(cleanServer)
             let normalizedPin = try TsubasaURIParser.normalizeTLSPin(pin)
@@ -200,23 +205,49 @@ struct ManualNodeEditorSheet: View {
                 errorMessage = "新建节点必须填写密码"
                 return
             }
+            let finalName = cleanName.isEmpty ? normalizedServer : cleanName
+            let existingVia: String = if let existing = existingNode {
+                appState.secretStore.getSecret(
+                    account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: existing.id)
+                ) ?? ""
+            } else {
+                ""
+            }
+            let hasExistingVia = !existingVia.isEmpty || !(existingNode?.derivedViaPSK.isEmpty ?? true)
+            let effectiveVia = cleanVia.isEmpty ? (hasExistingVia ? "placeholder" : "") : cleanVia
+            let existingObfsPrefix = existingNode?.obfsPrefix ?? ""
+            let effectiveObfsPrefix = obfs ? (existingObfsPrefix.isEmpty ? "tls" : existingObfsPrefix) : ""
+            let validationItem = ParsedTsubasaURI(
+                name: finalName,
+                server: normalizedServer,
+                password: cleanPassword.isEmpty ? "placeholder" : cleanPassword,
+                transport: transport,
+                obfs: obfs,
+                obfsPrefix: effectiveObfsPrefix,
+                sni: cleanSNI,
+                pin: normalizedPin,
+                look: cleanLook,
+                via: effectiveVia
+            )
+            _ = try CoreSSOTBridge.validateNode(validationItem, runtime: appState.ssotRuntime)
+
             let node = TsubasaNode(
                 id: existingNode?.id ?? UUID(),
-                name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? normalizedServer : name,
+                name: finalName,
                 server: normalizedServer,
                 derivedPSK: existingNode?.derivedPSK ?? "",
                 derivedViaPSK: existingNode?.derivedViaPSK ?? "",
                 transport: transport,
                 obfs: obfs,
-                obfsPrefix: existingNode?.obfsPrefix ?? "",
-                sni: sni.trimmingCharacters(in: .whitespacesAndNewlines),
+                obfsPrefix: effectiveObfsPrefix,
+                sni: cleanSNI,
                 pin: normalizedPin,
-                look: look.trimmingCharacters(in: .whitespacesAndNewlines),
+                look: cleanLook,
                 subscriptionID: existingNode?.subscriptionID,
                 enabled: existingNode?.enabled ?? true
             )
             Task {
-                await appState.saveManualNode(node, password: cleanPassword, viaPassword: viaPassword)
+                await appState.saveManualNode(node, password: cleanPassword, viaPassword: cleanVia)
                 dismiss()
             }
         } catch {

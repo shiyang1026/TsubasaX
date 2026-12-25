@@ -131,15 +131,18 @@ extension AppState {
             look: trimmedLook,
             via: effectiveVia
         )
-        try TsubasaURIParser.validate(validationDraft)
+        _ = try CoreSSOTBridge.validateNode(validationDraft, runtime: coreRuntime)
 
+        let normalizedTransport = draft.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let existingVia = keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id)) ?? ""
         let derivedPSK = try await deriveUpdatedPSK(
+            transport: normalizedTransport,
             currentPSK: config.nodes[idx].derivedPSK,
             newPassword: trimmedPass,
             existingPassword: existingPass
         )
         let derivedViaPSK = try await deriveUpdatedViaPSK(
+            transport: normalizedTransport,
             currentViaPSK: config.nodes[idx].derivedViaPSK,
             newVia: trimmedVia,
             existingVia: existingVia,
@@ -213,7 +216,7 @@ extension AppState {
             look: node.look,
             via: via
         )
-        return TsubasaURIParser.formatURI(item)
+        return (try? CoreSSOTBridge.formatURI(item, runtime: coreRuntime)) ?? TsubasaURIParser.formatURI(item)
     }
 
     func updateSubscription(
@@ -296,7 +299,7 @@ extension AppState {
         let scheme = (url.scheme ?? "").lowercased()
         if scheme == "tsubasa" {
             do {
-                let parsed = try TsubasaURIParser.parseURI(url.absoluteString)
+                let parsed = try CoreSSOTBridge.parseURI(url.absoluteString, runtime: coreRuntime)
                 pendingExternalImport = PendingExternalImport(
                     kind: .nodeURI(rawURI: url.absoluteString, summary: "\(parsed.name)（\(parsed.server)）")
                 )
@@ -396,36 +399,47 @@ extension AppState {
             || trimmed.contains("\r")
             || !trimmed.lowercased().hasPrefix("tsubasa://")
         if isBatch {
-            return try TsubasaURIParser.parseSubscription(Data(trimmed.utf8))
+            return try CoreSSOTBridge.parseSubscription(Data(trimmed.utf8), runtime: coreRuntime)
         }
-        let single = try TsubasaURIParser.parseURI(trimmed)
+        let single = try CoreSSOTBridge.parseURI(trimmed, runtime: coreRuntime)
         return [single]
     }
 
     private func deriveUpdatedPSK(
+        transport: String,
         currentPSK: String,
         newPassword: String,
         existingPassword: String
     ) async throws -> String {
+        if transport == "tcp" {
+            return ""
+        }
         if !newPassword.isEmpty, newPassword != existingPassword {
             let runtime = coreRuntime
             return try await Task.detached(priority: .userInitiated) {
                 try runtime.deriveTsubasaPSK(password: newPassword)
             }.value
         }
-        guard !currentPSK.isEmpty else {
-            throw TsubasaURIError.missingPassword
+        if !currentPSK.isEmpty {
+            return currentPSK
         }
-        return currentPSK
+        if !existingPassword.isEmpty {
+            let runtime = coreRuntime
+            return try await Task.detached(priority: .userInitiated) {
+                try runtime.deriveTsubasaPSK(password: existingPassword)
+            }.value
+        }
+        throw TsubasaURIError.missingPassword
     }
 
     private func deriveUpdatedViaPSK(
+        transport: String,
         currentViaPSK: String,
         newVia: String,
         existingVia: String,
         clearVia: Bool
     ) async throws -> String {
-        if clearVia {
+        if clearVia || transport == "tcp" {
             return ""
         }
         if newVia.isEmpty {

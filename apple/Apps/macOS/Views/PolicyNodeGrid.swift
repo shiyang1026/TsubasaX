@@ -24,18 +24,19 @@ struct PolicyNodeGrid: View {
                 Spacer()
                 filterField
                 sortButton
+                testAllButton
             }
 
             if members.isEmpty {
                 emptyState
             } else {
                 let nodesByName = Dictionary(
-                    appState.config.nodes.map { ($0.name, $0) },
+                    appState.config.activeNodes.map { ($0.name, $0) },
                     uniquingKeysWith: { first, _ in first }
                 )
                 LazyVGrid(columns: columns, spacing: 10) {
                     ForEach(members, id: \.self) { member in
-                        tile(member, node: nodesByName[member])
+                        tile(member, node: nodesByName[OutboundDisplayName.logicalTag(for: member)])
                     }
                 }
             }
@@ -107,6 +108,33 @@ struct PolicyNodeGrid: View {
         .accessibilityAddTraits(sortByLatency ? .isSelected : [])
     }
 
+    private var testAllButton: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let testing = appState.isTestingAllNodes || !appState.testingNodes.isEmpty
+        return Button {
+            Task { await appState.testAllNodesDelay() }
+        } label: {
+            Group {
+                if testing {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MacPalette.secondaryText(scheme))
+                }
+            }
+            .frame(width: 28, height: 26)
+            .background(fieldFill, in: shape)
+            .overlay(shape.strokeBorder(MacPalette.separator(scheme), lineWidth: 0.6))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .disabled(!appState.isActive || appState.config.activeNodes.isEmpty || testing)
+        .help(testing ? "正在测速…" : "延迟测试 (⌘⇧T)")
+        .accessibilityLabel("延迟测试")
+    }
+
     private var fieldFill: Color {
         scheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.85)
     }
@@ -130,7 +158,10 @@ struct PolicyNodeGrid: View {
         let isSelected = member == group.now
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let delay = MacOutboundNaming.delay(for: member, groupTag: group.tag, appState: appState)
-        let title = MacOutboundNaming.isDirect(member) ? "直连" : member
+        let title = MacOutboundNaming.isDirect(member) ? "直连" : MacOutboundNaming.display(member)
+        let refreshTarget = MacOutboundNaming.delayRefreshTarget(for: member, appState: appState)
+        let testing = isTileDelayRefreshing(for: refreshTarget)
+        let refreshAction = tileDelayRefreshAction(for: refreshTarget)
 
         return Button {
             Task { await appState.selectGroupMember(groupTag: group.tag, memberTag: member) }
@@ -154,7 +185,8 @@ struct PolicyNodeGrid: View {
                         .foregroundStyle(MacPalette.secondaryText(scheme))
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    PolicyDelayText(member: member, delayMS: delay, isTesting: appState.testingNodes.contains(member))
+                    PolicyDelayText(member: member, delayMS: delay, isTesting: testing)
+                        .hidden()
                 }
             }
             .padding(13)
@@ -175,13 +207,46 @@ struct PolicyNodeGrid: View {
         }
         .buttonStyle(TsubasaXCardPressButtonStyle())
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .overlay(alignment: .bottomTrailing) {
+            PolicyDelayText(
+                member: member,
+                delayMS: delay,
+                isTesting: testing,
+                onTap: refreshAction
+            )
+            .padding(.bottom, 11)
+            .padding(.trailing, 8)
+        }
         .contextMenu {
-            if node != nil {
-                Button("测试此节点延迟") {
-                    Task { await appState.testSingleNodeDelay(name: member) }
+            if case let .singleNode(nodeName) = refreshTarget {
+                Button("延迟测试") {
+                    let state = appState
+                    Task { @MainActor in await state.testSingleNodeDelay(name: nodeName) }
                 }
-                .disabled(!appState.isActive)
+                .disabled(!appState.isActive || appState.testingNodes.contains(nodeName))
             }
+        }
+    }
+
+    private func tileDelayRefreshAction(for target: MacDelayRefreshTarget?) -> (@MainActor () -> Void)? {
+        guard appState.isActive, let target else { return nil }
+        let state = appState
+        switch target {
+        case let .singleNode(name):
+            return { Task { @MainActor in await state.testSingleNodeDelay(name: name) } }
+        case .allNodes:
+            return { Task { @MainActor in await state.testAllNodesDelay() } }
+        }
+    }
+
+    private func isTileDelayRefreshing(for target: MacDelayRefreshTarget?) -> Bool {
+        switch target {
+        case let .singleNode(name):
+            return appState.testingNodes.contains(name)
+        case .allNodes:
+            return appState.isTestingAllNodes || !appState.testingNodes.isEmpty
+        case nil:
+            return false
         }
     }
 
@@ -192,7 +257,7 @@ struct PolicyNodeGrid: View {
         switch member {
         case TsubasaXConstants.groupAuto:
             let best = appState.groups.first(where: { $0.tag == TsubasaXConstants.groupAuto })?.now ?? ""
-            return best.isEmpty ? "自动选择最低延迟" : "最低延迟 · \(best)"
+            return best.isEmpty ? "自动选择最低延迟" : "最低延迟 · \(MacOutboundNaming.display(best))"
         case TsubasaXConstants.groupFallback:
             return "按序自动切换"
         case TsubasaXConstants.outboundDirect, "direct":

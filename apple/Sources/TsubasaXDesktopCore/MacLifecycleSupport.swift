@@ -1,4 +1,5 @@
 import Foundation
+import TsubasaXCoreBridge
 import TsubasaXShared
 
 public enum ShellProxyExporter {
@@ -224,7 +225,8 @@ public enum SubscriptionFetcher {
     public static func fetch(
         rawURL: String,
         etag: String? = nil,
-        timeoutSeconds: TimeInterval = 15
+        timeoutSeconds: TimeInterval = 15,
+        ssotRuntime: (any CoreRuntimeProvider)? = nil
     ) async throws -> SubscriptionFetchResult {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
@@ -278,7 +280,11 @@ public enum SubscriptionFetcher {
             throw SubscriptionFetchError.bodyTooLarge
         }
 
-        let parsed = try TsubasaURIParser.parseSubscription(data)
+        let parsed: [ParsedTsubasaURI] = if let ssotRuntime {
+            try CoreSSOTBridge.parseSubscription(data, runtime: ssotRuntime)
+        } else {
+            try TsubasaURIParser.parseSubscription(data)
+        }
         let newETag = http.value(forHTTPHeaderField: "ETag")
         return .updated(nodes: parsed, etag: newETag)
     }

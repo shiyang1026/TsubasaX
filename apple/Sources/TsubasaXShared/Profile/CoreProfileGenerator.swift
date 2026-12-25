@@ -3,6 +3,8 @@ import Foundation
 public enum ProfileGeneratorError: LocalizedError, Equatable {
     case invalidNodeTag(String)
     case missingDerivedPSK(String)
+    case missingAnyTLSPassword(String)
+    case invalidNodeServer(String)
     case invalidCustomGroup(String)
     case invalidUserRule(String)
     case unsupportedProcessRuleOnIOS
@@ -15,6 +17,10 @@ public enum ProfileGeneratorError: LocalizedError, Equatable {
             return "节点名称无效或重复：\(tag)"
         case let .missingDerivedPSK(tag):
             return "节点 \(tag) 缺少预派生 PSK，请先在主应用中派生后再连接"
+        case let .missingAnyTLSPassword(tag):
+            return "节点 \(tag) 使用 TCP/AnyTLS 传输时缺少节点密码"
+        case let .invalidNodeServer(server):
+            return "节点服务器地址无效：\(server)"
         case let .invalidCustomGroup(msg):
             return "自定义策略组配置无效：\(msg)"
         case let .invalidUserRule(msg):
@@ -144,6 +150,13 @@ public enum CoreProfileGenerator {
         let serverHosts: [String]
     }
 
+    private struct NodeExpandContext {
+        let isIOS: Bool
+        let effectiveURL: String
+        let probeInterval: String
+        let nodeSecrets: [UUID: NodeSecretCredentials]
+    }
+
     private static func buildOutbounds(
         config: AppConfig,
         isIOS: Bool,
@@ -155,35 +168,22 @@ public enum CoreProfileGenerator {
         var hosts: [String] = []
         var seenHosts: Set<String> = []
 
-        for node in config.activeNodes {
-            let tag = node.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if tag.isEmpty || TsubasaXConstants.reservedOutboundTags.contains(tag) {
-                throw ProfileGeneratorError.invalidNodeTag(node.name)
-            }
-            if !declared.insert(tag).inserted {
-                throw ProfileGeneratorError.invalidNodeTag(tag)
-            }
-            let psk = node.derivedPSK.trimmingCharacters(in: .whitespacesAndNewlines)
-            let secret = nodeSecrets[node.id]
-            let password = secret?.password.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if isIOS, psk.isEmpty {
-                throw ProfileGeneratorError.missingDerivedPSK(tag)
-            }
-            nodeTags.append(tag)
-            let viaPassword = secret?.viaPassword.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            outbounds.append(
-                buildTsubasaOutbound(
-                    TsubasaOutboundBuildInput(
-                        node: node,
-                        tag: tag,
-                        psk: psk,
-                        password: password,
-                        viaPassword: viaPassword,
-                        isIOS: isIOS
-                    )
-                )
-            )
+        let rawTestURL = config.settings.urlTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let context = NodeExpandContext(
+            isIOS: isIOS,
+            effectiveURL: rawTestURL.isEmpty ? TsubasaXConstants.defaultURLTest : rawTestURL,
+            probeInterval: isIOS ? "5m" : "3m",
+            nodeSecrets: nodeSecrets
+        )
 
+        for node in config.activeNodes {
+            let tag = try appendNodeOutbounds(
+                node: node,
+                context: context,
+                outbounds: &outbounds,
+                declared: &declared
+            )
+            nodeTags.append(tag)
             let host = extractServerHost(node.server)
             if !host.isEmpty, seenHosts.insert(host).inserted {
                 hosts.append(host)
@@ -205,6 +205,127 @@ public enum CoreProfileGenerator {
         try appendCustomGroups(config: config, outbounds: &outbounds, declared: &declared)
         return BuiltOutboundsResult(outbounds: outbounds, declaredTags: declared, serverHosts: hosts)
     }
+}
+
+extension CoreProfileGenerator {
+    private static func appendNodeOutbounds(
+        node: TsubasaNode,
+        context: NodeExpandContext,
+        outbounds: inout [[String: Any]],
+        declared: inout Set<String>
+    ) throws -> String {
+        let tag = node.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tag.isEmpty || TsubasaXConstants.reservedOutboundTags.contains(tag) {
+            throw ProfileGeneratorError.invalidNodeTag(node.name)
+        }
+        if !declared.insert(tag).inserted {
+            throw ProfileGeneratorError.invalidNodeTag(tag)
+        }
+        let psk = node.derivedPSK.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = context.nodeSecrets[node.id]
+        let password = secret?.password.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let viaPassword = secret?.viaPassword.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let transport = node.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let viaPSK = node.derivedViaPSK.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasVia = !viaPSK.isEmpty || !viaPassword.isEmpty
+
+        if context.isIOS, transport != "tcp", psk.isEmpty {
+            throw ProfileGeneratorError.missingDerivedPSK(tag)
+        }
+
+        if transport == "tcp" {
+            if hasVia {
+                throw ProfileGeneratorError.invalidNodeServer("中继链 via 不支持 tcp/anytls 传输")
+            }
+            guard !password.isEmpty else {
+                throw ProfileGeneratorError.missingAnyTLSPassword(tag)
+            }
+            let anytls = try buildAnyTLSOutbound(tag: tag, node: node, password: password, isIOS: context.isIOS)
+            outbounds.append(anytls)
+            return tag
+        }
+
+        if transport == "auto", !password.isEmpty, !hasVia {
+            let autoInput = AutoNodeExpandInput(
+                node: node,
+                tag: tag,
+                psk: psk,
+                password: password,
+                viaPassword: viaPassword,
+                context: context
+            )
+            try appendAutoNodeOutbounds(autoInput, outbounds: &outbounds, declared: &declared)
+            return tag
+        }
+
+        outbounds.append(
+            buildTsubasaOutbound(
+                TsubasaOutboundBuildInput(
+                    node: node,
+                    tag: tag,
+                    psk: psk,
+                    password: password,
+                    viaPassword: viaPassword,
+                    isIOS: context.isIOS,
+                    transportOverride: transport == "auto" ? "udp" : nil,
+                    stripTLSFallbackFields: transport == "auto"
+                )
+            )
+        )
+        return tag
+    }
+
+    private struct AutoNodeExpandInput {
+        let node: TsubasaNode
+        let tag: String
+        let psk: String
+        let password: String
+        let viaPassword: String
+        let context: NodeExpandContext
+    }
+
+    private static func appendAutoNodeOutbounds(
+        _ input: AutoNodeExpandInput,
+        outbounds: inout [[String: Any]],
+        declared: inout Set<String>
+    ) throws {
+        let primaryTag = "\(input.tag)::tsubasa"
+        let fallbackTag = "\(input.tag)::anytls"
+        guard declared.insert(primaryTag).inserted else {
+            throw ProfileGeneratorError.invalidNodeTag(primaryTag)
+        }
+        guard declared.insert(fallbackTag).inserted else {
+            throw ProfileGeneratorError.invalidNodeTag(fallbackTag)
+        }
+        let primary = buildTsubasaOutbound(
+            TsubasaOutboundBuildInput(
+                node: input.node,
+                tag: primaryTag,
+                psk: input.psk,
+                password: input.password,
+                viaPassword: input.viaPassword,
+                isIOS: input.context.isIOS,
+                transportOverride: "udp",
+                stripTLSFallbackFields: true
+            )
+        )
+        let anytls = try buildAnyTLSOutbound(
+            tag: fallbackTag,
+            node: input.node,
+            password: input.password,
+            isIOS: input.context.isIOS
+        )
+        let fbGroup: [String: Any] = [
+            "type": "fallback",
+            "tag": input.tag,
+            "outbounds": [primaryTag, fallbackTag],
+            "url": input.context.effectiveURL,
+            "interval": input.context.probeInterval,
+        ]
+        outbounds.append(primary)
+        outbounds.append(anytls)
+        outbounds.append(fbGroup)
+    }
 
     private struct TsubasaOutboundBuildInput {
         let node: TsubasaNode
@@ -213,6 +334,8 @@ public enum CoreProfileGenerator {
         let password: String
         let viaPassword: String
         let isIOS: Bool
+        var transportOverride: String?
+        var stripTLSFallbackFields: Bool = false
     }
 
     private static func buildTsubasaOutbound(_ input: TsubasaOutboundBuildInput) -> [String: Any] {
@@ -228,10 +351,11 @@ public enum CoreProfileGenerator {
         } else if !input.password.isEmpty {
             obj["password"] = input.password
         }
-        if !node.transport.isEmpty { obj["transport"] = node.transport }
+        let effectiveTransport = input.transportOverride ?? node.transport
+        if !effectiveTransport.isEmpty { obj["transport"] = effectiveTransport }
         if !node.obfsPrefix.isEmpty { obj["obfs_prefix"] = node.obfsPrefix }
         if !node.sni.isEmpty { obj["sni"] = node.sni }
-        if !node.pin.isEmpty { obj["tls_pin"] = node.pin }
+        if !input.stripTLSFallbackFields, !node.pin.isEmpty { obj["tls_pin"] = node.pin }
         if !node.look.isEmpty { obj["look"] = node.look }
         if !node.derivedViaPSK.isEmpty {
             obj["via_psk"] = node.derivedViaPSK
@@ -240,211 +364,89 @@ public enum CoreProfileGenerator {
         }
         return obj
     }
-}
 
-extension CoreProfileGenerator {
-    private static func appendBuiltInGroups(
-        config: AppConfig,
-        nodeTags: [String],
-        isIOS: Bool,
-        outbounds: inout [[String: Any]],
-        declared: inout Set<String>
-    ) {
-        let testURL = config.settings.urlTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveURL = testURL.isEmpty ? TsubasaXConstants.defaultURLTest : testURL
-        let probeInterval = isIOS ? "5m" : "3m"
-
-        if nodeTags.isEmpty {
-            appendEmptyNodeGroups(outbounds: &outbounds)
-        } else {
-            let groupCtx = GroupBuildContext(
-                config: config,
-                nodeTags: nodeTags,
-                testURL: effectiveURL,
-                probeInterval: probeInterval
-            )
-            appendPopulatedNodeGroups(
-                context: groupCtx,
-                outbounds: &outbounds,
-                declared: &declared
-            )
-        }
-
-        declared.insert(TsubasaXConstants.groupDefault)
-        declared.insert(TsubasaXConstants.groupAI)
-        declared.insert(TsubasaXConstants.groupDirectCN)
-    }
-
-    private static func appendEmptyNodeGroups(outbounds: inout [[String: Any]]) {
-        outbounds.append([
-            "type": "selector",
-            "tag": TsubasaXConstants.groupDefault,
-            "outbounds": [TsubasaXConstants.outboundDirect],
-            "default": TsubasaXConstants.outboundDirect,
-        ])
-        outbounds.append([
-            "type": "selector",
-            "tag": TsubasaXConstants.groupAI,
-            "outbounds": [TsubasaXConstants.groupDefault, TsubasaXConstants.outboundDirect],
-            "default": TsubasaXConstants.groupDefault,
-        ])
-        outbounds.append([
-            "type": "selector",
-            "tag": TsubasaXConstants.groupDirectCN,
-            "outbounds": [TsubasaXConstants.outboundDirect, TsubasaXConstants.groupDefault],
-            "default": TsubasaXConstants.outboundDirect,
-        ])
-    }
-
-    private struct GroupBuildContext {
-        let config: AppConfig
-        let nodeTags: [String]
-        let testURL: String
-        let probeInterval: String
-    }
-
-    private static func appendPopulatedNodeGroups(
-        context: GroupBuildContext,
-        outbounds: inout [[String: Any]],
-        declared: inout Set<String>
-    ) {
-        let config = context.config
-        let nodeTags = context.nodeTags
-        let testURL = context.testURL
-        let probeInterval = context.probeInterval
-        outbounds.append([
-            "type": "urltest",
-            "tag": TsubasaXConstants.groupAuto,
-            "outbounds": nodeTags,
-            "url": testURL,
-            "interval": probeInterval,
-            "tolerance": 50,
-        ])
-        outbounds.append([
-            "type": "fallback",
-            "tag": TsubasaXConstants.groupFallback,
-            "outbounds": nodeTags,
-            "url": testURL,
-            "interval": probeInterval,
-        ])
-        declared.insert(TsubasaXConstants.groupAuto)
-        declared.insert(TsubasaXConstants.groupFallback)
-
-        let defaultMembers = [TsubasaXConstants.groupAuto, TsubasaXConstants.groupFallback]
-            + nodeTags + [TsubasaXConstants.outboundDirect]
-        let defaultSelected = selectedOrFallback(
-            config.selectedMembers[TsubasaXConstants.groupDefault],
-            members: defaultMembers,
-            fallback: TsubasaXConstants.groupAuto
-        )
-        let aiMembers = [TsubasaXConstants.groupDefault, TsubasaXConstants.groupAuto, TsubasaXConstants.groupFallback] +
-            nodeTags
-        let aiSelected = selectedOrFallback(
-            config.selectedMembers[TsubasaXConstants.groupAI],
-            members: aiMembers,
-            fallback: TsubasaXConstants.groupDefault
-        )
-        let cnMembers = [TsubasaXConstants.outboundDirect, TsubasaXConstants.groupDefault]
-        let cnSelected = selectedOrFallback(
-            config.selectedMembers[TsubasaXConstants.groupDirectCN],
-            members: cnMembers,
-            fallback: TsubasaXConstants.outboundDirect
-        )
-
-        outbounds.append([
-            "type": "selector",
-            "tag": TsubasaXConstants.groupDefault,
-            "outbounds": defaultMembers,
-            "default": defaultSelected,
-        ])
-        outbounds.append([
-            "type": "selector",
-            "tag": TsubasaXConstants.groupAI,
-            "outbounds": aiMembers,
-            "default": aiSelected,
-        ])
-        outbounds.append([
-            "type": "selector",
-            "tag": TsubasaXConstants.groupDirectCN,
-            "outbounds": cnMembers,
-            "default": cnSelected,
-        ])
-    }
-
-    private static func appendCustomGroups(
-        config: AppConfig,
-        outbounds: inout [[String: Any]],
-        declared: inout Set<String>
-    ) throws {
-        let testURL = config.settings.urlTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveURL = testURL.isEmpty ? TsubasaXConstants.defaultURLTest : testURL
-
-        for group in config.customGroups {
-            let tag = group.tag.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !tag.isEmpty, !declared.contains(tag) else {
-                throw ProfileGeneratorError.invalidCustomGroup(group.tag)
-            }
-            let members = group.outbounds.filter { $0 != tag && declared.contains($0) }
-            guard !members.isEmpty else {
-                continue
-            }
-            declared.insert(tag)
-            outbounds.append(
-                buildCustomGroupObject(
-                    group,
-                    tag: tag,
-                    members: members,
-                    effectiveURL: effectiveURL
-                )
-            )
-        }
-    }
-
-    private static func buildCustomGroupObject(
-        _ group: CustomGroupConfig,
+    private static func buildAnyTLSOutbound(
         tag: String,
-        members: [String],
-        effectiveURL: String
-    ) -> [String: Any] {
-        var obj: [String: Any] = [
-            "type": group.groupType.rawValue,
+        node: TsubasaNode,
+        password: String,
+        isIOS: Bool
+    ) throws -> [String: Any] {
+        let (host, port) = try splitHostPortStrict(node.server)
+        var tlsObj: [String: Any] = ["enabled": true]
+        let explicitSNI = node.sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sni: String = if !explicitSNI.isEmpty {
+            explicitSNI
+        } else if !isIPLiteral(host) {
+            host
+        } else {
+            ""
+        }
+        if !sni.isEmpty {
+            tlsObj["server_name"] = sni
+        }
+        let rawPin = node.pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawPin.isEmpty {
+            guard let pinB64 = hexPinToBase64(rawPin) else {
+                throw ProfileGeneratorError.invalidNodeServer("无效的 TLS SPKI 指纹")
+            }
+            tlsObj["certificate_public_key_sha256"] = [pinB64]
+        } else if sni.isEmpty {
+            tlsObj["server_name"] = "node.tsubasax.local"
+        }
+
+        return [
+            "type": "anytls",
             "tag": tag,
-            "outbounds": members,
+            "server": host,
+            "server_port": port,
+            "password": password,
+            "idle_session_check_interval": "30s",
+            "idle_session_timeout": "30s",
+            "min_idle_session": isIOS ? 0 : 1,
+            "tls": tlsObj,
         ]
-        if group.interruptExistConnections {
-            obj["interrupt_exist_connections"] = true
-        }
-        switch group.groupType {
-        case .selector:
-            if let def = group.defaultMember, members.contains(def) { obj["default"] = def }
-        case .urltest:
-            obj["url"] = group.url ?? effectiveURL
-            if let interval = group.interval { obj["interval"] = interval }
-            if let tol = group.toleranceMS { obj["tolerance"] = Int(tol) }
-        case .fallback:
-            obj["url"] = group.url ?? effectiveURL
-            if let interval = group.interval { obj["interval"] = interval }
-        case .loadbalance:
-            obj["url"] = group.url ?? effectiveURL
-            if let interval = group.interval { obj["interval"] = interval }
-            if let strategy = group.strategy { obj["strategy"] = strategy }
-        }
-        return obj
     }
 
-    private static func selectedOrFallback(_ candidate: String?, members: [String], fallback: String) -> String {
-        if let candidate, members.contains(candidate) { return candidate }
-        return fallback
-    }
-
-    private static func extractServerHost(_ server: String) -> String {
-        let trimmed = server.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func splitHostPortStrict(_ raw: String) throws -> (String, Int) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") {
-            return String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            let rest = trimmed[trimmed.index(after: close)...]
+            if rest.hasPrefix(":"), let port = Int(rest.dropFirst()), (1...65535).contains(port), !host.isEmpty {
+                return (host, port)
+            }
+            throw ProfileGeneratorError.invalidNodeServer(raw)
         }
-        if let colon = trimmed.lastIndex(of: ":") {
-            return String(trimmed[..<colon])
+        guard let colon = trimmed.lastIndex(of: ":") else {
+            throw ProfileGeneratorError.invalidNodeServer(raw)
         }
-        return trimmed
+        let host = String(trimmed[..<colon])
+        guard !host.isEmpty, !host.contains(":"),
+              let port = Int(trimmed[trimmed.index(after: colon)...]),
+              (1...65535).contains(port)
+        else {
+            throw ProfileGeneratorError.invalidNodeServer(raw)
+        }
+        return (host, port)
+    }
+
+    private static func hexPinToBase64(_ rawPin: String) -> String? {
+        guard let normalized = try? TsubasaURIParser.normalizeTLSPin(rawPin), !normalized.isEmpty else {
+            return nil
+        }
+        var data = Data()
+        data.reserveCapacity(32)
+        var idx = normalized.startIndex
+        while idx < normalized.endIndex {
+            let next = normalized.index(idx, offsetBy: 2)
+            guard let byte = UInt8(normalized[idx..<next], radix: 16) else { return nil }
+            data.append(byte)
+            idx = next
+        }
+        return data.count == 32 ? data.base64EncodedString() : nil
+    }
+
+    private static func isIPLiteral(_ host: String) -> Bool {
+        IPv4CIDR.isIPv4Literal(host) || IPv4CIDR.isIPv6Literal(host)
     }
 }

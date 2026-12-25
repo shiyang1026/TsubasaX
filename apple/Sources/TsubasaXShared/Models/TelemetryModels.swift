@@ -291,8 +291,11 @@ public struct CoreStatusSnapshot: Codable, Sendable, Equatable {
 
     public var primaryTsubasaTelemetry: TsubasaOutboundTelemetry? {
         guard let list = tsubasa?.outbounds, !list.isEmpty else { return nil }
-        if let selectedDefault, let match = list.first(where: { $0.tag == selectedDefault }) {
-            return match
+        if let selectedDefault {
+            let normalizedSelected = OutboundDisplayName.logicalTag(for: selectedDefault)
+            if let match = list.first(where: { OutboundDisplayName.logicalTag(for: $0.tag) == normalizedSelected }) {
+                return match
+            }
         }
         return list.first(where: { !$0.quiesced }) ?? list.first
     }

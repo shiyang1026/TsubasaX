@@ -336,26 +336,31 @@ extension NodesView {
     }
 
     private func chainLabel(for group: GroupSnapshotInfo) -> String {
-        let nowDisplay = OutboundDisplayName.displayName(for: group.now)
+        let nowLogical = OutboundDisplayName.logicalTag(for: group.now)
+        let nowDisplay = OutboundDisplayName.displayName(for: nowLogical)
+        let resolvedLogical = OutboundDisplayName.logicalTag(for: appState.telemetry.resolvedDefaultNode)
         if group.tag == TsubasaXConstants.groupDefault,
            appState.isTunnelActive,
-           !appState.telemetry.resolvedDefaultNode.isEmpty,
-           appState.telemetry.resolvedDefaultNode != group.now
+           !resolvedLogical.isEmpty,
+           resolvedLogical != nowLogical
         {
-            let resolved = OutboundDisplayName.displayName(for: appState.telemetry.resolvedDefaultNode)
+            let resolved = OutboundDisplayName.displayName(for: resolvedLogical)
             return "\(nowDisplay) › \(resolved)"
         }
         return nowDisplay
     }
 
     private func resolvedDelay(for group: GroupSnapshotInfo) -> Int? {
+        let resolvedLogical = OutboundDisplayName.logicalTag(for: appState.telemetry.resolvedDefaultNode)
         if group.tag == TsubasaXConstants.groupDefault,
-           !appState.telemetry.resolvedDefaultNode.isEmpty,
+           !resolvedLogical.isEmpty,
            let delay = appState.telemetry.nodeDelays[appState.telemetry.resolvedDefaultNode]
+           ?? appState.telemetry.nodeDelays[resolvedLogical]
         {
             return delay
         }
-        return appState.telemetry.nodeDelays[group.now]
+        let nowLogical = OutboundDisplayName.logicalTag(for: group.now)
+        return appState.telemetry.nodeDelays[group.now] ?? appState.telemetry.nodeDelays[nowLogical]
     }
 
     @ViewBuilder

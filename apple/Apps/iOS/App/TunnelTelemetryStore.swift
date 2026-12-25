@@ -50,7 +50,7 @@ final class TunnelTelemetryStore {
             memory: MemoryStatsSnapshot(processFootprint: snapshot.processFootprintBytes)
         )
         if !snapshot.selectedDefault.isEmpty {
-            resolvedDefaultNode = snapshot.selectedDefault
+            resolvedDefaultNode = OutboundDisplayName.logicalTag(for: snapshot.selectedDefault)
         }
     }
 
@@ -67,8 +67,11 @@ final class TunnelTelemetryStore {
         if snapshot.activeConnections > peakActiveConnections {
             peakActiveConnections = snapshot.activeConnections
         }
-        if let selected = snapshot.selectedDefault, !selected.isEmpty, resolvedDefaultNode != selected {
-            resolvedDefaultNode = selected
+        if let selected = snapshot.selectedDefault, !selected.isEmpty {
+            let normalized = OutboundDisplayName.logicalTag(for: selected)
+            if resolvedDefaultNode != normalized {
+                resolvedDefaultNode = normalized
+            }
         }
         let isDirectSnapshot = snapshot.mode.caseInsensitiveCompare("Direct") == .orderedSame
             || snapshot.selectedDefault == TsubasaXConstants.outboundDirect
@@ -193,12 +196,16 @@ final class TunnelTelemetryStore {
         }
         for grp in incomingGroups {
             if let delays = grp.delays {
-                for (tag, ms) in delays where nodeDelays[tag] != Int(ms) {
-                    nodeDelays[tag] = Int(ms)
+                for (tag, ms) in delays {
+                    let logicalTag = OutboundDisplayName.logicalTag(for: tag)
+                    if nodeDelays[logicalTag] != Int(ms) {
+                        nodeDelays[logicalTag] = Int(ms)
+                    }
                 }
             }
         }
-        let defNow = incomingGroups.first(where: { $0.tag == TsubasaXConstants.groupDefault })?.now
+        let defNow = incomingGroups.first(where: { $0.tag == TsubasaXConstants.groupDefault })
+            .map { OutboundDisplayName.logicalTag(for: $0.now) }
         return (defNow?.isEmpty == false) ? defNow : nil
     }
 
