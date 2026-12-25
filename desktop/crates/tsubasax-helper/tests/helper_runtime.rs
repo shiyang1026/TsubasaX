@@ -137,15 +137,16 @@ impl TunNetworkBackend for FakeTunBackend {
 
     fn rollback(
         &self,
-        _snapshot: Option<&TunNetworkSnapshot>,
-        _force: bool,
+        snapshot: Option<&TunNetworkSnapshot>,
+        force: bool,
     ) -> Result<TunRollbackReport, HelperError> {
         let mut st = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.tun_rollbacks += 1;
-        st.events.push("tun.rollback".to_string());
+        let kind = if snapshot.is_some() { "snap" } else { "blind" };
+        st.events.push(format!("tun.rollback:{kind}:force={force}"));
         Ok(TunRollbackReport {
             restored_dns: true,
             restored_routes: true,
@@ -1221,6 +1222,149 @@ async fn helper_runtime_rolls_back_on_restart_failure_and_handles_suspend_during
         panic!("get_status after partial recovery failed");
     };
     assert!(status_after_partial.network_snapshot_present);
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn helper_runtime_scopes_snapshot_capture_and_rollback_by_inbound_mode() {
+    let fast_backoff = BackoffPolicy {
+        initial_delay: Duration::from_millis(10),
+        max_delay: Duration::from_millis(20),
+        max_consecutive_crashes: 1,
+        stability_window: Duration::from_secs(60),
+    };
+    let harness = TestHarness::new(
+        "scoped-snapshot",
+        Vec::new(),
+        UiCrashPolicy::KeepCoreAlive,
+        fast_backoff,
+    );
+    let mut client = harness.connect().await;
+
+    // 1. SystemProxy start/stop must not capture or roll back TUN state.
+    assert!(
+        client
+            .start_core(
+                harness.config_file.to_string_lossy().as_ref(),
+                None,
+                None,
+                InboundMode::SystemProxy {
+                    listen_addr: "127.0.0.1:7890".to_string(),
+                    bypass_list: Vec::new(),
+                },
+                OutboundMode::Rule,
+            )
+            .await
+            .is_ok()
+    );
+    assert!(client.stop_core(1_000).await.is_ok());
+    {
+        let st = harness
+            .net_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(st.tun_rollbacks, 0);
+        assert!(!st.events.iter().any(|e| e == "tun.capture"));
+        assert_eq!(st.proxy_restores, 1);
+        assert_eq!(st.proxy_blind_clears, 0);
+    }
+
+    // 2. Proxy-only snapshot + explicit recover_network(force: true) must pass None to tun.rollback.
+    assert!(
+        client
+            .start_core(
+                harness.config_file.to_string_lossy().as_ref(),
+                None,
+                None,
+                InboundMode::SystemProxy {
+                    listen_addr: "127.0.0.1:7890".to_string(),
+                    bypass_list: Vec::new(),
+                },
+                OutboundMode::Rule,
+            )
+            .await
+            .is_ok()
+    );
+    let Ok(forced) = client.recover_network(true).await else {
+        panic!("recover_network(true) failed");
+    };
+    assert!(forced.recovered);
+    assert!(client.stop_core(1_000).await.is_ok());
+    {
+        let st = harness
+            .net_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            st.events
+                .iter()
+                .any(|e| e == "tun.rollback:blind:force=true"),
+            "expected blind TUN rollback on forced recovery, got {:?}",
+            st.events
+        );
+    }
+
+    // 3. Pure-TUN crash recovery must NOT blind-clear user system proxy.
+    let blind_before = harness
+        .net_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .proxy_blind_clears;
+    assert!(
+        client
+            .start_core(
+                harness.config_file.to_string_lossy().as_ref(),
+                None,
+                None,
+                InboundMode::Tun {
+                    interface_name: "tsubasax0".to_string(),
+                    mtu: 1500,
+                    strict_route: true,
+                    ipv6: false,
+                },
+                OutboundMode::Rule,
+            )
+            .await
+            .is_ok()
+    );
+    for _ in 0..2 {
+        let trigger = harness
+            .core_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .exit_triggers
+            .pop();
+        if let Some(tx) = trigger {
+            let _ = tx.send(CoreExitStatus {
+                code: Some(1),
+                detail: "tun crash".to_string(),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let Ok(after_crash) = client.get_status().await else {
+        panic!("get_status after tun crash failed");
+    };
+    assert_eq!(after_crash.core_state, CoreState::Failed);
+    {
+        let st = harness
+            .net_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            st.proxy_blind_clears, blind_before,
+            "pure-TUN crash recovery must not blind-clear user system proxy"
+        );
+        assert!(
+            st.events
+                .iter()
+                .any(|e| e == "tun.rollback:snap:force=true"),
+            "expected snapshot-backed forced TUN rollback, got {:?}",
+            st.events
+        );
+    }
 
     harness.finish().await;
 }

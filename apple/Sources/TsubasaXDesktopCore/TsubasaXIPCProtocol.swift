@@ -177,6 +177,16 @@ public enum IPCRequest: Encodable, Sendable, Equatable {
         }
     }
 
+    public var isSafeToRetryOnDisconnect: Bool {
+        switch self {
+        case .ping, .getStatus, .getControlAPICredentials, .stopCore:
+            return true
+        case .handshake, .startCore, .restartCore, .reloadConfig,
+             .setInboundMode, .setOutboundMode, .captureNetworkSnapshot, .recoverNetwork:
+            return false
+        }
+    }
+
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {

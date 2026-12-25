@@ -40,6 +40,28 @@ public enum TsubasaXIPCClientError: LocalizedError, Sendable {
             return false
         }
     }
+
+    public var isCoreAlreadyStopped: Bool {
+        switch self {
+        case let .protocolFailure(err):
+            return err.code == .invalidState && err.message.localizedCaseInsensitiveContains("already stopped")
+        default:
+            return false
+        }
+    }
+
+    public var isCoreAlreadyRunning: Bool {
+        switch self {
+        case let .protocolFailure(err):
+            return err.code == .invalidState && err.message.localizedCaseInsensitiveContains("already running")
+        default:
+            return false
+        }
+    }
+}
+
+private struct SendBeforeDeliveryError: Error {
+    let underlying: TsubasaXIPCClientError
 }
 
 // Persistent Unix Domain Socket IPC client built on Apple's event-driven Network.framework
@@ -214,12 +236,28 @@ public actor TsubasaXIPCClient {
         }
         do {
             return try await sendRawLocked(request)
-        } catch let err as TsubasaXIPCClientError where hadExistingConnection && request.isIdempotentRead {
+        } catch is SendBeforeDeliveryError where hadExistingConnection {
+            // Stale idle Unix socket failed before bytes were delivered (e.g. NWError 57);
+            // reconnect and retry once safely for any request type.
+            disconnect()
+            _ = try await connectAndHandshakeLocked()
+            do {
+                return try await sendRawLocked(request)
+            } catch let retryErr as SendBeforeDeliveryError {
+                throw retryErr.underlying
+            }
+        } catch let sendErr as SendBeforeDeliveryError {
+            throw sendErr.underlying
+        } catch let err as TsubasaXIPCClientError where hadExistingConnection && request.isSafeToRetryOnDisconnect {
             switch err {
             case .connectionClosed, .ioFailed:
                 disconnect()
                 _ = try await connectAndHandshakeLocked()
-                return try await sendRawLocked(request)
+                do {
+                    return try await sendRawLocked(request)
+                } catch let retryErr as SendBeforeDeliveryError {
+                    throw retryErr.underlying
+                }
             default:
                 throw err
             }
@@ -262,6 +300,9 @@ extension TsubasaXIPCClient {
             }
             lastHandshake = ack
             return ack
+        } catch let sendErr as SendBeforeDeliveryError {
+            disconnect()
+            throw sendErr.underlying
         } catch {
             disconnect()
             throw error
@@ -392,7 +433,11 @@ extension TsubasaXIPCClient {
                 conn.send(content: frame, completion: .contentProcessed { sendErr in
                     if let sendErr {
                         timer.cancel()
-                        gate.resume(throwing: TsubasaXIPCClientError.ioFailed(sendErr.localizedDescription))
+                        gate.resume(
+                            throwing: SendBeforeDeliveryError(
+                                underlying: .ioFailed(sendErr.localizedDescription)
+                            )
+                        )
                         return
                     }
                     Self.receiveExact(conn: conn, count: TsubasaXIPCConstants.frameHeaderLength) { headerResult in

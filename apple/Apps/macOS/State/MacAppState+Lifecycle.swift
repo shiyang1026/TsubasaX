@@ -39,13 +39,41 @@ extension MacAppState {
             let baseConfigURL = try renderCoreBaseConfigFile(forPrivilegedDaemon: isDaemon)
             let ipcInbound = desiredIPCInboundMode(override: targetInbound)
             let ipcOutbound = IPCOutboundMode(outboundMode: config.settings.outboundMode)
-            _ = try await conn.client.startCore(
-                configPath: baseConfigURL.path,
-                workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
-                tempDir: isDaemon ? nil : paths.userTempDirectory.path,
-                inboundMode: ipcInbound,
-                outboundMode: ipcOutbound
-            )
+
+            let existingStatus = try? await conn.client.getStatus()
+            if existingStatus?.coreState == .running {
+                if existingStatus?.inboundMode == ipcInbound {
+                    _ = try await conn.client.restartCore(
+                        configPath: baseConfigURL.path,
+                        workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
+                        tempDir: isDaemon ? nil : paths.userTempDirectory.path
+                    )
+                    if existingStatus?.outboundMode != ipcOutbound {
+                        _ = try? await conn.client.setOutboundMode(ipcOutbound)
+                    }
+                } else {
+                    do {
+                        _ = try await conn.client.stopCore()
+                    } catch let stopErr as TsubasaXIPCClientError where stopErr.isCoreAlreadyStopped {
+                        // Already stopped between status probe and stopCore.
+                    }
+                    _ = try await conn.client.startCore(
+                        configPath: baseConfigURL.path,
+                        workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
+                        tempDir: isDaemon ? nil : paths.userTempDirectory.path,
+                        inboundMode: ipcInbound,
+                        outboundMode: ipcOutbound
+                    )
+                }
+            } else {
+                _ = try await conn.client.startCore(
+                    configPath: baseConfigURL.path,
+                    workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
+                    tempDir: isDaemon ? nil : paths.userTempDirectory.path,
+                    inboundMode: ipcInbound,
+                    outboundMode: ipcOutbound
+                )
+            }
 
             try? AtomicFileStore.encodeAndWriteAtomic(config, to: paths.lastGoodConfigURL)
             connectedSince = Date()
@@ -53,8 +81,20 @@ extension MacAppState {
             recordAppLog(level: "info", message: "代理已启动（模式：\(targetInbound.rawValue)）")
             showToast("代理已启动", style: .success)
         } catch {
-            cleanupRenderedCoreBaseConfig()
-            lifecycleState = .disconnected
+            var liveStatus: HelperStatus?
+            if let liveClient = await resolveLiveHelperClient() {
+                liveStatus = await syncFromHelperStatus(client: liveClient)
+            }
+            let backendStillActive = switch liveStatus?.coreState {
+            case .running, .starting, .stopping:
+                true
+            default:
+                false
+            }
+            if !backendStillActive {
+                cleanupRenderedCoreBaseConfig()
+                lifecycleState = .disconnected
+            }
             handleLifecycleError(error, requestedMode: targetInbound)
         }
     }
@@ -67,8 +107,24 @@ extension MacAppState {
 
         stopAllLiveSubscriptions()
         if let client = await resolveLiveHelperClient() {
-            _ = try? await client.stopCore()
-            helperStatus = try? await client.getStatus()
+            do {
+                _ = try await client.stopCore()
+                helperStatus = try? await client.getStatus()
+            } catch let ipcErr as TsubasaXIPCClientError where ipcErr.isCoreAlreadyStopped {
+                helperStatus = try? await client.getStatus()
+            } catch {
+                let liveStatus = await syncFromHelperStatus(client: client)
+                if liveStatus?.coreState == .stopped || liveStatus?.coreState == .failed {
+                    // Backend finished stopping despite transport error; proceed to clean disconnect.
+                } else {
+                    if lifecycleState == .disconnecting, liveStatus?.coreState != .stopping {
+                        lifecycleState = .connected
+                        reconcileLiveSubscriptions()
+                    }
+                    presentError(error, context: "停止代理失败")
+                    return
+                }
+            }
         }
         cleanupRenderedCoreBaseConfig()
 
@@ -343,7 +399,8 @@ extension MacAppState {
         }
     }
 
-    func syncFromHelperStatus(client: TsubasaXIPCClient) async {
+    @discardableResult
+    func syncFromHelperStatus(client: TsubasaXIPCClient) async -> HelperStatus? {
         do {
             let status = try await client.getStatus()
             helperStatus = status
@@ -374,8 +431,10 @@ extension MacAppState {
                     recordAppLog(level: "error", message: err)
                 }
             }
+            return status
         } catch {
             recordAppLog(level: "warn", message: "同步 Helper 状态失败：\(error.localizedDescription)")
+            return nil
         }
     }
 

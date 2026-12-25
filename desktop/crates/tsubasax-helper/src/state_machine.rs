@@ -21,7 +21,9 @@ use crate::core_supervisor::{
     ProcessCoreBackend,
 };
 use crate::error::HelperError;
-use crate::platform::{PlatformBackends, TunPrepareSpec, UserContext};
+use crate::platform::{
+    PlatformBackends, SystemProxySnapshot, TunNetworkSnapshot, TunPrepareSpec, UserContext,
+};
 use crate::port_allocator::{PortAllocator, SystemPortProbe};
 use crate::security::{
     BinaryVerifier, DefaultBinaryVerifier, PathPolicy, generate_bearer_token, generate_snapshot_id,
@@ -43,6 +45,17 @@ const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_GRACEFUL_STOP_MS: u64 = 5_000;
 const ACTIVE_CONFIG_FILE: &str = "active-core-config.json";
 const CANDIDATE_CHECK_CONFIG_FILE: &str = "candidate-check-config.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackScope {
+    /// Normal stop or start/restart failure: roll back only subsystems captured/touched by the snapshot.
+    SnapshotOnly,
+    /// Crash-budget or dirty-snapshot self-heal: keep system proxy scoped to snapshot (never blind-clear
+    /// user proxies on a pure-TUN snapshot), but pass `force = true` when rolling back a TUN snapshot.
+    SnapshotForceTun,
+    /// Explicit `recover_network(force: true)` or corrupted/missing snapshot: blind-clear all subsystems.
+    BlindAll,
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -254,7 +267,7 @@ impl HelperRuntime {
                 );
                 self.cleanup_orphaned_core_process(&dirty_snapshot);
                 let report = self
-                    .execute_rollback_locked(Some(dirty_snapshot), true)
+                    .execute_rollback_locked(Some(dirty_snapshot), RollbackScope::SnapshotForceTun)
                     .await;
                 let summary = format_recovery_summary("startup_self_heal", &report);
                 {
@@ -270,7 +283,9 @@ impl HelperRuntime {
                     err = %err,
                     "network snapshot file was corrupted; executing forced blind network cleanup"
                 );
-                let mut report = self.execute_rollback_locked(None, true).await;
+                let mut report = self
+                    .execute_rollback_locked(None, RollbackScope::BlindAll)
+                    .await;
                 report.warnings.push(err.to_string());
                 let _ = self.snapshot_store.remove();
                 let summary = format_recovery_summary("startup_corrupt_recovery", &report);
@@ -311,7 +326,9 @@ impl HelperRuntime {
             state.core_state = CoreState::Stopped;
             state.snapshot.take()
         };
-        let report = self.execute_rollback_locked(snapshot, false).await;
+        let report = self
+            .execute_rollback_locked(snapshot, RollbackScope::SnapshotOnly)
+            .await;
         let summary = format_recovery_summary("graceful_shutdown", &report);
         let mut state = self.state.lock().await;
         state.inbound_mode = InboundMode::Off;
@@ -593,7 +610,9 @@ impl HelperRuntime {
 
         let snapshot = { self.state.lock().await.snapshot.take() };
         if snapshot.is_some() {
-            let report = self.execute_rollback_locked(snapshot, false).await;
+            let report = self
+                .execute_rollback_locked(snapshot, RollbackScope::SnapshotOnly)
+                .await;
             let mut state = self.state.lock().await;
             state.last_recovery_summary = Some(format_recovery_summary("stop_core", &report));
         }
@@ -1063,7 +1082,12 @@ impl HelperRuntime {
             });
         }
 
-        let report = self.execute_rollback_locked(snapshot, force).await;
+        let scope = if force {
+            RollbackScope::BlindAll
+        } else {
+            RollbackScope::SnapshotOnly
+        };
+        let report = self.execute_rollback_locked(snapshot, scope).await;
         let mut state = self.state.lock().await;
         if report.recovered {
             state.inbound_mode = InboundMode::Off;
@@ -1491,7 +1515,12 @@ impl HelperRuntime {
         self.stop_active_core_locked(Duration::from_millis(DEFAULT_GRACEFUL_STOP_MS))
             .await;
         let snap = { self.state.lock().await.snapshot.take() };
-        let report = self.execute_rollback_locked(snap, true).await;
+        let scope = if snap.is_some() {
+            RollbackScope::SnapshotForceTun
+        } else {
+            RollbackScope::BlindAll
+        };
+        let report = self.execute_rollback_locked(snap, scope).await;
 
         let mut state = self.state.lock().await;
         state.core_state = CoreState::Failed;
@@ -1511,7 +1540,9 @@ impl HelperRuntime {
             .await;
         let snap = { self.state.lock().await.snapshot.take() };
         let summary = if snap.is_some() {
-            let report = self.execute_rollback_locked(snap, false).await;
+            let report = self
+                .execute_rollback_locked(snap, RollbackScope::SnapshotOnly)
+                .await;
             Some(format_recovery_summary(event_name, &report))
         } else {
             None
@@ -1541,7 +1572,9 @@ impl HelperRuntime {
         self.stop_active_core_locked(Duration::from_millis(DEFAULT_GRACEFUL_STOP_MS))
             .await;
         let snap = { self.state.lock().await.snapshot.take() };
-        let report = self.execute_rollback_locked(snap, false).await;
+        let report = self
+            .execute_rollback_locked(snap, RollbackScope::SnapshotOnly)
+            .await;
 
         let mut state = self.state.lock().await;
         state.core_state = CoreState::Stopped;
@@ -1583,11 +1616,36 @@ impl HelperRuntime {
         user: &UserContext,
         inbound_mode: &InboundMode,
     ) -> Result<(), HelperError> {
-        let has_snapshot = { self.state.lock().await.snapshot.is_some() };
-        if !has_snapshot {
+        let needs_system_proxy = matches!(inbound_mode, InboundMode::SystemProxy { .. });
+        let needs_tun = matches!(inbound_mode, InboundMode::Tun { .. });
+
+        let existing = { self.state.lock().await.snapshot.clone() };
+        let Some(mut snap) = existing else {
             let _ = self
-                .capture_and_persist_snapshot_locked(user, inbound_mode)
+                .capture_snapshot_for_scope_locked(
+                    user,
+                    inbound_mode,
+                    needs_system_proxy,
+                    needs_tun,
+                )
                 .await?;
+            return Ok(());
+        };
+
+        let mut updated = false;
+        if needs_system_proxy && !snap.system_proxy.captured {
+            snap.system_proxy = self.backends.system_proxy.capture(user)?;
+            updated = true;
+        }
+        if needs_tun && !snap.tun_network.has_dns && !snap.tun_network.has_routes {
+            snap.tun_network = self.backends.tun_network.capture()?;
+            updated = true;
+        }
+        if updated {
+            self.snapshot_store.save_atomic(&snap)?;
+            let mut state = self.state.lock().await;
+            state.snapshot = Some(snap);
+            self.sync_view_from_state(&state).await;
         }
         Ok(())
     }
@@ -1597,8 +1655,27 @@ impl HelperRuntime {
         user: &UserContext,
         inbound_mode: &InboundMode,
     ) -> Result<PersistedNetworkSnapshot, HelperError> {
-        let system_proxy = self.backends.system_proxy.capture(user)?;
-        let tun_network = self.backends.tun_network.capture()?;
+        self.capture_snapshot_for_scope_locked(user, inbound_mode, true, true)
+            .await
+    }
+
+    async fn capture_snapshot_for_scope_locked(
+        &self,
+        user: &UserContext,
+        inbound_mode: &InboundMode,
+        capture_system_proxy: bool,
+        capture_tun_network: bool,
+    ) -> Result<PersistedNetworkSnapshot, HelperError> {
+        let system_proxy = if capture_system_proxy {
+            self.backends.system_proxy.capture(user)?
+        } else {
+            SystemProxySnapshot::default()
+        };
+        let tun_network = if capture_tun_network {
+            self.backends.tun_network.capture()?
+        } else {
+            TunNetworkSnapshot::default()
+        };
         let snapshot_id = generate_snapshot_id()?;
         let (core_pid, core_binary_name) = {
             let state = self.state.lock().await;
@@ -1639,37 +1716,25 @@ impl HelperRuntime {
         Ok(())
     }
 
-    async fn execute_rollback_locked(
+    fn rollback_system_proxy_for_scope(
         &self,
-        snapshot: Option<PersistedNetworkSnapshot>,
-        force: bool,
-    ) -> RecoveryReport {
-        let mut restored_items = Vec::new();
-        let mut warnings = Vec::new();
+        snapshot: Option<&PersistedNetworkSnapshot>,
+        blind_all: bool,
+        target_user: &UserContext,
+        restored_items: &mut Vec<RecoveryItem>,
+        warnings: &mut Vec<String>,
+    ) -> bool {
         let mut had_failure = false;
-
-        let target_user = { self.state.lock().await.target_user.clone() };
-
-        if let Some(snap) = &snapshot {
-            if snap.system_proxy.captured {
-                match self.backends.system_proxy.restore(&snap.system_proxy) {
-                    Ok(()) => restored_items.push(RecoveryItem::SystemProxy),
-                    Err(err) => {
-                        had_failure = true;
-                        warnings.push(format!("system proxy restore failed: {err}"));
-                    }
-                }
-            } else if force {
-                match self.backends.system_proxy.clear_blind(&target_user) {
-                    Ok(()) => restored_items.push(RecoveryItem::SystemProxy),
-                    Err(err) => {
-                        had_failure = true;
-                        warnings.push(format!("blind system proxy clear failed: {err}"));
-                    }
+        if let Some(snap) = snapshot.filter(|s| s.system_proxy.captured) {
+            match self.backends.system_proxy.restore(&snap.system_proxy) {
+                Ok(()) => restored_items.push(RecoveryItem::SystemProxy),
+                Err(err) => {
+                    had_failure = true;
+                    warnings.push(format!("system proxy restore failed: {err}"));
                 }
             }
-        } else if force {
-            match self.backends.system_proxy.clear_blind(&target_user) {
+        } else if blind_all {
+            match self.backends.system_proxy.clear_blind(target_user) {
                 Ok(()) => restored_items.push(RecoveryItem::SystemProxy),
                 Err(err) => {
                     had_failure = true;
@@ -1677,30 +1742,70 @@ impl HelperRuntime {
                 }
             }
         }
+        had_failure
+    }
 
-        let tun_snap = snapshot.as_ref().map(|s| &s.tun_network);
-        match self.backends.tun_network.rollback(tun_snap, force) {
-            Ok(tun_report) => {
-                if tun_report.restored_dns {
-                    restored_items.push(RecoveryItem::Dns);
+    async fn execute_rollback_locked(
+        &self,
+        snapshot: Option<PersistedNetworkSnapshot>,
+        scope: RollbackScope,
+    ) -> RecoveryReport {
+        let mut restored_items = Vec::new();
+        let mut warnings = Vec::new();
+        let blind_all = scope == RollbackScope::BlindAll;
+
+        let target_user = { self.state.lock().await.target_user.clone() };
+        let mut had_failure = self.rollback_system_proxy_for_scope(
+            snapshot.as_ref(),
+            blind_all,
+            &target_user,
+            &mut restored_items,
+            &mut warnings,
+        );
+
+        let snapshot_touched_tun = snapshot.as_ref().is_some_and(|s| {
+            s.tun_network.has_dns
+                || s.tun_network.has_routes
+                || s.tun_network.tun_interface_name.is_some()
+                || !s.tun_network.firewall_rule_names.is_empty()
+                || matches!(s.active_inbound_mode, InboundMode::Tun { .. })
+        });
+        let should_rollback_tun = blind_all || snapshot_touched_tun;
+        if should_rollback_tun {
+            // Pass `None` when a proxy-only snapshot is rolled back under `BlindAll` so backends
+            // execute their full blind DNS/route cleanup instead of iterating an empty snapshot.
+            let tun_snap = if snapshot_touched_tun {
+                snapshot.as_ref().map(|s| &s.tun_network)
+            } else {
+                None
+            };
+            let force_tun = matches!(
+                scope,
+                RollbackScope::BlindAll | RollbackScope::SnapshotForceTun
+            );
+            match self.backends.tun_network.rollback(tun_snap, force_tun) {
+                Ok(tun_report) => {
+                    if tun_report.restored_dns {
+                        restored_items.push(RecoveryItem::Dns);
+                    }
+                    if tun_report.restored_routes {
+                        restored_items.push(RecoveryItem::Routes);
+                    }
+                    if tun_report.removed_firewall {
+                        restored_items.push(RecoveryItem::Firewall);
+                    }
+                    if tun_report.removed_tun {
+                        restored_items.push(RecoveryItem::TunInterface);
+                    }
+                    if !tun_report.warnings.is_empty() {
+                        had_failure = true;
+                        warnings.extend(tun_report.warnings);
+                    }
                 }
-                if tun_report.restored_routes {
-                    restored_items.push(RecoveryItem::Routes);
-                }
-                if tun_report.removed_firewall {
-                    restored_items.push(RecoveryItem::Firewall);
-                }
-                if tun_report.removed_tun {
-                    restored_items.push(RecoveryItem::TunInterface);
-                }
-                if !tun_report.warnings.is_empty() {
+                Err(err) => {
                     had_failure = true;
-                    warnings.extend(tun_report.warnings);
+                    warnings.push(format!("TUN/network rollback failed: {err}"));
                 }
-            }
-            Err(err) => {
-                had_failure = true;
-                warnings.push(format!("TUN/network rollback failed: {err}"));
             }
         }
 
@@ -1718,7 +1823,8 @@ impl HelperRuntime {
 
         tracing::info!(
             event = "network_recovered",
-            force = force,
+            scope = ?scope,
+            force = blind_all,
             recovered = !had_failure,
             restored_count = restored_items.len(),
             warning_count = warnings.len(),

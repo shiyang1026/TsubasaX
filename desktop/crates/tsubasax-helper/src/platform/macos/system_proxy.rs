@@ -11,28 +11,41 @@ pub struct MacosSystemProxyBackend;
 impl SystemProxyBackend for MacosSystemProxyBackend {
     fn capture(&self, _user: &UserContext) -> Result<SystemProxySnapshot, HelperError> {
         let services = list_active_network_services()?;
-        let mut captured_services = Vec::with_capacity(services.len());
-        for service in services {
-            let (web_enabled, web_server, web_port) = query_proxy_state(&service, "-getwebproxy");
-            let (secure_enabled, secure_server, secure_port) =
-                query_proxy_state(&service, "-getsecurewebproxy");
-            let (socks_enabled, socks_server, socks_port) =
-                query_proxy_state(&service, "-getsocksfirewallproxy");
-            let bypass_domains = query_bypass_domains(&service);
-            captured_services.push(MacServiceProxySnapshot {
-                service_name: service,
-                http_enabled: web_enabled,
-                http_server: web_server,
-                http_port: web_port,
-                https_enabled: secure_enabled,
-                https_server: secure_server,
-                https_port: secure_port,
-                socks_enabled,
-                socks_server,
-                socks_port,
-                bypass_domains,
-            });
-        }
+        // Query all macOS network services concurrently; each read-only `networksetup`
+        // subprocess otherwise adds ~100 ms sequentially per interface.
+        let captured_services: Vec<MacServiceProxySnapshot> = std::thread::scope(|scope| {
+            let handles: Vec<_> = services
+                .into_iter()
+                .map(|service| {
+                    scope.spawn(move || {
+                        let (web_enabled, web_server, web_port) =
+                            query_proxy_state(&service, "-getwebproxy");
+                        let (secure_enabled, secure_server, secure_port) =
+                            query_proxy_state(&service, "-getsecurewebproxy");
+                        let (socks_enabled, socks_server, socks_port) =
+                            query_proxy_state(&service, "-getsocksfirewallproxy");
+                        let bypass_domains = query_bypass_domains(&service);
+                        MacServiceProxySnapshot {
+                            service_name: service,
+                            http_enabled: web_enabled,
+                            http_server: web_server,
+                            http_port: web_port,
+                            https_enabled: secure_enabled,
+                            https_server: secure_server,
+                            https_port: secure_port,
+                            socks_enabled,
+                            socks_server,
+                            socks_port,
+                            bypass_domains,
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        });
 
         Ok(SystemProxySnapshot {
             captured: true,
@@ -207,12 +220,11 @@ fn apply_to_service(
     port: &str,
     bypass_list: &[String],
 ) -> Result<(), HelperError> {
+    // macOS `networksetup -set*proxy` already enables each proxy on commit, avoiding
+    // three redundant `SCPreferencesCommitChanges` round-trips per interface.
     run_networksetup(&["-setwebproxy", service, host, port])?;
-    run_networksetup(&["-setwebproxystate", service, "on"])?;
     run_networksetup(&["-setsecurewebproxy", service, host, port])?;
-    run_networksetup(&["-setsecurewebproxystate", service, "on"])?;
     run_networksetup(&["-setsocksfirewallproxy", service, host, port])?;
-    run_networksetup(&["-setsocksfirewallproxystate", service, "on"])?;
 
     let mut bypass_args: Vec<&str> = vec!["-setproxybypassdomains", service];
     if bypass_list.is_empty() {
@@ -229,7 +241,6 @@ fn restore_service(svc: &MacServiceProxySnapshot) -> Result<(), HelperError> {
     if svc.http_enabled && !svc.http_server.is_empty() && svc.http_port > 0 {
         let port = svc.http_port.to_string();
         run_networksetup(&["-setwebproxy", &svc.service_name, &svc.http_server, &port])?;
-        run_networksetup(&["-setwebproxystate", &svc.service_name, "on"])?;
     } else {
         run_networksetup(&["-setwebproxystate", &svc.service_name, "off"])?;
     }
@@ -241,7 +252,6 @@ fn restore_service(svc: &MacServiceProxySnapshot) -> Result<(), HelperError> {
             &svc.https_server,
             &port,
         ])?;
-        run_networksetup(&["-setsecurewebproxystate", &svc.service_name, "on"])?;
     } else {
         run_networksetup(&["-setsecurewebproxystate", &svc.service_name, "off"])?;
     }
@@ -253,7 +263,6 @@ fn restore_service(svc: &MacServiceProxySnapshot) -> Result<(), HelperError> {
             &svc.socks_server,
             &port,
         ])?;
-        run_networksetup(&["-setsocksfirewallproxystate", &svc.service_name, "on"])?;
     } else {
         run_networksetup(&["-setsocksfirewallproxystate", &svc.service_name, "off"])?;
     }

@@ -129,8 +129,8 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemDefaultIdleTimeout, rc.idleTimeout)
 		assert.Equal(t, lowMemDefaultKeepalive, rc.keepalive)
 		assert.Equal(t, time.Duration(0), rc.hop)
-		assert.Equal(t, uint64(3<<20), rc.streamWindow)
-		assert.Equal(t, uint64(6<<20), rc.connWindow)
+		assert.Equal(t, uint64(2<<20), rc.streamWindow)
+		assert.Equal(t, uint64(4<<20), rc.connWindow)
 		assert.Equal(t, 64<<10, rc.streamSendBuffer)
 	})
 
@@ -222,8 +222,8 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemMaxIdleTimeout, rc.idleTimeout)
 		assert.Equal(t, lowMemMinKeepalive, rc.keepalive)
 		assert.Equal(t, lowMemMinHop, rc.hop)
-		assert.Equal(t, uint64(4<<20), rc.streamWindow)
-		assert.Equal(t, uint64(8<<20), rc.connWindow)
+		assert.Equal(t, uint64(3<<20), rc.streamWindow)
+		assert.Equal(t, uint64(5<<20), rc.connWindow)
 		assert.Equal(t, 128<<10, rc.streamSendBuffer)
 
 		clampedFields := make(map[string]bool, len(warnings))
@@ -242,22 +242,22 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		rcDefault, warningsDefault, err := resolveOptions(Options{
 			Server:     "198.51.100.10:15300",
 			PSK:        pskHex,
-			ConnWindow: 2 << 20,
+			ConnWindow: 1 << 20,
 		})
 		require.NoError(t, err)
 		assert.Empty(t, warningsDefault)
-		assert.Equal(t, uint64(2<<20), rcDefault.connWindow)
-		assert.Equal(t, uint64(2<<20), rcDefault.streamWindow)
+		assert.Equal(t, uint64(1<<20), rcDefault.connWindow)
+		assert.Equal(t, uint64(1<<20), rcDefault.streamWindow)
 
 		rcMaxStream, warningsMaxStream, err := resolveOptions(Options{
 			Server:       "198.51.100.10:15300",
 			PSK:          pskHex,
-			StreamWindow: 4 << 20,
+			StreamWindow: 3 << 20,
 		})
 		require.NoError(t, err)
 		assert.Empty(t, warningsMaxStream)
-		assert.Equal(t, uint64(4<<20), rcMaxStream.streamWindow)
-		assert.Equal(t, uint64(6<<20), rcMaxStream.connWindow)
+		assert.Equal(t, uint64(3<<20), rcMaxStream.streamWindow)
+		assert.Equal(t, uint64(4<<20), rcMaxStream.connWindow)
 
 		rcExplicit, warningsExplicit, err := resolveOptions(Options{
 			Server:       "198.51.100.10:15300",

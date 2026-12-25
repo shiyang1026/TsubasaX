@@ -46,13 +46,14 @@ const (
 	TransportFakeTCP     = "faketcp"
 	TransportFakeTCPAuto = "faketcp-auto"
 
-	// Upstream stripe.go bounds receive store at recvCap = 2*ConnWindow + 4 MiB; 6 MiB ConnWindow
-	// (recvCap = 16 MiB) and 3 MiB StreamWindow leave headroom below GOMEMLIMIT=26 MiB during
-	// concurrent iOS Speedtest sessions while improving single-stream loss-recovery throughput.
-	lowMemDefaultStreamWindow     uint64        = 3 << 20
-	lowMemMaxStreamWindow         uint64        = 4 << 20
-	lowMemDefaultConnWindow       uint64        = 6 << 20
-	lowMemMaxConnWindow           uint64        = 8 << 20
+	// Upstream v1.312.25 bounds receive store at recvCap = 2*ConnWindow + 4 MiB and adds an
+	// inbound queue c.in capped at 1*ConnWindow (total 3*ConnWindow + 4 MiB). 4 MiB ConnWindow
+	// (16 MiB total receive budget, ~178 Mbps at 180 ms RTT) and 2 MiB StreamWindow restore
+	// headroom below GOMEMLIMIT=26 MiB and the 50 MiB iOS NE Jetsam ceiling during multi-stream Speedtest.
+	lowMemDefaultStreamWindow     uint64        = 2 << 20
+	lowMemMaxStreamWindow         uint64        = 3 << 20
+	lowMemDefaultConnWindow       uint64        = 4 << 20
+	lowMemMaxConnWindow           uint64        = 5 << 20
 	lowMemDefaultStreamSendBuffer int           = 64 << 10
 	lowMemMaxStreamSendBuffer     int           = 128 << 10
 	lowMemMaxPaths                int           = 4
@@ -681,7 +682,7 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 				Field:     "conn_window",
 				Requested: rc.connWindow,
 				Applied:   lowMemMaxConnWindow,
-				Reason:    "bound stripe receiver cap (2*conn_window + 4 MiB) in low-memory mode",
+				Reason:    "bound stream receive budget (3*conn_window + 4 MiB) in low-memory mode",
 			})
 			rc.connWindow = lowMemMaxConnWindow
 		}

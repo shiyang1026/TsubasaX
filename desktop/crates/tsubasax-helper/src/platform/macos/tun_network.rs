@@ -15,15 +15,27 @@ pub struct MacosTunNetworkBackend;
 impl TunNetworkBackend for MacosTunNetworkBackend {
     fn capture(&self) -> Result<TunNetworkSnapshot, HelperError> {
         let services = list_active_network_services().unwrap_or_default();
-        let mut dns_services = Vec::with_capacity(services.len());
-        for service in services {
-            let servers = query_dns_servers(&service);
-            dns_services.push(MacServiceDnsSnapshot {
-                service_name: service,
-                dns_servers: servers,
-            });
-        }
-        let default_gateway = query_default_gateway();
+        let (dns_services, default_gateway) = std::thread::scope(|scope| {
+            let gw_handle = scope.spawn(query_default_gateway);
+            let handles: Vec<_> = services
+                .into_iter()
+                .map(|service| {
+                    scope.spawn(move || {
+                        let servers = query_dns_servers(&service);
+                        MacServiceDnsSnapshot {
+                            service_name: service,
+                            dns_servers: servers,
+                        }
+                    })
+                })
+                .collect();
+            let dns_services = handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect();
+            let default_gateway = gw_handle.join().ok().flatten();
+            (dns_services, default_gateway)
+        });
         Ok(TunNetworkSnapshot {
             has_dns: true,
             has_routes: true,
