@@ -1,766 +1,1602 @@
+use std::time::Duration;
+
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::chart::AreaChart;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, h_flex, v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, img, px,
+    Anchor, AnyElement, Background, BoxShadow, ClipboardItem, Context, Div, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, img, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder as _, px, relative,
 };
+use url::Url;
 
-use crate::i18n::{
-    TextKey, format_bytes, format_latency, format_percent, format_speed, format_uptime,
-    split_speed, t,
+use crate::control_api::OutboundTelemetry;
+use crate::i18n::{TextKey, t};
+use crate::ipc_bridge::UiConnectionState;
+use crate::model::{
+    GROUP_AI, GROUP_DEFAULT, GROUP_DIRECT_CN, LatencyTier, SubscriptionSource, UiInboundMode,
+    UiOutboundMode, classify_latency,
 };
-use crate::model::{LatencyTier, UiInboundMode, UiOutboundMode, classify_latency};
-use crate::runtime::{TrafficSample, UiCommand};
-use crate::service_probe::ServiceProbeStatus;
+use crate::presentation::{
+    ChannelIndicator, LastSessionSummary, display_outbound_tag, format_clock, format_si_bytes,
+    format_si_rate, is_valid_http_url, resolve_group_members, resolve_group_selection,
+    resolve_member_chain, resolve_member_delay, split_si_rate,
+};
+use crate::runtime::{RuntimeSnapshot, UiCommand};
+use crate::service_probe::{ServiceProbeResult, ServiceProbeStatus};
+use crate::tsubasa_uri::parse_subscription_body;
 use crate::ui::components::{
-    bento_card, circular_flag, icon_badge, micro_pill, page_header, pill_bar_shell,
-    pill_segment_el, status_dot,
+    capability_tag, card_header, latency_display, metric, status_dot, surface_card,
 };
-use crate::ui::theme;
+use crate::ui::theme::{self, Palette, TextRole, layout, text_size};
 use crate::ui::{NavPage, TsubasaXAppView};
+
+const OSCILLOSCOPE_SLOTS: usize = 60;
+const OSCILLOSCOPE_HEIGHT: f32 = 98.0;
+const OSCILLOSCOPE_MID_Y: f32 = 55.0;
+const OSCILLOSCOPE_TOP_SPAN: f32 = OSCILLOSCOPE_MID_Y - 4.0;
+const OSCILLOSCOPE_BOTTOM_SPAN: f32 = OSCILLOSCOPE_HEIGHT - OSCILLOSCOPE_MID_Y - 4.0;
+const OSCILLOSCOPE_MIN_PEAK_BPS: f64 = 4096.0;
+
+pub fn render_toolbar(
+    view: &TsubasaXAppView,
+    _window: &mut Window,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Option<AnyElement> {
+    if should_show_welcome(view) {
+        return None;
+    }
+    let lang = view.snapshot.config.settings.language;
+    let is_busy = view.snapshot.busy_message.is_some();
+    let selected = match view.snapshot.config.settings.outbound_mode {
+        UiOutboundMode::Rule => 0,
+        UiOutboundMode::Global => 1,
+        UiOutboundMode::Direct => 2,
+    };
+
+    Some(
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                TabBar::new("overview-outbound-mode")
+                    .segmented()
+                    .with_size(Size::Small)
+                    .selected_index(selected)
+                    .on_click(cx.listener(|this, idx: &usize, _, _| {
+                        let mode = match *idx {
+                            1 => UiOutboundMode::Global,
+                            2 => UiOutboundMode::Direct,
+                            _ => UiOutboundMode::Rule,
+                        };
+                        this.controller.send(UiCommand::SetOutboundMode(mode));
+                    }))
+                    .child(Tab::new().label(t(lang, TextKey::OutboundRule)))
+                    .child(Tab::new().label(t(lang, TextKey::OutboundGlobal)))
+                    .child(Tab::new().label(t(lang, TextKey::OutboundDirect))),
+            )
+            .child(
+                Button::new("overview-refresh-subs")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .disabled(is_busy)
+                    .icon(LucideIcon::RefreshCw)
+                    .tooltip("刷新订阅 (Ctrl+R)")
+                    .accessibility_label("刷新订阅")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.request_refresh_subscriptions(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("overview-repair-network")
+                    .ghost()
+                    .with_size(Size::Small)
+                    .icon(LucideIcon::Wrench)
+                    .tooltip("修复网络 (Ctrl+Shift+F)")
+                    .accessibility_label("修复网络")
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.controller.send(UiCommand::RepairNetwork);
+                    })),
+            )
+            .into_any_element(),
+    )
+}
 
 pub fn render_dashboard(
     view: &TsubasaXAppView,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut Context<TsubasaXAppView>,
 ) -> impl IntoElement {
     let snap = &view.snapshot;
-    let lang = snap.config.settings.language;
-    let has_nodes = snap.config.has_nodes();
+    if should_show_welcome(view) {
+        return render_welcome_card(view, cx).into_any_element();
+    }
 
-    let actions = h_flex()
+    let top_row = h_flex()
+        .w_full()
+        .items_stretch()
+        .gap(layout::SECTION_GAP)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(render_status_control_card(view, cx)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(render_route_topology_card(view, cx)),
+        );
+
+    let activity_row = if !snap.proxy_running
+        && let Some(summary) = snap.last_session.as_ref()
+    {
+        render_last_session_card(summary, cx).into_any_element()
+    } else {
+        render_activity_pulse_card(view, cx).into_any_element()
+    };
+
+    let bottom_row = h_flex()
+        .w_full()
+        .items_stretch()
+        .gap(layout::SECTION_GAP)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(render_quick_outbound_card(view, cx)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(render_local_access_card(view, cx)),
+        );
+
+    v_flex()
+        .w_full()
+        .gap(layout::SECTION_GAP)
+        .child(top_row)
+        .child(activity_row)
+        .child(bottom_row)
+        .child(render_service_status_card(view, cx))
+        .into_any_element()
+}
+
+fn should_show_welcome(view: &TsubasaXAppView) -> bool {
+    !view.welcome_dismissed
+        && !view.snapshot.config.has_nodes()
+        && view.snapshot.config.subscriptions.is_empty()
+}
+
+impl TsubasaXAppView {
+    fn paste_into_welcome_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            Self::notify_warning("剪贴板为空", window, cx);
+            return;
+        };
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            Self::notify_warning("剪贴板为空", window, cx);
+            return;
+        }
+        self.welcome_input
+            .update(cx, |input, cx| input.set_value(trimmed, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_welcome_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.busy_message.is_some() {
+            return;
+        }
+        let raw = self.welcome_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Self::notify_warning("请输入订阅链接或 tsubasa:// 节点", window, cx);
+            return;
+        }
+
+        if starts_with_http_scheme(trimmed) {
+            if !is_valid_http_url(trimmed) {
+                self.push_toast(false, "请输入有效的 http 或 https 订阅地址", window, cx);
+                return;
+            }
+            let name = Url::parse(trimmed)
+                .ok()
+                .and_then(|u| u.host_str().map(ToString::to_string))
+                .filter(|host| !host.is_empty())
+                .unwrap_or_else(|| "新建订阅".to_string());
+            let source = SubscriptionSource::new(name, trimmed.to_string());
+            self.controller.send(UiCommand::AddSubscription {
+                source,
+                refresh_now: true,
+            });
+            self.welcome_input
+                .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+            cx.notify();
+            return;
+        }
+
+        match parse_subscription_body(trimmed.as_bytes()) {
+            Ok(nodes) => {
+                let count = nodes.len();
+                self.controller.send(UiCommand::AddNodes(nodes));
+                self.welcome_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                self.push_toast(true, &format!("已导入 {count} 个节点"), window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.push_toast(false, &format!("导入失败：{err}"), window, cx);
+            }
+        }
+    }
+}
+
+fn starts_with_http_scheme(raw: &str) -> bool {
+    raw.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || raw
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn render_welcome_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let pal = theme::palette(cx);
+    let is_busy = view.snapshot.busy_message.is_some();
+    let input_empty = view.welcome_input.read(cx).value().trim().is_empty();
+
+    let header = v_flex()
+        .w_full()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            img("brand/tsubasax-icon.png")
+                .size(px(56.0))
+                .rounded(px(13.0)),
+        )
+        .child(
+            div()
+                .text_size(text_size(TextRole::Metric))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_primary)
+                .child("欢迎使用 TsubasaX"),
+        )
+        .child(
+            div()
+                .text_size(text_size(TextRole::CardTitle))
+                .text_color(pal.text_secondary)
+                .child("粘贴订阅链接或节点即可开始，默认系统代理零提权运行。"),
+        );
+
+    let input_row = h_flex()
+        .w_full()
         .gap_2()
         .items_center()
         .child(
-            Button::new("dash-speedtest-btn")
-                .ghost()
-                .with_size(Size::Small)
-                .icon(LucideIcon::Zap)
-                .tooltip("测试全部节点延迟")
-                .accessibility_label("Test all node delays")
-                .disabled(!has_nodes || !snap.testing_nodes.is_empty())
-                .on_click(cx.listener(|this, _, _, _| {
-                    this.controller.send(UiCommand::TestAllDelays);
-                })),
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&view.welcome_input)),
         )
         .child(
-            Button::new("dash-import-btn")
-                .ghost()
+            Button::new("welcome-paste-btn")
+                .secondary()
                 .with_size(Size::Small)
-                .icon(LucideIcon::Plus)
-                .tooltip("导入 tsubasa:// 节点链接")
-                .accessibility_label("Import tsubasa link")
+                .rounded(px(6.0))
+                .icon(LucideIcon::ClipboardPaste)
+                .label("粘贴")
+                .disabled(is_busy)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_import_uri_dialog(window, cx);
+                    this.paste_into_welcome_input(window, cx);
                 })),
-        )
-        .into_any_element();
+        );
 
-    let header = page_header(
-        "dashboard-header",
-        t(lang, TextKey::NavDashboard),
-        Some(actions),
-        cx,
-    );
+    let card = v_flex()
+        .id("dash-welcome-card")
+        .w(px(468.0))
+        .p(px(20.0))
+        .gap(px(18.0))
+        .rounded(px(16.0))
+        .bg(pal.card)
+        .border_1()
+        .border_color(pal.separator)
+        .shadow(vec![BoxShadow {
+            color: pal.shadow,
+            offset: point(px(0.0), px(12.0)),
+            blur_radius: px(22.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+        // Enter is handled exclusively by `welcome_input`'s `InputEvent::PressEnter`
+        // subscription in `ui/mod.rs` so one press never submits twice.
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            if !event.keystroke.modifiers.modified() && event.keystroke.key.as_str() == "escape" {
+                this.welcome_dismissed = true;
+                cx.notify();
+            }
+        }))
+        .child(header)
+        .child(input_row)
+        .child(render_welcome_footer(is_busy, input_empty, &pal, cx));
 
-    let mut content = v_flex().w_full().gap_4().child(header);
-    if !has_nodes {
-        content = content.child(render_onboarding_strip(view, window, cx));
-    }
-
-    let hero = render_hero_card(view, cx);
-    let speed_cards = render_sparkline_cards(view, cx);
-    let outbound_bar = render_outbound_pill_bar(view, cx);
-    let inbound_cards = render_inbound_cards(view, cx);
-    let service_card = render_service_status_card(view, cx);
-    let telemetry_row = render_telemetry_strip(view, cx);
-
-    content
-        .child(hero)
-        .child(speed_cards)
-        .child(outbound_bar)
-        .child(inbound_cards)
-        .child(service_card)
-        .children(telemetry_row)
+    v_flex()
+        .w_full()
+        .min_h(px(460.0))
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .py_8()
+        .child(card)
 }
 
-#[allow(clippy::too_many_lines)]
-fn render_hero_card(
-    view: &TsubasaXAppView,
+fn render_welcome_footer(
+    is_busy: bool,
+    input_empty: bool,
+    pal: &Palette,
     cx: &mut Context<TsubasaXAppView>,
-) -> impl IntoElement + use<> {
-    let snap = &view.snapshot;
-    let lang = snap.config.settings.language;
-    let running = snap.proxy_running;
-    let is_busy = snap.busy_message.is_some();
-    let is_error = matches!(
-        snap.helper_state,
-        crate::ipc_bridge::UiConnectionState::Error(_)
-    );
-
-    let active_node = snap.default_group_now();
-    let active_delay = snap.node_delays.get(&active_node).copied().flatten();
-    let green = theme::connected_green(cx);
-    let gold = theme::gold_accent(cx);
-
-    let (status_fill, status_color, status_text) = if running {
-        (green.opacity(0.18), green, "运行中")
-    } else if is_error {
-        (cx.theme().danger.opacity(0.18), cx.theme().danger, "异常")
-    } else {
-        (cx.theme().secondary, cx.theme().muted_foreground, "未连接")
-    };
-
-    let mut badge_row = h_flex().gap_2().items_center().child(
-        h_flex()
-            .px_2p5()
-            .py_0p5()
-            .gap_1p5()
-            .rounded_full()
-            .items_center()
-            .bg(status_fill)
-            .child(status_dot(status_color, 6.0, false))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(status_color)
-                    .child(status_text),
-            ),
-    );
-
-    if let Some(ms) = active_delay {
-        let tier_color = match classify_latency(Some(ms)) {
-            LatencyTier::Good => green,
-            LatencyTier::Fair => gold,
-            LatencyTier::Poor | LatencyTier::Timeout => cx.theme().danger,
-        };
-        badge_row = badge_row.child(micro_pill(
-            format_latency(Some(ms), lang),
-            tier_color.opacity(0.14),
-            tier_color,
-        ));
-    }
-
-    if let Some(tele) = snap.active_telemetry() {
-        let proto = match tele.active_transport.as_str() {
-            "udp" => "UDP-BBR",
-            "faketcp" => "FakeTCP",
-            "tcp" | "tcp-fallback" | "stream" => "TCP",
-            _ => "tsubasa",
-        };
-        badge_row = badge_row.child(micro_pill(proto, gold.opacity(0.15), gold));
-        if tele.secured {
-            badge_row = badge_row.child(micro_pill(
-                "ML-KEM",
-                cx.theme().secondary,
-                cx.theme().secondary_foreground,
-            ));
-        }
-    }
-
-    let primary_title = if snap.config.has_nodes() {
-        active_node
-    } else {
-        "未配置节点".to_string()
-    };
-    let live_exit = snap.service_probes.iter().find(|p| {
-        (p.id == "google" || p.id == "chatgpt") && (p.region.is_some() || p.exit_ip.is_some())
-    });
-    let hero_flag = circular_flag(&primary_title, 30.0).or_else(|| {
-        live_exit
-            .and_then(|p| p.region.as_deref())
-            .and_then(|reg| circular_flag(reg, 30.0))
-    });
-
-    let uptime_value = snap
-        .connected_since
-        .map_or_else(|| "--:--:--".to_string(), |s| format_uptime(s.elapsed()));
-    let helper_label = if snap.helper_service_running {
-        "特权服务"
-    } else {
-        "用户态"
-    };
-    let exit_meta = live_exit.and_then(|p| match (p.exit_ip.as_deref(), p.region.as_deref()) {
-        (Some(ip), Some(reg)) => Some(format!("{ip} ({reg})")),
-        (Some(ip), None) => Some(ip.to_string()),
-        (None, Some(reg)) => Some(reg.to_string()),
-        (None, None) => None,
-    });
-
-    let mut meta_row = h_flex()
-        .flex_wrap()
-        .gap_6()
+) -> Div {
+    h_flex()
+        .w_full()
         .pt_2()
-        .child(meta_kv("运行时长", uptime_value, true, cx))
-        .child(meta_kv(
-            "本地端口",
-            format!("127.0.0.1:{}", snap.config.settings.mixed_port),
-            true,
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .text_size(text_size(TextRole::Label))
+                .text_color(pal.text_tertiary)
+                .child("支持订阅链接、tsubasa:// 或 Base64"),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new("welcome-skip-btn")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .label("跳过")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.welcome_dismissed = true;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("welcome-import-btn")
+                        .primary()
+                        .with_size(Size::Small)
+                        .label("导入并开始")
+                        .loading(is_busy)
+                        .disabled(is_busy || input_empty)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_welcome_import(window, cx);
+                        })),
+                ),
+        )
+}
+
+fn render_status_control_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let snap = &view.snapshot;
+    let running = snap.proxy_running;
+    let is_transitioning = snap.busy_message.is_some();
+    let has_nodes = snap.config.has_nodes();
+
+    let top = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(render_status_summary(snap, cx))
+        .child(render_power_button(
+            running,
+            is_transitioning,
+            has_nodes,
+            cx,
+        ));
+
+    surface_card(cx)
+        .h_full()
+        .justify_between()
+        .gap(px(14.0))
+        .child(top)
+        .child(render_inbound_mode_row(
+            snap.config.settings.inbound_mode,
+            is_transitioning,
             cx,
         ))
-        .child(meta_kv(
-            "活跃连接",
-            snap.connections.len().to_string(),
-            true,
-            cx,
-        ))
-        .child(meta_kv("运行模式", helper_label.to_string(), false, cx));
-    if let Some(exit_value) = exit_meta {
-        meta_row = meta_row.child(meta_kv("实测出口", exit_value, true, cx));
+}
+
+fn render_status_summary(snap: &RuntimeSnapshot, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let pal = theme::palette(cx);
+    let running = snap.proxy_running;
+    let is_transitioning = snap.busy_message.is_some();
+    let has_nodes = snap.config.has_nodes();
+    let is_error = matches!(snap.helper_state, UiConnectionState::Error(_));
+    let channel = snap
+        .active_telemetry()
+        .and_then(ChannelIndicator::from_telemetry);
+
+    let headline = if running {
+        format_clock(
+            snap.connected_since
+                .map_or(Duration::ZERO, |since| since.elapsed()),
+        )
+    } else if is_transitioning {
+        "连接中".to_string()
+    } else if has_nodes {
+        "就绪".to_string()
+    } else {
+        "未配置".to_string()
+    };
+
+    let channel_badge = running.then_some(channel).flatten().map(|indicator| {
+        let tint = match indicator {
+            ChannelIndicator::Quiesced | ChannelIndicator::Idle => pal.text_secondary,
+            ChannelIndicator::FakeTcp => pal.brand,
+            ChannelIndicator::Udp => pal.connected,
+            ChannelIndicator::TcpFallback => pal.warning,
+        };
+        capability_tag(indicator.title(), tint, cx)
+    });
+
+    let active_count = snap.config.active_nodes().len();
+    let subtitle = status_subtitle_text(
+        snap,
+        is_error,
+        matches!(channel, Some(ChannelIndicator::TcpFallback)),
+        active_count,
+    );
+
+    let status_glyph = render_status_glyph(snap, is_error, &pal);
+
+    v_flex()
+        .min_w_0()
+        .gap(px(4.0))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Headline))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .truncate()
+                        .child(headline),
+                )
+                .children(channel_badge),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .child(status_glyph)
+                .child(
+                    div()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Body))
+                        .text_color(pal.text_secondary)
+                        .truncate()
+                        .child(subtitle),
+                ),
+        )
+}
+
+fn render_status_glyph(snap: &RuntimeSnapshot, is_error: bool, pal: &Palette) -> AnyElement {
+    if snap.proxy_running {
+        let color = if snap.link_health.is_degraded() {
+            pal.warning
+        } else {
+            pal.connected
+        };
+        return div()
+            .flex()
+            .items_center()
+            .text_color(color)
+            .child(Icon::new(LucideIcon::CircleCheck).size(px(12.0)))
+            .into_any_element();
     }
+    let dot_color = if is_error {
+        pal.danger
+    } else if snap.busy_message.is_some() {
+        pal.brand
+    } else {
+        pal.text_tertiary
+    };
+    div()
+        .size(px(11.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(status_dot(dot_color, 7.0, false))
+        .into_any_element()
+}
 
-    let power_ring_bg = if running {
-        gold.opacity(0.20)
+fn status_subtitle_text(
+    snap: &RuntimeSnapshot,
+    is_error: bool,
+    is_tcp_fallback: bool,
+    active_count: usize,
+) -> String {
+    if snap.proxy_running {
+        let state_label = if is_tcp_fallback {
+            "兼容模式"
+        } else if snap.link_health.is_degraded() {
+            "网络波动"
+        } else {
+            "运行中"
+        };
+        format!("{state_label} · {active_count} 个可用节点")
     } else if is_error {
-        cx.theme().danger.opacity(0.18)
+        format!("异常 · {active_count} 个可用节点")
+    } else if snap.busy_message.is_some() {
+        format!("连接中 · {active_count} 个可用节点")
+    } else if active_count == 0 {
+        "导入节点后即可连接".to_string()
     } else {
-        cx.theme().secondary
-    };
-    let power_fill = if running {
-        gold
+        format!("已就绪 · {active_count} 个可用节点")
+    }
+}
+
+fn render_inbound_mode_row(
+    current_inbound: UiInboundMode,
+    is_transitioning: bool,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
+    let pal = theme::palette(cx);
+    let inbound_index = usize::from(current_inbound == UiInboundMode::Tun);
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pt(px(4.0))
+        .child(
+            div()
+                .text_size(text_size(TextRole::Body))
+                .text_color(pal.text_secondary)
+                .child("入站模式"),
+        )
+        .child(
+            TabBar::new("dash-inbound-mode")
+                .segmented()
+                .with_size(Size::Small)
+                .selected_index(inbound_index)
+                .on_click(cx.listener(move |this, idx: &usize, window, cx| {
+                    if is_transitioning {
+                        return;
+                    }
+                    let next = if *idx == 1 {
+                        UiInboundMode::Tun
+                    } else {
+                        UiInboundMode::SystemProxy
+                    };
+                    if next != current_inbound {
+                        this.request_inbound_mode(next, window, cx);
+                    }
+                }))
+                .child(Tab::new().label("系统代理").disabled(is_transitioning))
+                .child(Tab::new().label("TUN 接管").disabled(is_transitioning)),
+        )
+}
+
+fn render_power_button(
+    running: bool,
+    is_transitioning: bool,
+    can_start: bool,
+    cx: &mut Context<TsubasaXAppView>,
+) -> AnyElement {
+    let pal = theme::palette(cx);
+    let dark = cx.theme().mode.is_dark();
+    let white = cx.theme().primary_foreground;
+    let disabled = is_transitioning || (!running && !can_start);
+
+    let (fill, icon_color, glow) = if running {
+        if dark {
+            (white, pal.brand_fill, Some(pal.brand.opacity(0.34)))
+        } else {
+            (pal.connected, white, Some(pal.connected.opacity(0.26)))
+        }
+    } else if can_start {
+        (pal.brand_fill, white, Some(pal.brand.opacity(0.26)))
     } else {
-        cx.theme().secondary_hover
-    };
-    let power_icon_color = if running {
-        cx.theme().primary_foreground
-    } else {
-        cx.theme().foreground
+        (pal.subtle_fill, pal.text_tertiary, None)
     };
 
-    let power_tip = if is_busy {
-        "正在处理代理状态…"
-    } else if running {
-        "点击停止代理"
+    let tooltip = if running {
+        "停止代理 (Ctrl+K)"
     } else {
-        "点击启动代理"
+        "启动代理 (Ctrl+K)"
     };
-    let mut power_button = div()
+    let mut btn = div()
         .id("dash-power-button")
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .size(px(80.0))
+        .size(px(44.0))
         .rounded_full()
-        .bg(power_ring_bg)
-        .tooltip(move |window, cx| Tooltip::new(power_tip).build(window, cx))
-        .on_click(cx.listener(move |this, _, _, _| {
-            if is_busy {
-                return;
-            }
-            if running {
-                this.controller.send(UiCommand::StopProxy);
-            } else {
-                this.controller.send(UiCommand::StartProxy);
+        .bg(fill)
+        .text_color(icon_color)
+        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if !disabled {
+                this.request_toggle_proxy(window, cx);
             }
         }));
-    if !is_busy {
-        power_button = power_button.hover(|s| s.opacity(0.92));
+
+    if let Some(glow_color) = glow {
+        btn = btn.shadow(vec![BoxShadow {
+            color: glow_color,
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(10.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }]);
     }
-    let power_button = power_button.child(
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(62.0))
-            .rounded_full()
-            .bg(power_fill)
-            .text_color(power_icon_color)
-            .child(if is_busy {
-                Spinner::new().with_size(Size::Medium).into_any_element()
-            } else {
-                Icon::new(LucideIcon::Power)
-                    .with_size(Size::Large)
-                    .into_any_element()
-            }),
-    );
-
-    let mut card = h_flex()
-        .id("dash-hero-bento")
-        .w_full()
-        .px_6()
-        .py_5()
-        .justify_between()
-        .items_center()
-        .gap_4()
-        .rounded(px(16.0))
-        .bg(theme::hero_glow_bg(running, is_error, cx))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_2()
-                .child(badge_row)
-                .child({
-                    let node_jump_tip = format!("{primary_title}（点击切换节点）");
-                    h_flex().gap_3().items_center().children(hero_flag).child(
-                        div()
-                            .id("dash-active-node-jump")
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(cx.theme().foreground)
-                            .truncate()
-                            .hover(|s| s.opacity(0.85))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(node_jump_tip.clone()).build(window, cx)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_page = NavPage::Nodes;
-                                cx.notify();
-                            }))
-                            .child(primary_title),
-                    )
-                })
-                .child(meta_row),
-        )
-        .child(power_button);
-
-    if !cx.theme().mode.is_dark() {
-        card = card.shadow_xs();
+    if !disabled {
+        btn = btn.hover(|s| s.opacity(0.92));
     }
-    card
-}
 
-fn meta_kv(
-    title: &str,
-    value: String,
-    mono: bool,
-    cx: &mut Context<TsubasaXAppView>,
-) -> impl IntoElement + use<> {
-    let mut val = div()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(cx.theme().foreground)
-        .child(value);
-    if mono {
-        val = val.font(theme::mono_font(cx));
-    }
-    v_flex()
-        .gap_0p5()
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(title.to_string()),
-        )
-        .child(val)
-}
-
-fn render_sparkline_cards(
-    view: &TsubasaXAppView,
-    cx: &mut Context<TsubasaXAppView>,
-) -> impl IntoElement + use<> {
-    let snap = &view.snapshot;
-    let history: Vec<TrafficSample> = snap.traffic_history.iter().cloned().collect();
-    let up_color = theme::up_chart_color(cx);
-    let down_color = theme::down_chart_color(cx);
-
-    let peak_up_kbps = history.iter().fold(0.0_f64, |acc, s| acc.max(s.up_kbps));
-    let peak_down_kbps = history.iter().fold(0.0_f64, |acc, s| acc.max(s.down_kbps));
-
-    let up_card = speed_sparkline_card(
-        "dash-upload-card",
-        "dash-upload-spark",
-        LucideIcon::ArrowUp,
-        "上传",
-        up_color,
-        snap.current_speed.up,
-        snap.peak_up_bps,
-        snap.upload_total,
-        history.clone(),
-        peak_up_kbps,
-        true,
-        cx,
-    );
-    let down_card = speed_sparkline_card(
-        "dash-download-card",
-        "dash-download-spark",
-        LucideIcon::ArrowDown,
-        "下载",
-        down_color,
-        snap.current_speed.down,
-        snap.peak_down_bps,
-        snap.download_total,
-        history,
-        peak_down_kbps,
-        false,
-        cx,
-    );
-
-    h_flex().w_full().gap_3().child(up_card).child(down_card)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn speed_sparkline_card(
-    card_id: &'static str,
-    chart_id: &'static str,
-    icon: LucideIcon,
-    label: &'static str,
-    accent: Hsla,
-    current_bps: u64,
-    peak_bps: u64,
-    total_bytes: u64,
-    samples: Vec<TrafficSample>,
-    series_peak_kbps: f64,
-    is_upload: bool,
-    cx: &mut Context<TsubasaXAppView>,
-) -> impl IntoElement + use<> {
-    let (num, unit) = split_speed(current_bps);
-    let y_max = if series_peak_kbps <= 4.0 {
-        8.0
+    btn.child(if is_transitioning {
+        Spinner::new()
+            .with_size(Size::Small)
+            .color(icon_color)
+            .into_any_element()
     } else {
-        (series_peak_kbps * 1.2).ceil()
+        Icon::new(LucideIcon::Power)
+            .size(px(18.0))
+            .into_any_element()
+    })
+    .into_any_element()
+}
+
+fn render_route_topology_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let snap = &view.snapshot;
+    let pal = theme::palette(cx);
+    let running = snap.proxy_running;
+    let is_testing = !snap.testing_nodes.is_empty();
+    let outbound_mode = snap.config.settings.outbound_mode;
+    let tele = snap.active_telemetry();
+    let center_tint = topology_center_tint(running, snap.link_health.is_degraded(), tele, &pal);
+
+    let speed_test_btn = render_topology_speed_btn(running, is_testing, &pal, cx);
+
+    let left_summary = topology_left_summary(running, outbound_mode, tele);
+    let right_summary = if running {
+        if snap.link_health.is_degraded() {
+            "链路波动"
+        } else if outbound_mode == UiOutboundMode::Direct {
+            "全局直连"
+        } else {
+            "直连延迟正常"
+        }
+    } else {
+        "等待启动"
     };
 
-    let chart = AreaChart::new(samples)
-        .id(chart_id)
-        .appear(false)
-        .x_axis(false)
-        .y_axis(false)
-        .grid(false)
-        .y_domain(0.0, y_max)
-        .tooltip_value(|_, _, v| SharedString::from(format_chart_kbps(v)))
-        .x(|s: &TrafficSample| SharedString::from(s.label.clone()))
-        .y(move |s: &TrafficSample| if is_upload { s.up_kbps } else { s.down_kbps })
-        .stroke(accent)
-        .fill(theme::sparkline_fill(accent))
-        .linear()
-        .name(label);
+    let footer = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pt(px(4.0))
+        .font(theme::mono_font(cx))
+        .text_size(text_size(TextRole::Label))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(if snap.link_health.has_elevated_loss() {
+                    pal.warning
+                } else {
+                    pal.text_secondary
+                })
+                .child(left_summary),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(pal.text_tertiary)
+                .child(right_summary),
+        );
 
-    let mut card = v_flex()
-        .id(card_id)
-        .flex_1()
-        .min_w_0()
-        .rounded(px(16.0))
-        .bg(cx.theme().group_box)
-        .overflow_hidden()
+    surface_card(cx)
+        .h_full()
+        .justify_between()
+        .gap(px(12.0))
+        .child(card_header("链路拓扑", Some(speed_test_btn), cx))
         .child(
             v_flex()
                 .w_full()
-                .px_5()
-                .pt_4()
-                .gap_1p5()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_color(accent)
-                                        .child(Icon::new(icon).with_size(Size::XSmall)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(label),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .font(theme::mono_font(cx))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("峰值 {}", format_speed(peak_bps))),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_baseline()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .font(theme::mono_font(cx))
-                                .text_2xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(cx.theme().foreground)
-                                .child(num),
-                        )
-                        .child(
-                            div()
-                                .font(theme::mono_font(cx))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(unit),
-                        ),
-                )
-                .child(
-                    div()
-                        .font(theme::mono_font(cx))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("累计 {}", format_bytes(total_bytes))),
-                ),
+                .gap(px(8.0))
+                .child(render_topology_line(
+                    running,
+                    snap.link_health.is_degraded(),
+                    center_tint,
+                    &pal,
+                ))
+                .child(render_topology_labels(snap, center_tint, tele, cx)),
         )
-        .child(div().w_full().h(px(64.0)).pt_1().child(chart));
-
-    if !cx.theme().mode.is_dark() {
-        card = card.shadow_xs();
-    }
-    card
+        .child(footer)
 }
 
-fn format_chart_kbps(kbps: f64) -> String {
-    if kbps <= 0.05 {
-        "0 B/s".to_string()
-    } else if kbps >= 1024.0 {
-        format!("{:.1} MiB/s", kbps / 1024.0)
-    } else {
-        format!("{kbps:.0} KiB/s")
-    }
-}
-
-fn render_outbound_pill_bar(
-    view: &TsubasaXAppView,
+fn render_topology_speed_btn(
+    running: bool,
+    is_testing: bool,
+    pal: &Palette,
     cx: &mut Context<TsubasaXAppView>,
-) -> impl IntoElement + use<> {
-    let lang = view.snapshot.config.settings.language;
-    let current = view.snapshot.config.settings.outbound_mode;
-
-    pill_bar_shell(cx)
+) -> AnyElement {
+    let color = if running {
+        pal.brand
+    } else {
+        pal.text_tertiary
+    };
+    Button::new("dash-topology-speedtest")
+        .ghost()
+        .small()
+        .disabled(!running || is_testing)
+        .tooltip("全部节点测速 (Ctrl+Shift+T)")
+        .accessibility_label("全部节点测速")
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.request_test_all_nodes(window, cx);
+        }))
         .child(
             h_flex()
-                .pl_3()
-                .pr_2()
-                .gap_1p5()
+                .items_center()
+                .gap(px(4.0))
+                .text_color(color)
+                .child(if is_testing {
+                    Spinner::new()
+                        .with_size(Size::XSmall)
+                        .color(color)
+                        .into_any_element()
+                } else {
+                    Icon::new(LucideIcon::Gauge)
+                        .size(px(12.0))
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Label))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("测速"),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_topology_line(running: bool, is_degraded: bool, center_tint: Hsla, pal: &Palette) -> Div {
+    let left_line_color = if running {
+        if is_degraded {
+            pal.warning
+        } else {
+            pal.download
+        }
+    } else {
+        pal.separator
+    };
+    let right_line_color = if running { pal.brand } else { pal.separator };
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .pt(px(4.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(8.0))
+                .rounded_full()
+                .bg(if running {
+                    pal.text_primary
+                } else {
+                    pal.text_tertiary
+                }),
+        )
+        .child(div().flex_1().h(px(2.0)).bg(left_line_color))
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(18.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(running, |this| this.bg(center_tint.opacity(0.22)))
+                .child(
+                    div()
+                        .size(px(10.0))
+                        .rounded_full()
+                        .bg(pal.card)
+                        .border_2()
+                        .border_color(center_tint),
+                ),
+        )
+        .child(div().flex_1().h(px(2.0)).bg(right_line_color))
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(8.0))
+                .rounded_full()
+                .bg(pal.card)
+                .border_2()
+                .border_color(if running {
+                    pal.brand
+                } else {
+                    pal.text_tertiary
+                }),
+        )
+}
+
+fn render_topology_labels(
+    snap: &RuntimeSnapshot,
+    center_tint: Hsla,
+    tele: Option<&OutboundTelemetry>,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
+    let pal = theme::palette(cx);
+    let running = snap.proxy_running;
+    let outbound_label = resolve_group_selection(GROUP_DEFAULT, &snap.groups, &snap.config);
+    let (mid_chain, _) = resolve_member_chain(&outbound_label, &snap.groups);
+    let rtt_text = running
+        .then_some(tele)
+        .flatten()
+        .map(|t| t.rtt_ms)
+        .filter(|rtt| *rtt > 0.0)
+        .map(|rtt| format!("· {rtt:.0} ms"));
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .font(theme::mono_font(cx))
+        .text_size(text_size(TextRole::Label))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(pal.text_secondary)
+                .child("本机"),
+        )
+        .child(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if running {
+                            pal.text_primary
+                        } else {
+                            pal.text_secondary
+                        })
+                        .child(mid_chain),
+                )
+                .children(rtt_text.map(|rtt| {
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(center_tint)
+                        .child(rtt)
+                })),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(pal.text_secondary)
+                .child("互联网"),
+        )
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn topology_center_tint(
+    running: bool,
+    is_degraded: bool,
+    tele: Option<&OutboundTelemetry>,
+    pal: &Palette,
+) -> Hsla {
+    if !running {
+        return pal.text_tertiary;
+    }
+    if is_degraded {
+        return pal.warning;
+    }
+    if let Some(rtt) = tele.map(|t| t.rtt_ms).filter(|r| *r > 0.0) {
+        let rtt_ms = rtt.round().clamp(1.0, f64::from(u16::MAX)) as u16;
+        return match classify_latency(Some(rtt_ms)) {
+            LatencyTier::Good => pal.connected,
+            LatencyTier::Fair => pal.warning,
+            LatencyTier::Poor | LatencyTier::Timeout => pal.danger,
+        };
+    }
+    pal.connected
+}
+
+fn topology_left_summary(
+    running: bool,
+    outbound_mode: UiOutboundMode,
+    tele: Option<&OutboundTelemetry>,
+) -> String {
+    if !running {
+        return "未连接".to_string();
+    }
+    let Some(tele) = tele else {
+        return if outbound_mode == UiOutboundMode::Direct {
+            "直连模式".to_string()
+        } else {
+            "链路已就绪".to_string()
+        };
+    };
+    let proto = match tele.active_transport.to_ascii_lowercase().as_str() {
+        "tcp" | "tcp_tls" | "tcp-fallback" | "stream" => "TCP",
+        "faketcp" => "FakeTCP",
+        _ => "UDP · BBR",
+    };
+    let loss_pct = tele.loss_rate.max(0.0) * 100.0;
+    let enc = if tele.secured {
+        "已加密"
+    } else {
+        "握手中"
+    };
+    format!("{proto} · 丢包 {loss_pct:.1}% · {enc}")
+}
+
+fn render_last_session_card(
+    summary: &LastSessionSummary,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
+    let pal = theme::palette(cx);
+    let ended_at = div()
+        .font(theme::mono_font(cx))
+        .text_size(text_size(TextRole::Caption))
+        .text_color(pal.text_tertiary)
+        .child(summary.ended_at_local.clone())
+        .into_any_element();
+
+    let metrics = h_flex()
+        .w_full()
+        .gap(px(28.0))
+        .flex_wrap()
+        .child(metric("会话时长", format_clock(summary.duration), cx))
+        .child(metric(
+            "总下载",
+            format_si_bytes(summary.download_bytes),
+            cx,
+        ))
+        .child(metric("总上传", format_si_bytes(summary.upload_bytes), cx))
+        .child(metric("峰值连接", summary.peak_connections.to_string(), cx));
+
+    surface_card(cx)
+        .gap(px(12.0))
+        .child(card_header("上次会话", Some(ended_at), cx))
+        .child(metrics)
+}
+
+fn render_activity_pulse_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let snap = &view.snapshot;
+    let pal = theme::palette(cx);
+
+    let (down_bps, up_bps) = collect_oscilloscope_series(snap);
+    let peak_down_bps = f64_to_u64_saturating(down_bps.iter().copied().fold(0.0_f64, f64::max));
+    let peak_up_bps = f64_to_u64_saturating(up_bps.iter().copied().fold(0.0_f64, f64::max));
+
+    let rates = h_flex()
+        .items_baseline()
+        .gap(px(18.0))
+        .child(render_inline_rate(
+            "下载",
+            LucideIcon::ArrowDown,
+            snap.current_speed.down,
+            pal.download,
+            cx,
+        ))
+        .child(render_inline_rate(
+            "上传",
+            LucideIcon::ArrowUp,
+            snap.current_speed.up,
+            pal.upload,
+            cx,
+        ));
+
+    let header = h_flex()
+        .w_full()
+        .items_baseline()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .text_size(text_size(TextRole::CardTitle))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text_secondary)
+                .child("实时活动"),
+        )
+        .child(rates);
+
+    let peak_caption = activity_peak_caption(snap.proxy_running, peak_down_bps, peak_up_bps);
+    let axis_row = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .font(theme::mono_font(cx))
+        .text_size(text_size(TextRole::Micro))
+        .text_color(pal.text_tertiary)
+        .child("-60s")
+        .child(peak_caption)
+        .child("现在");
+
+    surface_card(cx)
+        .gap(px(12.0))
+        .child(header)
+        .child(render_oscilloscope_graph(&down_bps, &up_bps, cx))
+        .child(axis_row)
+        .child(render_activity_metrics_row(snap, cx))
+}
+
+fn activity_peak_caption(running: bool, peak_down_bps: u64, peak_up_bps: u64) -> String {
+    if peak_down_bps == 0 && peak_up_bps == 0 {
+        if running {
+            "实时吞吐监测中".to_string()
+        } else {
+            "启动后显示近 60 秒双向脉动".to_string()
+        }
+    } else {
+        format!(
+            "峰值 ↓{}  ↑{}",
+            format_si_rate(peak_down_bps).to_ascii_uppercase(),
+            format_si_rate(peak_up_bps).to_ascii_uppercase(),
+        )
+    }
+}
+
+fn render_activity_metrics_row(snap: &RuntimeSnapshot, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let pal = theme::palette(cx);
+    let view_conns_btn = Button::new("dash-view-all-connections")
+        .ghost()
+        .small()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.set_page(NavPage::Connections, cx);
+        }))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(2.0))
+                .text_color(pal.brand)
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Body))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("查看全部连接"),
+                )
+                .child(Icon::new(LucideIcon::ChevronRight).size(px(12.0))),
+        );
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .pt(px(4.0))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(28.0))
+                .flex_wrap()
+                .child(metric(
+                    "本次总下载",
+                    format_si_bytes(snap.download_total),
+                    cx,
+                ))
+                .child(metric("本次总上传", format_si_bytes(snap.upload_total), cx))
+                .child(metric("活跃连接", snap.connections.len().to_string(), cx)),
+        )
+        .child(view_conns_btn)
+}
+
+fn render_inline_rate(
+    label: &'static str,
+    icon: LucideIcon,
+    bytes_per_sec: u64,
+    color: Hsla,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
+    let pal = theme::palette(cx);
+    let (num, unit) = split_si_rate(bytes_per_sec);
+    h_flex()
+        .items_end()
+        .gap(px(5.0))
+        .child(
+            h_flex()
+                .items_center()
+                .pb(px(3.0))
+                .gap(px(2.0))
+                .text_color(color)
+                .child(Icon::new(icon).size(px(10.0)))
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .font(theme::mono_font(cx))
+                .text_size(text_size(TextRole::Metric))
+                .line_height(px(22.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(pal.text_primary)
+                .child(num),
+        )
+        .child(
+            div()
+                .pb(px(2.0))
+                .font(theme::mono_font(cx))
+                .text_size(text_size(TextRole::Micro))
+                .font_weight(FontWeight::BOLD)
+                .text_color(pal.text_secondary)
+                .child(unit.to_ascii_uppercase()),
+        )
+}
+
+fn collect_oscilloscope_series(
+    snap: &RuntimeSnapshot,
+) -> ([f64; OSCILLOSCOPE_SLOTS], [f64; OSCILLOSCOPE_SLOTS]) {
+    let mut down = [0.0_f64; OSCILLOSCOPE_SLOTS];
+    let mut up = [0.0_f64; OSCILLOSCOPE_SLOTS];
+    let skip = snap
+        .traffic_history
+        .len()
+        .saturating_sub(OSCILLOSCOPE_SLOTS);
+    let start = OSCILLOSCOPE_SLOTS.saturating_sub(snap.traffic_history.len());
+
+    for (offset, sample) in snap.traffic_history.iter().skip(skip).enumerate() {
+        if let (Some(d), Some(u)) = (down.get_mut(start + offset), up.get_mut(start + offset)) {
+            *d = (sample.down_kbps * 1024.0).max(0.0);
+            *u = (sample.up_kbps * 1024.0).max(0.0);
+        }
+    }
+    (down, up)
+}
+
+fn render_oscilloscope_graph(
+    down_bps: &[f64; OSCILLOSCOPE_SLOTS],
+    up_bps: &[f64; OSCILLOSCOPE_SLOTS],
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
+    let pal = theme::palette(cx);
+    let max_down = down_bps
+        .iter()
+        .copied()
+        .fold(OSCILLOSCOPE_MIN_PEAK_BPS, f64::max);
+    let max_up = up_bps
+        .iter()
+        .copied()
+        .fold(OSCILLOSCOPE_MIN_PEAK_BPS, f64::max);
+
+    let mut columns = h_flex().size_full().items_stretch();
+    for (idx, (&down_val, &up_val)) in down_bps.iter().zip(up_bps.iter()).enumerate() {
+        let is_newest = idx + 1 == OSCILLOSCOPE_SLOTS;
+        let down_ratio = (down_val / max_down).clamp(0.0, 1.0);
+        let up_ratio = (up_val / max_up).clamp(0.0, 1.0);
+        columns = columns.child(render_oscilloscope_slot(
+            down_ratio, up_ratio, is_newest, &pal,
+        ));
+    }
+
+    div()
+        .relative()
+        .w_full()
+        .h(px(OSCILLOSCOPE_HEIGHT))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(OSCILLOSCOPE_MID_Y))
+                .h(px(1.0))
+                .bg(pal.separator),
+        )
+        .child(columns)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn render_oscilloscope_slot(down_ratio: f64, up_ratio: f64, is_newest: bool, pal: &Palette) -> Div {
+    let down_height = (down_ratio as f32 * OSCILLOSCOPE_TOP_SPAN).max(2.2);
+    let up_height = (up_ratio as f32 * OSCILLOSCOPE_BOTTOM_SPAN).max(2.0);
+
+    let down_bg: Background = if is_newest && down_ratio > 0.01 {
+        pal.download.into()
+    } else if down_ratio > 0.03 {
+        linear_gradient(
+            180.0,
+            linear_color_stop(pal.download, 0.0),
+            linear_color_stop(pal.download.opacity(0.42), 1.0),
+        )
+    } else {
+        pal.download.opacity(0.22).into()
+    };
+
+    let up_bg: Background = if is_newest && up_ratio > 0.01 {
+        pal.upload.into()
+    } else if up_ratio > 0.03 {
+        linear_gradient(
+            180.0,
+            linear_color_stop(pal.upload.opacity(0.50), 0.0),
+            linear_color_stop(pal.upload, 1.0),
+        )
+    } else {
+        pal.upload.opacity(0.20).into()
+    };
+
+    v_flex()
+        .flex_1()
+        .h_full()
+        .items_center()
+        .child(
+            v_flex()
+                .w_full()
+                .h(px(OSCILLOSCOPE_MID_Y))
+                .pb(px(1.5))
+                .justify_end()
                 .items_center()
                 .child(
                     div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(Icon::new(LucideIcon::Shuffle).with_size(Size::Small)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().muted_foreground)
-                        .child("出站"),
+                        .w(relative(0.54))
+                        .min_w(px(2.0))
+                        .h(px(down_height))
+                        .rounded(px(1.4))
+                        .bg(down_bg),
                 ),
         )
         .child(
-            pill_segment_el(
-                "dash-out-rule",
-                Some(LucideIcon::Shield),
-                t(lang, TextKey::OutboundRule),
-                current == UiOutboundMode::Rule,
-                cx,
-            )
-            .on_click(cx.listener(|this, _, _, _| {
-                this.controller
-                    .send(UiCommand::SetOutboundMode(UiOutboundMode::Rule));
-            })),
-        )
-        .child(
-            pill_segment_el(
-                "dash-out-global",
-                Some(LucideIcon::Globe),
-                t(lang, TextKey::OutboundGlobal),
-                current == UiOutboundMode::Global,
-                cx,
-            )
-            .on_click(cx.listener(|this, _, _, _| {
-                this.controller
-                    .send(UiCommand::SetOutboundMode(UiOutboundMode::Global));
-            })),
-        )
-        .child(
-            pill_segment_el(
-                "dash-out-direct",
-                Some(LucideIcon::Radio),
-                t(lang, TextKey::OutboundDirect),
-                current == UiOutboundMode::Direct,
-                cx,
-            )
-            .on_click(cx.listener(|this, _, _, _| {
-                this.controller
-                    .send(UiCommand::SetOutboundMode(UiOutboundMode::Direct));
-            })),
+            v_flex()
+                .w_full()
+                .h(px(OSCILLOSCOPE_HEIGHT - OSCILLOSCOPE_MID_Y))
+                .pt(px(1.5))
+                .justify_start()
+                .items_center()
+                .child(
+                    div()
+                        .w(relative(0.54))
+                        .min_w(px(2.0))
+                        .h(px(up_height))
+                        .rounded(px(1.4))
+                        .bg(up_bg),
+                ),
         )
 }
 
-#[allow(clippy::too_many_lines)]
-fn render_inbound_cards(
-    view: &TsubasaXAppView,
-    cx: &mut Context<TsubasaXAppView>,
-) -> impl IntoElement + use<> {
-    let inbound = view.snapshot.config.settings.inbound_mode;
-    let is_busy = view.snapshot.busy_message.is_some();
-    let is_sys = inbound == UiInboundMode::SystemProxy;
-    let is_tun = inbound == UiInboundMode::Tun;
-    let gold = theme::gold_accent(cx);
-    let hover_bg = cx.theme().secondary;
+fn render_quick_outbound_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let pal = theme::palette(cx);
+    let all_policies_btn = Button::new("dash-all-policies")
+        .ghost()
+        .xsmall()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.set_page(NavPage::Policies, cx);
+        }))
+        .child(
+            div()
+                .text_size(text_size(TextRole::Label))
+                .text_color(pal.brand)
+                .child("全部策略 ›"),
+        )
+        .into_any_element();
 
-    let mut sys_card = bento_card(cx)
-        .id("dash-inbound-sys-card")
-        .flex_1()
-        .py_3p5()
-        .px_4()
-        .border_1()
-        .border_color(if is_sys {
-            gold.opacity(0.55)
-        } else {
-            cx.theme().transparent
-        })
-        .tooltip(|window, cx| {
-            Tooltip::new("配置 Windows 系统 HTTP/SOCKS 代理，无需管理员权限").build(window, cx)
-        })
-        .on_click(cx.listener(move |this, _, window, cx| {
-            if !is_busy && !is_sys {
-                this.request_inbound_mode(UiInboundMode::SystemProxy, window, cx);
-            }
-        }));
-    if !is_busy && !is_sys {
-        sys_card = sys_card.hover(move |s| s.bg(hover_bg));
-    }
-    let sys_card = sys_card.child(
-        h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(icon_badge(
-                        LucideIcon::Network,
-                        if is_sys {
-                            gold.opacity(0.18)
-                        } else {
-                            cx.theme().secondary
-                        },
-                        if is_sys {
-                            gold
-                        } else {
-                            cx.theme().muted_foreground
-                        },
-                        36.0,
-                    ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().foreground)
-                            .child("系统代理"),
-                    ),
-            )
-            .child(if is_sys {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(22.0))
-                    .rounded_full()
-                    .bg(gold)
-                    .text_color(cx.theme().primary_foreground)
-                    .child(Icon::new(LucideIcon::Check).with_size(Size::XSmall))
-            } else {
-                div()
-                    .size(px(22.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(cx.theme().input)
-            }),
-    );
-
-    let mut tun_card = bento_card(cx)
-        .id("dash-inbound-tun-card")
-        .flex_1()
-        .py_3p5()
-        .px_4()
-        .border_1()
-        .border_color(if is_tun {
-            gold.opacity(0.55)
-        } else {
-            cx.theme().transparent
-        })
-        .tooltip(|window, cx| {
-            Tooltip::new("通过虚拟网卡接管全局 TCP/UDP 流量（首次开启需注册特权服务）")
-                .build(window, cx)
-        })
-        .on_click(cx.listener(move |this, _, window, cx| {
-            if !is_busy && !is_tun {
-                this.request_inbound_mode(UiInboundMode::Tun, window, cx);
-            }
-        }));
-    if !is_busy && !is_tun {
-        tun_card = tun_card.hover(move |s| s.bg(hover_bg));
-    }
-    let tun_card = tun_card.child(
-        h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(icon_badge(
-                        LucideIcon::ShieldCheck,
-                        if is_tun {
-                            gold.opacity(0.18)
-                        } else {
-                            cx.theme().secondary
-                        },
-                        if is_tun {
-                            gold
-                        } else {
-                            cx.theme().muted_foreground
-                        },
-                        36.0,
-                    ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().foreground)
-                            .child("虚拟网卡"),
-                    ),
-            )
-            .child(if is_tun {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(22.0))
-                    .rounded_full()
-                    .bg(gold)
-                    .text_color(cx.theme().primary_foreground)
-                    .child(Icon::new(LucideIcon::Check).with_size(Size::XSmall))
-            } else {
-                div()
-                    .size(px(22.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(cx.theme().input)
-            }),
-    );
-
-    h_flex().w_full().gap_3().child(sys_card).child(tun_card)
+    surface_card(cx)
+        .h_full()
+        .gap(px(10.0))
+        .child(card_header("快捷出口", Some(all_policies_btn), cx))
+        .child(render_quick_outbound_row(view, GROUP_DEFAULT, cx))
+        .child(render_quick_outbound_row(view, GROUP_AI, cx))
+        .child(render_quick_outbound_row(view, GROUP_DIRECT_CN, cx))
 }
 
-#[allow(clippy::too_many_lines)]
-fn render_service_status_card(
+fn render_quick_outbound_row(
     view: &TsubasaXAppView,
+    group_tag: &'static str,
     cx: &mut Context<TsubasaXAppView>,
-) -> impl IntoElement + use<> {
+) -> Div {
     let snap = &view.snapshot;
-    let green = theme::connected_green(cx);
-    let gold = theme::gold_accent(cx);
-    let danger = cx.theme().danger;
+    let pal = theme::palette(cx);
+    let members = resolve_group_members(group_tag, &snap.groups, &snap.config);
+    let selected = resolve_group_selection(group_tag, &snap.groups, &snap.config);
+    let (chain_label, _) = resolve_member_chain(&selected, &snap.groups);
+    let reading = resolve_member_delay(&selected, group_tag, &snap.groups, &snap.node_delays);
+    let (delay_text, delay_color) = latency_display(reading, cx);
+    let dropdown = build_group_dropdown(view, group_tag, chain_label, selected, members, &pal);
 
+    h_flex()
+        .w_full()
+        .min_h(px(24.0))
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(text_size(TextRole::CardTitle))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text_primary)
+                .child(group_tag),
+        )
+        .child(div().flex_1().min_w(px(8.0)))
+        .child(dropdown)
+        .child(
+            div()
+                .w(px(54.0))
+                .flex_shrink_0()
+                .text_right()
+                .font(theme::mono_font(cx))
+                .text_size(text_size(TextRole::Label))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(delay_color)
+                .child(delay_text),
+        )
+}
+
+fn build_group_dropdown(
+    view: &TsubasaXAppView,
+    group_tag: &'static str,
+    chain_label: String,
+    selected: String,
+    members: Vec<String>,
+    pal: &Palette,
+) -> AnyElement {
+    let ctrl = view.controller.clone();
+    Button::new(SharedString::from(format!("dash-quick-group-{group_tag}")))
+        .secondary()
+        .xsmall()
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .accessibility_label(format!("{group_tag}：{chain_label}"))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(5.0))
+                .max_w(px(196.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(text_size(TextRole::Body))
+                        .text_color(pal.text_secondary)
+                        .child(chain_label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(pal.text_tertiary)
+                        .child(Icon::new(LucideIcon::ChevronsUpDown).size(px(11.0))),
+                ),
+        )
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            menu = menu
+                .min_w(px(176.0))
+                .max_h(px(320.0))
+                .scrollable(members.len() > 12);
+            for member in &members {
+                let is_selected = member == &selected;
+                let ctrl_item = ctrl.clone();
+                let member_owned = member.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(display_outbound_tag(member))
+                        .checked(is_selected)
+                        .on_click(move |_, _, _| {
+                            ctrl_item.send(UiCommand::SelectGroupMember {
+                                group: group_tag.to_string(),
+                                member: member_owned.clone(),
+                            });
+                        }),
+                );
+            }
+            menu
+        })
+        .into_any_element()
+}
+
+fn render_local_access_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let snap = &view.snapshot;
+    let pal = theme::palette(cx);
+    let listen_addr = format!("127.0.0.1:{}", snap.config.settings.mixed_port);
+    let addr_for_copy = listen_addr.clone();
+    let shell_label = snap.config.settings.shell_export_format.label();
+    let mode_label = if snap.helper_service_running {
+        "系统特权服务"
+    } else {
+        "用户态零提权"
+    };
+
+    let scope_badge = div()
+        .text_size(text_size(TextRole::Caption))
+        .text_color(pal.text_tertiary)
+        .child("仅本机")
+        .into_any_element();
+
+    let mixed_port_btn = Button::new("dash-copy-mixed-addr")
+        .ghost()
+        .xsmall()
+        .tooltip("复制本地监听地址")
+        .accessibility_label("复制本地监听地址")
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(addr_for_copy.clone()));
+            this.push_toast(true, "已复制本地监听地址", window, cx);
+        }))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::CardTitle))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .child(listen_addr),
+                )
+                .child(
+                    div()
+                        .text_color(pal.text_tertiary)
+                        .child(Icon::new(LucideIcon::Copy).size(px(12.0))),
+                ),
+        )
+        .into_any_element();
+
+    let shell_cmd_btn = Button::new("dash-copy-shell-cmd")
+        .secondary()
+        .xsmall()
+        .h(px(24.0))
+        .px(px(9.0))
+        .rounded(px(6.0))
+        .tooltip("复制代理环境变量 (Ctrl+Shift+C)")
+        .accessibility_label("复制终端代理命令")
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.copy_shell_command(window, cx);
+        }))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_color(pal.text_primary)
+                .child(Icon::new(LucideIcon::Terminal).size(px(11.0)))
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Label))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("复制命令（{shell_label}）")),
+                ),
+        )
+        .into_any_element();
+
+    let mode_text = div()
+        .text_size(text_size(TextRole::Body))
+        .text_color(pal.text_secondary)
+        .child(mode_label)
+        .into_any_element();
+
+    surface_card(cx)
+        .h_full()
+        .gap(px(10.0))
+        .child(card_header("本地接入", Some(scope_badge), cx))
+        .child(local_access_row(
+            "混合端口（HTTP / SOCKS5）",
+            mixed_port_btn,
+            &pal,
+        ))
+        .child(local_access_row("终端代理命令", shell_cmd_btn, &pal))
+        .child(local_access_row("后台模式", mode_text, &pal))
+}
+
+fn local_access_row(title: &'static str, trailing: AnyElement, pal: &Palette) -> Div {
+    h_flex()
+        .w_full()
+        .min_h(px(24.0))
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .text_size(text_size(TextRole::CardTitle))
+                .text_color(pal.text_secondary)
+                .child(title),
+        )
+        .child(trailing)
+}
+
+fn render_service_status_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let snap = &view.snapshot;
+    let header = render_service_status_header(snap, cx);
+    let mut grid = div().w_full().grid().grid_cols(2).gap_2p5();
+    for item in snap.service_probes.iter().filter(|p| p.pinned_on_dashboard) {
+        grid = grid.child(render_service_probe_tile(item, snap.probing_services, cx));
+    }
+
+    surface_card(cx).gap(px(12.0)).child(header).child(grid)
+}
+
+fn render_service_status_header(snap: &RuntimeSnapshot, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let pal = theme::palette(cx);
+    let summary_tag = service_summary_tag(snap, &pal, cx);
+    let total_services = snap.service_probes.len();
+
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap_3()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_color(pal.text_secondary)
+                        .child(Icon::new(LucideIcon::Activity).size(px(14.0))),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::CardTitle))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_secondary)
+                        .child("服务状态"),
+                )
+                .child(summary_tag),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(if snap.probing_services {
+                    div()
+                        .px_2()
+                        .child(Spinner::new().with_size(Size::XSmall).color(pal.brand))
+                        .into_any_element()
+                } else {
+                    Button::new("dash-probe-all-services")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Zap)
+                        .tooltip("检测全部常用服务连通性与解锁状态")
+                        .accessibility_label("检测全部服务")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.controller.send(UiCommand::ProbeAllServices);
+                        }))
+                        .into_any_element()
+                })
+                .child(
+                    Button::new("dash-open-services-sheet")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::ChevronRight)
+                        .tooltip(format!("展开全部 {total_services} 项服务详情"))
+                        .accessibility_label("展开全部服务详情")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_service_status_sheet(window, cx);
+                        })),
+                ),
+        )
+}
+
+fn service_summary_tag(
+    snap: &RuntimeSnapshot,
+    pal: &Palette,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
     let total_services = snap.service_probes.len();
     let any_checking = snap.probing_services
         || snap
@@ -783,302 +1619,151 @@ fn render_service_status_card(
         .filter(|p| p.status.is_issue())
         .count();
 
-    let summary_pill = if any_checking {
-        micro_pill("检测中", gold.opacity(0.16), gold)
+    if any_checking {
+        capability_tag("检测中", pal.brand, cx)
     } else if tested_count == 0 {
-        micro_pill(
-            "点击测速",
-            cx.theme().secondary,
-            cx.theme().muted_foreground,
-        )
+        capability_tag("点击测速", pal.text_tertiary, cx)
     } else if issue_count > 0 {
-        micro_pill(format!("{issue_count} 项异常"), gold.opacity(0.20), gold)
+        capability_tag(format!("{issue_count} 项异常"), pal.warning, cx)
     } else if tested_count < total_services {
-        micro_pill(
+        capability_tag(
             format!("{tested_count}/{total_services} 正常"),
-            green.opacity(0.16),
-            green,
+            pal.connected,
+            cx,
         )
     } else {
-        micro_pill("全部正常", green.opacity(0.16), green)
+        capability_tag("全部正常", pal.connected, cx)
+    }
+}
+
+fn render_service_badge(
+    badge: String,
+    dot_color: Hsla,
+    pal: &Palette,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(28.0))
+        .rounded(px(7.0))
+        .bg(pal.card)
+        .border_1()
+        .border_color(pal.separator)
+        .font(theme::mono_font(cx))
+        .text_size(text_size(TextRole::Caption))
+        .font_weight(FontWeight::BOLD)
+        .text_color(pal.text_primary)
+        .child(badge)
+        .child(
+            div()
+                .absolute()
+                .right(px(-2.0))
+                .bottom(px(-2.0))
+                .child(status_dot(dot_color, 7.0, false)),
+        )
+}
+
+fn render_service_probe_tile(
+    item: &ServiceProbeResult,
+    probing_all: bool,
+    cx: &mut Context<TsubasaXAppView>,
+) -> AnyElement {
+    let pal = theme::palette(cx);
+    let (dot_color, text_color) = match item.status {
+        ServiceProbeStatus::Available { .. } => (pal.connected, pal.text_primary),
+        ServiceProbeStatus::OriginalsOnly { .. } | ServiceProbeStatus::RegionUnsupported => {
+            (pal.warning, pal.warning)
+        }
+        ServiceProbeStatus::Blocked | ServiceProbeStatus::Failed => (pal.danger, pal.danger),
+        ServiceProbeStatus::Untested | ServiceProbeStatus::Checking => {
+            (pal.text_tertiary, pal.text_tertiary)
+        }
+    };
+    let service_id = item.id.clone();
+    let tile_id = SharedString::from(format!("dash-service-{}", item.id));
+    let tile_busy = probing_all || matches!(item.status, ServiceProbeStatus::Checking);
+    let tile_tip = if tile_busy {
+        format!("正在检测 {}…", item.name)
+    } else {
+        match (item.region.as_deref(), item.exit_ip.as_deref()) {
+            (Some(reg), Some(ip)) => format!("{} · {reg} ({ip})（点击重新检测）", item.name),
+            (Some(reg), None) => format!("{} · {reg}（点击重新检测）", item.name),
+            _ => format!("点击检测 {}", item.name),
+        }
     };
 
-    let header = h_flex()
+    let status_el = if matches!(item.status, ServiceProbeStatus::Checking) {
+        Spinner::new()
+            .with_size(Size::XSmall)
+            .color(pal.brand)
+            .into_any_element()
+    } else {
+        div()
+            .font(theme::mono_font(cx))
+            .text_size(text_size(TextRole::Label))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(text_color)
+            .child(item.status.display_text())
+            .into_any_element()
+    };
+
+    let hover_bg = pal.subtle_fill;
+    let mut tile = h_flex()
+        .id(tile_id)
         .w_full()
-        .justify_between()
+        .px_3()
+        .py_2()
+        .gap_2p5()
+        .rounded(layout::TILE_RADIUS)
         .items_center()
-        .gap_3()
-        .child(
-            h_flex()
-                .gap_2p5()
-                .items_center()
-                .child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(Icon::new(LucideIcon::Activity).with_size(Size::Small)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().foreground)
-                        .child("服务状态"),
-                )
-                .child(summary_pill),
-        )
-        .child(
-            h_flex()
-                .gap_1()
-                .items_center()
-                .child(if snap.probing_services {
-                    div()
-                        .px_2()
-                        .child(Spinner::new().with_size(Size::XSmall).color(gold))
-                        .into_any_element()
-                } else {
-                    Button::new("dash-probe-all-services")
-                        .ghost()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::Zap)
-                        .tooltip("检测全部常用服务连通性与解锁状态")
-                        .accessibility_label("Probe all services")
-                        .on_click(cx.listener(|this, _, _, _| {
-                            this.controller.send(UiCommand::ProbeAllServices);
-                        }))
-                        .into_any_element()
-                })
-                .child(
-                    Button::new("dash-open-services-sheet")
-                        .ghost()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::ChevronRight)
-                        .tooltip(format!("展开全部 {total_services} 项服务详情"))
-                        .accessibility_label("Open service status drawer")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_service_status_sheet(window, cx);
-                        })),
-                ),
-        );
-
-    let mut grid = div().w_full().grid().grid_cols(2).gap_2p5();
-    let tile_hover = cx.theme().secondary_hover;
-    for item in snap.service_probes.iter().filter(|p| p.pinned_on_dashboard) {
-        let (dot_color, text_color) = match item.status {
-            ServiceProbeStatus::Available { .. } => (green, cx.theme().foreground),
-            ServiceProbeStatus::OriginalsOnly { .. } | ServiceProbeStatus::RegionUnsupported => {
-                (gold, gold)
+        .justify_between()
+        .bg(pal.inset_fill)
+        .border_1()
+        .border_color(pal.separator)
+        .tooltip(move |window, cx| Tooltip::new(tile_tip.clone()).build(window, cx))
+        .on_click(cx.listener(move |this, _, _, _| {
+            if !tile_busy {
+                this.controller
+                    .send(UiCommand::ProbeSingleService(service_id.clone()));
             }
-            ServiceProbeStatus::Blocked | ServiceProbeStatus::Failed => (danger, danger),
-            ServiceProbeStatus::Untested | ServiceProbeStatus::Checking => {
-                (cx.theme().muted_foreground, cx.theme().muted_foreground)
-            }
-        };
-        let service_id = item.id.clone();
-        let tile_id = SharedString::from(format!("dash-service-{}", item.id));
-
-        let status_el = if matches!(item.status, ServiceProbeStatus::Checking) {
-            Spinner::new()
-                .with_size(Size::XSmall)
-                .color(gold)
-                .into_any_element()
-        } else {
-            div()
-                .font(theme::mono_font(cx))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(text_color)
-                .child(item.status.display_text())
-                .into_any_element()
-        };
-
-        let tile_busy =
-            snap.probing_services || matches!(item.status, ServiceProbeStatus::Checking);
-        let tile_tip = if tile_busy {
-            format!("正在检测 {}…", item.name)
-        } else {
-            match (item.region.as_deref(), item.exit_ip.as_deref()) {
-                (Some(reg), Some(ip)) => format!("{} · {reg} ({ip})（点击重新检测）", item.name),
-                (Some(reg), None) => format!("{} · {reg}（点击重新检测）", item.name),
-                _ => format!("点击检测 {}", item.name),
-            }
-        };
-        let mut tile = h_flex()
-            .id(tile_id)
-            .w_full()
-            .px_3()
-            .py_2p5()
-            .gap_3()
-            .rounded(px(12.0))
-            .items_center()
-            .justify_between()
-            .bg(cx.theme().secondary)
-            .tooltip(move |window, cx| Tooltip::new(tile_tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, _| {
-                if !tile_busy {
-                    this.controller
-                        .send(UiCommand::ProbeSingleService(service_id.clone()));
-                }
-            }));
-        if !tile_busy {
-            tile = tile.hover(move |s| s.bg(tile_hover));
-        }
-        grid = grid.child(
-            tile.child(
-                h_flex()
-                    .gap_2p5()
-                    .items_center()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .size(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(cx.theme().group_box)
-                            .font(theme::mono_font(cx))
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(cx.theme().foreground)
-                            .child(item.badge.clone())
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(-2.0))
-                                    .bottom(px(-2.0))
-                                    .child(status_dot(dot_color, 7.0, false)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(item.name.clone()),
-                    ),
-            )
-            .child(status_el),
-        );
+        }));
+    if !tile_busy {
+        tile = tile.hover(move |s| s.bg(hover_bg));
     }
 
-    bento_card(cx)
-        .id("dash-service-status-card")
-        .gap_3()
-        .py_4()
-        .child(header)
-        .child(grid)
-}
-
-fn render_telemetry_strip(
-    view: &TsubasaXAppView,
-    cx: &mut Context<TsubasaXAppView>,
-) -> Option<gpui_kit::AnyElement> {
-    let tele = view.snapshot.active_telemetry()?;
-
-    let fec_text = if tele.fec_enabled {
-        format_percent(tele.fec_repair_rate)
-    } else {
-        "关".to_string()
-    };
-
-    Some(
-        bento_card(cx)
-            .id("dash-telemetry-bento")
-            .py_3p5()
-            .px_5()
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_4()
-                    .flex_wrap()
-                    .child(meta_kv(
-                        "RTT / 最小",
-                        format!("{:.0} / {:.0} ms", tele.rtt_ms, tele.min_rtt_ms),
-                        true,
-                        cx,
-                    ))
-                    .child(meta_kv("丢包率", format_percent(tele.loss_rate), true, cx))
-                    .child(meta_kv("FEC 修复", fec_text, true, cx))
-                    .child(meta_kv(
-                        "估算带宽",
-                        format!("{:.1} Mbps", tele.btlbw_mbps),
-                        true,
-                        cx,
-                    ))
-                    .child(meta_kv(
-                        "流 / 回退",
-                        format!("{} / {}", tele.open_streams, tele.fallback_count),
-                        true,
-                        cx,
-                    )),
-            )
-            .into_any_element(),
-    )
-}
-
-fn render_onboarding_strip(
-    view: &TsubasaXAppView,
-    _window: &mut Window,
-    cx: &mut Context<TsubasaXAppView>,
-) -> impl IntoElement + use<> {
-    let lang = view.snapshot.config.settings.language;
-    bento_card(cx).id("dash-onboarding-strip").py_4().child(
+    tile.child(
         h_flex()
-            .w_full()
-            .justify_between()
+            .gap_2p5()
             .items_center()
-            .gap_4()
-            .flex_wrap()
+            .min_w_0()
+            .child(render_service_badge(
+                item.badge.clone(),
+                dot_color,
+                &pal,
+                cx,
+            ))
             .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(img("brand/tsubasax-icon.png").size(px(36.0)).rounded_lg())
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().foreground)
-                            .child("导入节点开始使用"),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("onboard-add-sub")
-                            .primary()
-                            .with_size(Size::Small)
-                            .icon(LucideIcon::Link)
-                            .label(t(lang, TextKey::ActionAddSubscription))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_add_subscription_dialog(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("onboard-import-uri")
-                            .with_size(Size::Small)
-                            .icon(LucideIcon::Plus)
-                            .label("tsubasa://")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_import_uri_dialog(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("onboard-add-manual")
-                            .ghost()
-                            .with_size(Size::Small)
-                            .icon(LucideIcon::Server)
-                            .label("手动")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_manual_node_dialog(window, cx);
-                            })),
-                    ),
+                div()
+                    .text_size(text_size(TextRole::Body))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.text_primary)
+                    .truncate()
+                    .child(item.name.clone()),
             ),
     )
+    .child(status_el)
+    .into_any_element()
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_u64_saturating(value: f64) -> u64 {
+    if value.is_finite() && value > 0.0 {
+        value.round() as u64
+    } else {
+        0
+    }
 }

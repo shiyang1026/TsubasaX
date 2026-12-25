@@ -17,6 +17,9 @@ use gpui_kit::{
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../assets/brand-icon.png");
 
 #[cfg(target_os = "windows")]
+use crate::ui::theme::layout;
+
+#[cfg(target_os = "windows")]
 const FLAG_SVGS: &[(&str, &[u8])] = &[
     ("flags/jp.svg", include_bytes!("../assets/flags/jp.svg")),
     ("flags/hk.svg", include_bytes!("../assets/flags/hk.svg")),
@@ -49,61 +52,54 @@ const FLAG_SVGS: &[(&str, &[u8])] = &[
 ];
 
 #[cfg(target_os = "windows")]
-const EMBEDDED_FONTS: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/Geist-Regular.ttf"),
-    include_bytes!("../assets/fonts/Geist-Medium.ttf"),
-    include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
-    include_bytes!("../assets/fonts/Geist-Bold.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
-];
-
-#[cfg(target_os = "windows")]
 gpui_kit::assets::icon_assets!(
     TsubasaXIcons,
     [
         Activity,
+        AppWindow,
         ArrowDown,
         ArrowUp,
         ArrowUpDown,
-        Check,
         ChevronDown,
         ChevronRight,
         ChevronUp,
+        ChevronsUpDown,
         CircleCheck,
         CircleX,
+        ClipboardPaste,
         Copy,
-        Cpu,
         Download,
         FileText,
         FolderOpen,
+        Gauge,
+        GitBranch,
         Globe,
-        HardDrive,
         Info,
-        LayoutDashboard,
+        Layers,
         Link,
-        Loader,
         Minus,
-        Monitor,
-        Moon,
+        MousePointerClick,
         Network,
         PanelLeft,
+        PanelRight,
+        Pause,
+        Pencil,
+        Play,
         Plus,
         Power,
-        Radio,
         RefreshCw,
+        ScrollText,
         Search,
         Server,
         Settings,
-        Shield,
         ShieldCheck,
-        Shuffle,
         SlidersHorizontal,
-        Sun,
         Terminal,
         Trash,
         TriangleAlert,
-        Type,
+        Upload,
+        Waypoints,
+        WifiOff,
         WindowClose,
         WindowMaximize,
         WindowMinimize,
@@ -182,17 +178,7 @@ pub fn run_shell_with_options(endpoint: &Endpoint, start_minimized: bool) {
     let endpoint = endpoint.clone();
     application().with_assets(TsubasaXAssets).run(move |cx| {
         init(cx);
-        let fonts = EMBEDDED_FONTS
-            .iter()
-            .map(|bytes| Cow::Borrowed(*bytes))
-            .collect();
-        if let Err(err) = cx.text_system().add_fonts(fonts) {
-            tracing::warn!(
-                event = "tsubasax_embedded_fonts_failed",
-                err = %err,
-                "failed to register embedded Geist/JetBrains Mono fonts"
-            );
-        }
+        crate::ui::shell::bind_keys(cx);
         let controller = match crate::runtime::AppController::spawn_with_visibility(
             endpoint.clone(),
             !start_minimized,
@@ -211,12 +197,19 @@ pub fn run_shell_with_options(endpoint: &Endpoint, start_minimized: bool) {
         let initial_font_size = controller.snapshot().config.settings.ui_font_size;
         crate::ui::theme::install_tsubasax_themes(cx, initial_font_size);
 
-        let bounds = Bounds::centered(None, size(px(1140.0), px(760.0)), cx);
+        let bounds = Bounds::centered(
+            None,
+            size(
+                px(layout::WINDOW_DEFAULT_WIDTH),
+                px(layout::WINDOW_DEFAULT_HEIGHT),
+            ),
+            cx,
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(Size {
-                width: px(920.0),
-                height: px(620.0),
+                width: px(layout::WINDOW_MIN_WIDTH),
+                height: px(layout::WINDOW_MIN_HEIGHT),
             }),
             show: !start_minimized,
             focus: !start_minimized,
@@ -235,11 +228,6 @@ pub fn run_shell_with_options(endpoint: &Endpoint, start_minimized: bool) {
 pub fn run_setup_wizard(config: crate::ui::setup_wizard::SetupWizardLaunchConfig) {
     application().with_assets(TsubasaXAssets).run(move |cx| {
         init(cx);
-        let fonts = EMBEDDED_FONTS
-            .iter()
-            .map(|bytes| Cow::Borrowed(*bytes))
-            .collect();
-        let _ = cx.text_system().add_fonts(fonts);
         crate::ui::theme::install_tsubasax_themes(cx, crate::model::DEFAULT_UI_FONT_SIZE);
 
         let bounds = Bounds::centered(None, size(px(560.0), px(560.0)), cx);

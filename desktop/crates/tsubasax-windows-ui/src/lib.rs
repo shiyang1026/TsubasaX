@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod i18n;
 pub mod ipc_bridge;
 pub mod model;
+pub mod presentation;
 pub mod profile_gen;
 pub mod region_flag;
 pub mod runtime;

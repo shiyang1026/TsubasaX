@@ -463,10 +463,10 @@ impl SetupWizardView {
                 .px_2p5()
                 .py_0p5()
                 .rounded_full()
-                .bg(theme::gold_accent(cx).opacity(0.16))
+                .bg(theme::brand(cx).opacity(0.16))
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::gold_accent(cx))
+                .text_color(theme::brand(cx))
                 .child("沙箱自测模式（不改动系统注册表、快捷方式与宿主机数据）")
         });
 
@@ -639,7 +639,7 @@ impl SetupWizardView {
                             .value(f32::from(pct))
                             .h(px(6.0))
                             .rounded_full()
-                            .color(theme::gold_accent(cx)),
+                            .color(theme::brand(cx)),
                     )
                     .child(
                         div()
@@ -703,9 +703,9 @@ impl SetupWizardView {
                     .overflow_y_scrollbar()
                     .p_3()
                     .rounded(px(10.0))
-                    .bg(theme::gold_accent(cx).opacity(0.12))
+                    .bg(theme::warning_color(cx).opacity(0.12))
                     .text_xs()
-                    .text_color(theme::gold_accent(cx))
+                    .text_color(theme::warning_color(cx))
                     .child(receipt.warnings.join("\n")),
             );
         }
@@ -914,9 +914,9 @@ impl SetupWizardView {
                 div()
                     .p_2p5()
                     .rounded(px(8.0))
-                    .bg(theme::gold_accent(cx).opacity(0.14))
+                    .bg(theme::warning_color(cx).opacity(0.14))
                     .text_xs()
-                    .text_color(theme::gold_accent(cx))
+                    .text_color(theme::warning_color(cx))
                     .child(format!(
                         "检测到系统登记的安装目录为 {}，本次仅清理当前目标目录，不会移除其他安装位置及共享用户数据。",
                         reg.display()
@@ -1190,9 +1190,9 @@ impl SetupWizardView {
                     .overflow_y_scrollbar()
                     .p_3()
                     .rounded(px(10.0))
-                    .bg(theme::gold_accent(cx).opacity(0.12))
+                    .bg(theme::warning_color(cx).opacity(0.12))
                     .text_xs()
-                    .text_color(theme::gold_accent(cx))
+                    .text_color(theme::warning_color(cx))
                     .child(report.warnings.join("\n")),
             );
         }

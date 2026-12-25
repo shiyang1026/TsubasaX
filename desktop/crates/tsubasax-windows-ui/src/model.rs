@@ -13,9 +13,11 @@ pub const OUTBOUND_DIRECT: &str = "direct";
 pub const OUTBOUND_BLOCK: &str = "block";
 
 pub const DEFAULT_MIXED_PORT: u16 = 7890;
-pub const DEFAULT_UI_FONT_SIZE: u8 = 16;
+pub const DEFAULT_UI_FONT_SIZE: u8 = 14;
 pub const MIN_UI_FONT_SIZE: u8 = 12;
-pub const MAX_UI_FONT_SIZE: u8 = 22;
+pub const MAX_UI_FONT_SIZE: u8 = 20;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+const LEGACY_DEFAULT_UI_FONT_SIZE: u8 = 16;
 pub const DEFAULT_URL_TEST: &str = "https://www.gstatic.com/generate_204";
 pub const DEFAULT_FAKEIP_V4: &str = "198.18.0.0/15";
 pub const DEFAULT_FAKEIP_V6: &str = "fc00::/18";
@@ -42,6 +44,49 @@ pub enum Language {
     #[default]
     ZhCn,
     En,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellExportFormat {
+    #[default]
+    PowerShell,
+    Cmd,
+    Bash,
+}
+
+impl ShellExportFormat {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PowerShell => "PowerShell",
+            Self::Cmd => "CMD",
+            Self::Bash => "Git Bash",
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::PowerShell, Self::Cmd, Self::Bash]
+    }
+}
+
+/// Builds the proxy environment-variable command for the local mixed inbound.
+#[must_use]
+pub fn shell_proxy_command(format: ShellExportFormat, listen_addr: &str) -> String {
+    let http = format!("http://{listen_addr}");
+    let socks = format!("socks5://{listen_addr}");
+    match format {
+        ShellExportFormat::PowerShell => format!(
+            "$env:HTTP_PROXY=\"{http}\"; $env:HTTPS_PROXY=\"{http}\"; $env:ALL_PROXY=\"{socks}\""
+        ),
+        ShellExportFormat::Cmd => {
+            format!("set HTTP_PROXY={http} & set HTTPS_PROXY={http} & set ALL_PROXY={socks}")
+        }
+        ShellExportFormat::Bash => {
+            format!("export https_proxy={http} http_proxy={http} all_proxy={socks}")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -488,6 +533,10 @@ pub struct AppSettings {
     pub tun: TunSettings,
     #[serde(default = "default_bypass_list")]
     pub system_proxy_bypass: Vec<String>,
+    #[serde(default)]
+    pub shell_export_format: ShellExportFormat,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
 }
 
 const fn default_mixed_port() -> u16 {
@@ -550,13 +599,15 @@ impl Default for AppSettings {
             dns: DnsSettings::default(),
             tun: TunSettings::default(),
             system_proxy_bypass: default_bypass_list(),
+            shell_export_format: ShellExportFormat::PowerShell,
+            sidebar_collapsed: false,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
-    #[serde(default = "default_schema_version")]
+    #[serde(default = "legacy_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub nodes: Vec<TsubasaNode>,
@@ -572,14 +623,14 @@ pub struct AppConfig {
     pub settings: AppSettings,
 }
 
-const fn default_schema_version() -> u32 {
+const fn legacy_schema_version() -> u32 {
     1
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            schema_version: default_schema_version(),
+            schema_version: CURRENT_SCHEMA_VERSION,
             nodes: Vec::new(),
             subscriptions: Vec::new(),
             custom_groups: Vec::new(),
@@ -591,6 +642,21 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Upgrades configs written by older clients in place; returns whether anything changed.
+    pub fn migrate(&mut self) -> bool {
+        if self.schema_version >= CURRENT_SCHEMA_VERSION {
+            return false;
+        }
+        // Schema 2 adopts the Windows 14 px body size; only the untouched legacy default is
+        // remapped so an explicit user preference survives the upgrade.
+        if self.settings.ui_font_size == LEGACY_DEFAULT_UI_FONT_SIZE {
+            self.settings.ui_font_size = DEFAULT_UI_FONT_SIZE;
+        }
+        self.settings.ui_font_size = clamp_ui_font_size(self.settings.ui_font_size);
+        self.schema_version = CURRENT_SCHEMA_VERSION;
+        true
+    }
+
     #[must_use]
     pub fn has_nodes(&self) -> bool {
         self.nodes.iter().any(|n| n.enabled)

@@ -3,183 +3,351 @@ use std::rc::Rc;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::theme::{Theme, ThemeMode, ThemeSet};
 use gpui_kit::{
-    App, Background, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, Window,
-    WindowAppearance, linear_color_stop, linear_gradient, px,
+    Anchor, App, BoxShadow, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, Rems,
+    SharedString, Window, WindowAppearance, point, px, rems, rgb, rgba,
 };
 
-use crate::model::{ThemePreference, clamp_ui_font_size};
+use crate::model::{DEFAULT_UI_FONT_SIZE, ThemePreference, clamp_ui_font_size};
 
-/// Neutral Deep Carbon + `TsubasaX` Gold (Dark) & Clean Neutral Alabaster + Deep `TsubasaX` Gold (Light).
-/// Uses borderless surface elevation steps and embedded `Geist` + `JetBrains Mono` typography.
+// Values mirror apple/Sources/TsubasaXDesignSystem/Theme/TsubasaXTheme.swift (semantic colors)
+// and apple/Apps/macOS/Views/Shell/MacPalette.swift (neutral surfaces) so all clients share
+// one visual language; gpui-kit component tokens below are derived from the same values.
 const TSUBASAX_THEME_SET_JSON: &str = r##"{
   "name": "TsubasaX",
   "themes": [
     {
       "is_default": true,
-      "name": "TsubasaX Alabaster",
+      "name": "TsubasaX Light",
       "mode": "light",
-      "font.family": "Geist",
-      "font.size": 16,
-      "mono_font.family": "JetBrains Mono",
-      "mono_font.size": 14.5,
-      "radius": 10,
-      "radius.lg": 16,
+      "font.family": "Segoe UI",
+      "font.size": 14,
+      "mono_font.family": "Consolas",
+      "mono_font.size": 13,
+      "radius": 7,
+      "radius.lg": 14,
       "shadow": true,
       "colors": {
-        "background": "#f3f4f6",
-        "foreground": "#111318",
+        "background": "#F2F4F8",
+        "foreground": "#141A24",
         "border": "#00000014",
-        "input.border": "#d4d7de",
-        "ring": "#a16207",
-        "caret": "#111318",
-        "accent.background": "#e5e7ec",
-        "accent.foreground": "#111318",
-        "group_box.background": "#ffffff",
-        "group_box.foreground": "#111318",
-        "popover.background": "#ffffff",
-        "popover.foreground": "#111318",
-        "primary.background": "#a16207",
-        "primary.hover.background": "#854d0e",
-        "primary.active.background": "#713f12",
-        "primary.foreground": "#ffffff",
-        "secondary.background": "#eaecf0",
-        "secondary.hover.background": "#dfe2e8",
-        "secondary.active.background": "#d3d7df",
-        "secondary.foreground": "#1f2329",
-        "muted.background": "#eaecf0",
-        "muted.foreground": "#5c6370",
-        "sidebar.background": "#eceef2",
-        "sidebar.foreground": "#181b20",
-        "sidebar.border": "#0000000f",
-        "sidebar.accent.background": "#e1e4ea",
-        "sidebar.accent.foreground": "#111318",
-        "sidebar.primary.background": "#a16207",
-        "sidebar.primary.foreground": "#ffffff",
-        "title_bar.background": "#f3f4f6",
+        "input.border": "#00000024",
+        "ring": "#006BD9",
+        "caret": "#141A24",
+        "accent.background": "#0000000B",
+        "accent.foreground": "#141A24",
+        "group_box.background": "#FFFFFF",
+        "group_box.foreground": "#141A24",
+        "popover.background": "#FFFFFF",
+        "popover.foreground": "#141A24",
+        "primary.background": "#006BD9",
+        "primary.hover.background": "#005FC2",
+        "primary.active.background": "#0053AA",
+        "primary.foreground": "#FFFFFF",
+        "secondary.background": "#0000000B",
+        "secondary.hover.background": "#00000014",
+        "secondary.active.background": "#0000001F",
+        "secondary.foreground": "#141A24",
+        "muted.background": "#00000008",
+        "muted.foreground": "#576173",
+        "sidebar.background": "#FFFFFF",
+        "sidebar.foreground": "#141A24",
+        "sidebar.border": "#00000014",
+        "sidebar.accent.background": "#006BD91F",
+        "sidebar.accent.foreground": "#141A24",
+        "sidebar.primary.background": "#006BD9",
+        "sidebar.primary.foreground": "#FFFFFF",
+        "title_bar.background": "#F2F4F8",
         "title_bar.border": "#00000000",
-        "status_bar.background": "#eceef2",
-        "status_bar.border": "#0000000f",
-        "tab_bar.background": "#e6e8ed",
-        "tab_bar.segmented.background": "#e6e8ed",
+        "status_bar.background": "#F2F4F8",
+        "status_bar.border": "#00000014",
+        "tab_bar.background": "#0000000B",
+        "tab_bar.segmented.background": "#0000000B",
         "tab.background": "#00000000",
-        "tab.foreground": "#525866",
-        "tab.active.background": "#ffffff",
-        "tab.active.foreground": "#111318",
-        "switch.background": "#b8bfc9",
-        "table.background": "#ffffff",
-        "table.head.background": "#f7f8fa",
-        "table.head.foreground": "#5c6370",
-        "table.even.background": "#f9fafb",
-        "table.hover.background": "#f1f3f6",
-        "table.row.border": "#0000000f",
-        "list.background": "#ffffff",
-        "list.even.background": "#f9fafb",
-        "list.hover.background": "#f1f3f6",
-        "description_list.label.background": "#f7f8fa",
-        "description_list.label.foreground": "#525866",
-        "chart.1": "#c27803",
-        "chart.2": "#0284c7",
-        "chart.3": "#16a34a",
-        "chart.grid": "#0000000f",
-        "success.background": "#15803d",
-        "success.foreground": "#ffffff",
-        "info.background": "#0369a1",
-        "info.foreground": "#ffffff",
-        "warning.background": "#b45309",
-        "warning.foreground": "#ffffff",
-        "danger.background": "#b91c1c",
-        "danger.foreground": "#ffffff",
-        "button.danger.background": "#b91c1c",
-        "button.danger.hover.background": "#991b1b",
-        "button.danger.active.background": "#7f1d1d",
-        "button.danger.foreground": "#ffffff",
+        "tab.foreground": "#576173",
+        "tab.active.background": "#FFFFFF",
+        "tab.active.foreground": "#141A24",
+        "switch.background": "#00000029",
+        "table.background": "#FFFFFF",
+        "table.head.background": "#FFFFFF",
+        "table.head.foreground": "#576173",
+        "table.even.background": "#00000005",
+        "table.hover.background": "#0000000B",
+        "table.row.border": "#00000014",
+        "list.background": "#FFFFFF",
+        "list.even.background": "#00000005",
+        "list.hover.background": "#0000000B",
+        "description_list.label.background": "#00000008",
+        "description_list.label.foreground": "#576173",
+        "chart.1": "#0274BD",
+        "chart.2": "#4F69D1",
+        "chart.3": "#188F41",
+        "chart.grid": "#00000014",
+        "success.background": "#188F41",
+        "success.foreground": "#FFFFFF",
+        "info.background": "#006BD9",
+        "info.foreground": "#FFFFFF",
+        "warning.background": "#C2410C",
+        "warning.foreground": "#FFFFFF",
+        "danger.background": "#C72125",
+        "danger.foreground": "#FFFFFF",
+        "button.danger.background": "#C72125",
+        "button.danger.hover.background": "#A81B1F",
+        "button.danger.active.background": "#8E171A",
+        "button.danger.foreground": "#FFFFFF",
         "window.border": "#00000014"
       }
     },
     {
       "is_default": true,
-      "name": "TsubasaX Carbon",
+      "name": "TsubasaX Dark",
       "mode": "dark",
-      "font.family": "Geist",
-      "font.size": 16,
-      "mono_font.family": "JetBrains Mono",
-      "mono_font.size": 14.5,
-      "radius": 10,
-      "radius.lg": 16,
+      "font.family": "Segoe UI",
+      "font.size": 14,
+      "mono_font.family": "Consolas",
+      "mono_font.size": 13,
+      "radius": 7,
+      "radius.lg": 14,
       "shadow": false,
       "colors": {
-        "background": "#0f1012",
-        "foreground": "#f3f4f6",
-        "border": "#ffffff12",
-        "input.border": "#2a2d35",
-        "ring": "#f59e0b",
-        "caret": "#f3f4f6",
-        "accent.background": "#23262d",
-        "accent.foreground": "#f9fafb",
-        "group_box.background": "#18191d",
-        "group_box.foreground": "#f3f4f6",
-        "popover.background": "#1d1f25",
-        "popover.foreground": "#f3f4f6",
-        "primary.background": "#f59e0b",
-        "primary.hover.background": "#fbbf24",
-        "primary.active.background": "#d97706",
-        "primary.foreground": "#0f1012",
-        "secondary.background": "#22242a",
-        "secondary.hover.background": "#2b2e36",
-        "secondary.active.background": "#343842",
-        "secondary.foreground": "#e5e7eb",
-        "muted.background": "#1c1e23",
-        "muted.foreground": "#868b96",
-        "sidebar.background": "#131418",
-        "sidebar.foreground": "#e5e7eb",
-        "sidebar.border": "#ffffff0d",
-        "sidebar.accent.background": "#1f2127",
-        "sidebar.accent.foreground": "#f9fafb",
-        "sidebar.primary.background": "#f59e0b",
-        "sidebar.primary.foreground": "#0f1012",
-        "title_bar.background": "#0f1012",
+        "background": "#0E1015",
+        "foreground": "#FFFFFFF0",
+        "border": "#FFFFFF17",
+        "input.border": "#FFFFFF24",
+        "ring": "#419DFF",
+        "caret": "#FFFFFFF0",
+        "accent.background": "#FFFFFF12",
+        "accent.foreground": "#FFFFFFF0",
+        "group_box.background": "#1E2229",
+        "group_box.foreground": "#FFFFFFF0",
+        "popover.background": "#252A33",
+        "popover.foreground": "#FFFFFFF0",
+        "primary.background": "#0070E0",
+        "primary.hover.background": "#1A80E6",
+        "primary.active.background": "#0062C4",
+        "primary.foreground": "#FFFFFF",
+        "secondary.background": "#FFFFFF12",
+        "secondary.hover.background": "#FFFFFF1C",
+        "secondary.active.background": "#FFFFFF26",
+        "secondary.foreground": "#FFFFFFF0",
+        "muted.background": "#FFFFFF09",
+        "muted.foreground": "#FFFFFF99",
+        "sidebar.background": "#1C1F27",
+        "sidebar.foreground": "#FFFFFFF0",
+        "sidebar.border": "#FFFFFF17",
+        "sidebar.accent.background": "#419DFF33",
+        "sidebar.accent.foreground": "#FFFFFFF0",
+        "sidebar.primary.background": "#0070E0",
+        "sidebar.primary.foreground": "#FFFFFF",
+        "title_bar.background": "#0E1015",
         "title_bar.border": "#00000000",
-        "status_bar.background": "#131418",
-        "status_bar.border": "#ffffff0d",
-        "tab_bar.background": "#18191d",
-        "tab_bar.segmented.background": "#18191d",
+        "status_bar.background": "#0E1015",
+        "status_bar.border": "#FFFFFF17",
+        "tab_bar.background": "#FFFFFF12",
+        "tab_bar.segmented.background": "#FFFFFF12",
         "tab.background": "#00000000",
-        "tab.foreground": "#8e94a0",
-        "tab.active.background": "#272a32",
-        "tab.active.foreground": "#f9fafb",
-        "switch.background": "#323640",
-        "table.background": "#18191d",
-        "table.head.background": "#1c1e23",
-        "table.head.foreground": "#868b96",
-        "table.even.background": "#1b1d22",
-        "table.hover.background": "#22252c",
-        "table.row.border": "#ffffff0f",
-        "list.background": "#18191d",
-        "list.even.background": "#1b1d22",
-        "list.hover.background": "#22252c",
-        "description_list.label.background": "#1d1f25",
-        "description_list.label.foreground": "#9ca3af",
-        "chart.1": "#f59e0b",
-        "chart.2": "#38bdf8",
-        "chart.3": "#22c55e",
-        "chart.grid": "#ffffff0e",
-        "success.background": "#22c55e",
-        "success.foreground": "#052e16",
-        "info.background": "#38bdf8",
-        "info.foreground": "#082f49",
-        "warning.background": "#f59e0b",
-        "warning.foreground": "#0f1012",
-        "danger.background": "#f87171",
-        "danger.foreground": "#0f1012",
-        "button.danger.background": "#dc2626",
-        "button.danger.hover.background": "#b91c1c",
-        "button.danger.active.background": "#991b1b",
-        "button.danger.foreground": "#ffffff",
-        "window.border": "#ffffff12"
+        "tab.foreground": "#FFFFFF99",
+        "tab.active.background": "#FFFFFF29",
+        "tab.active.foreground": "#FFFFFFF0",
+        "switch.background": "#FFFFFF29",
+        "table.background": "#1E2229",
+        "table.head.background": "#1E2229",
+        "table.head.foreground": "#FFFFFF99",
+        "table.even.background": "#FFFFFF05",
+        "table.hover.background": "#FFFFFF0D",
+        "table.row.border": "#FFFFFF17",
+        "list.background": "#1E2229",
+        "list.even.background": "#FFFFFF05",
+        "list.hover.background": "#FFFFFF0D",
+        "description_list.label.background": "#FFFFFF09",
+        "description_list.label.foreground": "#FFFFFF99",
+        "chart.1": "#3DBFFB",
+        "chart.2": "#85A3FC",
+        "chart.3": "#30D158",
+        "chart.grid": "#FFFFFF17",
+        "success.background": "#30D158",
+        "success.foreground": "#04210F",
+        "info.background": "#419DFF",
+        "info.foreground": "#041A33",
+        "warning.background": "#FB923C",
+        "warning.foreground": "#2A1104",
+        "danger.background": "#FF595E",
+        "danger.foreground": "#2B0506",
+        "button.danger.background": "#DC2626",
+        "button.danger.hover.background": "#B91C1C",
+        "button.danger.active.background": "#991B1B",
+        "button.danger.foreground": "#FFFFFF",
+        "window.border": "#FFFFFF17"
       }
     }
   ]
 }"##;
+
+/// Named product tokens for surfaces and semantics that gpui-kit has no role for.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub brand: Hsla,
+    pub brand_fill: Hsla,
+    pub connected: Hsla,
+    pub warning: Hsla,
+    pub danger: Hsla,
+    pub download: Hsla,
+    pub upload: Hsla,
+    pub canvas: Hsla,
+    pub window_bg: Hsla,
+    pub card: Hsla,
+    pub sidebar: Hsla,
+    pub subtle_fill: Hsla,
+    pub inset_fill: Hsla,
+    pub separator: Hsla,
+    pub text_primary: Hsla,
+    pub text_secondary: Hsla,
+    pub text_tertiary: Hsla,
+    pub zebra: Hsla,
+    pub selection: Hsla,
+    pub tile_selected: Hsla,
+    pub shadow: Hsla,
+}
+
+fn hex(value: u32) -> Hsla {
+    rgb(value).into()
+}
+
+fn hexa(value: u32) -> Hsla {
+    rgba(value).into()
+}
+
+fn light_palette() -> Palette {
+    Palette {
+        brand: hex(0x0000_6BD9),
+        brand_fill: hex(0x0000_6BD9),
+        connected: hex(0x0018_8F41),
+        warning: hex(0x00C2_410C),
+        danger: hex(0x00C7_2125),
+        download: hex(0x0002_74BD),
+        upload: hex(0x004F_69D1),
+        canvas: hex(0x00F2_F4F8),
+        window_bg: hex(0x00F5_F6F9),
+        card: hex(0x00FF_FFFF),
+        sidebar: hex(0x00FF_FFFF),
+        subtle_fill: hexa(0x0000_000B),
+        inset_fill: hexa(0x0000_0008),
+        separator: hexa(0x0000_0014),
+        text_primary: hex(0x0014_1A24),
+        text_secondary: hex(0x0057_6173),
+        text_tertiary: hex(0x0080_8A99),
+        zebra: hexa(0x0000_0005),
+        selection: hexa(0x006B_D91F),
+        tile_selected: hexa(0x006B_D914),
+        shadow: hexa(0x0000_0012),
+    }
+}
+
+fn dark_palette() -> Palette {
+    Palette {
+        brand: hex(0x0041_9DFF),
+        brand_fill: hex(0x0000_70E0),
+        connected: hex(0x0030_D158),
+        warning: hex(0x00FB_923C),
+        danger: hex(0x00FF_595E),
+        download: hex(0x003D_BFFB),
+        upload: hex(0x0085_A3FC),
+        canvas: hex(0x000E_1015),
+        window_bg: hex(0x0015_171D),
+        card: hex(0x001E_2229),
+        sidebar: hex(0x001C_1F27),
+        subtle_fill: hexa(0xFFFF_FF12),
+        inset_fill: hexa(0xFFFF_FF09),
+        separator: hexa(0xFFFF_FF17),
+        text_primary: hexa(0xFFFF_FFF0),
+        text_secondary: hexa(0xFFFF_FF99),
+        text_tertiary: hexa(0xFFFF_FF61),
+        zebra: hexa(0xFFFF_FF05),
+        selection: hexa(0x419D_FF33),
+        tile_selected: hexa(0x419D_FF29),
+        shadow: hexa(0x0000_0042),
+    }
+}
+
+#[must_use]
+pub fn palette(cx: &App) -> Palette {
+    if cx.theme().mode.is_dark() {
+        dark_palette()
+    } else {
+        light_palette()
+    }
+}
+
+/// Layout constants shared with apple/Apps/macOS/Views/Shell/MacPalette.swift (`MacLayout`).
+pub mod layout {
+    use gpui_kit::{Pixels, px};
+
+    pub const TITLE_BAR_HEIGHT: Pixels = px(40.0);
+    pub const SIDEBAR_WIDTH: Pixels = px(204.0);
+    pub const SIDEBAR_INSET: Pixels = px(10.0);
+    pub const PAGE_PADDING_X: Pixels = px(22.0);
+    pub const PAGE_PADDING_BOTTOM: Pixels = px(20.0);
+    pub const CARD_RADIUS: Pixels = px(14.0);
+    pub const TILE_RADIUS: Pixels = px(12.0);
+    pub const NAV_RADIUS: Pixels = px(9.0);
+    pub const NAV_ROW_HEIGHT: Pixels = px(32.0);
+    pub const SECTION_GAP: Pixels = px(14.0);
+    pub const WINDOW_DEFAULT_WIDTH: f32 = 1080.0;
+    pub const WINDOW_DEFAULT_HEIGHT: f32 = 700.0;
+    pub const WINDOW_MIN_WIDTH: f32 = 880.0;
+    pub const WINDOW_MIN_HEIGHT: f32 = 580.0;
+}
+
+/// Type ramp from the macOS client, expressed relative to the default UI font size so the
+/// user's font-size preference scales every role proportionally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextRole {
+    Headline,
+    Metric,
+    Title,
+    Value,
+    Section,
+    Nav,
+    CardTitle,
+    Body,
+    Label,
+    Caption,
+    Micro,
+}
+
+impl TextRole {
+    #[must_use]
+    pub const fn reference_px(self) -> f32 {
+        match self {
+            Self::Headline => 24.0,
+            Self::Metric => 20.0,
+            Self::Title => 15.0,
+            Self::Value => 14.0,
+            Self::Section => 13.5,
+            Self::Nav => 13.0,
+            Self::CardTitle => 12.5,
+            Self::Body => 12.0,
+            Self::Label => 11.5,
+            Self::Caption => 11.0,
+            Self::Micro => 10.5,
+        }
+    }
+}
+
+#[must_use]
+pub fn text_size(role: TextRole) -> Rems {
+    rems(role.reference_px() / f32::from(DEFAULT_UI_FONT_SIZE))
+}
+
+const UI_FONT_CANDIDATES: &[&str] = &["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"];
+const MONO_FONT_CANDIDATES: &[&str] = &["Cascadia Mono", "Cascadia Code", "Consolas"];
+const CJK_FALLBACKS: &[&str] = &["Microsoft YaHei UI", "Microsoft YaHei", "SimSun"];
+
+fn pick_installed_family(installed: &[String], candidates: &[&str]) -> Option<SharedString> {
+    candidates
+        .iter()
+        .find(|family| installed.iter().any(|name| name == *family))
+        .map(|family| SharedString::from(*family))
+}
 
 pub fn install_tsubasax_themes(cx: &mut App, font_size: u8) {
     let clamped = clamp_ui_font_size(font_size);
@@ -190,6 +358,16 @@ pub fn install_tsubasax_themes(cx: &mut App, font_size: u8) {
         );
         return;
     };
+
+    let installed = cx.text_system().all_font_names();
+    let ui_family = pick_installed_family(&installed, UI_FONT_CANDIDATES);
+    let mono_family = pick_installed_family(&installed, MONO_FONT_CANDIDATES);
+    tracing::info!(
+        event = "tsubasax_fonts_resolved",
+        ui = ui_family.as_deref().unwrap_or("default"),
+        mono = mono_family.as_deref().unwrap_or("default"),
+        "resolved system font families"
+    );
 
     let light_cfg = set.themes.iter().find(|t| !t.mode.is_dark()).cloned();
     let dark_cfg = set.themes.iter().find(|t| t.mode.is_dark()).cloned();
@@ -207,17 +385,41 @@ pub fn install_tsubasax_themes(cx: &mut App, font_size: u8) {
             theme.light_theme.clone()
         };
         theme.apply_config(&active);
-        theme.font_size = px(f32::from(clamped));
-        theme.mono_font_size = px((f32::from(clamped) - 1.5).max(11.0));
+        apply_font_families(theme, ui_family.clone(), mono_family.clone());
+        apply_font_metrics(theme, clamped);
+        theme.notification.placement = Anchor::TopCenter;
+        theme.notification.margins.top = layout::TITLE_BAR_HEIGHT + px(8.0);
     });
+    cx.set_global(ResolvedFonts {
+        ui: ui_family,
+        mono: mono_family,
+    });
+}
+
+struct ResolvedFonts {
+    ui: Option<SharedString>,
+    mono: Option<SharedString>,
+}
+
+impl gpui_kit::Global for ResolvedFonts {}
+
+fn apply_font_families(theme: &mut Theme, ui: Option<SharedString>, mono: Option<SharedString>) {
+    if let Some(family) = ui {
+        theme.font_family = family;
+    }
+    if let Some(family) = mono {
+        theme.mono_font_family = family;
+    }
+}
+
+fn apply_font_metrics(theme: &mut Theme, size_px: u8) {
+    theme.font_size = px(f32::from(size_px));
+    theme.mono_font_size = px(f32::from(size_px) - 1.0);
 }
 
 pub fn apply_font_size(size_px: u8, cx: &mut App) {
     let clamped = clamp_ui_font_size(size_px);
-    Theme::update(cx, |theme| {
-        theme.font_size = px(f32::from(clamped));
-        theme.mono_font_size = px((f32::from(clamped) - 1.5).max(11.0));
-    });
+    Theme::update(cx, |theme| apply_font_metrics(theme, clamped));
 }
 
 pub fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &mut App) {
@@ -231,21 +433,23 @@ pub fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &m
     };
     let current_size = Theme::global(cx).font_size;
     let current_mono_size = Theme::global(cx).mono_font_size;
+    // Theme::change re-applies the theme config, which resets families and notification
+    // placement, so the resolved product overrides are restored afterwards.
     Theme::change(target, Some(window), cx);
+    let (ui, mono) = cx
+        .try_global::<ResolvedFonts>()
+        .map_or((None, None), |fonts| (fonts.ui.clone(), fonts.mono.clone()));
     Theme::update(cx, |theme| {
         theme.font_size = current_size;
         theme.mono_font_size = current_mono_size;
+        apply_font_families(theme, ui, mono);
+        theme.notification.placement = Anchor::TopCenter;
+        theme.notification.margins.top = layout::TITLE_BAR_HEIGHT + px(8.0);
     });
 }
 
 fn cjk_fallbacks() -> FontFallbacks {
-    FontFallbacks::from_fonts(vec![
-        "HarmonyOS Sans SC".to_string(),
-        "MiSans".to_string(),
-        "PingFang SC".to_string(),
-        "Microsoft YaHei UI".to_string(),
-        "Segoe UI".to_string(),
-    ])
+    FontFallbacks::from_fonts(CJK_FALLBACKS.iter().map(|f| (*f).to_string()).collect())
 }
 
 #[must_use]
@@ -270,66 +474,94 @@ pub fn mono_font(cx: &App) -> Font {
     }
 }
 
+/// Card elevation from `MacCard`: a soft shadow in light mode, none in dark mode.
 #[must_use]
-pub fn gold_accent(cx: &App) -> Hsla {
-    cx.theme().primary
+pub fn card_shadow(cx: &App) -> Vec<BoxShadow> {
+    if cx.theme().mode.is_dark() {
+        return Vec::new();
+    }
+    vec![BoxShadow {
+        color: hexa(0x0000_0009),
+        offset: point(px(0.0), px(3.0)),
+        blur_radius: px(8.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }]
+}
+
+/// Floating sidebar elevation from `MacSidebarCard`.
+#[must_use]
+pub fn sidebar_shadow(cx: &App) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: palette(cx).shadow,
+        offset: point(px(0.0), px(4.0)),
+        blur_radius: px(12.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }]
+}
+
+#[must_use]
+pub fn brand(cx: &App) -> Hsla {
+    palette(cx).brand
 }
 
 #[must_use]
 pub fn connected_green(cx: &App) -> Hsla {
-    cx.theme().success
+    palette(cx).connected
+}
+
+#[must_use]
+pub fn warning_color(cx: &App) -> Hsla {
+    palette(cx).warning
 }
 
 #[must_use]
 pub fn down_chart_color(cx: &App) -> Hsla {
-    cx.theme().chart_1
+    palette(cx).download
 }
 
 #[must_use]
 pub fn up_chart_color(cx: &App) -> Hsla {
-    cx.theme().chart_2
+    palette(cx).upload
 }
 
 #[must_use]
 pub fn hairline_color(cx: &App) -> Hsla {
-    cx.theme().border
+    palette(cx).separator
 }
 
-#[must_use]
-pub fn sparkline_fill(color: Hsla) -> Background {
-    linear_gradient(
-        180.0,
-        linear_color_stop(color.opacity(0.32), 0.0),
-        linear_color_stop(color.opacity(0.0), 1.0),
-    )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[must_use]
-pub fn hero_glow_bg(running: bool, is_error: bool, cx: &App) -> Background {
-    let base = cx.theme().group_box;
-    if is_error {
-        let tint = cx.theme().danger.opacity(if cx.theme().mode.is_dark() {
-            0.16
-        } else {
-            0.09
-        });
-        return linear_gradient(
-            90.0,
-            linear_color_stop(base, 0.45),
-            linear_color_stop(base.blend(tint), 1.0),
-        );
+    #[test]
+    fn pick_installed_family_prefers_candidate_order() {
+        let installed = vec!["Consolas".to_string(), "Cascadia Mono".to_string()];
+        let picked = pick_installed_family(&installed, MONO_FONT_CANDIDATES);
+        assert_eq!(picked.as_deref(), Some("Cascadia Mono"));
     }
-    if running {
-        let accent = gold_accent(cx).opacity(if cx.theme().mode.is_dark() {
-            0.16
-        } else {
-            0.10
-        });
-        return linear_gradient(
-            90.0,
-            linear_color_stop(base, 0.48),
-            linear_color_stop(base.blend(accent), 1.0),
-        );
+
+    #[test]
+    fn pick_installed_family_returns_none_when_missing() {
+        let installed = vec!["Arial".to_string()];
+        assert!(pick_installed_family(&installed, UI_FONT_CANDIDATES).is_none());
     }
-    base.into()
+
+    #[test]
+    fn embedded_theme_set_parses_with_light_and_dark() {
+        let Ok(set) = serde_json::from_str::<ThemeSet>(TSUBASAX_THEME_SET_JSON) else {
+            panic!("embedded theme set must parse");
+        };
+        assert!(set.themes.iter().any(|t| t.mode.is_dark()));
+        assert!(set.themes.iter().any(|t| !t.mode.is_dark()));
+    }
+
+    #[test]
+    fn text_roles_scale_from_default_font_size() {
+        let headline = text_size(TextRole::Headline);
+        let body = text_size(TextRole::Body);
+        assert!(headline.0 > body.0);
+        assert!((text_size(TextRole::Value).0 - 1.0).abs() < f32::EPSILON);
+    }
 }

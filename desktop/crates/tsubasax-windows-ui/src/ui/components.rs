@@ -7,10 +7,11 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, Styled as _, Window, div, img, px,
+    AnyElement, App, Div, FontWeight, Hsla, IntoElement as _, ParentElement as _, SharedString,
+    Styled as _, Window, div, img, px,
 };
 
+use crate::presentation::DelayReading;
 use crate::region_flag::{flag_asset_path, infer_country_code};
 use crate::ui::theme;
 
@@ -30,35 +31,138 @@ pub fn circular_flag(label_or_code: &str, size_px: f32) -> Option<AnyElement> {
 
 pub type DialogConfirmFn = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 
-/// Borderless elevated Bento surface (`rounded 16px`).
-/// Uses neutral surface brightness steps in dark mode and clean shadow in light mode.
+/// Card surface used by every page section, mirroring `MacCard` (padding 16).
 #[must_use]
-pub fn bento_card(cx: &App) -> Div {
-    let card = v_flex()
+pub fn surface_card(cx: &App) -> Div {
+    let pal = theme::palette(cx);
+    v_flex()
         .w_full()
-        .p_5()
-        .rounded(px(16.0))
-        .bg(cx.theme().group_box);
-    if cx.theme().mode.is_dark() {
-        card
+        .p(px(16.0))
+        .rounded(theme::layout::CARD_RADIUS)
+        .bg(pal.card)
+        .border_1()
+        .border_color(pal.separator)
+        .shadow(theme::card_shadow(cx))
+}
+
+/// Zero-padding card for tables and row lists; rows are clipped to the rounded boundary.
+#[must_use]
+pub fn grouped_card(cx: &App) -> Div {
+    surface_card(cx).p_0().overflow_hidden()
+}
+
+/// Card heading (`12.5` medium, secondary text) with an optional trailing element.
+#[must_use]
+pub fn card_header(title: impl Into<SharedString>, trailing: Option<AnyElement>, cx: &App) -> Div {
+    let pal = theme::palette(cx);
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_size(theme::text_size(theme::TextRole::CardTitle))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text_secondary)
+                .child(title.into()),
+        )
+        .children(trailing)
+}
+
+/// Labelled metric: caption label above a semibold monospaced value.
+#[must_use]
+pub fn metric(label: impl Into<SharedString>, value: impl Into<SharedString>, cx: &App) -> Div {
+    let pal = theme::palette(cx);
+    v_flex()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(theme::text_size(theme::TextRole::Caption))
+                .text_color(pal.text_secondary)
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .font(theme::mono_font(cx))
+                .text_size(theme::text_size(theme::TextRole::Value))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_primary)
+                .child(value.into()),
+        )
+}
+
+/// Short tinted tag such as the channel indicator next to the session clock.
+#[must_use]
+pub fn capability_tag(text: impl Into<SharedString>, tint: Hsla, cx: &App) -> Div {
+    let alpha = if cx.theme().mode.is_dark() {
+        0.18
     } else {
-        card.shadow_xs()
+        0.11
+    };
+    div()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(5.0))
+        .bg(tint.opacity(alpha))
+        .text_size(theme::text_size(theme::TextRole::Micro))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(tint)
+        .child(text.into())
+}
+
+/// Latency label and tint following the macOS tiers: direct, timeout, measured or unknown.
+#[must_use]
+pub fn latency_display(reading: DelayReading, cx: &App) -> (String, Hsla) {
+    let pal = theme::palette(cx);
+    match reading {
+        DelayReading::Direct => ("直连".to_string(), pal.text_secondary),
+        DelayReading::Unknown => ("—".to_string(), pal.text_tertiary),
+        DelayReading::Timeout => ("超时".to_string(), pal.danger),
+        DelayReading::Measured(ms) => {
+            let tint = match crate::model::classify_latency(Some(ms)) {
+                crate::model::LatencyTier::Good => pal.connected,
+                crate::model::LatencyTier::Fair => pal.warning,
+                crate::model::LatencyTier::Poor | crate::model::LatencyTier::Timeout => pal.danger,
+            };
+            (format!("{ms} ms"), tint)
+        }
     }
 }
 
-/// Borderless grouped list container for linear rows separated by subtle hairlines.
+/// Centered empty state: tertiary icon, short title, and one line of guidance.
 #[must_use]
-pub fn grouped_card(cx: &App) -> Div {
-    let card = v_flex()
+pub fn empty_state(
+    icon: LucideIcon,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    cx: &App,
+) -> Div {
+    let pal = theme::palette(cx);
+    v_flex()
         .w_full()
-        .rounded(px(16.0))
-        .bg(cx.theme().group_box)
-        .overflow_hidden();
-    if cx.theme().mode.is_dark() {
-        card
-    } else {
-        card.shadow_xs()
-    }
+        .py_10()
+        .gap(px(6.0))
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_color(pal.text_tertiary)
+                .child(Icon::new(icon).with_size(Size::Large)),
+        )
+        .child(
+            div()
+                .text_size(theme::text_size(theme::TextRole::Nav))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_secondary)
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_size(theme::text_size(theme::TextRole::Label))
+                .text_color(pal.text_tertiary)
+                .child(detail.into()),
+        )
 }
 
 /// Quiet section heading positioned above a grouped card.
@@ -70,31 +174,6 @@ pub fn section_label(title: impl Into<SharedString>, cx: &App) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(cx.theme().muted_foreground)
         .child(title.into())
-}
-
-/// Minimal page header with bold title and optional right-aligned compact actions.
-#[must_use]
-pub fn page_header(
-    id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
-    actions: Option<AnyElement>,
-    cx: &App,
-) -> gpui_kit::Stateful<Div> {
-    h_flex()
-        .id(id)
-        .w_full()
-        .justify_between()
-        .items_center()
-        .gap_3()
-        .pb_1()
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(cx.theme().foreground)
-                .child(title.into()),
-        )
-        .children(actions)
 }
 
 /// Crisp status indicator dot with optional soft outer halo.
@@ -114,35 +193,6 @@ pub fn status_dot(color: Hsla, size_px: f32, halo: bool) -> Div {
     }
 }
 
-/// Rounded icon badge (used for toggle cards, process icons, and action highlights).
-#[must_use]
-pub fn icon_badge(icon: LucideIcon, bg: Hsla, fg: Hsla, box_px: f32) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .size(px(box_px))
-        .rounded(px(box_px * 0.32))
-        .bg(bg)
-        .text_color(fg)
-        .child(Icon::new(icon).with_size(Size::Small))
-}
-
-/// Compact borderless pill for status, protocol, latency, or rule tags.
-#[must_use]
-pub fn micro_pill(text: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
-    div()
-        .px_2()
-        .py_0p5()
-        .rounded_full()
-        .bg(bg)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
-        .child(text.into())
-}
-
 /// Monospace metadata pill (for ports, protocols, latency) with zero border noise.
 #[must_use]
 pub fn mono_pill(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -155,85 +205,6 @@ pub fn mono_pill(text: impl Into<SharedString>, cx: &App) -> Div {
         .text_xs()
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
-}
-
-/// Clean grouped setting/list row: leading icon + concise label + trailing control.
-#[must_use]
-pub fn list_row(
-    id: impl Into<ElementId>,
-    icon: LucideIcon,
-    label: impl Into<SharedString>,
-    trailing: AnyElement,
-    show_divider: bool,
-    cx: &App,
-) -> gpui_kit::Stateful<Div> {
-    let mut row = h_flex()
-        .id(id)
-        .w_full()
-        .min_h(px(52.0))
-        .px_5()
-        .py_2p5()
-        .justify_between()
-        .items_center()
-        .gap_4()
-        .child(
-            h_flex()
-                .gap_3()
-                .items_center()
-                .child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(Icon::new(icon).with_size(Size::Small)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().foreground)
-                        .child(label.into()),
-                ),
-        )
-        .child(trailing);
-
-    if show_divider {
-        row = row.border_b_1().border_color(theme::hairline_color(cx));
-    }
-    row
-}
-
-/// Minimal empty state using icon + short title + optional action buttons (no prose paragraphs).
-#[must_use]
-pub fn compact_empty(
-    icon: LucideIcon,
-    title: impl Into<SharedString>,
-    actions: Option<AnyElement>,
-    cx: &App,
-) -> Div {
-    v_flex()
-        .w_full()
-        .py_10()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(44.0))
-                .rounded_full()
-                .bg(cx.theme().secondary)
-                .text_color(cx.theme().muted_foreground)
-                .child(Icon::new(icon).with_size(Size::Medium)),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(cx.theme().muted_foreground)
-                .child(title.into()),
-        )
-        .children(actions)
 }
 
 /// Standard modal dialog footer with Cancel & Primary/Danger Confirm actions.
@@ -273,71 +244,4 @@ pub fn build_dialog_footer_styled(
                 }),
         )
         .child(confirm_btn)
-}
-
-/// Full-width pill segmented bar with active accent capsule.
-#[must_use]
-pub fn pill_bar_shell(cx: &App) -> Div {
-    let bar = h_flex()
-        .w_full()
-        .p_1p5()
-        .gap_1p5()
-        .rounded_full()
-        .bg(cx.theme().group_box)
-        .items_center();
-    if cx.theme().mode.is_dark() {
-        bar
-    } else {
-        bar.shadow_xs()
-    }
-}
-
-/// One segment inside a `pill_bar_shell`.
-#[must_use]
-pub fn pill_segment_el(
-    id: impl Into<ElementId>,
-    icon: Option<LucideIcon>,
-    label: impl Into<SharedString>,
-    active: bool,
-    cx: &App,
-) -> gpui_kit::Stateful<Div> {
-    let bg = if active {
-        cx.theme().primary
-    } else {
-        cx.theme().transparent
-    };
-    let hover_bg = if active {
-        cx.theme().primary_hover
-    } else {
-        cx.theme().secondary
-    };
-    let fg = if active {
-        cx.theme().primary_foreground
-    } else {
-        cx.theme().muted_foreground
-    };
-
-    h_flex()
-        .id(id)
-        .flex_1()
-        .h(px(36.0))
-        .px_3()
-        .gap_2()
-        .rounded_full()
-        .items_center()
-        .justify_center()
-        .bg(bg)
-        .text_color(fg)
-        .hover(move |s| s.bg(hover_bg))
-        .children(icon.map(|ic| Icon::new(ic).with_size(Size::Small).into_any_element()))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .child(label.into()),
-        )
 }

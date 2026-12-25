@@ -1,10 +1,12 @@
 pub mod components;
 pub mod connections;
 pub mod dashboard;
-pub mod logs_settings;
+pub mod logs;
 pub mod nodes;
 pub mod rules;
+pub mod settings;
 pub mod setup_wizard;
+pub mod shell;
 pub mod theme;
 
 use std::cell::Cell;
@@ -21,26 +23,18 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, Size, TitleBar, WindowExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowVisibility, div, img,
-    px,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowVisibility, div, px,
 };
 
-use crate::diagnostics::LogLevel;
-use crate::i18n::{TextKey, t};
-use crate::model::{
-    GROUP_AI, GROUP_DEFAULT, GROUP_DIRECT_CN, OUTBOUND_DIRECT, RuleMatcherKind, SubscriptionSource,
-    TsubasaNode, UiInboundMode, UserRule, is_valid_ip_cidr,
-};
+use crate::model::{GROUP_DEFAULT, SubscriptionSource, UiInboundMode};
 use crate::platform_win::{self, TrayAction, WindowsTray};
+use crate::presentation::is_valid_http_url;
 use crate::runtime::{AppController, RuntimeSnapshot, UiCommand};
 use crate::service_probe::ServiceProbeStatus;
-use crate::tsubasa_uri::{parse_host_port_strict, parse_tsubasa_uri};
 use crate::ui::components::{
     DialogConfirmFn, build_dialog_footer, circular_flag, grouped_card, status_dot,
 };
@@ -48,29 +42,83 @@ pub use crate::ui::theme::{apply_font_size, apply_theme_preference};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavPage {
-    Dashboard,
-    Nodes,
+    Overview,
+    Policies,
     Rules,
     Connections,
-    LogsSettings,
+    Logs,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestsTab {
-    Connections,
-    Logs,
+pub enum PolicySegment {
+    Groups,
+    Subscriptions,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleSegment {
+    Custom,
+    Rulesets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionScope {
+    All,
+    Proxied,
+    Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionSortColumn {
+    Process,
+    Target,
+    Outbound,
+    Download,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFilter {
+    All,
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    General,
+    ProxyNetwork,
+    DnsRules,
+    HelperRepair,
+    AboutUpdate,
+}
+
+#[allow(clippy::struct_excessive_bools)]
 pub struct TsubasaXAppView {
     pub controller: AppController,
     pub snapshot: RuntimeSnapshot,
     pub active_page: NavPage,
     pub sidebar_collapsed: bool,
     pub selected_node_group: Option<String>,
-    pub requests_tab: RequestsTab,
-    pub log_filter_level: LogLevel,
+    pub log_filter: LogFilter,
     pub conn_search_input: Entity<InputState>,
     pub log_search_input: Entity<InputState>,
+    pub policy_segment: PolicySegment,
+    pub node_filter_input: Entity<InputState>,
+    pub sort_nodes_by_latency: bool,
+    pub rule_segment: RuleSegment,
+    pub rule_search_input: Entity<InputState>,
+    pub connection_scope: ConnectionScope,
+    pub connection_sort: (ConnectionSortColumn, bool),
+    pub selected_connection: Option<String>,
+    pub inspector_open: bool,
+    pub paused_logs: Option<Vec<crate::diagnostics::LogEntry>>,
+    pub settings_section: SettingsSection,
+    pub welcome_dismissed: bool,
+    pub welcome_input: Entity<InputState>,
+    pub dismissed_error_banner: Option<String>,
+    focus_handle: FocusHandle,
     tray: Option<WindowsTray>,
     last_revision: u64,
     last_notice_seq: u64,
@@ -81,6 +129,7 @@ pub struct TsubasaXAppView {
 }
 
 impl TsubasaXAppView {
+    #[allow(clippy::too_many_lines)]
     pub fn new(
         controller: AppController,
         start_minimized: bool,
@@ -99,8 +148,14 @@ impl TsubasaXAppView {
         apply_font_size(snapshot.config.settings.ui_font_size, cx);
 
         let conn_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索域名 / 进程 / 规则…"));
-        let log_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索日志…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索域名、进程或规则"));
+        let log_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("过滤关键字"));
+        let node_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选节点"));
+        let rule_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索规则"));
+        let welcome_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://… 或 tsubasa://…"));
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
 
         let tray = match WindowsTray::create(&snapshot) {
             Ok(tray) => Some(tray),
@@ -131,6 +186,31 @@ impl TsubasaXAppView {
                 }
             },
         );
+        let sub_node_filter = cx.subscribe(
+            &node_filter_input,
+            |_this, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let sub_rule_search = cx.subscribe(
+            &rule_search_input,
+            |_this, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let sub_welcome = cx.subscribe_in(
+            &welcome_input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit_welcome_import(window, cx),
+                _ => {}
+            },
+        );
         let entity_vis = cx.entity().downgrade();
         let sub_visibility = window.observe_window_visibility(move |visibility, window, cx| {
             if let Some(entity) = entity_vis.upgrade() {
@@ -148,23 +228,46 @@ impl TsubasaXAppView {
             }
         });
 
+        let sidebar_collapsed = snapshot.config.settings.sidebar_collapsed;
         let view = Self {
             controller,
             snapshot,
-            active_page: NavPage::Dashboard,
-            sidebar_collapsed: false,
+            active_page: NavPage::Overview,
+            sidebar_collapsed,
             selected_node_group: None,
-            requests_tab: RequestsTab::Connections,
-            log_filter_level: LogLevel::Info,
+            log_filter: LogFilter::All,
             conn_search_input,
             log_search_input,
+            policy_segment: PolicySegment::Groups,
+            node_filter_input,
+            sort_nodes_by_latency: false,
+            rule_segment: RuleSegment::Custom,
+            rule_search_input,
+            connection_scope: ConnectionScope::All,
+            connection_sort: (ConnectionSortColumn::Download, false),
+            selected_connection: None,
+            inspector_open: true,
+            paused_logs: None,
+            settings_section: SettingsSection::General,
+            welcome_dismissed: false,
+            welcome_input,
+            dismissed_error_banner: None,
+            focus_handle,
             tray,
             last_revision,
             last_notice_seq: 0,
             last_uptime_sec: None,
             allow_close: false,
             window_minimized: start_minimized,
-            _subscriptions: vec![sub_conn, sub_log, sub_visibility, sub_appearance],
+            _subscriptions: vec![
+                sub_conn,
+                sub_log,
+                sub_node_filter,
+                sub_rule_search,
+                sub_welcome,
+                sub_visibility,
+                sub_appearance,
+            ],
         };
 
         Self::install_window_close_guard(window, cx);
@@ -269,7 +372,7 @@ impl TsubasaXAppView {
             needs_notify = true;
         }
 
-        if !self.window_minimized && self.active_page == NavPage::Dashboard {
+        if !self.window_minimized && self.active_page == NavPage::Overview {
             let current_sec = self.snapshot.connected_since.map(|s| s.elapsed().as_secs());
             if current_sec != self.last_uptime_sec {
                 self.last_uptime_sec = current_sec;
@@ -450,9 +553,7 @@ impl TsubasaXAppView {
             let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
                 let raw_url = url_ok.read(cx).value().to_string();
                 let trimmed_url = raw_url.trim();
-                if trimmed_url.is_empty()
-                    || (!trimmed_url.starts_with("https://") && !trimmed_url.starts_with("http://"))
-                {
+                if !is_valid_http_url(trimmed_url) {
                     window.push_notification(
                         Notification::error("请输入有效的 http:// 或 https:// 订阅地址"),
                         cx,
@@ -461,7 +562,7 @@ impl TsubasaXAppView {
                 }
                 let name_raw = name_ok.read(cx).value().to_string();
                 let name = if name_raw.trim().is_empty() {
-                    "默认订阅".to_string()
+                    "新建订阅".to_string()
                 } else {
                     name_raw.trim().to_string()
                 };
@@ -493,210 +594,6 @@ impl TsubasaXAppView {
         });
     }
 
-    pub fn open_import_uri_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let uri_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("tsubasa://password@host:port?transport=auto&obfs=tls#HK-01")
-        });
-        let focus_once = Cell::new(true);
-        let ctrl = self.controller.clone();
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if focus_once.replace(false) {
-                uri_input.focus_handle(cx).focus(window, cx);
-            }
-            let uri_ok = uri_input.clone();
-            let ctrl_ok = ctrl.clone();
-
-            let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
-                let raw = uri_ok.read(cx).value().to_string();
-                match parse_tsubasa_uri(&raw) {
-                    Ok(node) => {
-                        ctrl_ok.send(UiCommand::AddNode(node));
-                        window.push_notification(Notification::success("已导入节点"), cx);
-                        true
-                    }
-                    Err(err) => {
-                        window.push_notification(Notification::error(err.to_string()), cx);
-                        false
-                    }
-                }
-            });
-            let on_key = Rc::clone(&on_confirm);
-
-            dialog
-                .title("导入 tsubasa:// 链接")
-                .child(Input::new(&uri_input))
-                .button_props(
-                    DialogButtonProps::default()
-                        .show_cancel(true)
-                        .on_ok(move |_, window, cx| on_key(window, cx)),
-                )
-                .footer(build_dialog_footer("取消", "导入", on_confirm))
-        });
-    }
-
-    pub fn open_manual_node_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("HK-01"));
-        let server_in = cx.new(|cx| InputState::new(window, cx).placeholder("host:port"));
-        let pwd_in = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("PSK / 密码")
-                .masked(true)
-        });
-        let sni_in = cx.new(|cx| InputState::new(window, cx).placeholder("可选 SNI"));
-        let pin_in = cx.new(|cx| InputState::new(window, cx).placeholder("可选 SHA-256 指纹"));
-        let focus_once = Cell::new(true);
-        let ctrl = self.controller.clone();
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if focus_once.replace(false) {
-                name_in.focus_handle(cx).focus(window, cx);
-            }
-            let n_ok = name_in.clone();
-            let s_ok = server_in.clone();
-            let p_ok = pwd_in.clone();
-            let sni_ok = sni_in.clone();
-            let pin_ok = pin_in.clone();
-            let ctrl_ok = ctrl.clone();
-
-            let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
-                let server_raw = s_ok.read(cx).value().to_string();
-                let server = match parse_host_port_strict(&server_raw) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        window.push_notification(Notification::error(err.to_string()), cx);
-                        return false;
-                    }
-                };
-                let password = p_ok.read(cx).value().to_string();
-                if password.trim().is_empty() {
-                    window.push_notification(Notification::error("节点密码不能为空"), cx);
-                    return false;
-                }
-                let pin_raw = pin_ok.read(cx).value().to_string();
-                let pin = match crate::tsubasa_uri::normalize_tls_pin(&pin_raw) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        window.push_notification(Notification::error(err.to_string()), cx);
-                        return false;
-                    }
-                };
-                let name_raw = n_ok.read(cx).value().to_string();
-                let name = if name_raw.trim().is_empty() {
-                    server.clone()
-                } else {
-                    name_raw.trim().to_string()
-                };
-                let mut node = TsubasaNode::new(name, server, password);
-                node.sni = sni_ok.read(cx).value().trim().to_string();
-                node.pin = pin;
-                node.transport = "auto".to_string();
-
-                ctrl_ok.send(UiCommand::AddNode(node));
-                window.push_notification(Notification::success("节点已添加"), cx);
-                true
-            });
-            let on_key = Rc::clone(&on_confirm);
-
-            dialog
-                .title("手动添加节点")
-                .child(
-                    v_flex()
-                        .gap_2p5()
-                        .child(Label::new("名称").text_xs())
-                        .child(Input::new(&name_in))
-                        .child(Label::new("服务器地址").text_xs())
-                        .child(Input::new(&server_in))
-                        .child(Label::new("密码").text_xs())
-                        .child(Input::new(&pwd_in))
-                        .child(Label::new("SNI").text_xs())
-                        .child(Input::new(&sni_in))
-                        .child(Label::new("TLS Pin").text_xs())
-                        .child(Input::new(&pin_in)),
-                )
-                .button_props(
-                    DialogButtonProps::default()
-                        .show_cancel(true)
-                        .on_ok(move |_, window, cx| on_key(window, cx)),
-                )
-                .footer(build_dialog_footer("取消", "添加", on_confirm))
-        });
-    }
-
-    pub fn open_add_rule_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let kind_in = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("DOMAIN-SUFFIX / DOMAIN / IP-CIDR / PROCESS-NAME")
-                .default_value("DOMAIN-SUFFIX")
-        });
-        let pattern_in = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("openai.com / 10.0.0.0/8 / chrome.exe")
-        });
-        let outbound_in = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("默认出口 / AI 专线 / 国内直连 / direct / REJECT")
-                .default_value(GROUP_DEFAULT)
-        });
-        let focus_once = Cell::new(true);
-        let ctrl = self.controller.clone();
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if focus_once.replace(false) {
-                pattern_in.focus_handle(cx).focus(window, cx);
-            }
-            let k_ok = kind_in.clone();
-            let p_ok = pattern_in.clone();
-            let o_ok = outbound_in.clone();
-            let ctrl_ok = ctrl.clone();
-
-            let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
-                let cfg = ctrl_ok.snapshot().config;
-                match validate_and_build_user_rule(
-                    &k_ok.read(cx).value(),
-                    &p_ok.read(cx).value(),
-                    &o_ok.read(cx).value(),
-                    &cfg,
-                ) {
-                    Ok(rule) => {
-                        ctrl_ok.send(UiCommand::AddRule(rule));
-                        window.push_notification(Notification::success("已添加规则"), cx);
-                        true
-                    }
-                    Err(err_msg) => {
-                        window.push_notification(Notification::error(err_msg), cx);
-                        false
-                    }
-                }
-            });
-            let on_key = Rc::clone(&on_confirm);
-
-            dialog
-                .title("添加分流规则")
-                .child(
-                    v_flex()
-                        .gap_2p5()
-                        .child(Label::new("类型").text_xs())
-                        .child(Input::new(&kind_in))
-                        .child(Label::new("匹配值").text_xs())
-                        .child(Input::new(&pattern_in))
-                        .child(
-                            Label::new(format!(
-                                "策略（{GROUP_DEFAULT} / {GROUP_AI} / {GROUP_DIRECT_CN} / {OUTBOUND_DIRECT} / REJECT）"
-                            ))
-                            .text_xs(),
-                        )
-                        .child(Input::new(&outbound_in)),
-                )
-                .button_props(
-                    DialogButtonProps::default()
-                        .show_cancel(true)
-                        .on_ok(move |_, window, cx| on_key(window, cx)),
-                )
-                .footer(build_dialog_footer("取消", "添加", on_confirm))
-        });
-    }
-
     #[allow(clippy::too_many_lines)]
     pub fn open_service_status_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
         let entity = cx.entity().downgrade();
@@ -723,7 +620,8 @@ impl TsubasaXAppView {
                 },
             );
             let green = theme::connected_green(cx);
-            let gold = theme::gold_accent(cx);
+            let brand = theme::brand(cx);
+            let warning = theme::warning_color(cx);
             let danger = cx.theme().danger;
             let row_hover = cx.theme().secondary;
             let ctrl_all = ctrl.clone();
@@ -742,7 +640,7 @@ impl TsubasaXAppView {
                 .child(if probing {
                     Spinner::new()
                         .with_size(Size::Small)
-                        .color(gold)
+                        .color(brand)
                         .into_any_element()
                 } else {
                     Button::new("sheet-probe-all")
@@ -762,7 +660,7 @@ impl TsubasaXAppView {
                 let (dot_color, val_color) = match item.status {
                     ServiceProbeStatus::Available { .. } => (green, cx.theme().foreground),
                     ServiceProbeStatus::OriginalsOnly { .. }
-                    | ServiceProbeStatus::RegionUnsupported => (gold, gold),
+                    | ServiceProbeStatus::RegionUnsupported => (warning, warning),
                     ServiceProbeStatus::Blocked | ServiceProbeStatus::Failed => (danger, danger),
                     ServiceProbeStatus::Untested | ServiceProbeStatus::Checking => {
                         (cx.theme().muted_foreground, cx.theme().muted_foreground)
@@ -787,7 +685,7 @@ impl TsubasaXAppView {
                 let status_el = if matches!(item.status, ServiceProbeStatus::Checking) {
                     Spinner::new()
                         .with_size(Size::XSmall)
-                        .color(gold)
+                        .color(brand)
                         .into_any_element()
                 } else {
                     div()
@@ -897,200 +795,6 @@ impl TsubasaXAppView {
                 .child(v_flex().w_full().pb_4().child(top_action).child(list))
         });
     }
-
-    #[allow(clippy::too_many_lines)]
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let lang = self.snapshot.config.settings.language;
-        let collapsed = self.sidebar_collapsed;
-        let active_page = self.active_page;
-        let gold = theme::gold_accent(cx);
-        let items = [
-            (
-                NavPage::Dashboard,
-                LucideIcon::LayoutDashboard,
-                t(lang, TextKey::NavDashboard),
-            ),
-            (
-                NavPage::Nodes,
-                LucideIcon::Globe,
-                t(lang, TextKey::NavNodes),
-            ),
-            (
-                NavPage::Rules,
-                LucideIcon::Shield,
-                t(lang, TextKey::NavRules),
-            ),
-            (
-                NavPage::Connections,
-                LucideIcon::ArrowUpDown,
-                t(lang, TextKey::NavConnections),
-            ),
-            (
-                NavPage::LogsSettings,
-                LucideIcon::Settings,
-                t(lang, TextKey::NavLogsSettings),
-            ),
-        ];
-
-        let mut nav_col = v_flex().w_full().gap_1p5();
-        for (idx, (page, icon, label)) in items.into_iter().enumerate() {
-            let is_active = active_page == page;
-            let row_bg = if is_active {
-                cx.theme().sidebar_accent
-            } else {
-                cx.theme().transparent
-            };
-            let hover_bg = cx.theme().sidebar_accent;
-            let fg = if is_active {
-                cx.theme().foreground
-            } else {
-                cx.theme().muted_foreground
-            };
-
-            let mut item = h_flex()
-                .id(("nav-rail-item", idx))
-                .w_full()
-                .h(px(40.0))
-                .px_3()
-                .gap_3()
-                .rounded(px(10.0))
-                .items_center()
-                .bg(row_bg)
-                .text_color(fg)
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_page = page;
-                    cx.notify();
-                }));
-
-            if collapsed {
-                item = item
-                    .justify_center()
-                    .px_0()
-                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx));
-            }
-
-            item = item.child(
-                div()
-                    .text_color(if is_active { gold } else { fg })
-                    .child(Icon::new(icon).with_size(Size::Small)),
-            );
-
-            if !collapsed {
-                item = item.child(
-                    div()
-                        .text_sm()
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .child(label),
-                );
-            }
-
-            nav_col = nav_col.child(item);
-        }
-
-        let footer = if collapsed {
-            div().into_any_element()
-        } else {
-            h_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .justify_between()
-                .items_center()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(status_dot(
-                            if self.snapshot.proxy_running {
-                                theme::connected_green(cx)
-                            } else {
-                                cx.theme().muted_foreground
-                            },
-                            6.0,
-                            false,
-                        ))
-                        .child(
-                            div()
-                                .font(theme::mono_font(cx))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(":{}", self.snapshot.config.settings.mixed_port)),
-                        ),
-                )
-                .child(
-                    div()
-                        .font(theme::mono_font(cx))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
-                )
-                .into_any_element()
-        };
-
-        v_flex()
-            .w(px(if collapsed { 64.0 } else { 200.0 }))
-            .h_full()
-            .flex_shrink_0()
-            .px_2p5()
-            .py_4()
-            .justify_between()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().sidebar_border)
-            .child(nav_col)
-            .child(footer)
-    }
-}
-
-fn validate_and_build_user_rule(
-    kind_raw: &str,
-    pattern_raw: &str,
-    outbound_raw: &str,
-    cfg: &crate::model::AppConfig,
-) -> Result<UserRule, String> {
-    let kind = match kind_raw.trim().to_ascii_uppercase().as_str() {
-        "DOMAIN" => RuleMatcherKind::Domain,
-        "DOMAIN-SUFFIX" => RuleMatcherKind::DomainSuffix,
-        "DOMAIN-KEYWORD" => RuleMatcherKind::DomainKeyword,
-        "DOMAIN-REGEX" => RuleMatcherKind::DomainRegex,
-        "IP-CIDR" => RuleMatcherKind::IpCidr,
-        "PROCESS-NAME" => RuleMatcherKind::ProcessName,
-        _ => {
-            return Err(
-                "不支持的规则类型，请填写 DOMAIN-SUFFIX / DOMAIN / IP-CIDR / PROCESS-NAME 等"
-                    .to_string(),
-            );
-        }
-    };
-    let pattern = pattern_raw.trim().to_string();
-    if pattern.is_empty() {
-        return Err("规则匹配值不能为空".to_string());
-    }
-    if kind == RuleMatcherKind::IpCidr && !is_valid_ip_cidr(&pattern) {
-        return Err("IP-CIDR 格式无效，例如 10.0.0.0/8 或 2001:db8::/32".to_string());
-    }
-    let outbound_trimmed = outbound_raw.trim();
-    let reject = outbound_trimmed.eq_ignore_ascii_case("REJECT");
-    let outbound = if reject {
-        "REJECT".to_string()
-    } else if outbound_trimmed.is_empty() {
-        GROUP_DEFAULT.to_string()
-    } else if outbound_trimmed.eq_ignore_ascii_case(OUTBOUND_DIRECT) {
-        OUTBOUND_DIRECT.to_string()
-    } else {
-        outbound_trimmed.to_string()
-    };
-    if !reject && !cfg.is_valid_rule_outbound(&outbound) {
-        return Err(format!(
-            "未知目标策略：{outbound}（请填写 {GROUP_DEFAULT} / {GROUP_AI} / {GROUP_DIRECT_CN} / {OUTBOUND_DIRECT} / REJECT 或已存在的节点名）"
-        ));
-    }
-    Ok(UserRule::new(kind, pattern, outbound, reject))
 }
 
 fn default_export_directory(fallback: &Path) -> PathBuf {
@@ -1136,110 +840,88 @@ fn ensure_zip_extension(path: PathBuf) -> PathBuf {
 
 impl Render for TsubasaXAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy_label =
-            self.snapshot.busy_message.clone().or_else(|| {
-                (!self.snapshot.testing_nodes.is_empty()).then(|| "正在测速…".to_string())
-            });
-        let busy_pill = busy_label.map(|msg| {
-            h_flex()
-                .ml_3()
-                .px_2p5()
-                .py_0p5()
-                .gap_1p5()
-                .rounded_full()
-                .items_center()
-                .bg(cx.theme().secondary)
-                .child(
-                    Spinner::new()
-                        .with_size(Size::XSmall)
-                        .color(theme::gold_accent(cx)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().muted_foreground)
-                        .child(msg),
-                )
-        });
-
-        let title_bar = TitleBar::new().child(
-            h_flex()
-                .h_full()
-                .items_center()
-                .gap_2()
-                .pl_1()
-                .child(
-                    // TitleBar marks its drag bar as WindowControlArea::Drag; on Windows,
-                    // WM_NCLBUTTONDOWN(HTCAPTION) enters the OS move loop unless MouseDown
-                    // stops propagation after the child Button captures the press.
-                    div()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_up(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(
-                            Button::new("sidebar-collapse-btn")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::PanelLeft)
-                                .tooltip(if self.sidebar_collapsed {
-                                    "展开侧边栏"
-                                } else {
-                                    "折叠侧边栏"
-                                })
-                                .accessibility_label("Toggle sidebar")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_collapsed = !this.sidebar_collapsed;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(img("brand/tsubasax-icon.png").size(px(18.0)))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().muted_foreground)
-                        .child("TsubasaX"),
-                )
-                .children(busy_pill),
-        );
-
-        let sidebar = self.render_sidebar(cx);
-        let page_content = match self.active_page {
-            NavPage::Dashboard => dashboard::render_dashboard(self, window, cx).into_any_element(),
-            NavPage::Nodes => nodes::render_nodes(self, window, cx).into_any_element(),
-            NavPage::Rules => rules::render_rules(self, window, cx).into_any_element(),
-            NavPage::Connections => {
-                connections::render_connections(self, window, cx).into_any_element()
-            }
-            NavPage::LogsSettings => {
-                logs_settings::render_logs_settings(self, window, cx).into_any_element()
-            }
+        let (toolbar, page_content, page_owns_scroll) = match self.active_page {
+            NavPage::Overview => (
+                dashboard::render_toolbar(self, window, cx),
+                dashboard::render_dashboard(self, window, cx).into_any_element(),
+                false,
+            ),
+            NavPage::Policies => (
+                Some(nodes::render_toolbar(self, window, cx)),
+                nodes::render_nodes(self, window, cx).into_any_element(),
+                false,
+            ),
+            NavPage::Rules => (
+                Some(rules::render_toolbar(self, window, cx)),
+                rules::render_rules(self, window, cx).into_any_element(),
+                true,
+            ),
+            NavPage::Connections => (
+                Some(connections::render_toolbar(self, window, cx)),
+                connections::render_connections(self, window, cx).into_any_element(),
+                true,
+            ),
+            NavPage::Logs => (
+                Some(logs::render_toolbar(self, window, cx)),
+                logs::render_logs(self, window, cx).into_any_element(),
+                true,
+            ),
+            NavPage::Settings => (
+                None,
+                settings::render_settings(self, window, cx).into_any_element(),
+                true,
+            ),
         };
 
-        v_flex()
+        let pal = theme::palette(cx);
+        let title_bar = self.render_title_bar(toolbar, cx);
+        let sidebar = (!self.sidebar_collapsed).then(|| self.render_sidebar(cx));
+        let content = if page_owns_scroll {
+            div()
+                .id("tsubasax-main-viewport")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .min_h_0()
+                .px(theme::layout::PAGE_PADDING_X)
+                .pt(px(2.0))
+                .pb(theme::layout::PAGE_PADDING_BOTTOM)
+                .child(page_content)
+                .into_any_element()
+        } else {
+            div()
+                .id("tsubasax-main-scroll")
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .px(theme::layout::PAGE_PADDING_X)
+                .pt(px(2.0))
+                .pb(theme::layout::PAGE_PADDING_BOTTOM)
+                .child(page_content)
+                .into_any_element()
+        };
+
+        let root = v_flex()
+            .relative()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .font(theme::ui_font(cx))
+            .bg(pal.canvas)
+            .text_color(pal.text_primary)
+            .font(theme::ui_font(cx));
+        let banner = self.render_action_banner(cx);
+        self.root_key_handlers(root, cx)
             .child(title_bar)
             .child(
-                h_flex().flex_1().min_h_0().w_full().child(sidebar).child(
-                    div()
-                        .id("tsubasax-main-scroll")
-                        .flex_1()
-                        .h_full()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .px_7()
-                        .py_5()
-                        .child(page_content),
-                ),
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .children(sidebar)
+                    .child(content),
             )
+            .children(banner)
     }
 }

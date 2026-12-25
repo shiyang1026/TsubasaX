@@ -26,6 +26,9 @@ use crate::model::{
     AppConfig, AppSettings, GROUP_DEFAULT, SubscriptionSource, TsubasaNode, UiInboundMode,
     UiOutboundMode, UserRule,
 };
+use crate::presentation::{
+    LastSessionSummary, LinkHealthEvaluator, LinkHealthStatus, resolve_leaf_outbound,
+};
 use crate::profile_gen::{
     ProfileRenderPaths, generate_core_profile_json, generate_delay_probe_profile_json,
 };
@@ -75,6 +78,9 @@ pub struct RuntimeSnapshot {
     pub logs: Vec<LogEntry>,
     pub log_dir_bytes: u64,
     pub ruleset_dir_bytes: u64,
+    pub peak_connections: usize,
+    pub last_session: Option<LastSessionSummary>,
+    pub link_health: LinkHealthStatus,
     pub revision: u64,
 }
 
@@ -108,6 +114,9 @@ impl RuntimeSnapshot {
             logs: Vec::new(),
             log_dir_bytes: 0,
             ruleset_dir_bytes: 0,
+            peak_connections: 0,
+            last_session: None,
+            link_health: LinkHealthStatus::Healthy,
             revision: 0,
         }
     }
@@ -129,9 +138,11 @@ impl RuntimeSnapshot {
     #[must_use]
     pub fn active_telemetry(&self) -> Option<&OutboundTelemetry> {
         let selected = self.default_group_now();
+        let leaf = resolve_leaf_outbound(&selected, &self.groups);
         self.telemetry
             .iter()
-            .find(|t| t.tag == selected)
+            .find(|t| t.tag == leaf)
+            .or_else(|| self.telemetry.iter().find(|t| t.tag == selected))
             .or_else(|| self.telemetry.iter().find(|t| !t.quiesced))
             .or_else(|| self.telemetry.first())
     }
@@ -155,8 +166,19 @@ pub enum UiCommand {
     RefreshSubscription(Uuid),
     RefreshAllSubscriptions,
     AddNode(TsubasaNode),
+    AddNodes(Vec<TsubasaNode>),
     DeleteNode(Uuid),
     AddRule(UserRule),
+    UpdateRule(UserRule),
+    MoveRule {
+        id: Uuid,
+        offset: isize,
+    },
+    UpdateNode(TsubasaNode),
+    ToggleNode {
+        id: Uuid,
+        enabled: bool,
+    },
     ToggleRule {
         id: Uuid,
         enabled: bool,
@@ -344,6 +366,7 @@ struct ControllerState {
     probe_epoch: Arc<AtomicU64>,
     delay_epoch: watch::Sender<u64>,
     service_running: bool,
+    link_health: LinkHealthEvaluator,
 }
 
 impl ControllerState {
@@ -596,8 +619,6 @@ impl ControllerState {
                 s.helper_state = next_state;
                 if running {
                     s.connected_since.get_or_insert_with(Instant::now);
-                } else {
-                    s.connected_since = None;
                 }
             });
         }
@@ -640,6 +661,7 @@ impl ControllerState {
                         || !s.telemetry.is_empty()
                 });
             if needs_clear {
+                self.link_health.reset();
                 self.update_snapshot(clear_live_session_state);
             }
         }
@@ -841,8 +863,23 @@ impl ControllerState {
                 s.upload_total = conns.upload_total;
                 s.download_total = conns.download_total;
                 s.connections = conns.connections;
+                s.peak_connections = s.peak_connections.max(s.connections.len());
             }
         });
+        self.refresh_link_health();
+    }
+
+    fn refresh_link_health(&mut self) {
+        let active = self
+            .snapshot
+            .read()
+            .ok()
+            .and_then(|s| s.active_telemetry().cloned());
+        let status = self.link_health.evaluate(active.as_ref());
+        let changed = self.snapshot.read().is_ok_and(|s| s.link_health != status);
+        if changed {
+            self.update_snapshot(|s| s.link_health = status);
+        }
     }
 
     fn handle_helper_poll_error(&mut self, err_msg: &str) {
@@ -883,6 +920,7 @@ impl ControllerState {
                 || !s.connections.is_empty()
         });
         if changed {
+            self.link_health.reset();
             self.update_snapshot(|s| {
                 s.proxy_running = false;
                 s.helper_state = next_state;
@@ -915,6 +953,7 @@ impl ControllerState {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_command(&mut self, cmd: UiCommand) -> bool {
         match cmd {
             UiCommand::StartProxy => self.cmd_start_proxy().await,
@@ -956,13 +995,45 @@ impl ControllerState {
                 self.mutate_config_and_reload(move |cfg| cfg.nodes.push(node))
                     .await;
             }
+            UiCommand::AddNodes(nodes) => {
+                if !nodes.is_empty() {
+                    self.mutate_config_and_reload(move |cfg| cfg.nodes.extend(nodes))
+                        .await;
+                }
+            }
             UiCommand::DeleteNode(node_id) => {
                 self.mutate_config_and_reload(move |cfg| cfg.nodes.retain(|n| n.id != node_id))
                     .await;
             }
             UiCommand::AddRule(rule) => {
-                self.mutate_config_and_reload(move |cfg| cfg.user_rules.push(rule))
+                self.mutate_config_and_reload(move |cfg| cfg.user_rules.insert(0, rule))
                     .await;
+            }
+            UiCommand::UpdateRule(rule) => {
+                self.mutate_config_and_reload(move |cfg| {
+                    if let Some(slot) = cfg.user_rules.iter_mut().find(|r| r.id == rule.id) {
+                        *slot = rule;
+                    }
+                })
+                .await;
+            }
+            UiCommand::MoveRule { id, offset } => {
+                self.mutate_config_and_reload(move |cfg| {
+                    move_rule(&mut cfg.user_rules, id, offset);
+                })
+                .await;
+            }
+            UiCommand::UpdateNode(node) => {
+                self.mutate_config_and_reload(move |cfg| update_node_in_config(cfg, node))
+                    .await;
+            }
+            UiCommand::ToggleNode { id, enabled } => {
+                self.mutate_config_and_reload(move |cfg| {
+                    if let Some(n) = cfg.nodes.iter_mut().find(|n| n.id == id) {
+                        n.enabled = enabled;
+                    }
+                })
+                .await;
             }
             UiCommand::ToggleRule { id, enabled } => {
                 self.mutate_config_and_reload(move |cfg| {
@@ -1047,11 +1118,13 @@ impl ControllerState {
     async fn mutate_config_and_reload(&mut self, mutate: impl FnOnce(&mut AppConfig)) {
         let prev_cfg = self.current_config();
         let prev_rendered = self.render_profile_json(&prev_cfg).ok();
+        let prev_inbound = build_ipc_inbound(&prev_cfg);
 
         let mut cfg = prev_cfg;
         mutate(&mut cfg);
         cfg.deduplicate_node_names();
         let disabled_rules = cfg.disable_orphaned_user_rules();
+        let next_inbound = build_ipc_inbound(&cfg);
 
         let next_rendered = match self.render_profile_json(&cfg) {
             Ok(json) => json,
@@ -1073,22 +1146,67 @@ impl ControllerState {
             self.set_notice(true, msg);
         }
 
-        // Skip tsubasax-core hot reload when UI/host preferences do not change the core profile JSON.
-        if prev_rendered.as_deref() == Some(next_rendered.as_str()) {
+        let profile_changed = prev_rendered.as_deref() != Some(next_rendered.as_str());
+        let inbound_changed = prev_inbound != next_inbound;
+        if !profile_changed && !inbound_changed {
             return;
         }
-        // Invalidate any in-flight offline delay probe when core profile/nodes change.
-        self.invalidate_delay_tests();
-        match self.write_rendered_profile(&next_rendered) {
-            Ok(profile_path) => self.reload_rendered_profile(profile_path).await,
-            Err(err) => {
-                self.push_log(
-                    LogLevel::Error,
-                    "storage",
-                    format!("写入核心配置失败: {err}"),
-                );
-                self.set_notice(false, format!("写入核心配置失败: {err}"));
+
+        let mut written_profile: Option<PathBuf> = None;
+        if profile_changed {
+            self.invalidate_delay_tests();
+            match self.write_rendered_profile(&next_rendered) {
+                Ok(path) => written_profile = Some(path),
+                Err(err) => {
+                    self.push_log(
+                        LogLevel::Error,
+                        "storage",
+                        format!("写入核心配置失败: {err}"),
+                    );
+                    self.set_notice(false, format!("写入核心配置失败: {err}"));
+                    return;
+                }
             }
+        }
+
+        let running = self.snapshot.read().is_ok_and(|g| g.proxy_running);
+        if !running {
+            return;
+        }
+
+        if inbound_changed {
+            let sync_res = match self.ensure_ipc_session().await {
+                Ok(client) => match client.set_inbound_mode(next_inbound).await {
+                    Ok(_) => client.get_status().await,
+                    Err(err) => Err(err),
+                },
+                Err(err) => Err(err),
+            };
+            match sync_res {
+                Ok(status) => {
+                    self.invalidate_control_client();
+                    self.invalidate_service_probes();
+                    self.invalidate_delay_tests();
+                    self.apply_helper_status(status).await;
+                    self.push_log(LogLevel::Info, "inbound", "已同步入站参数至特权服务");
+                }
+                Err(err) => {
+                    self.drop_ipc_session();
+                    self.push_log(
+                        LogLevel::Warning,
+                        "inbound",
+                        format!("同步入站参数失败: {err}"),
+                    );
+                    self.set_notice(false, format!("同步网络设置失败: {err}"));
+                    return;
+                }
+            }
+        }
+
+        if let Some(profile_path) = written_profile {
+            self.reload_rendered_profile(profile_path).await;
+        } else {
+            self.poll_live_state().await;
         }
     }
 
@@ -1970,6 +2088,7 @@ async fn run_controller_loop(
         probe_epoch: Arc::new(AtomicU64::new(0)),
         delay_epoch: watch::channel(0_u64).0,
         service_running: false,
+        link_health: LinkHealthEvaluator::default(),
     };
 
     state.refresh_disk_and_service_state().await;
@@ -2000,6 +2119,19 @@ async fn run_controller_loop(
 }
 
 fn clear_live_session_state(s: &mut RuntimeSnapshot) {
+    if let Some(since) = s.connected_since
+        && let Some(summary) = LastSessionSummary::capture(
+            since.elapsed(),
+            local_month_day_time(),
+            s.download_total,
+            s.upload_total,
+            s.peak_connections,
+        )
+    {
+        s.last_session = Some(summary);
+    }
+    s.peak_connections = 0;
+    s.link_health = LinkHealthStatus::Healthy;
     s.current_speed = TrafficTick::default();
     s.peak_up_bps = 0;
     s.peak_down_bps = 0;
@@ -2009,6 +2141,73 @@ fn clear_live_session_state(s: &mut RuntimeSnapshot) {
     s.traffic_history = empty_traffic_history();
     s.connections.clear();
     s.telemetry.clear();
+}
+
+fn local_month_day_time() -> String {
+    let now = OffsetDateTime::now_utc();
+    let local = time::UtcOffset::current_local_offset().map_or(now, |offset| now.to_offset(offset));
+    format!(
+        "{}月{}日 {:02}:{:02}",
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute()
+    )
+}
+
+/// Swaps a rule with its neighbour; out-of-range moves are ignored like the macOS client.
+pub fn move_rule(rules: &mut [UserRule], id: Uuid, offset: isize) {
+    let Some(idx) = rules.iter().position(|r| r.id == id) else {
+        return;
+    };
+    let Some(target) = idx.checked_add_signed(offset).filter(|t| *t < rules.len()) else {
+        return;
+    };
+    rules.swap(idx, target);
+}
+
+/// Replaces a node by id; an empty password keeps the stored credential.
+pub fn apply_node_update(nodes: &mut [TsubasaNode], mut node: TsubasaNode) {
+    let Some(slot) = nodes.iter_mut().find(|n| n.id == node.id) else {
+        return;
+    };
+    if node.password.trim().is_empty() {
+        node.password.clone_from(&slot.password);
+    }
+    node.subscription_id = slot.subscription_id;
+    *slot = node;
+}
+
+/// Replaces a node inside `cfg` and migrates `selected_members` / `user_rules` references when
+/// the node's effective name changes after deduplication.
+pub fn update_node_in_config(cfg: &mut AppConfig, node: TsubasaNode) {
+    let node_id = node.id;
+    let old_name = cfg
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .map(|n| n.name.clone());
+    apply_node_update(&mut cfg.nodes, node);
+    cfg.deduplicate_node_names();
+    let new_name = cfg
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .map(|n| n.name.clone());
+    if let (Some(old), Some(new)) = (old_name, new_name)
+        && old != new
+    {
+        for member in cfg.selected_members.values_mut() {
+            if *member == old {
+                member.clone_from(&new);
+            }
+        }
+        for rule in &mut cfg.user_rules {
+            if !rule.reject && rule.outbound == old {
+                rule.outbound.clone_from(&new);
+            }
+        }
+    }
 }
 
 fn resolve_url_test_url(cfg: &AppConfig) -> String {

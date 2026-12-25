@@ -269,7 +269,15 @@ fn save_config_atomic(path: &Path, config: &AppConfig) -> Result<(), StorageErro
 
 fn read_and_parse_config(path: &Path) -> Result<AppConfig, StorageError> {
     let raw = fs::read_to_string(path)?;
-    let parsed: AppConfig = serde_json::from_str(&raw)?;
+    let mut parsed: AppConfig = serde_json::from_str(&raw)?;
+    if parsed.migrate() {
+        tracing::info!(
+            event = "config_schema_migrated",
+            path = %path.display(),
+            schema_version = parsed.schema_version,
+            "upgraded config schema written by an older client"
+        );
+    }
     Ok(parsed)
 }
 

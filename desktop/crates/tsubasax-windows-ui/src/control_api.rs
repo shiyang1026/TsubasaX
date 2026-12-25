@@ -89,6 +89,7 @@ struct GroupsEnvelope {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PathTelemetry {
     pub id: u8,
     pub active: bool,
@@ -97,6 +98,8 @@ pub struct PathTelemetry {
     #[serde(default)]
     pub loss_rate: f64,
     pub known: bool,
+    #[serde(default)]
+    pub pressed: bool,
     pub sent: u64,
     pub received: u64,
 }

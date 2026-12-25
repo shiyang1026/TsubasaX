@@ -863,7 +863,8 @@ fn font_size_clamping_speed_split_and_uptime_boundaries() {
     assert_eq!(clamp_ui_font_size(11), MIN_UI_FONT_SIZE);
     assert_eq!(clamp_ui_font_size(12), 12);
     assert_eq!(clamp_ui_font_size(16), 16);
-    assert_eq!(clamp_ui_font_size(22), 22);
+    assert_eq!(clamp_ui_font_size(MAX_UI_FONT_SIZE), MAX_UI_FONT_SIZE);
+    assert_eq!(clamp_ui_font_size(MAX_UI_FONT_SIZE + 1), MAX_UI_FONT_SIZE);
     assert_eq!(clamp_ui_font_size(255), MAX_UI_FONT_SIZE);
 
     assert_eq!(split_speed(0), ("0".to_string(), "B/s"));
@@ -1176,4 +1177,158 @@ fn setup_engine_runs_transactional_install_upgrade_and_uninstall() {
     assert!(!target.exists());
     assert!(!fake_user_data.exists());
     assert!(clean_report.format_report().contains("已完成"));
+}
+
+#[test]
+fn legacy_config_migrates_untouched_font_size_and_keeps_explicit_choice() {
+    use tsubasax_windows_ui::model::{CURRENT_SCHEMA_VERSION, DEFAULT_UI_FONT_SIZE};
+
+    let legacy_default: Result<AppConfig, _> =
+        serde_json::from_str(r#"{"schema_version":1,"settings":{"ui_font_size":16}}"#);
+    let Ok(mut legacy_default) = legacy_default else {
+        panic!("legacy config with default font size must parse");
+    };
+    assert!(legacy_default.migrate());
+    assert_eq!(legacy_default.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(legacy_default.settings.ui_font_size, DEFAULT_UI_FONT_SIZE);
+    assert!(!legacy_default.migrate());
+
+    let explicit: Result<AppConfig, _> =
+        serde_json::from_str(r#"{"schema_version":1,"settings":{"ui_font_size":18}}"#);
+    let Ok(mut explicit) = explicit else {
+        panic!("legacy config with explicit font size must parse");
+    };
+    assert!(explicit.migrate());
+    assert_eq!(explicit.settings.ui_font_size, 18);
+
+    let missing_version: Result<AppConfig, _> = serde_json::from_str("{}");
+    let Ok(mut missing_version) = missing_version else {
+        panic!("empty config must parse with defaults");
+    };
+    assert_eq!(missing_version.schema_version, 1);
+    assert!(missing_version.migrate());
+
+    assert_eq!(AppConfig::default().schema_version, CURRENT_SCHEMA_VERSION);
+    assert!(!AppConfig::default().migrate());
+}
+
+#[test]
+fn shell_proxy_command_renders_each_supported_shell() {
+    use tsubasax_windows_ui::model::{ShellExportFormat, shell_proxy_command};
+
+    let addr = "127.0.0.1:7890";
+    assert_eq!(
+        shell_proxy_command(ShellExportFormat::PowerShell, addr),
+        "$env:HTTP_PROXY=\"http://127.0.0.1:7890\"; $env:HTTPS_PROXY=\"http://127.0.0.1:7890\"; $env:ALL_PROXY=\"socks5://127.0.0.1:7890\""
+    );
+    assert_eq!(
+        shell_proxy_command(ShellExportFormat::Cmd, addr),
+        "set HTTP_PROXY=http://127.0.0.1:7890 & set HTTPS_PROXY=http://127.0.0.1:7890 & set ALL_PROXY=socks5://127.0.0.1:7890"
+    );
+    assert_eq!(
+        shell_proxy_command(ShellExportFormat::Bash, addr),
+        "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7890"
+    );
+}
+
+#[test]
+fn move_rule_swaps_neighbours_and_ignores_out_of_range() {
+    use tsubasax_windows_ui::runtime::move_rule;
+
+    let mut rules = vec![
+        UserRule::new(
+            RuleMatcherKind::Domain,
+            "a.com".into(),
+            GROUP_DEFAULT.into(),
+            false,
+        ),
+        UserRule::new(
+            RuleMatcherKind::Domain,
+            "b.com".into(),
+            GROUP_DEFAULT.into(),
+            false,
+        ),
+        UserRule::new(
+            RuleMatcherKind::Domain,
+            "c.com".into(),
+            GROUP_DEFAULT.into(),
+            false,
+        ),
+    ];
+    let first = rules[0].id;
+    let last = rules[2].id;
+
+    move_rule(&mut rules, first, -1);
+    assert_eq!(rules[0].id, first);
+    move_rule(&mut rules, last, 1);
+    assert_eq!(rules[2].id, last);
+
+    move_rule(&mut rules, first, 1);
+    assert_eq!(rules[1].id, first);
+    assert_eq!(rules[0].pattern, "b.com");
+    move_rule(&mut rules, uuid::Uuid::new_v4(), 1);
+    assert_eq!(rules[1].id, first);
+}
+
+#[test]
+fn node_update_keeps_password_when_blank_and_preserves_subscription_origin() {
+    use tsubasax_windows_ui::runtime::apply_node_update;
+
+    let sub_id = uuid::Uuid::new_v4();
+    let mut original = TsubasaNode::new("HK".into(), "hk.example.com:443".into(), "secret".into());
+    original.subscription_id = Some(sub_id);
+    let id = original.id;
+    let mut nodes = vec![original];
+
+    let mut edited = TsubasaNode::new("HK-01".into(), "hk2.example.com:443".into(), "  ".into());
+    edited.id = id;
+    apply_node_update(&mut nodes, edited);
+    assert_eq!(nodes[0].name, "HK-01");
+    assert_eq!(nodes[0].server, "hk2.example.com:443");
+    assert_eq!(nodes[0].password, "secret");
+    assert_eq!(nodes[0].subscription_id, Some(sub_id));
+
+    let mut rotated = TsubasaNode::new("HK-01".into(), "hk2.example.com:443".into(), "new".into());
+    rotated.id = id;
+    apply_node_update(&mut nodes, rotated);
+    assert_eq!(nodes[0].password, "new");
+
+    let stranger = TsubasaNode::new("X".into(), "x.example.com:1".into(), "p".into());
+    apply_node_update(&mut nodes, stranger);
+    assert_eq!(nodes.len(), 1);
+}
+
+#[test]
+fn node_rename_migrates_selected_members_and_user_rules() {
+    use tsubasax_windows_ui::runtime::update_node_in_config;
+
+    let mut cfg = AppConfig::default();
+    let original = TsubasaNode::new(
+        "Old-HK".into(),
+        "hk.example.com:443".into(),
+        "secret".into(),
+    );
+    let id = original.id;
+    cfg.nodes.push(original);
+    cfg.selected_members
+        .insert(GROUP_DEFAULT.to_string(), "Old-HK".to_string());
+    cfg.user_rules.push(UserRule::new(
+        RuleMatcherKind::DomainSuffix,
+        "example.com".into(),
+        "Old-HK".into(),
+        false,
+    ));
+
+    let mut renamed = TsubasaNode::new("New-HK".into(), "hk.example.com:443".into(), String::new());
+    renamed.id = id;
+    update_node_in_config(&mut cfg, renamed);
+
+    assert_eq!(cfg.nodes[0].name, "New-HK");
+    assert_eq!(cfg.nodes[0].password, "secret");
+    assert_eq!(
+        cfg.selected_members.get(GROUP_DEFAULT).map(String::as_str),
+        Some("New-HK")
+    );
+    assert_eq!(cfg.user_rules[0].outbound, "New-HK");
+    assert_eq!(cfg.disable_orphaned_user_rules(), 0);
 }
