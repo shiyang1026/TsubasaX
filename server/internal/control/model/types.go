@@ -152,6 +152,7 @@ type Node struct {
 	Enabled       bool      `json:"enabled" yaml:"enabled"`
 	PublicHost    string    `json:"public_host" yaml:"public_host"`
 	UDPPort       uint16    `json:"udp_port" yaml:"udp_port"`
+	UDPPortEnd    uint16    `json:"udp_port_end,omitempty" yaml:"udp_port_end,omitempty"`
 	TCPPort       uint16    `json:"tcp_port,omitempty" yaml:"tcp_port,omitempty"`
 	HopRange      string    `json:"hop_range,omitempty" yaml:"hop_range,omitempty"`
 	SNI           string    `json:"sni,omitempty" yaml:"sni,omitempty"`
@@ -200,6 +201,7 @@ type NodeView struct {
 	Enabled            bool      `json:"enabled"`
 	PublicHost         string    `json:"public_host"`
 	UDPPort            uint16    `json:"udp_port"`
+	UDPPortEnd         uint16    `json:"udp_port_end,omitempty"`
 	TCPPort            uint16    `json:"tcp_port,omitempty"`
 	HopRange           string    `json:"hop_range,omitempty"`
 	SNI                string    `json:"sni,omitempty"`
@@ -237,6 +239,7 @@ func (n Node) View() NodeView {
 		Enabled:       n.Enabled,
 		PublicHost:    n.PublicHost,
 		UDPPort:       n.UDPPort,
+		UDPPortEnd:    n.UDPPortEnd,
 		TCPPort:       n.TCPPort,
 		HopRange:      n.HopRange,
 		SNI:           n.SNI,

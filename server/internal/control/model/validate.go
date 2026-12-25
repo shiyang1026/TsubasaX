@@ -261,13 +261,24 @@ func (n *Node) NormalizeAndValidate() error {
 	if n.UDPPort == 0 {
 		n.UDPPort = nodeconfig.DefaultUDPPort
 	}
+	if n.UDPPortEnd != 0 {
+		if n.UDPPortEnd < n.UDPPort {
+			return fmt.Errorf("%w: udp_port_end %d must be >= udp_port %d", ErrInvalidInput, n.UDPPortEnd, n.UDPPort)
+		}
+		if n.UDPPortEnd == n.UDPPort {
+			n.UDPPortEnd = 0
+		} else if count := int(n.UDPPortEnd) - int(n.UDPPort) + 1; count > nodeconfig.MaxUDPListenPorts {
+			return fmt.Errorf("%w: udp port range %d-%d spans %d ports (max %d)", ErrInvalidInput, n.UDPPort, n.UDPPortEnd, count, nodeconfig.MaxUDPListenPorts)
+		}
+	}
 	if n.HopRange != "" {
 		hr, err := nodeconfig.ParseHopRange(n.HopRange)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidInput, err)
 		}
-		if hr.Enabled() && n.UDPPort >= hr.Start && n.UDPPort <= hr.End {
-			return fmt.Errorf("%w: udp_port %d overlaps hop_range %s", ErrInvalidInput, n.UDPPort, hr)
+		udpEnd := max(n.UDPPort, n.UDPPortEnd)
+		if hr.Enabled() && n.UDPPort <= hr.End && udpEnd >= hr.Start {
+			return fmt.Errorf("%w: udp_port %d-%d overlaps hop_range %s", ErrInvalidInput, n.UDPPort, udpEnd, hr)
 		}
 		n.HopRange = hr.String()
 	}
@@ -393,7 +404,7 @@ func ValidateLookTransport(look, transport string) error {
 		}
 		return fmt.Errorf("%w: look=quic is incompatible with transport %q", ErrInvalidInput, transport)
 	case "tls":
-		if transport == "tcp" || transport == "faketcp" {
+		if transport == "faketcp" {
 			return nil
 		}
 		return fmt.Errorf("%w: look=tls is incompatible with transport %q", ErrInvalidInput, transport)

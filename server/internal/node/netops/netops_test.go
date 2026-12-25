@@ -60,7 +60,8 @@ func TestComputeTuningProfileAndSysctlRendering(t *testing.T) {
 	assert.Equal(t, 512*1024, small.RmemDefault)
 	assert.Equal(t, 4096, small.NetdevMaxBacklog)
 	assert.Equal(t, "16M", small.ConnWindow)
-	assert.Equal(t, "307MiB", small.GoMemLimit)
+	assert.Equal(t, 50, small.GoGC)
+	assert.Equal(t, "256MiB", small.GoMemLimit)
 	assert.True(t, small.EnableBBR)
 
 	conf := netops.RenderSysctlConf(small)
@@ -71,6 +72,7 @@ func TestComputeTuningProfileAndSysctlRendering(t *testing.T) {
 	assert.Contains(t, conf, "net.core.rmem_default = 524288")
 	assert.Contains(t, conf, "net.core.netdev_max_backlog = 4096")
 	assert.Contains(t, conf, "net.ipv4.tcp_mtu_probing = 1")
+	assert.Contains(t, conf, "net.ipv4.tcp_slow_start_after_idle = 0")
 	assert.Contains(t, conf, "net.netfilter.nf_conntrack_max = 65536")
 	assert.Contains(t, conf, "net.ipv4.tcp_congestion_control = bbr")
 
@@ -78,12 +80,15 @@ func TestComputeTuningProfileAndSysctlRendering(t *testing.T) {
 	assert.Equal(t, 16*1024*1024, medium.RmemMax)
 	assert.Equal(t, 1*1024*1024, medium.RmemDefault)
 	assert.Equal(t, 16384, medium.NetdevMaxBacklog)
+	assert.Equal(t, 75, medium.GoGC)
+	assert.Equal(t, "614MiB", medium.GoMemLimit)
 	assert.Empty(t, medium.ConnWindow)
 
 	large := netops.ComputeTuningProfile(4*1024*1024*1024, false, false, "")
 	assert.Equal(t, 64*1024*1024, large.RmemMax)
-	assert.Equal(t, "1024MiB", large.GoMemLimit)
-	assert.Empty(t, large.ConnWindow)
+	assert.Equal(t, 100, large.GoGC)
+	assert.Equal(t, "2048MiB", large.GoMemLimit)
+	assert.Equal(t, "64M", large.ConnWindow)
 	largeConf := netops.RenderSysctlConf(large)
 	assert.NotContains(t, largeConf, "bbr")
 	assert.NotContains(t, largeConf, "ipv6")
@@ -119,7 +124,8 @@ func TestComputeTuningProfileAndSysctlRendering(t *testing.T) {
 	assert.Contains(t, netops.RenderSysctlConf(vlan), "net/ipv6/conf/eth0.100/accept_ra = 2")
 
 	tiny := netops.ComputeTuningProfile(256*1024*1024, false, false, "")
-	assert.Equal(t, "192MiB", tiny.GoMemLimit)
+	assert.Equal(t, 50, tiny.GoGC)
+	assert.Equal(t, "140MiB", tiny.GoMemLimit)
 
 	runner := &stubRunner{}
 	assert.True(t, netops.LoadBBRModule(context.Background(), runner))
@@ -169,6 +175,17 @@ func TestFirewallOpenAndCloseCommands(t *testing.T) {
 	assert.Equal(t, []string{"firewall-cmd", "--reload"}, fwdOpen[4])
 
 	assert.Nil(t, netops.FirewallOpenCommands(config.FirewallNone, cfg))
+
+	// Native multi-port PortSet emits UDP range rules for both UFW and firewalld.
+	rangeCfg := config.DefaultNodeConfig()
+	rangeCfg.PublicHost = "203.0.113.10"
+	rangeCfg.UDPPort = 15300
+	rangeCfg.UDPPortEnd = 15315
+	rangeCfg.TCPPort = 443
+	ufwRange := netops.FirewallOpenCommands(config.FirewallUFW, rangeCfg)
+	assert.Equal(t, []string{"ufw", "allow", "15300:15315/udp", "comment", "tsubasax-node"}, ufwRange[0])
+	fwdRange := netops.FirewallOpenCommands(config.FirewallFirewalld, rangeCfg)
+	assert.Equal(t, []string{"firewall-cmd", "--permanent", "--add-port=15300-15315/udp"}, fwdRange[0])
 }
 
 type stubRunner struct {

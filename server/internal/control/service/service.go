@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -31,8 +32,16 @@ type Options struct {
 	Now            func() time.Time
 }
 
+type subCacheKey struct {
+	tokenID string
+	base64  bool
+}
+
+const maxSubCacheEntries = 1024
+
 type Service struct {
 	store         store.Store
+	viewStore     store.ViewStore
 	syncer        *syncer.Syncer
 	health        *health.Aggregator
 	sessions      *auth.SessionManager
@@ -42,6 +51,10 @@ type Service struct {
 
 	syncMu sync.Mutex
 	ready  atomic.Bool
+
+	subCacheMu  sync.RWMutex
+	subCacheRev uint64
+	subCache    map[subCacheKey]sub.RenderedSubscription
 }
 
 func New(opts Options) (*Service, error) {
@@ -77,6 +90,9 @@ func New(opts Options) (*Service, error) {
 		logger:   logger,
 		now:      nowFn,
 	}
+	if vs, ok := opts.Store.(store.ViewStore); ok {
+		svc.viewStore = vs
+	}
 	if bt := strings.TrimSpace(opts.BootstrapToken); bt != "" {
 		svc.bootstrapHash = auth.HashSecret(bt)
 	}
@@ -103,6 +119,13 @@ func (s *Service) HealthAggregator() *health.Aggregator {
 	return s.health
 }
 
+func (s *Service) view() *store.SnapshotView {
+	if s.viewStore != nil {
+		return s.viewStore.View()
+	}
+	return store.NewSnapshotView(s.store.Snapshot())
+}
+
 func (s *Service) AuthenticateAPI(rawToken string) (auth.Principal, error) {
 	raw := strings.TrimSpace(rawToken)
 	if raw == "" {
@@ -126,35 +149,30 @@ func (s *Service) AuthenticateAPI(rawToken string) (auth.Principal, error) {
 		return auth.Principal{}, model.ErrUnauthorized
 	}
 
-	st := s.store.Snapshot()
-	now := s.now().UTC()
-	for _, t := range st.APITokens {
-		if t.ID != parsed.ID {
-			continue
-		}
-		if t.Revoked {
-			return auth.Principal{}, model.ErrUnauthorized
-		}
-		if !t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt) {
-			return auth.Principal{}, model.ErrUnauthorized
-		}
-		if parsed.Kind == auth.TokenKindAPIAdmin && t.Role != model.RoleAdmin {
-			return auth.Principal{}, model.ErrUnauthorized
-		}
-		if parsed.Kind == auth.TokenKindAPIReadOnly && t.Role != model.RoleReadOnly {
-			return auth.Principal{}, model.ErrUnauthorized
-		}
-		if !auth.ConstantTimeHashEqual(parsed.Secret, t.SecretHash) {
-			return auth.Principal{}, model.ErrUnauthorized
-		}
-		return auth.Principal{
-			TokenID:   t.ID,
-			TokenName: t.Name,
-			Role:      t.Role,
-			ExpiresAt: t.ExpiresAt,
-		}, nil
+	v := s.view()
+	t, exists := v.APITokensByID[parsed.ID]
+	if !exists || t.Revoked {
+		return auth.Principal{}, model.ErrUnauthorized
 	}
-	return auth.Principal{}, model.ErrUnauthorized
+	now := s.now().UTC()
+	if !t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt) {
+		return auth.Principal{}, model.ErrUnauthorized
+	}
+	if parsed.Kind == auth.TokenKindAPIAdmin && t.Role != model.RoleAdmin {
+		return auth.Principal{}, model.ErrUnauthorized
+	}
+	if parsed.Kind == auth.TokenKindAPIReadOnly && t.Role != model.RoleReadOnly {
+		return auth.Principal{}, model.ErrUnauthorized
+	}
+	if !auth.ConstantTimeHashEqual(parsed.Secret, t.SecretHash) {
+		return auth.Principal{}, model.ErrUnauthorized
+	}
+	return auth.Principal{
+		TokenID:   t.ID,
+		TokenName: t.Name,
+		Role:      t.Role,
+		ExpiresAt: t.ExpiresAt,
+	}, nil
 }
 
 // AuthenticateSession validates a Web UI session cookie and re-checks the backing
@@ -167,26 +185,24 @@ func (s *Service) AuthenticateSession(rawSessionID string) (auth.Principal, erro
 	if principal.Bootstrap {
 		return principal, nil
 	}
-	st := s.store.Snapshot()
-	now := s.now().UTC()
-	for _, t := range st.APITokens {
-		if t.ID != principal.TokenID {
-			continue
-		}
-		if t.Revoked || (!t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt)) {
-			s.sessions.RevokeByTokenID(t.ID)
-			return auth.Principal{}, model.ErrUnauthorized
-		}
-		principal.Role = t.Role
-		principal.ExpiresAt = t.ExpiresAt
-		return principal, nil
+	v := s.view()
+	t, exists := v.APITokensByID[principal.TokenID]
+	if !exists {
+		s.sessions.RevokeByTokenID(principal.TokenID)
+		return auth.Principal{}, model.ErrUnauthorized
 	}
-	s.sessions.RevokeByTokenID(principal.TokenID)
-	return auth.Principal{}, model.ErrUnauthorized
+	now := s.now().UTC()
+	if t.Revoked || (!t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt)) {
+		s.sessions.RevokeByTokenID(t.ID)
+		return auth.Principal{}, model.ErrUnauthorized
+	}
+	principal.Role = t.Role
+	principal.ExpiresAt = t.ExpiresAt
+	return principal, nil
 }
 
 func (s *Service) ListNodes() []model.NodeView {
-	st := s.store.Snapshot()
+	st := s.view().State
 	out := make([]model.NodeView, 0, len(st.Nodes))
 	for _, n := range st.Nodes {
 		out = append(out, n.View())
@@ -198,13 +214,11 @@ func (s *Service) ListNodes() []model.NodeView {
 }
 
 func (s *Service) GetNode(id string) (model.NodeView, error) {
-	st := s.store.Snapshot()
-	for _, n := range st.Nodes {
-		if n.ID == id {
-			return n.View(), nil
-		}
+	n, ok := s.view().NodesByID[id]
+	if !ok {
+		return model.NodeView{}, fmt.Errorf("%w: node %q", model.ErrNotFound, id)
 	}
-	return model.NodeView{}, fmt.Errorf("%w: node %q", model.ErrNotFound, id)
+	return n.View(), nil
 }
 
 func (s *Service) CreateNode(n model.Node) (model.NodeView, error) {
@@ -297,16 +311,15 @@ func (s *Service) DeleteNode(id string) error {
 }
 
 func (s *Service) ProbeNode(ctx context.Context, id string) (model.NodeHealth, error) {
-	st := s.store.Snapshot()
-	idx := slices.IndexFunc(st.Nodes, func(n model.Node) bool { return n.ID == id })
-	if idx < 0 {
+	n, ok := s.view().NodesByID[id]
+	if !ok {
 		return model.NodeHealth{}, fmt.Errorf("%w: node %q", model.ErrNotFound, id)
 	}
-	return s.health.ProbeNodeNow(ctx, st.Nodes[idx]), nil
+	return s.health.ProbeNodeNow(ctx, n.Clone()), nil
 }
 
 func (s *Service) ListUsers() []model.UserView {
-	st := s.store.Snapshot()
+	st := s.view().State
 	out := make([]model.UserView, 0, len(st.Users))
 	for _, u := range st.Users {
 		out = append(out, u.View())
@@ -318,13 +331,11 @@ func (s *Service) ListUsers() []model.UserView {
 }
 
 func (s *Service) GetUser(name string) (model.UserView, error) {
-	st := s.store.Snapshot()
-	for _, u := range st.Users {
-		if u.Name == name {
-			return u.View(), nil
-		}
+	u, ok := s.view().UsersByName[name]
+	if !ok {
+		return model.UserView{}, fmt.Errorf("%w: user %q", model.ErrNotFound, name)
 	}
-	return model.UserView{}, fmt.Errorf("%w: user %q", model.ErrNotFound, name)
+	return u.View(), nil
 }
 
 type CreateUserRequest struct {
@@ -449,12 +460,12 @@ func (s *Service) DeleteUser(name string) error {
 }
 
 func (s *Service) UserLinks(name, transportOverride string) ([]sub.RenderedLink, error) {
-	st := s.store.Snapshot()
-	idx := slices.IndexFunc(st.Users, func(u model.User) bool { return u.Name == name })
-	if idx < 0 {
+	v := s.view()
+	u, ok := v.UsersByName[name]
+	if !ok {
 		return nil, fmt.Errorf("%w: user %q", model.ErrNotFound, name)
 	}
-	rendered, err := sub.Render(st.Nodes, st.Users[idx], sub.RenderOptions{
+	rendered, err := sub.Render(v.State.Nodes, u, sub.RenderOptions{
 		TransportOverride: transportOverride,
 	})
 	if err != nil {
@@ -713,9 +724,11 @@ func applySyncRecordLocked(st *model.State, rec model.SyncRecord) {
 }
 
 func (s *Service) SyncHistory() []model.SyncRecord {
-	st := s.store.Snapshot()
-	out := slices.Clone(st.SyncHistory)
-	slices.Reverse(out)
+	st := s.view().State
+	out := make([]model.SyncRecord, len(st.SyncHistory))
+	for i := range st.SyncHistory {
+		out[len(st.SyncHistory)-1-i] = st.SyncHistory[i].Clone()
+	}
 	return out
 }
 
@@ -731,7 +744,7 @@ type CreatedAPIToken struct {
 }
 
 func (s *Service) ListAPITokens() []model.APITokenView {
-	st := s.store.Snapshot()
+	st := s.view().State
 	out := make([]model.APITokenView, 0, len(st.APITokens))
 	for _, t := range st.APITokens {
 		out = append(out, t.View())
@@ -800,7 +813,7 @@ type CreatedSubToken struct {
 }
 
 func (s *Service) ListSubTokens() []model.SubTokenView {
-	st := s.store.Snapshot()
+	st := s.view().State
 	out := make([]model.SubTokenView, 0, len(st.SubTokens))
 	for _, t := range st.SubTokens {
 		out = append(out, t.View())
@@ -913,53 +926,88 @@ func (s *Service) RotateSubToken(id string) (CreatedSubToken, error) {
 }
 
 // ResolveSubscription validates the subscription token in constant time and renders
-// the user's tsubasa:// node list.
+// the user's tsubasa:// node list, caching rendered payloads per state revision.
 func (s *Service) ResolveSubscription(rawToken string, asBase64 bool) (sub.RenderedSubscription, string, error) {
 	parsed, ok := auth.ParseToken(rawToken)
 	if !ok || parsed.Kind != auth.TokenKindSub {
 		return sub.RenderedSubscription{}, "", model.ErrUnauthorized
 	}
 
-	st := s.store.Snapshot()
-	now := s.now().UTC()
-	var matchedTok *model.SubToken
-	for i := range st.SubTokens {
-		t := &st.SubTokens[i]
-		if t.ID != parsed.ID {
-			continue
-		}
-		if t.Revoked {
-			return sub.RenderedSubscription{}, parsed.ID, model.ErrUnauthorized
-		}
-		if !t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt) {
-			return sub.RenderedSubscription{}, parsed.ID, model.ErrUnauthorized
-		}
-		if !auth.ConstantTimeHashEqual(parsed.Secret, t.SecretHash) {
-			return sub.RenderedSubscription{}, parsed.ID, model.ErrUnauthorized
-		}
-		matchedTok = t
-		break
+	v := s.view()
+	t, exists := v.SubTokensByID[parsed.ID]
+	if !exists || t.Revoked {
+		return sub.RenderedSubscription{}, parsed.ID, model.ErrUnauthorized
 	}
-	if matchedTok == nil {
+	now := s.now().UTC()
+	if !t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt) {
+		return sub.RenderedSubscription{}, parsed.ID, model.ErrUnauthorized
+	}
+	if !auth.ConstantTimeHashEqual(parsed.Secret, t.SecretHash) {
 		return sub.RenderedSubscription{}, parsed.ID, model.ErrUnauthorized
 	}
 
-	userIdx := slices.IndexFunc(st.Users, func(u model.User) bool { return u.Name == matchedTok.UserName })
-	if userIdx < 0 {
-		return sub.RenderedSubscription{}, matchedTok.ID, model.ErrUnauthorized
+	user, userExists := v.UsersByName[t.UserName]
+	if !userExists {
+		return sub.RenderedSubscription{}, t.ID, model.ErrUnauthorized
 	}
-	user := st.Users[userIdx]
 	if !user.Enabled {
-		return sub.RenderedSubscription{}, matchedTok.ID, fmt.Errorf("%w: user disabled", model.ErrForbidden)
+		return sub.RenderedSubscription{}, t.ID, fmt.Errorf("%w: user disabled", model.ErrForbidden)
 	}
 
-	rendered, err := sub.Render(st.Nodes, user, sub.RenderOptions{
-		NodeTags:          matchedTok.NodeTags,
-		TransportOverride: matchedTok.TransportOverride,
+	rev := v.State.Revision
+	cacheKey := subCacheKey{tokenID: t.ID, base64: asBase64}
+	if rev > 0 {
+		if cached, hit := s.lookupSubCache(rev, cacheKey); hit {
+			return cached, t.ID, nil
+		}
+	}
+
+	rendered, err := sub.Render(v.State.Nodes, user, sub.RenderOptions{
+		NodeTags:          t.NodeTags,
+		TransportOverride: t.TransportOverride,
 		Base64:            asBase64,
 	})
 	if err != nil {
-		return sub.RenderedSubscription{}, matchedTok.ID, err
+		return sub.RenderedSubscription{}, t.ID, err
 	}
-	return rendered, matchedTok.ID, nil
+	if rev > 0 {
+		s.storeSubCache(rev, cacheKey, rendered)
+	}
+	return cloneRenderedSubscription(rendered), t.ID, nil
+}
+
+func (s *Service) lookupSubCache(rev uint64, key subCacheKey) (sub.RenderedSubscription, bool) {
+	s.subCacheMu.RLock()
+	defer s.subCacheMu.RUnlock()
+	if s.subCache == nil || s.subCacheRev != rev {
+		return sub.RenderedSubscription{}, false
+	}
+	entry, ok := s.subCache[key]
+	if !ok {
+		return sub.RenderedSubscription{}, false
+	}
+	return cloneRenderedSubscription(entry), true
+}
+
+func (s *Service) storeSubCache(rev uint64, key subCacheKey, rendered sub.RenderedSubscription) {
+	s.subCacheMu.Lock()
+	defer s.subCacheMu.Unlock()
+	if s.subCache != nil && rev < s.subCacheRev {
+		return
+	}
+	if s.subCache == nil || rev > s.subCacheRev {
+		s.subCache = make(map[subCacheKey]sub.RenderedSubscription)
+		s.subCacheRev = rev
+	}
+	if len(s.subCache) >= maxSubCacheEntries {
+		clear(s.subCache)
+	}
+	s.subCache[key] = cloneRenderedSubscription(rendered)
+}
+
+func cloneRenderedSubscription(in sub.RenderedSubscription) sub.RenderedSubscription {
+	out := in
+	out.Links = slices.Clone(in.Links)
+	out.Body = bytes.Clone(in.Body)
+	return out
 }

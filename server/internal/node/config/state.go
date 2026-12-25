@@ -27,6 +27,8 @@ const (
 	DefaultNodeBin       = "/usr/local/bin/tsubasax-node"
 	DefaultUDPPort       = 443
 	DefaultTCPPort       = 443
+	MaxUDPListenPorts    = 64
+	DefaultGoGC          = 75
 	DefaultHopStart      = 20000
 	DefaultHopEnd        = 50000
 	DefaultTunName       = "tsub0"
@@ -162,6 +164,7 @@ type NodeConfig struct {
 	Domain               string                `json:"domain,omitempty"`
 	SNI                  string                `json:"sni,omitempty"`
 	UDPPort              uint16                `json:"udp_port"`
+	UDPPortEnd           uint16                `json:"udp_port_end,omitempty"`
 	TCPPort              uint16                `json:"tcp_port,omitempty"`
 	HopRange             HopRange              `json:"hop_range,omitzero"`
 	TunName              string                `json:"tun_name"`
@@ -183,6 +186,7 @@ type NodeConfig struct {
 	ACMEChallenge        string                `json:"acme_challenge,omitempty"`
 	ACMEDirectory        string                `json:"acme_directory,omitempty"`
 	ExternalInterface    string                `json:"external_interface,omitempty"`
+	GoGC                 int                   `json:"go_gc,omitempty"`
 	GoMemLimit           string                `json:"go_mem_limit,omitempty"`
 	TsubasaBin           string                `json:"tsubasa_bin"`
 	FirewallBackend      string                `json:"firewall_backend,omitempty"`
@@ -199,7 +203,6 @@ func DefaultNodeConfig() NodeConfig {
 		DeployMode:      DeployModeSystemd,
 		UDPPort:         DefaultUDPPort,
 		TCPPort:         DefaultTCPPort,
-		HopRange:        HopRange{Start: DefaultHopStart, End: DefaultHopEnd},
 		TunName:         DefaultTunName,
 		TunCIDR:         DefaultTunCIDR,
 		TunMTU:          DefaultTunMTU,
@@ -214,6 +217,38 @@ func DefaultNodeConfig() NodeConfig {
 		TsubasaBin:      DefaultTsubasaBin,
 		FirewallBackend: FirewallNone,
 	}
+}
+
+func (c NodeConfig) EffectiveUDPPortEnd() uint16 {
+	if c.UDPPortEnd > 0 {
+		return c.UDPPortEnd
+	}
+	return c.UDPPort
+}
+
+func (c NodeConfig) UDPPortRangeEnabled() bool {
+	return c.UDPPortEnd > c.UDPPort
+}
+
+func (c NodeConfig) UDPListenSpec() string {
+	if c.UDPPortRangeEnabled() {
+		return fmt.Sprintf(":%d-%d", c.UDPPort, c.UDPPortEnd)
+	}
+	return fmt.Sprintf(":%d", c.UDPPort)
+}
+
+func (c NodeConfig) UDPPortDisplay() string {
+	if c.UDPPortRangeEnabled() {
+		return fmt.Sprintf("%d-%d", c.UDPPort, c.UDPPortEnd)
+	}
+	return strconv.Itoa(int(c.UDPPort))
+}
+
+func (c NodeConfig) EffectiveGoGC() int {
+	if c.GoGC > 0 {
+		return c.GoGC
+	}
+	return DefaultGoGC
 }
 
 func (c NodeConfig) Validate() error {
@@ -243,11 +278,22 @@ func (c NodeConfig) Validate() error {
 	if c.UDPPort == 0 {
 		return errors.New("udp_port must be between 1 and 65535")
 	}
+	if c.UDPPortEnd != 0 {
+		if c.UDPPortEnd < c.UDPPort {
+			return fmt.Errorf("udp_port_end %d must be greater than or equal to udp_port %d", c.UDPPortEnd, c.UDPPort)
+		}
+		if count := int(c.UDPPortEnd) - int(c.UDPPort) + 1; count > MaxUDPListenPorts {
+			return fmt.Errorf("udp port range %d-%d spans %d ports (max %d)", c.UDPPort, c.UDPPortEnd, count, MaxUDPListenPorts)
+		}
+	}
 	if err := c.HopRange.Validate(); err != nil {
 		return err
 	}
-	if c.HopRange.Enabled() && c.UDPPort >= c.HopRange.Start && c.UDPPort <= c.HopRange.End {
-		return fmt.Errorf("udp_port %d must not overlap hop_range %s", c.UDPPort, c.HopRange)
+	if c.HopRange.Enabled() && c.UDPPort <= c.HopRange.End && c.EffectiveUDPPortEnd() >= c.HopRange.Start {
+		return fmt.Errorf("udp listen port(s) %s must not overlap hop_range %s", c.UDPPortDisplay(), c.HopRange)
+	}
+	if c.GoGC < 0 {
+		return fmt.Errorf("invalid go_gc %d: must be non-negative", c.GoGC)
 	}
 	if err := ValidateInterfaceName(c.TunName); err != nil {
 		return err
@@ -289,7 +335,7 @@ func (c NodeConfig) Validate() error {
 	}
 	if strings.TrimSpace(c.ControlSocket) != "" {
 		sock := strings.TrimSpace(c.ControlSocket)
-		if !strings.HasPrefix(sock, "/") || strings.ContainsAny(sock, " \t\r\n\x00") {
+		if (!strings.HasPrefix(sock, "/") && !filepath.IsAbs(sock)) || strings.ContainsAny(sock, " \t\r\n\x00") {
 			return fmt.Errorf("invalid control_socket %q: must be an absolute Unix socket path", c.ControlSocket)
 		}
 	}

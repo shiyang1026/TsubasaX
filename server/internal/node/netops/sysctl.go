@@ -41,6 +41,7 @@ type TuningProfile struct {
 	TCPMTUProbing     bool   `json:"tcp_mtu_probing"`
 	ConntrackMax      int    `json:"conntrack_max,omitempty"`
 	ConnWindow        string `json:"conn_window,omitempty"`
+	GoGC              int    `json:"go_gc"`
 	GoMemLimit        string `json:"go_mem_limit"`
 	EnableBBR         bool   `json:"enable_bbr"`
 	EnableIPv6        bool   `json:"enable_ipv6"`
@@ -62,6 +63,8 @@ func ComputeTuningProfile(totalRAMBytes uint64, bbrAvailable, ipv6Enabled bool, 
 		tcpMaxBuf          int
 		connWindow         string
 		conntrackTargetMax int
+		goGC               int
+		limitMiB           uint64
 	)
 	switch {
 	case ramMiB <= 600:
@@ -71,23 +74,27 @@ func ComputeTuningProfile(totalRAMBytes uint64, bbrAvailable, ipv6Enabled bool, 
 		tcpMaxBuf = 8 * miB
 		connWindow = "16M"
 		conntrackTargetMax = 65536
+		goGC = 50
+		limitMiB = min(max((ramMiB*50)/100, 140), 256)
 	case ramMiB <= 1536:
 		rmemMax, wmemMax = 16*miB, 16*miB
 		rmemDef, wmemDef = 1*miB, 1*miB
 		backlog = 16384
 		tcpMaxBuf = 16 * miB
 		conntrackTargetMax = 65536
+		goGC = 75
+		limitMiB = min(max((ramMiB*60)/100, 384), 768)
 	default:
 		rmemMax, wmemMax = 64*miB, 64*miB
 		rmemDef, wmemDef = 1*miB, 1*miB
 		backlog = 16384
 		tcpMaxBuf = 32 * miB
+		connWindow = "64M"
 		conntrackTargetMax = 65536
+		goGC = 100
+		limitMiB = min(max((ramMiB*60)/100, 768), 2048)
 	}
 	tcpBufSpec := fmt.Sprintf("4096 131072 %d", tcpMaxBuf)
-
-	// Keep ~60% of total RAM as Go soft limit, bounded within [192 MiB, 1024 MiB].
-	limitMiB := min(max((ramMiB*60)/100, 192), 1024)
 
 	return TuningProfile{
 		TotalRAMMiB:       ramMiB,
@@ -101,6 +108,7 @@ func ComputeTuningProfile(totalRAMBytes uint64, bbrAvailable, ipv6Enabled bool, 
 		TCPMTUProbing:     true,
 		ConntrackMax:      conntrackTargetMax,
 		ConnWindow:        connWindow,
+		GoGC:              goGC,
 		GoMemLimit:        fmt.Sprintf("%dMiB", limitMiB),
 		EnableBBR:         bbrAvailable,
 		EnableIPv6:        ipv6Enabled,
@@ -212,6 +220,7 @@ func RenderSysctlConf(p TuningProfile) string {
 	if p.TCPMTUProbing {
 		b.WriteString("net.ipv4.tcp_mtu_probing = 1\n")
 	}
+	b.WriteString("net.ipv4.tcp_slow_start_after_idle = 0\n")
 	if p.ConntrackMax > 0 {
 		fmt.Fprintf(&b, "net.netfilter.nf_conntrack_max = %d\n", p.ConntrackMax)
 	}

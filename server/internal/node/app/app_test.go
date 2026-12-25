@@ -5,10 +5,20 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +32,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/acme"
 
 	"github.com/shiyang1026/TsubasaX/server/internal/node/app"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
@@ -179,7 +190,8 @@ func TestInstallLifecycleStatusDoctorPeersLinkAndIdempotentUninstall(t *testing.
 	})
 	require.NoError(t, err)
 	assert.Equal(t, config.TLSModeSelfSigned, res.Config.TLSMode)
-	assert.Equal(t, "307MiB", res.Config.GoMemLimit)
+	assert.Equal(t, 50, res.Config.GoGC)
+	assert.Equal(t, "256MiB", res.Config.GoMemLimit)
 	assert.Equal(t, "eth0", res.Config.ExternalInterface)
 	assert.Equal(t, config.FirewallUFW, res.Config.FirewallBackend)
 	assert.Contains(t, res.ShareLink.URI, "tsubasa://")
@@ -610,8 +622,9 @@ func TestCertRenewTLSALPN01RestoresServiceOnCancelledContext(t *testing.T) {
 	runner.mu.Lock()
 	calls = append([]string(nil), runner.calls...)
 	runner.mu.Unlock()
-	assert.Contains(t, calls, "systemctl stop tsubasax-node.service")
-	assert.Contains(t, calls, "systemctl start tsubasax-node.service")
+	assert.Contains(t, calls, "systemctl stop tsubasax-node-fallback.service")
+	assert.Contains(t, calls, "systemctl start tsubasax-node-fallback.service")
+	assert.NotContains(t, calls, "systemctl stop tsubasax-node.service")
 }
 
 func TestBBRAndHotReload(t *testing.T) {
@@ -707,6 +720,7 @@ func TestBBRAndHotReload(t *testing.T) {
 	afterHotCalls := append([]string(nil), runner.calls...)
 	runner.mu.Unlock()
 	assert.NotContains(t, afterHotCalls, "systemctl restart tsubasax-node.service")
+	assert.Contains(t, afterHotCalls, "systemctl reload tsubasax-node-fallback.service")
 
 	// When the control endpoint returns an error, PeersRevoke falls back to systemctl restart.
 	reloadStatus.Store(http.StatusInternalServerError)
@@ -734,4 +748,347 @@ func TestBBRAndHotReload(t *testing.T) {
 	require.NoError(t, a.Uninstall(context.Background(), true))
 	_, statErr := os.Stat(a.ModulesLoadPath)
 	assert.True(t, errors.Is(statErr, os.ErrNotExist))
+}
+
+func TestInstallMultiPortRangeProbeAndReload(t *testing.T) {
+	runner := &fakeRunner{ufwActive: true}
+	a, tsBin := newTestApp(t, runner)
+	a.TotalRAMBytes = func() uint64 { return 4 * 1024 * 1024 * 1024 }
+
+	var checkedUDPPorts []uint16
+	a.CheckPortAvailable = func(_ context.Context, proto string, port uint16, _ int) error {
+		if proto == "udp" {
+			checkedUDPPorts = append(checkedUDPPorts, port)
+		}
+		return nil
+	}
+
+	res, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "MultiPort-Edge",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     15300,
+		UDPPortEnd:  15303,
+		TCPPort:     443,
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		ObfsPrefix:  "tls",
+		FEC:         true,
+		HARQ:        true,
+		Streams:     true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []uint16{15300, 15301, 15302, 15303}, checkedUDPPorts)
+	assert.False(t, res.Config.HopRange.Enabled())
+	assert.Equal(t, 100, res.Config.GoGC)
+	assert.Equal(t, "64M", res.Config.ConnWindow)
+	assert.Equal(t, "2048MiB", res.Config.GoMemLimit)
+
+	// Single-pass Probe returns both Status and Doctor diagnostics.
+	probe := a.Probe(context.Background())
+	require.NotNil(t, probe.Status)
+	assert.Equal(t, uint16(15300), probe.Status.UDPPort)
+	assert.Equal(t, uint16(15303), probe.Status.UDPPortEnd)
+	assert.Equal(t, 1, probe.Status.PeerCount)
+	assert.True(t, probe.Doctor.Healthy, "checks: %+v", probe.Doctor.Checks)
+
+	// App.Reload prefers control socket and reports control_socket method.
+	sockPath := filepath.Join(t.TempDir(), "c.sock")
+	ln, err := net.Listen("unix", sockPath)
+	require.NoError(t, err)
+	var hits atomic.Int32
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/v1/reload" {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	cfg, err := config.Load(a.Paths.NodeJSONPath())
+	require.NoError(t, err)
+	cfg.ControlSocket = sockPath
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+
+	reloadRes, err := a.Reload(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "control_socket", reloadRes.Method)
+	assert.Equal(t, int32(1), hits.Load())
+}
+
+func TestReinstallDisablingFallbackRestoresUnitAndServiceOnRollback(t *testing.T) {
+	runner := &fakeRunner{ufwActive: true}
+	a, tsBin := newTestApp(t, runner)
+
+	_, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "FB-Enabled",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     8443,
+		TCPPort:     8443,
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.NoError(t, err)
+
+	fbUnitPath := system.UnitPath(a.SystemdDir, system.UnitFallbackService)
+	origFBUnit, err := os.ReadFile(fbUnitPath)
+	require.NoError(t, err)
+	require.NotEmpty(t, origFBUnit)
+
+	runner.mu.Lock()
+	runner.calls = nil
+	runner.svcActive = true
+	runner.failOnMatch = "restart tsubasax-node.service"
+	runner.mu.Unlock()
+
+	_, err = a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "FB-Disabled-Fail",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     8443,
+		TCPPort:     0,
+		TunName:     "tsub0",
+		TunCIDR:     "10.9.0.1/24",
+		TunMTU:      1380,
+		Obfs:        true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.Error(t, err)
+
+	restoredFBUnit, err := os.ReadFile(fbUnitPath)
+	require.NoError(t, err)
+	assert.Equal(t, string(origFBUnit), string(restoredFBUnit))
+
+	runner.mu.Lock()
+	calls := append([]string(nil), runner.calls...)
+	runner.mu.Unlock()
+
+	lastDaemonReload := -1
+	lastEnableFB := -1
+	lastRestartFB := -1
+	for i, call := range calls {
+		switch call {
+		case "systemctl daemon-reload":
+			lastDaemonReload = i
+		case "systemctl enable --now " + system.UnitFallbackService:
+			lastEnableFB = i
+		case "systemctl restart " + system.UnitFallbackService:
+			lastRestartFB = i
+		}
+	}
+	assert.Greater(t, lastEnableFB, lastDaemonReload, "rollback must re-enable fallback unit after daemon-reload")
+	assert.Greater(t, lastRestartFB, lastDaemonReload, "rollback must restart previous fallback service after daemon-reload")
+}
+
+type failFirstFallbackStartRunner struct {
+	*fakeRunner
+	startAttempts atomic.Int32
+	secondCtxErr  atomic.Value
+}
+
+func (r *failFirstFallbackStartRunner) Run(ctx context.Context, name string, args ...string) (system.CommandResult, error) {
+	if name == "systemctl" && len(args) >= 2 && args[0] == "start" && args[1] == system.UnitFallbackService {
+		attempt := r.startAttempts.Add(1)
+		if attempt == 1 {
+			return system.CommandResult{ExitCode: 1}, errors.New("transient start failure")
+		}
+		if err := ctx.Err(); err != nil {
+			r.secondCtxErr.Store(err.Error())
+		}
+	}
+	return r.fakeRunner.Run(ctx, name, args...)
+}
+
+func startMockTLSALPN01ACME(t *testing.T, domain, verifyAddr string) *httptest.Server {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Mock ACME CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	const token = "mock-renew-token"
+	var (
+		mu         sync.Mutex
+		authzValid bool
+		certPEM    []byte
+		srv        *httptest.Server
+	)
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Replay-Nonce", "nonce-1")
+		switch r.URL.Path {
+		case "/dir":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"newNonce":   srv.URL + "/nonce",
+				"newAccount": srv.URL + "/acct",
+				"newOrder":   srv.URL + "/order",
+			})
+		case "/nonce":
+			w.WriteHeader(http.StatusOK)
+		case "/acct":
+			w.Header().Set("Location", srv.URL+"/acct/1")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "valid"})
+		case "/order":
+			w.Header().Set("Location", srv.URL+"/order/1")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":         "pending",
+				"authorizations": []string{srv.URL + "/authz/1"},
+				"finalize":       srv.URL + "/finalize/1",
+			})
+		case "/authz/1":
+			mu.Lock()
+			valid := authzValid
+			mu.Unlock()
+			if valid {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":     "valid",
+					"identifier": map[string]string{"type": "dns", "value": domain},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":     "pending",
+				"identifier": map[string]string{"type": "dns", "value": domain},
+				"challenges": []map[string]any{
+					{
+						"type":   "tls-alpn-01",
+						"url":    srv.URL + "/chal/1",
+						"token":  token,
+						"status": "pending",
+					},
+				},
+			})
+		case "/chal/1":
+			conn, derr := tls.Dial("tcp", verifyAddr, &tls.Config{
+				ServerName:         domain,
+				InsecureSkipVerify: true,
+				NextProtos:         []string{acme.ALPNProto},
+			})
+			if derr != nil {
+				http.Error(w, derr.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = conn.Close()
+			mu.Lock()
+			authzValid = true
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type":   "tls-alpn-01",
+				"url":    srv.URL + "/chal/1",
+				"token":  token,
+				"status": "valid",
+			})
+		case "/order/1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":      "ready",
+				"finalize":    srv.URL + "/finalize/1",
+				"certificate": srv.URL + "/cert/1",
+			})
+		case "/finalize/1":
+			var jws struct {
+				Payload string `json:"payload"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&jws)
+			rawPayload, _ := base64.RawURLEncoding.DecodeString(jws.Payload)
+			var req struct {
+				CSR string `json:"csr"`
+			}
+			_ = json.Unmarshal(rawPayload, &req)
+			csrDER, _ := base64.RawURLEncoding.DecodeString(req.CSR)
+			csr, _ := x509.ParseCertificateRequest(csrDER)
+
+			leafTmpl := &x509.Certificate{
+				SerialNumber: big.NewInt(2),
+				Subject:      csr.Subject,
+				DNSNames:     csr.DNSNames,
+				NotBefore:    time.Now().Add(-time.Minute),
+				NotAfter:     time.Now().Add(90 * 24 * time.Hour),
+				KeyUsage:     x509.KeyUsageDigitalSignature,
+				ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			}
+			leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, csr.PublicKey, caKey)
+			mu.Lock()
+			certPEM = append(
+				pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+				pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})...,
+			)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":      "valid",
+				"certificate": srv.URL + "/cert/1",
+			})
+		case "/cert/1":
+			mu.Lock()
+			out := certPEM
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/pem-certificate-chain")
+			_, _ = w.Write(out)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestCertRenewTLSALPN01RetriesFallbackStartInDeferOnStartFailure(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	alpnAddr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	acmeSrv := startMockTLSALPN01ACME(t, "edge.test.example", alpnAddr)
+
+	baseRunner := &fakeRunner{}
+	runner := &failFirstFallbackStartRunner{fakeRunner: baseRunner}
+	a, tsBin := newTestApp(t, baseRunner)
+	a.Runner = runner
+	a.HTTPClient = acmeSrv.Client()
+	a.ACMETLSAddr = alpnAddr
+
+	cfg := config.DefaultNodeConfig()
+	cfg.DeployMode = config.DeployModeSystemd
+	cfg.PublicHost = "edge.test.example"
+	cfg.Domain = "edge.test.example"
+	cfg.TLSMode = config.TLSModeACME
+	cfg.ACMEChallenge = config.ACMEChallengeTLSALPN01
+	cfg.ACMEDirectory = acmeSrv.URL + "/dir"
+	cfg.TCPPort = 443
+	cfg.TsubasaBin = tsBin
+	cfg.CreatedAt = time.Now().UTC()
+	cfg.UpdatedAt = cfg.CreatedAt
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+
+	_, err = a.CertRenew(context.Background(), true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "start "+system.UnitFallbackService+" after renewal")
+	assert.Equal(t, int32(2), runner.startAttempts.Load(), "defer must retry starting fallback service when initial start fails")
+	assert.Nil(t, runner.secondCtxErr.Load())
 }

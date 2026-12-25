@@ -103,6 +103,20 @@ func GenerateSelfSigned(sni, publicHost string, validFor time.Duration) ([]byte,
 	return certPEM, keyPEM, info, nil
 }
 
+// CertSPKISHA256Pin returns the lowercase 64-hex SHA-256 digest of the certificate's
+// SubjectPublicKeyInfo (SPKI) DER encoding, matching sing-box certificate_public_key_sha256.
+func CertSPKISHA256Pin(cert *x509.Certificate) (string, error) {
+	if cert == nil {
+		return "", errors.New("certificate is nil")
+	}
+	spkiDER, err := x509.MarshalPKIXPublicKey(cert.PublicKey)
+	if err != nil {
+		return "", fmt.Errorf("marshal certificate public key: %w", err)
+	}
+	sum := sha256.Sum256(spkiDER)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func InspectCertPEM(certPEM, keyPEM []byte, now time.Time) (CertInfo, error) {
 	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
 		return CertInfo{}, fmt.Errorf("invalid certificate/key pair: %w", err)
@@ -118,7 +132,10 @@ func InspectCertPEM(certPEM, keyPEM []byte, now time.Time) (CertInfo, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	sum := sha256.Sum256(leaf.Raw)
+	pin, err := CertSPKISHA256Pin(leaf)
+	if err != nil {
+		return CertInfo{}, err
+	}
 	ips := make([]string, 0, len(leaf.IPAddresses))
 	for _, ip := range leaf.IPAddresses {
 		ips = append(ips, ip.String())
@@ -132,7 +149,7 @@ func InspectCertPEM(certPEM, keyPEM []byte, now time.Time) (CertInfo, error) {
 		IPAddresses:   ips,
 		NotBefore:     leaf.NotBefore.UTC(),
 		NotAfter:      leaf.NotAfter.UTC(),
-		SHA256Pin:     hex.EncodeToString(sum[:]),
+		SHA256Pin:     pin,
 		SelfSigned:    selfSigned,
 		DaysRemaining: leaf.NotAfter.Sub(now).Hours() / 24,
 	}, nil

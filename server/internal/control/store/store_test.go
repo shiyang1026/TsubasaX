@@ -56,4 +56,34 @@ func TestJSONStoreReloadsExternalProcessMutationsWithoutClobber(t *testing.T) {
 	require.True(t, finalSnap.APITokens[0].Revoked)
 	require.Len(t, finalSnap.Users, 1)
 	require.Equal(t, uint64(3), finalSnap.Revision)
+
+	// View returns the same immutable indexed pointer when unchanged and refreshes on external edits.
+	v1 := daemonStore.View()
+	v2 := daemonStore.View()
+	require.Same(t, v1, v2)
+	require.Contains(t, v1.UsersByName, "alice")
+	require.True(t, v1.APITokensByID["tok-admin-1"].Revoked)
+
+	require.NoError(t, cliStore.Mutate(func(st *model.State) error {
+		st.Users = append(st.Users, model.User{
+			Name:     "bob",
+			Password: "bob-password-123",
+			Enabled:  true,
+		})
+		return nil
+	}))
+	v3 := daemonStore.View()
+	require.NotSame(t, v1, v3)
+	require.Contains(t, v3.UsersByName, "bob")
+	require.Equal(t, uint64(4), v3.State.Revision)
+
+	// Same-length atomic replacement within the same timestamp tick must still be observed via os.SameFile.
+	require.NoError(t, cliStore.Mutate(func(st *model.State) error {
+		st.Users[1].Password = "bob-password-999"
+		return nil
+	}))
+	v4 := daemonStore.View()
+	require.NotSame(t, v3, v4)
+	require.Equal(t, "bob-password-999", v4.UsersByName["bob"].Password)
+	require.Equal(t, uint64(5), v4.State.Revision)
 }

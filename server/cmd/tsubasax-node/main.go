@@ -9,12 +9,15 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/app"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/fallback"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/supervisor"
 )
@@ -43,6 +46,10 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdStatus(args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(args[1:], stdout, stderr)
+	case "probe":
+		return cmdProbe(args[1:], stdout, stderr)
+	case "reload":
+		return cmdReload(args[1:], stdout, stderr)
 	case "peers":
 		return cmdPeers(args[1:], stdout, stderr)
 	case "link":
@@ -51,6 +58,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdCert(args[1:], stdout, stderr)
 	case "serve":
 		return cmdServe(args[1:], stdout, stderr)
+	case "fallback":
+		return cmdFallback(args[1:], stderr)
 	case "uninstall":
 		return cmdUninstall(args[1:], stdout, stderr)
 	case "version":
@@ -66,7 +75,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: tsubasax-node <install|upgrade|status|doctor|peers|link|cert|serve|uninstall|version> [flags]")
+	fmt.Fprintln(w, "Usage: tsubasax-node <install|upgrade|status|doctor|probe|reload|peers|link|cert|serve|fallback|uninstall|version> [flags]")
 }
 
 type commonFlags struct {
@@ -146,7 +155,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		DeployMode:      config.DeployModeSystemd,
 		UDPPort:         config.DefaultUDPPort,
 		TCPPort:         config.DefaultTCPPort,
-		HopRange:        fmt.Sprintf("%d-%d", config.DefaultHopStart, config.DefaultHopEnd),
+		HopRange:        "off",
 		TunName:         config.DefaultTunName,
 		TunCIDR:         config.DefaultTunCIDR,
 		TunMTU:          config.DefaultTunMTU,
@@ -161,15 +170,16 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		InitialPeerName: config.DefaultPeerName,
 	}
 
-	var udpPort, tcpPort uint
+	var udpPort, udpPortEnd, tcpPort uint
 	fs.StringVar(&opts.NodeName, "name", opts.NodeName, "node display name for share links")
 	fs.StringVar(&opts.DeployMode, "mode", opts.DeployMode, "deployment mode (systemd|docker)")
 	fs.StringVar(&opts.PublicHost, "host", "", "public IP or hostname clients connect to")
 	fs.StringVar(&opts.Domain, "domain", "", "domain name for automatic Let's Encrypt ACME TLS")
 	fs.StringVar(&opts.SNI, "sni", "", "TLS SNI override")
 	fs.UintVar(&udpPort, "udp-port", config.DefaultUDPPort, "primary UDP listening port")
+	fs.UintVar(&udpPortEnd, "udp-port-end", 0, "optional end port for native multi-port UDP listening (up to 64 ports, 0 disables range)")
 	fs.UintVar(&tcpPort, "tcp-port", config.DefaultTCPPort, "TCP/TLS fallback listening port (0 disables)")
-	fs.StringVar(&opts.HopRange, "hop-range", opts.HopRange, "UDP port-hopping range START-END or off")
+	fs.StringVar(&opts.HopRange, "hop-range", opts.HopRange, "legacy nftables UDP port-hopping range START-END or off (default off)")
 	fs.StringVar(&opts.TunName, "tun", opts.TunName, "TUN interface name")
 	fs.StringVar(&opts.TunCIDR, "tun-cidr", opts.TunCIDR, "IPv4 TUN interface CIDR")
 	fs.StringVar(&opts.TunCIDR6, "tun-cidr6", "", "optional IPv6 TUN interface CIDR")
@@ -199,11 +209,12 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	if rejectExtraArgs(fs, stderr, 0) {
 		return 2
 	}
-	if udpPort == 0 || udpPort > 65535 || tcpPort > 65535 {
+	if udpPort == 0 || udpPort > 65535 || udpPortEnd > 65535 || tcpPort > 65535 {
 		fmt.Fprintln(stderr, "invalid port: must be within 0..65535 (udp-port >= 1)")
 		return 2
 	}
 	opts.UDPPort = uint16(udpPort)
+	opts.UDPPortEnd = uint16(udpPortEnd)
 	opts.TCPPort = uint16(tcpPort)
 
 	a, logger, err := newApp(cf, stderr)
@@ -221,7 +232,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		return writeJSON(stdout, res)
 	}
 	fmt.Fprintf(stdout, "Installed tsubasax-node (%s)\n", res.Config.DeployMode)
-	fmt.Fprintf(stdout, "Endpoint:  %s (UDP %d, TCP %d, Hop %s)\n", res.Config.PublicHost, res.Config.UDPPort, res.Config.TCPPort, res.Config.HopRange)
+	fmt.Fprintf(stdout, "Endpoint:  %s (UDP %s, TCP %d, Hop %s)\n", res.Config.PublicHost, res.Config.UDPPortDisplay(), res.Config.TCPPort, res.Config.HopRange)
 	fmt.Fprintf(stdout, "TLS Mode:  %s (SNI %s)\n", res.Config.TLSMode, res.Config.EffectiveSNI())
 	if res.ShareLink.TLSPin != "" {
 		fmt.Fprintf(stdout, "TLS Pin:   %s\n", res.ShareLink.TLSPin)
@@ -296,7 +307,11 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Mode:       %s\n", rep.DeployMode)
 	fmt.Fprintf(stdout, "Service:    %s\n", rep.ServiceState)
 	fmt.Fprintf(stdout, "nftables:   active=%v\n", rep.NFTTableActive)
-	fmt.Fprintf(stdout, "Endpoint:   %s (UDP %d, TCP %d, Hop %s)\n", rep.PublicHost, rep.UDPPort, rep.TCPPort, rep.HopRange)
+	udpDisp := strconv.Itoa(int(rep.UDPPort))
+	if rep.UDPPortEnd > rep.UDPPort {
+		udpDisp = fmt.Sprintf("%d-%d", rep.UDPPort, rep.UDPPortEnd)
+	}
+	fmt.Fprintf(stdout, "Endpoint:   %s (UDP %s, TCP %d, Hop %s)\n", rep.PublicHost, udpDisp, rep.TCPPort, rep.HopRange)
 	fmt.Fprintf(stdout, "TLS:        %s\n", rep.TLSMode)
 	if rep.CertInfo != nil {
 		fmt.Fprintf(stdout, "Cert Exp:   %s (%.1f days remaining)\n", rep.CertInfo.NotAfter.Format("2006-01-02"), rep.CertInfo.DaysRemaining)
@@ -337,6 +352,73 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	if !rep.Healthy {
 		return 1
 	}
+	return 0
+}
+
+func cmdProbe(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	a, _, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+	rep := a.Probe(context.Background())
+	if cf.asJSON {
+		_ = writeJSON(stdout, rep)
+	} else {
+		if rep.Status != nil {
+			fmt.Fprintf(stdout, "Service: %s (peers=%d, nft=%v)\n", rep.Status.ServiceState, rep.Status.PeerCount, rep.Status.NFTTableActive)
+		}
+		for _, chk := range rep.Doctor.Checks {
+			status := "OK"
+			if !chk.OK {
+				status = "FAIL"
+			}
+			fmt.Fprintf(stdout, "[%s] %-16s %s\n", status, chk.Name, chk.Detail)
+		}
+	}
+	if !rep.Doctor.Healthy {
+		return 1
+	}
+	return 0
+}
+
+func cmdReload(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("reload", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+	res, err := a.Reload(context.Background())
+	if err != nil {
+		logger.Error("reload failed", logging.KeyEvent, "reload_failed", logging.KeyErr, err)
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, res)
+	}
+	fmt.Fprintf(stdout, "Reloaded tsubasax-node via %s\n", res.Method)
 	return 0
 }
 
@@ -680,8 +762,96 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func cmdFallback(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("fallback", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	logger, err := initLogger(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+
+	paths := config.Paths{ConfigDir: cf.configDir, StateDir: cf.stateDir}.Normalized()
+	cfg, err := config.Load(paths.NodeJSONPath())
+	if err != nil {
+		logger.Error("load node config failed", logging.KeyEvent, "fallback_config_failed", logging.KeyErr, err)
+		return 1
+	}
+	if cfg.TCPPort == 0 || cfg.TLSMode == config.TLSModeNone {
+		logger.Error("anytls fallback is disabled in node configuration",
+			logging.KeyEvent, "fallback_disabled",
+			"tcp_port", cfg.TCPPort,
+			"tls_mode", cfg.TLSMode,
+		)
+		return 1
+	}
+
+	blockedPrefixes, err := fallback.ParseBlockedPrefixes(cfg.TunCIDR, cfg.TunCIDR6)
+	if err != nil {
+		logger.Error("parse fallback blocked prefixes failed", logging.KeyEvent, "fallback_config_failed", logging.KeyErr, err)
+		return 1
+	}
+
+	srv, err := fallback.New(fallback.Config{
+		ListenAddr:      fmt.Sprintf(":%d", cfg.TCPPort),
+		CertPath:        paths.CertPath(),
+		KeyPath:         paths.KeyPath(),
+		PeersPath:       paths.PeersTOMLPath(),
+		BlockedPrefixes: blockedPrefixes,
+		Logger:          logger,
+	})
+	if err != nil {
+		logger.Error("initialize anytls fallback server failed", logging.KeyEvent, "fallback_init_failed", logging.KeyErr, err)
+		return 1
+	}
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	if reloadSigs := fallback.ReloadSignals(); len(reloadSigs) > 0 {
+		hupCh := make(chan os.Signal, 2)
+		signal.Notify(hupCh, reloadSigs...)
+		defer signal.Stop(hupCh)
+		go func() {
+			for {
+				select {
+				case <-sigCtx.Done():
+					return
+				case <-hupCh:
+					if _, rerr := srv.ReloadPeers(); rerr != nil {
+						logger.Error("reload fallback peers failed", logging.KeyEvent, "fallback_reload_peers_failed", logging.KeyErr, rerr)
+					}
+					if cerr := srv.ReloadCert(); cerr != nil {
+						logger.Error("reload fallback tls certificate failed", logging.KeyEvent, "fallback_reload_cert_failed", logging.KeyErr, cerr)
+					}
+				}
+			}
+		}()
+	}
+
+	if err := srv.ListenAndServe(sigCtx); err != nil {
+		logger.Error("anytls fallback server exited with error", logging.KeyEvent, "fallback_failed", logging.KeyErr, err)
+		return 1
+	}
+	return 0
+}
+
 func installOptsFromEnv() (app.InstallOptions, error) {
 	udpPort, err := parseEnvPort("TSUBASAX_UDP_PORT", config.DefaultUDPPort, false)
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	udpPortEnd, err := parseEnvPort("TSUBASAX_UDP_PORT_END", 0, true)
 	if err != nil {
 		return app.InstallOptions{}, err
 	}
@@ -717,8 +887,9 @@ func installOptsFromEnv() (app.InstallOptions, error) {
 		Domain:            strings.TrimSpace(os.Getenv("TSUBASAX_DOMAIN")),
 		SNI:               strings.TrimSpace(os.Getenv("TSUBASAX_SNI")),
 		UDPPort:           udpPort,
+		UDPPortEnd:        udpPortEnd,
 		TCPPort:           tcpPort,
-		HopRange:          envOr("TSUBASAX_HOP_RANGE", fmt.Sprintf("%d-%d", config.DefaultHopStart, config.DefaultHopEnd)),
+		HopRange:          envOr("TSUBASAX_HOP_RANGE", "off"),
 		TunName:           envOr("TSUBASAX_TUN_NAME", config.DefaultTunName),
 		TunCIDR:           envOr("TSUBASAX_TUN_CIDR", config.DefaultTunCIDR),
 		TunCIDR6:          strings.TrimSpace(os.Getenv("TSUBASAX_TUN_CIDR6")),

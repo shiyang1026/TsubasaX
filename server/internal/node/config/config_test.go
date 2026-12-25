@@ -47,6 +47,28 @@ func TestNodeConfigRejectsInvalidFields(t *testing.T) {
 			},
 		},
 		{
+			name: "hop range overlaps udp multi-port range",
+			mutate: func(c *config.NodeConfig) {
+				c.UDPPort = 15300
+				c.UDPPortEnd = 15315
+				c.HopRange = config.HopRange{Start: 15310, End: 16000}
+			},
+		},
+		{
+			name: "udp_port_end below udp_port",
+			mutate: func(c *config.NodeConfig) {
+				c.UDPPort = 15300
+				c.UDPPortEnd = 15299
+			},
+		},
+		{
+			name: "udp multi-port range exceeds max 64 ports",
+			mutate: func(c *config.NodeConfig) {
+				c.UDPPort = 15300
+				c.UDPPortEnd = 15364
+			},
+		},
+		{
 			name:   "network address as tun cidr",
 			mutate: func(c *config.NodeConfig) { c.TunCIDR = "10.9.0.0/24" },
 		},
@@ -116,12 +138,20 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 	assert.Contains(t, rendered, `obfs = true`)
 	assert.Contains(t, rendered, `obfs-prefix = "tls"`)
 	assert.Contains(t, rendered, `multi = true`)
-	assert.Contains(t, rendered, `tcp-listen = ":443"`)
-	assert.Contains(t, rendered, `tcp-cert = `)
-	assert.Contains(t, rendered, `tcp-key = `)
+	assert.NotContains(t, rendered, `tcp-listen`)
+	assert.NotContains(t, rendered, `tcp-cert`)
+	assert.NotContains(t, rendered, `tcp-key`)
 	assert.Contains(t, rendered, `max-rate = "200M"`)
 	assert.Contains(t, rendered, `conn-window = "16M"`)
 	assert.Contains(t, rendered, `control = "unix:/run/tsubasax-node/control.sock"`)
+
+	// Native multi-port PortSet range renders listen = ":FIRST-LAST" and default HopRange is off.
+	assert.False(t, cfg.HopRange.Enabled())
+	cfg.UDPPort = 15300
+	cfg.UDPPortEnd = 15315
+	renderedRange, err := config.RenderServerTOML(cfg, paths)
+	require.NoError(t, err)
+	assert.Contains(t, renderedRange, `listen = ":15300-15315"`)
 }
 
 func TestParseHopRange(t *testing.T) {

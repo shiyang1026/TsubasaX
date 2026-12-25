@@ -2,10 +2,8 @@ package health
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -21,6 +19,7 @@ import (
 	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
 	"github.com/shiyang1026/TsubasaX/server/internal/control/sshops"
 	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/tlsutil"
 )
 
 const (
@@ -179,8 +178,12 @@ func (p *DefaultProber) probeTLS(ctx context.Context, node model.Node) model.Nod
 		state := tlsConn.ConnectionState()
 		if len(state.PeerCertificates) > 0 {
 			leaf := state.PeerCertificates[0]
-			sum := sha256.Sum256(leaf.Raw)
-			pin := hex.EncodeToString(sum[:])
+			pin, pinErr := tlsutil.CertSPKISHA256Pin(leaf)
+			if pinErr != nil {
+				h.Status = model.HealthUnhealthy
+				h.Error = pinErr.Error()
+				return h
+			}
 			h.ObservedPin = pin
 			days := leaf.NotAfter.Sub(now).Hours() / 24
 			h.CertDaysLeft = &days

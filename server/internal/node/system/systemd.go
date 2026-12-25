@@ -11,19 +11,33 @@ import (
 const (
 	DefaultSystemdDir = "/etc/systemd/system"
 
-	UnitMainService  = "tsubasax-node.service"
-	UnitNFTService   = "tsubasax-node-nft.service"
-	UnitRenewService = "tsubasax-node-renew.service"
-	UnitRenewTimer   = "tsubasax-node-renew.timer"
+	UnitMainService     = "tsubasax-node.service"
+	UnitFallbackService = "tsubasax-node-fallback.service"
+	UnitNFTService      = "tsubasax-node-nft.service"
+	UnitRenewService    = "tsubasax-node-renew.service"
+	UnitRenewTimer      = "tsubasax-node-renew.timer"
 )
 
 type MainUnitOptions struct {
 	TsubasaBin     string
 	ServerTOMLPath string
+	GoGC           int
 	GoMemLimit     string
 }
 
+type FallbackUnitOptions struct {
+	NodeBin    string
+	ConfigDir  string
+	StateDir   string
+	GoGC       int
+	GoMemLimit string
+}
+
 func RenderMainService(opts MainUnitOptions) string {
+	goGC := opts.GoGC
+	if goGC <= 0 {
+		goGC = 75
+	}
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
 	b.WriteString("Description=TsubasaX Node Server (tsubasa-tun)\n")
@@ -33,11 +47,12 @@ func RenderMainService(opts MainUnitOptions) string {
 
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=exec\n")
-	b.WriteString("Environment=\"GOGC=75\"\n")
+	fmt.Fprintf(&b, "Environment=\"GOGC=%d\"\n", goGC)
 	if strings.TrimSpace(opts.GoMemLimit) != "" {
 		fmt.Fprintf(&b, "Environment=\"GOMEMLIMIT=%s\"\n", strings.TrimSpace(opts.GoMemLimit))
 	}
 	fmt.Fprintf(&b, "ExecStart=%s -config %s\n", opts.TsubasaBin, opts.ServerTOMLPath)
+	b.WriteString("ExecReload=/bin/kill -HUP $MAINPID\n")
 	b.WriteString("Restart=on-failure\n")
 	b.WriteString("RestartSec=3s\n")
 	b.WriteString("KillSignal=SIGTERM\n")
@@ -57,6 +72,53 @@ func RenderMainService(opts MainUnitOptions) string {
 	b.WriteString("ProtectKernelTunables=yes\n")
 	b.WriteString("ProtectKernelModules=yes\n")
 	b.WriteString("ProtectControlGroups=yes\n")
+	b.WriteString("RestrictNamespaces=yes\n")
+	b.WriteString("LockPersonality=yes\n")
+	b.WriteString("PrivateTmp=yes\n\n")
+
+	b.WriteString("[Install]\n")
+	b.WriteString("WantedBy=multi-user.target\n")
+	return b.String()
+}
+
+func RenderFallbackService(opts FallbackUnitOptions) string {
+	goGC := opts.GoGC
+	if goGC <= 0 {
+		goGC = 75
+	}
+	var b strings.Builder
+	b.WriteString("[Unit]\n")
+	b.WriteString("Description=TsubasaX Node AnyTLS TCP/TLS Fallback Service\n")
+	b.WriteString("Documentation=https://github.com/shiyang1026/TsubasaX\n")
+	b.WriteString("After=network-online.target tsubasax-node.service\n")
+	b.WriteString("Wants=network-online.target\n\n")
+
+	b.WriteString("[Service]\n")
+	b.WriteString("Type=exec\n")
+	fmt.Fprintf(&b, "Environment=\"GOGC=%d\"\n", goGC)
+	if strings.TrimSpace(opts.GoMemLimit) != "" {
+		fmt.Fprintf(&b, "Environment=\"GOMEMLIMIT=%s\"\n", strings.TrimSpace(opts.GoMemLimit))
+	}
+	fmt.Fprintf(&b, "ExecStart=%s fallback --config-dir %s --state-dir %s --log-format json\n",
+		opts.NodeBin, opts.ConfigDir, opts.StateDir)
+	b.WriteString("ExecReload=/bin/kill -HUP $MAINPID\n")
+	b.WriteString("Restart=on-failure\n")
+	b.WriteString("RestartSec=3s\n")
+	b.WriteString("KillSignal=SIGTERM\n")
+	b.WriteString("TimeoutStopSec=15s\n")
+	b.WriteString("LimitNOFILE=1048576\n\n")
+
+	b.WriteString("# Least-privilege sandboxing: AnyTLS fallback only needs CAP_NET_BIND_SERVICE.\n")
+	b.WriteString("AmbientCapabilities=CAP_NET_BIND_SERVICE\n")
+	b.WriteString("CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n")
+	b.WriteString("NoNewPrivileges=yes\n")
+	b.WriteString("PrivateDevices=yes\n")
+	b.WriteString("ProtectSystem=strict\n")
+	b.WriteString("ProtectHome=yes\n")
+	b.WriteString("ProtectKernelTunables=yes\n")
+	b.WriteString("ProtectKernelModules=yes\n")
+	b.WriteString("ProtectControlGroups=yes\n")
+	b.WriteString("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n")
 	b.WriteString("RestrictNamespaces=yes\n")
 	b.WriteString("LockPersonality=yes\n")
 	b.WriteString("PrivateTmp=yes\n\n")
@@ -146,6 +208,11 @@ func SystemctlDisableStop(ctx context.Context, runner Runner, unit string) error
 
 func SystemctlRestart(ctx context.Context, runner Runner, unit string) error {
 	_, err := runner.Run(ctx, "systemctl", "restart", unit)
+	return err
+}
+
+func SystemctlReload(ctx context.Context, runner Runner, unit string) error {
+	_, err := runner.Run(ctx, "systemctl", "reload", unit)
 	return err
 }
 

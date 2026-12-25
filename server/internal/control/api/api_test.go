@@ -475,6 +475,20 @@ func TestValidationAlignmentSessionExpiryClampingAndHopRangeRender(t *testing.T)
 	}, nil)
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 
+	resp, _ = doReq(t, http.MethodPost, env.srv.URL+"/api/v1/nodes", env.bootstrapToken, model.Node{
+		ID:         "bad-look-tcp",
+		Name:       "BadLookTCP",
+		Enabled:    true,
+		PublicHost: "look.example.com",
+		UDPPort:    443,
+		TCPPort:    443,
+		TLSMode:    nodeconfig.TLSModeACME,
+		SNI:        "look.example.com",
+		Look:       "tls",
+		Transport:  "tcp",
+	}, nil)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+
 	// 3. Session cookie expiry must be clamped to backing API token ExpiresAt.
 	shortExp := time.Now().UTC().Add(5 * time.Minute)
 	resp, tokBody := doReq(t, http.MethodPost, env.srv.URL+"/api/v1/tokens/api", env.bootstrapToken, service.CreateAPITokenRequest{

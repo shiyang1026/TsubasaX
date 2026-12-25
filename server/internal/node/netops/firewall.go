@@ -38,8 +38,12 @@ func DetectFirewall(ctx context.Context, runner system.Runner) string {
 func DesiredFirewallRules(backend string, cfg config.NodeConfig) []config.ManagedFirewallRule {
 	switch backend {
 	case config.FirewallUFW:
+		udpSpec := fmt.Sprintf("%d/udp", cfg.UDPPort)
+		if cfg.UDPPortRangeEnabled() {
+			udpSpec = fmt.Sprintf("%d:%d/udp", cfg.UDPPort, cfg.UDPPortEnd)
+		}
 		rules := []config.ManagedFirewallRule{
-			{Kind: config.FirewallRulePort, Spec: fmt.Sprintf("%d/udp", cfg.UDPPort)},
+			{Kind: config.FirewallRulePort, Spec: udpSpec},
 		}
 		if cfg.TCPPort > 0 {
 			rules = append(rules, config.ManagedFirewallRule{
@@ -61,8 +65,12 @@ func DesiredFirewallRules(backend string, cfg config.NodeConfig) []config.Manage
 		return rules
 
 	case config.FirewallFirewalld:
+		udpSpec := strconv.Itoa(int(cfg.UDPPort)) + "/udp"
+		if cfg.UDPPortRangeEnabled() {
+			udpSpec = fmt.Sprintf("%d-%d/udp", cfg.UDPPort, cfg.UDPPortEnd)
+		}
 		rules := []config.ManagedFirewallRule{
-			{Kind: config.FirewallRulePort, Spec: strconv.Itoa(int(cfg.UDPPort)) + "/udp"},
+			{Kind: config.FirewallRulePort, Spec: udpSpec},
 		}
 		if cfg.TCPPort > 0 {
 			rules = append(rules, config.ManagedFirewallRule{

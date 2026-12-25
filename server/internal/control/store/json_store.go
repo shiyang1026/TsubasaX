@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
@@ -19,15 +20,73 @@ type Store interface {
 	Ping() error
 }
 
+// ViewStore is an optional zero-copy read extension implemented by stores that
+// publish immutable indexed snapshots. Callers must treat the returned view and
+// all slices/maps inside it as strictly read-only.
+type ViewStore interface {
+	View() *SnapshotView
+}
+
+// SnapshotView holds an immutable point-in-time state together with O(1) lookup
+// indexes built once per mutation or external reload.
+type SnapshotView struct {
+	State         model.State
+	NodesByID     map[string]model.Node
+	UsersByName   map[string]model.User
+	APITokensByID map[string]model.APIToken
+	SubTokensByID map[string]model.SubToken
+
+	fileInfo os.FileInfo
+	modTime  time.Time
+	size     int64
+}
+
+func NewSnapshotView(st model.State) *SnapshotView {
+	return newSnapshotView(st, nil)
+}
+
+func newSnapshotView(st model.State, info os.FileInfo) *SnapshotView {
+	nodesByID := make(map[string]model.Node, len(st.Nodes))
+	for _, n := range st.Nodes {
+		nodesByID[n.ID] = n
+	}
+	usersByName := make(map[string]model.User, len(st.Users))
+	for _, u := range st.Users {
+		usersByName[u.Name] = u
+	}
+	apiTokensByID := make(map[string]model.APIToken, len(st.APITokens))
+	for _, t := range st.APITokens {
+		apiTokensByID[t.ID] = t
+	}
+	subTokensByID := make(map[string]model.SubToken, len(st.SubTokens))
+	for _, t := range st.SubTokens {
+		subTokensByID[t.ID] = t
+	}
+	var modTime time.Time
+	var size int64
+	if info != nil {
+		modTime = info.ModTime()
+		size = info.Size()
+	}
+	return &SnapshotView{
+		State:         st,
+		NodesByID:     nodesByID,
+		UsersByName:   usersByName,
+		APITokensByID: apiTokensByID,
+		SubTokensByID: subTokensByID,
+		fileInfo:      info,
+		modTime:       modTime,
+		size:          size,
+	}
+}
+
 type JSONStore struct {
 	path     string
 	lockPath string
 	now      func() time.Time
 
-	mu          sync.RWMutex
-	state       model.State
-	lastModTime time.Time
-	lastSize    int64
+	mu   sync.Mutex
+	view atomic.Pointer[SnapshotView]
 }
 
 func OpenJSON(path string, now func() time.Time) (*JSONStore, error) {
@@ -72,12 +131,10 @@ func (s *JSONStore) loadOrInit() error {
 		if err := s.writeLocked(initial); err != nil {
 			return err
 		}
-		s.state = initial
-		s.recordFileStatLocked()
+		s.publishLocked(initial)
 		return nil
 	}
-	s.state = loaded
-	s.recordFileStatLocked()
+	s.publishLocked(loaded)
 	return nil
 }
 
@@ -99,11 +156,18 @@ func (s *JSONStore) readFromDiskLocked() (model.State, bool, error) {
 	return loaded, true, nil
 }
 
-func (s *JSONStore) recordFileStatLocked() {
-	if info, err := os.Stat(s.path); err == nil {
-		s.lastModTime = info.ModTime()
-		s.lastSize = info.Size()
+func (s *JSONStore) publishLocked(st model.State) *SnapshotView {
+	info, _ := os.Stat(s.path)
+	v := newSnapshotView(st, info)
+	s.view.Store(v)
+	return v
+}
+
+func snapshotMatchesDisk(cur *SnapshotView, info os.FileInfo) bool {
+	if cur == nil || cur.fileInfo == nil || info == nil {
+		return false
 	}
+	return os.SameFile(info, cur.fileInfo) && info.ModTime().Equal(cur.modTime) && info.Size() == cur.size
 }
 
 func (s *JSONStore) writeLocked(st model.State) error {
@@ -118,34 +182,45 @@ func (s *JSONStore) writeLocked(st model.State) error {
 	return nil
 }
 
-// Snapshot reloads state.json when external processes (such as `tsubasax-control token revoke`)
-// update the file on disk, ensuring revoked tokens take effect immediately.
-func (s *JSONStore) Snapshot() model.State {
-	s.mu.RLock()
-	needReload := false
-	if info, err := os.Stat(s.path); err == nil {
-		if !info.ModTime().Equal(s.lastModTime) || info.Size() != s.lastSize {
-			needReload = true
+// View returns an immutable, indexed snapshot without cloning on the hot path.
+// It still detects external process edits (e.g. CLI token revocations) immediately.
+func (s *JSONStore) View() *SnapshotView {
+	cur := s.view.Load()
+	if cur != nil {
+		info, err := os.Stat(s.path)
+		if err != nil || snapshotMatchesDisk(cur, info) {
+			return cur
 		}
 	}
-	if !needReload {
-		snap := s.state.Clone()
-		s.mu.RUnlock()
-		return snap
-	}
-	s.mu.RUnlock()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	cur = s.view.Load()
+	if cur != nil {
+		info, err := os.Stat(s.path)
+		if err != nil || snapshotMatchesDisk(cur, info) {
+			return cur
+		}
+	}
+
 	unlock, err := system.LockFile(s.lockPath)
 	if err == nil {
 		defer func() { _ = unlock() }()
 		if loaded, exists, rerr := s.readFromDiskLocked(); rerr == nil && exists {
-			s.state = loaded
-			s.recordFileStatLocked()
+			return s.publishLocked(loaded)
 		}
 	}
-	return s.state.Clone()
+	if cur != nil {
+		return cur
+	}
+	return NewSnapshotView(model.State{})
+}
+
+// Snapshot returns an isolated deep copy of the latest state, reloading from disk
+// when external processes update state.json.
+func (s *JSONStore) Snapshot() model.State {
+	return s.View().State.Clone()
 }
 
 func (s *JSONStore) Mutate(fn func(*model.State) error) error {
@@ -163,7 +238,10 @@ func (s *JSONStore) Mutate(fn func(*model.State) error) error {
 
 	// Always reload latest on-disk state under flock before mutating so concurrent
 	// CLI edits (e.g. token revocations) are never clobbered by stale memory state.
-	base := s.state
+	var base model.State
+	if cur := s.view.Load(); cur != nil {
+		base = cur.State
+	}
 	if loaded, exists, rerr := s.readFromDiskLocked(); rerr != nil {
 		return rerr
 	} else if exists {
@@ -185,14 +263,11 @@ func (s *JSONStore) Mutate(fn func(*model.State) error) error {
 	if err := s.writeLocked(candidate); err != nil {
 		return err
 	}
-	s.state = candidate
-	s.recordFileStatLocked()
+	s.publishLocked(candidate)
 	return nil
 }
 
 func (s *JSONStore) Ping() error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	info, err := os.Stat(s.path)
 	if err != nil {
 		return fmt.Errorf("stat state store: %w", err)

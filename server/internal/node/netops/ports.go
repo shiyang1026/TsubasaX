@@ -92,7 +92,9 @@ func isAddrInUse(err error) bool {
 	if errors.Is(err, syscall.EADDRINUSE) {
 		return true
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "address already in use")
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "address already in use") ||
+		strings.Contains(msg, "only one usage of each socket address")
 }
 
 func allOwnedByPID(owners []PortOwner, pid int) bool {

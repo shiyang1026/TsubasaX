@@ -44,6 +44,7 @@ type NodeSpec struct {
 	Enabled    *bool           `yaml:"enabled,omitempty"`
 	PublicHost string          `yaml:"public_host"`
 	UDPPort    uint16          `yaml:"udp_port,omitempty"`
+	UDPPortEnd uint16          `yaml:"udp_port_end,omitempty"`
 	TCPPort    uint16          `yaml:"tcp_port,omitempty"`
 	HopRange   string          `yaml:"hop_range,omitempty"`
 	SNI        string          `yaml:"sni,omitempty"`
@@ -174,6 +175,7 @@ func Load(inventoryPath, statePath string) (*Loaded, error) {
 			Enabled:    enabled,
 			PublicHost: spec.PublicHost,
 			UDPPort:    spec.UDPPort,
+			UDPPortEnd: spec.UDPPortEnd,
 			TCPPort:    spec.TCPPort,
 			HopRange:   spec.HopRange,
 			SNI:        spec.SNI,

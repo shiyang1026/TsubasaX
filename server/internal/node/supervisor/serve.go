@@ -9,12 +9,16 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/fallback"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/netops"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/system"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/tlsutil"
@@ -22,6 +26,7 @@ import (
 
 const (
 	defaultRenewCheckInterval = 12 * time.Hour
+	defaultPeersPollInterval  = 3 * time.Second
 	defaultGracefulStopWait   = 15 * time.Second
 )
 
@@ -34,12 +39,174 @@ type Options struct {
 	RenewCheckInterval time.Duration
 	SkipIPForwardCheck bool
 	SkipNFTables       bool
+	SkipFallback       bool
+	FallbackListenAddr string
 	RenewHook          func(ctx context.Context, cfg config.NodeConfig, paths config.Paths) (bool, tlsutil.CertInfo, error)
 }
 
 type pauseRequest struct {
 	paused chan struct{}
 	resume chan struct{}
+}
+
+type fallbackController struct {
+	srv        *fallback.Server
+	peersPath  string
+	logger     *slog.Logger
+	pauseReqCh chan pauseRequest
+	reloadCh   chan struct{}
+}
+
+func startFallbackController(ctx context.Context, wg *sync.WaitGroup, cfg config.NodeConfig, paths config.Paths, opts Options, logger *slog.Logger) (*fallbackController, error) {
+	if opts.SkipFallback || cfg.TCPPort == 0 || cfg.TLSMode == config.TLSModeNone {
+		return nil, nil
+	}
+	listenAddr := strings.TrimSpace(opts.FallbackListenAddr)
+	if listenAddr == "" {
+		listenAddr = fmt.Sprintf(":%d", cfg.TCPPort)
+	}
+	blockedPrefixes, err := fallback.ParseBlockedPrefixes(cfg.TunCIDR, cfg.TunCIDR6)
+	if err != nil {
+		return nil, fmt.Errorf("parse fallback blocked prefixes: %w", err)
+	}
+	srv, err := fallback.New(fallback.Config{
+		ListenAddr:      listenAddr,
+		CertPath:        paths.CertPath(),
+		KeyPath:         paths.KeyPath(),
+		PeersPath:       paths.PeersTOMLPath(),
+		BlockedPrefixes: blockedPrefixes,
+		Logger:          logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ctrl := &fallbackController{
+		srv:        srv,
+		peersPath:  paths.PeersTOMLPath(),
+		logger:     logger,
+		pauseReqCh: make(chan pauseRequest),
+		reloadCh:   make(chan struct{}, 1),
+	}
+
+	wg.Go(func() {
+		ctrl.run(ctx)
+	})
+	wg.Go(func() {
+		ctrl.watchPeers(ctx)
+	})
+	return ctrl, nil
+}
+
+func (c *fallbackController) run(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		runCtx, runCancel := context.WithCancel(ctx)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- c.srv.ListenAndServe(runCtx)
+		}()
+
+		select {
+		case <-ctx.Done():
+			runCancel()
+			if stopErr := <-errCh; stopErr != nil {
+				c.logger.Debug("fallback server exited during shutdown", logging.KeyErr, stopErr)
+			}
+			return
+		case req := <-c.pauseReqCh:
+			runCancel()
+			if stopErr := <-errCh; stopErr != nil {
+				c.logger.Debug("fallback server exited during pause", logging.KeyErr, stopErr)
+			}
+			close(req.paused)
+			select {
+			case <-req.resume:
+				if cerr := c.srv.ReloadCert(); cerr != nil {
+					c.logger.Warn("reload fallback tls certificate after resume failed",
+						logging.KeyEvent, "fallback_cert_reload_failed",
+						logging.KeyErr, cerr,
+					)
+				}
+				continue
+			case <-ctx.Done():
+				return
+			}
+		case err := <-errCh:
+			runCancel()
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				c.logger.Error("in-process anytls fallback server exited; retrying",
+					logging.KeyEvent, "fallback_supervisor_restart",
+					logging.KeyErr, err,
+				)
+				timer := time.NewTimer(2 * time.Second)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				}
+			}
+		}
+	}
+}
+
+func (c *fallbackController) watchPeers(ctx context.Context) {
+	var lastMod time.Time
+	var lastSize int64
+	if info, err := os.Stat(c.peersPath); err == nil {
+		lastMod = info.ModTime()
+		lastSize = info.Size()
+	}
+
+	var hupCh chan os.Signal
+	if sigs := fallback.ReloadSignals(); len(sigs) > 0 {
+		hupCh = make(chan os.Signal, 2)
+		signal.Notify(hupCh, sigs...)
+		defer signal.Stop(hupCh)
+	}
+
+	ticker := time.NewTicker(defaultPeersPollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hupCh:
+			_, _ = c.srv.ReloadPeers()
+			_ = c.srv.ReloadCert()
+		case <-c.reloadCh:
+			_, _ = c.srv.ReloadPeers()
+			_ = c.srv.ReloadCert()
+		case <-ticker.C:
+			info, err := os.Stat(c.peersPath)
+			if err != nil {
+				continue
+			}
+			if info.ModTime().Equal(lastMod) && info.Size() == lastSize {
+				continue
+			}
+			if _, rerr := c.srv.ReloadPeers(); rerr == nil {
+				lastMod = info.ModTime()
+				lastSize = info.Size()
+			}
+		}
+	}
+}
+
+func (c *fallbackController) reloadCert() {
+	if c == nil {
+		return
+	}
+	select {
+	case c.reloadCh <- struct{}{}:
+	default:
+	}
 }
 
 func Run(ctx context.Context, opts Options) error {
@@ -117,14 +284,23 @@ func Run(ctx context.Context, opts Options) error {
 		restartCh  = make(chan struct{}, 1)
 		bgStopCh   = make(chan struct{})
 	)
+	fbCtrl, err := startFallbackController(sigCtx, &bgWG, cfg, paths, opts, logger)
+	if err != nil {
+		return fmt.Errorf("start anytls fallback controller: %w", err)
+	}
 	defer func() {
+		stopSig()
 		close(bgStopCh)
 		bgWG.Wait()
 	}()
 
 	if cfg.TLSMode == config.TLSModeACME {
+		fbPauseCh := pauseReqCh
+		if fbCtrl != nil {
+			fbPauseCh = fbCtrl.pauseReqCh
+		}
 		bgWG.Go(func() {
-			runRenewalLoop(sigCtx, bgStopCh, opts, paths, logger, &cfgMu, &cfg, pauseReqCh, restartCh)
+			runRenewalLoop(sigCtx, bgStopCh, opts, paths, logger, &cfgMu, &cfg, fbPauseCh, restartCh, fbCtrl)
 		})
 	}
 
@@ -135,15 +311,28 @@ func Run(ctx context.Context, opts Options) error {
 
 		cfgMu.Lock()
 		tsBin := cfg.TsubasaBin
+		goGC := cfg.EffectiveGoGC()
 		goMemLimit := cfg.GoMemLimit
 		udpPort := cfg.UDPPort
+		udpPortEnd := cfg.EffectiveUDPPortEnd()
 		tcpPort := cfg.TCPPort
+		controlSocket := strings.TrimSpace(cfg.ControlSocket)
 		cfgMu.Unlock()
+
+		if controlSocket != "" {
+			if mkErr := os.MkdirAll(filepath.Dir(controlSocket), 0o750); mkErr != nil {
+				logger.Warn("prepare control socket directory failed",
+					logging.KeyEvent, "control_socket_dir_failed",
+					"dir", filepath.Dir(controlSocket),
+					logging.KeyErr, mkErr,
+				)
+			}
+		}
 
 		cmd := exec.Command(tsBin, "-config", paths.ServerTOMLPath())
 		cmd.Stdout = opts.ChildStdout
 		cmd.Stderr = opts.ChildStderr
-		cmd.Env = append(os.Environ(), "GOGC=75")
+		cmd.Env = append(os.Environ(), "GOGC="+strconv.Itoa(goGC))
 		if goMemLimit != "" {
 			cmd.Env = append(cmd.Env, "GOMEMLIMIT="+goMemLimit)
 		}
@@ -156,6 +345,7 @@ func Run(ctx context.Context, opts Options) error {
 			logging.KeyEvent, "child_started",
 			"pid", cmd.Process.Pid,
 			"udp_port", udpPort,
+			"udp_port_end", udpPortEnd,
 			"tcp_port", tcpPort,
 		)
 
@@ -234,6 +424,7 @@ func runRenewalLoop(
 	cfg *config.NodeConfig,
 	pauseReqCh chan<- pauseRequest,
 	restartCh chan<- struct{},
+	fbCtrl *fallbackController,
 ) {
 	ticker := time.NewTicker(opts.RenewCheckInterval)
 	defer ticker.Stop()
@@ -267,9 +458,13 @@ func runRenewalLoop(
 			} else {
 				renewed, info, err = opts.RenewHook(ctx, snap, paths)
 				if err == nil && renewed {
-					select {
-					case restartCh <- struct{}{}:
-					default:
+					if fbCtrl != nil {
+						fbCtrl.reloadCert()
+					} else {
+						select {
+						case restartCh <- struct{}{}:
+						default:
+						}
 					}
 				}
 			}
@@ -314,9 +509,13 @@ func runRenewalLoop(
 			if resume != nil {
 				resume()
 			} else if renewed {
-				select {
-				case restartCh <- struct{}{}:
-				default:
+				if fbCtrl != nil {
+					fbCtrl.reloadCert()
+				} else {
+					select {
+					case restartCh <- struct{}{}:
+					default:
+					}
 				}
 			}
 			_ = unlock()

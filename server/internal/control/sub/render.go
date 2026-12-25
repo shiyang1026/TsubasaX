@@ -75,6 +75,7 @@ func toNodeConfig(n model.Node) nodeconfig.NodeConfig {
 	cfg.PublicHost = n.PublicHost
 	cfg.SNI = n.SNI
 	cfg.UDPPort = n.UDPPort
+	cfg.UDPPortEnd = n.UDPPortEnd
 	cfg.TCPPort = n.TCPPort
 	if n.HopRange != "" {
 		if hr, err := nodeconfig.ParseHopRange(n.HopRange); err == nil {

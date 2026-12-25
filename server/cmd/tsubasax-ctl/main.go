@@ -141,6 +141,7 @@ func cmdNodes(args []string, stdout, stderr io.Writer) int {
 		tags       string
 		publicHost string
 		udpPort    uint
+		udpPortEnd uint
 		tcpPort    uint
 		hopRange   string
 		sni        string
@@ -163,8 +164,9 @@ func cmdNodes(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&tags, "tags", "", "comma-separated node tags")
 	fs.StringVar(&publicHost, "host", "", "public IP or domain")
 	fs.UintVar(&udpPort, "udp-port", 443, "UDP listening port")
+	fs.UintVar(&udpPortEnd, "udp-port-end", 0, "optional end port for native multi-port UDP listening (up to 64 ports, 0 disables)")
 	fs.UintVar(&tcpPort, "tcp-port", 443, "TCP fallback port")
-	fs.StringVar(&hopRange, "hop-range", "20000-50000", "UDP hop range or off")
+	fs.StringVar(&hopRange, "hop-range", "off", "legacy nftables UDP hop range or off (default off)")
 	fs.StringVar(&sni, "sni", "", "TLS SNI")
 	fs.StringVar(&tlsMode, "tls-mode", "self-signed", "TLS mode (self-signed|acme|none)")
 	fs.StringVar(&tlsPin, "tls-pin", "", "TLS SHA-256 certificate pin")
@@ -200,11 +202,15 @@ func cmdNodes(args []string, stdout, stderr io.Writer) int {
 			return writeJSON(stdout, nodes)
 		}
 		for _, n := range nodes {
-			fmt.Fprintf(stdout, "%-16s %-18s %-24s enabled=%v ssh=%v\n", n.ID, n.Name, fmt.Sprintf("%s:%d", n.PublicHost, n.UDPPort), n.Enabled, n.SSHConfigured)
+			endpoint := fmt.Sprintf("%s:%d", n.PublicHost, n.UDPPort)
+			if n.UDPPortEnd > n.UDPPort {
+				endpoint = fmt.Sprintf("%s:%d-%d", n.PublicHost, n.UDPPort, n.UDPPortEnd)
+			}
+			fmt.Fprintf(stdout, "%-16s %-18s %-24s enabled=%v ssh=%v\n", n.ID, n.Name, endpoint, n.Enabled, n.SSHConfigured)
 		}
 		return 0
 	case "add":
-		if udpPort == 0 || udpPort > 65535 || tcpPort > 65535 || sshPort > 65535 {
+		if udpPort == 0 || udpPort > 65535 || udpPortEnd > 65535 || tcpPort > 65535 || sshPort > 65535 {
 			fmt.Fprintln(stderr, "invalid port range")
 			return 2
 		}
@@ -216,6 +222,7 @@ func cmdNodes(args []string, stdout, stderr io.Writer) int {
 			Enabled:    true,
 			PublicHost: publicHost,
 			UDPPort:    uint16(udpPort),
+			UDPPortEnd: uint16(udpPortEnd),
 			TCPPort:    uint16(tcpPort),
 			HopRange:   hopRange,
 			SNI:        sni,

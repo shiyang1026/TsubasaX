@@ -246,7 +246,7 @@ func (o *Operator) restoreWithSession(ctx context.Context, sess RemoteSession, n
 		}
 	}
 	if reload {
-		if err := o.reloadService(ctx, sess, node); err != nil {
+		if _, err := o.reloadService(ctx, sess, node); err != nil {
 			return fmt.Errorf("reload service after rollback: %w", err)
 		}
 	}
@@ -288,21 +288,60 @@ func dockerContainerName(node model.Node) string {
 	return "tsubasax-node"
 }
 
-func (o *Operator) reloadService(ctx context.Context, sess RemoteSession, node model.Node) error {
+func isUnsupportedSubcommand(res ExecResult) bool {
+	if res.ExitCode == 127 {
+		return true
+	}
+	return res.ExitCode == 2 && strings.Contains(strings.ToLower(string(res.Stderr)), "unknown command")
+}
+
+// reloadService prefers zero-downtime hot reload via `tsubasax-node reload --json`
+// (which posts to the tsubasa-tun Unix control socket) and falls back to full service
+// restart only when the remote node does not yet support hot reload or (in Docker mode)
+// when the control socket is unavailable.
+func (o *Operator) reloadService(ctx context.Context, sess RemoteSession, node model.Node) (hotReloaded bool, err error) {
+	reloadCmd := o.buildNodeCommand(node,
+		"reload",
+		"--config-dir", node.SSH.EffectiveConfigDir(),
+		"--state-dir", node.SSH.EffectiveStateDir(),
+		"--json",
+	)
+	res, rerr := sess.Run(ctx, reloadCmd, nil)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if rerr == nil && len(res.Stdout) > 0 {
+		var rep nodeapp.ReloadResult
+		if jerr := json.Unmarshal(res.Stdout, &rep); jerr == nil {
+			switch rep.Method {
+			case "control_socket":
+				return true, nil
+			case "systemd_restart":
+				return false, nil
+			}
+		}
+	}
+
 	switch node.EffectiveDeployMode() {
 	case nodeconfig.DeployModeDocker:
 		container := dockerContainerName(node)
-		res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "docker", "restart", container), nil)
-		if err != nil {
-			return fmt.Errorf("docker restart %s failed: %w (%s)", container, err, summarizeStderr(res.Stderr))
+		dRes, dErr := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "docker", "restart", container), nil)
+		if dErr != nil {
+			return false, fmt.Errorf("docker restart %s failed: %w (%s)", container, dErr, summarizeStderr(dRes.Stderr))
 		}
-		return nil
+		return false, nil
 	default:
-		res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "systemctl", "restart", "tsubasax-node.service"), nil)
-		if err != nil {
-			return fmt.Errorf("systemctl restart tsubasax-node.service failed: %w (%s)", err, summarizeStderr(res.Stderr))
+		// In systemd mode `tsubasax-node reload` already attempted control-socket reload
+		// and its own systemd restart fallback; only fall back here when the remote binary
+		// is too old to recognize the `reload` subcommand.
+		if rerr != nil && !isUnsupportedSubcommand(res) {
+			return false, fmt.Errorf("tsubasax-node reload failed: %w (%s)", rerr, summarizeStderr(res.Stderr))
 		}
-		return nil
+		sRes, sErr := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "systemctl", "restart", "tsubasax-node.service"), nil)
+		if sErr != nil {
+			return false, fmt.Errorf("systemctl restart tsubasax-node.service failed: %w (%s)", sErr, summarizeStderr(sRes.Stderr))
+		}
+		return false, nil
 	}
 }
 
@@ -321,30 +360,33 @@ func (o *Operator) buildNodeCommand(node model.Node, subArgs ...string) string {
 }
 
 func (o *Operator) reloadAndVerify(ctx context.Context, sess RemoteSession, node model.Node) error {
-	if err := o.reloadService(ctx, sess, node); err != nil {
+	hotReloaded, err := o.reloadService(ctx, sess, node)
+	if err != nil {
 		return err
 	}
-	if o.ReloadVerifyDelay > 0 {
-		timer := time.NewTimer(o.ReloadVerifyDelay)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
+	if !hotReloaded {
+		if o.ReloadVerifyDelay > 0 {
+			timer := time.NewTimer(o.ReloadVerifyDelay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
 		}
-	}
 
-	if node.EffectiveDeployMode() == nodeconfig.DeployModeDocker {
-		container := dockerContainerName(node)
-		res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "docker", "inspect", "-f", "{{.State.Running}}", container), nil)
-		if err != nil || strings.TrimSpace(string(res.Stdout)) != "true" {
-			return fmt.Errorf("docker container %s unhealthy after reload (running=%q)", container, strings.TrimSpace(string(res.Stdout)))
-		}
-	} else {
-		res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "systemctl", "is-active", "tsubasax-node.service"), nil)
-		state := strings.TrimSpace(string(res.Stdout))
-		if err != nil || state != "active" {
-			return fmt.Errorf("tsubasax-node.service unhealthy after reload (state=%q)", state)
+		if node.EffectiveDeployMode() == nodeconfig.DeployModeDocker {
+			container := dockerContainerName(node)
+			res, checkErr := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "docker", "inspect", "-f", "{{.State.Running}}", container), nil)
+			if checkErr != nil || strings.TrimSpace(string(res.Stdout)) != "true" {
+				return fmt.Errorf("docker container %s unhealthy after reload (running=%q)", container, strings.TrimSpace(string(res.Stdout)))
+			}
+		} else {
+			res, checkErr := sess.Run(ctx, BuildCommand(node.SSH.Sudo, "systemctl", "is-active", "tsubasax-node.service"), nil)
+			state := strings.TrimSpace(string(res.Stdout))
+			if checkErr != nil || state != "active" {
+				return fmt.Errorf("tsubasax-node.service unhealthy after reload (state=%q)", state)
+			}
 		}
 	}
 
@@ -381,6 +423,27 @@ func (o *Operator) ProbeNode(ctx context.Context, node model.Node) (ProbeResult,
 	cfgDir := node.SSH.EffectiveConfigDir()
 	stateDir := node.SSH.EffectiveStateDir()
 
+	// Prefer single-roundtrip `probe --json` which collects status and doctor together.
+	probeCmd := o.buildNodeCommand(node, "probe", "--config-dir", cfgDir, "--state-dir", stateDir, "--json")
+	probeRes, probeErr := sess.Run(ctx, probeCmd, nil)
+	if ctx.Err() != nil {
+		return ProbeResult{Latency: time.Since(start)}, ctx.Err()
+	}
+	if len(probeRes.Stdout) > 0 {
+		var combined nodeapp.ProbeReport
+		if jerr := json.Unmarshal(probeRes.Stdout, &combined); jerr == nil && (combined.Status != nil || len(combined.Doctor.Checks) > 0) {
+			doc := combined.Doctor
+			return ProbeResult{
+				Status:  combined.Status,
+				Doctor:  &doc,
+				Latency: time.Since(start),
+			}, nil
+		}
+	}
+	if probeErr != nil && !isUnsupportedSubcommand(probeRes) {
+		return ProbeResult{Latency: time.Since(start)}, fmt.Errorf("probe node %s via tsubasax-node: %w (%s)", node.ID, probeErr, summarizeStderr(probeRes.Stderr))
+	}
+
 	var out ProbeResult
 	statusCmd := o.buildNodeCommand(node, "status", "--config-dir", cfgDir, "--state-dir", stateDir, "--json")
 	if res, serr := sess.Run(ctx, statusCmd, nil); serr == nil && len(res.Stdout) > 0 {
@@ -388,6 +451,10 @@ func (o *Operator) ProbeNode(ctx context.Context, node model.Node) (ProbeResult,
 		if jerr := json.Unmarshal(res.Stdout, &rep); jerr == nil {
 			out.Status = &rep
 		}
+	}
+	if ctx.Err() != nil {
+		out.Latency = time.Since(start)
+		return out, ctx.Err()
 	}
 
 	doctorCmd := o.buildNodeCommand(node, "doctor", "--config-dir", cfgDir, "--state-dir", stateDir, "--json")
@@ -442,8 +509,13 @@ func (o *Operator) installWithSession(ctx context.Context, sess RemoteSession, n
 		"--obfs=" + strconv.FormatBool(node.Obfs),
 		"--json",
 	}
+	if node.UDPPortEnd > node.UDPPort {
+		args = append(args, "--udp-port-end", strconv.Itoa(int(node.UDPPortEnd)))
+	}
 	if node.HopRange != "" {
 		args = append(args, "--hop-range", node.HopRange)
+	} else {
+		args = append(args, "--hop-range", "off")
 	}
 	if node.SNI != "" {
 		args = append(args, "--sni", node.SNI)

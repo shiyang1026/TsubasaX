@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
@@ -184,12 +185,15 @@ func TestSSHDialerStrictHostKeyVerification(t *testing.T) {
 }
 
 type fakeSession struct {
-	mu           sync.Mutex
-	files        map[string][]byte
-	failReadPath string
-	failDoctor   bool
-	commands     []string
-	stdinWrites  [][]byte
+	mu               sync.Mutex
+	files            map[string][]byte
+	failReadPath     string
+	failDoctor       bool
+	supportHotReload bool
+	failReloadExit1  bool
+	supportProbe     bool
+	commands         []string
+	stdinWrites      [][]byte
 }
 
 func (f *fakeSession) Close() error { return nil }
@@ -219,6 +223,21 @@ func (f *fakeSession) Run(_ context.Context, command string, stdin []byte) (Exec
 		f.stdinWrites = append(f.stdinWrites, bytes.Clone(stdin))
 		f.files["/etc/tsubasax-node/peers.toml"] = bytes.Clone(stdin)
 		return ExecResult{}, nil
+	case strings.Contains(command, "'reload'"):
+		if f.failReloadExit1 {
+			return ExecResult{ExitCode: 1, Stderr: []byte("reload tsubasax-node.service: failed")}, errors.New("exit 1")
+		}
+		if f.supportHotReload {
+			return ExecResult{Stdout: []byte(`{"method":"control_socket","control_socket":"/run/tsubasax-node/control.sock"}`)}, nil
+		}
+		return ExecResult{ExitCode: 2, Stderr: []byte(`unknown command "reload"`)}, errors.New("exit 2")
+	case strings.Contains(command, "'probe'"):
+		if f.supportProbe {
+			return ExecResult{Stdout: []byte(`{"status":{"deploy_mode":"systemd","service_state":"active","nft_table_active":true,"public_host":"203.0.113.10","udp_port":15300,"udp_port_end":15315,"hop_range":"off","tls_mode":"self-signed","peer_count":2},"doctor":{"healthy":true,"checks":[{"name":"systemd_service","ok":true,"detail":"active"}]}}`)}, nil
+		}
+		return ExecResult{ExitCode: 2, Stderr: []byte(`unknown command "probe"`)}, errors.New("exit 2")
+	case strings.Contains(command, "'status'"):
+		return ExecResult{Stdout: []byte(`{"deploy_mode":"systemd","service_state":"active","nft_table_active":true,"public_host":"203.0.113.10","udp_port":443,"hop_range":"off","tls_mode":"self-signed","peer_count":1}`)}, nil
 	case strings.Contains(command, "systemctl") && strings.Contains(command, "restart"):
 		return ExecResult{}, nil
 	case strings.Contains(command, "systemctl") && strings.Contains(command, "is-active"):
@@ -334,4 +353,105 @@ func TestSyncPeersAtomicDockerModeUsesDockerInspectAndExec(t *testing.T) {
 	require.Contains(t, joined, "'docker' 'restart' 'tsubasax-node-eu'")
 	require.Contains(t, joined, "'docker' 'inspect' '-f' '{{.State.Running}}' 'tsubasax-node-eu'")
 	require.Contains(t, joined, "'docker' 'exec' 'tsubasax-node-eu' '/usr/local/bin/tsubasax-node' 'doctor'")
+}
+
+func TestSyncPeersAtomicPrefersControlSocketHotReloadWithoutRestart(t *testing.T) {
+	newPeers, err := peers.Render([]peers.Peer{
+		{Name: "alice", Password: "hot-reload-secret-password", IPs: []string{"10.9.0.2"}},
+	})
+	require.NoError(t, err)
+
+	fs := &fakeSession{
+		files:            map[string][]byte{},
+		supportHotReload: true,
+	}
+	op := NewOperator(fakeDialer{sess: fs})
+	op.ReloadVerifyDelay = 5 * time.Second // Must be skipped when hot reload succeeds.
+
+	node := model.Node{
+		ID:         "hot-1",
+		DeployMode: "systemd",
+		SSH:        model.SSHConfig{Host: "203.0.113.15"},
+	}
+
+	start := time.Now()
+	_, _, err = op.SyncPeersAtomic(context.Background(), node, newPeers, true)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 2*time.Second)
+
+	joined := strings.Join(fs.commands, "\n")
+	require.Contains(t, joined, "'/usr/local/bin/tsubasax-node' 'reload'")
+	require.NotContains(t, joined, "'systemctl' 'restart'")
+	require.NotContains(t, joined, "'systemctl' 'is-active'")
+	require.Contains(t, joined, "'/usr/local/bin/tsubasax-node' 'doctor'")
+}
+
+func TestProbeNodeUsesSingleProbeCommandAndFallsBackForLegacyNodes(t *testing.T) {
+	node := model.Node{
+		ID:         "probe-1",
+		DeployMode: "systemd",
+		SSH:        model.SSHConfig{Host: "203.0.113.16"},
+	}
+
+	// Modern node: single `probe --json` roundtrip.
+	modernFS := &fakeSession{supportProbe: true}
+	modernOp := NewOperator(fakeDialer{sess: modernFS})
+	res, err := modernOp.ProbeNode(context.Background(), node)
+	require.NoError(t, err)
+	require.NotNil(t, res.Status)
+	require.NotNil(t, res.Doctor)
+	require.Equal(t, 2, res.Status.PeerCount)
+	require.Equal(t, uint16(15315), res.Status.UDPPortEnd)
+	require.True(t, res.Doctor.Healthy)
+	require.Len(t, modernFS.commands, 1)
+
+	// Legacy node without `probe`: transparently falls back to `status` + `doctor`.
+	legacyFS := &fakeSession{supportProbe: false}
+	legacyOp := NewOperator(fakeDialer{sess: legacyFS})
+	res, err = legacyOp.ProbeNode(context.Background(), node)
+	require.NoError(t, err)
+	require.NotNil(t, res.Status)
+	require.NotNil(t, res.Doctor)
+	require.Equal(t, 1, res.Status.PeerCount)
+	require.True(t, res.Doctor.Healthy)
+	require.Len(t, legacyFS.commands, 3) // probe (unsupported) -> status -> doctor
+}
+
+func TestSyncPeersAtomicSystemdReloadFailureDoesNotDoubleRestartAndDockerHotReload(t *testing.T) {
+	newPeers, err := peers.Render([]peers.Peer{
+		{Name: "alice", Password: "secret-password-1234", IPs: []string{"10.9.0.2"}},
+	})
+	require.NoError(t, err)
+
+	// Systemd node where `tsubasax-node reload` fails with exit 1 must not trigger a second systemctl restart.
+	failFS := &fakeSession{
+		files:           map[string][]byte{},
+		failReloadExit1: true,
+	}
+	op := NewOperator(fakeDialer{sess: failFS})
+	op.ReloadVerifyDelay = 0
+	_, _, err = op.SyncPeersAtomic(context.Background(), model.Node{
+		ID:         "sys-fail",
+		DeployMode: "systemd",
+		SSH:        model.SSHConfig{Host: "203.0.113.17"},
+	}, newPeers, true)
+	require.Error(t, err)
+	require.NotContains(t, strings.Join(failFS.commands, "\n"), "'systemctl' 'restart'")
+
+	// Docker node supporting `reload --json` hot-reloads via docker exec without `docker restart`.
+	dockFS := &fakeSession{
+		files:            map[string][]byte{},
+		supportHotReload: true,
+	}
+	dockOp := NewOperator(fakeDialer{sess: dockFS})
+	dockOp.ReloadVerifyDelay = 5 * time.Second
+	_, _, err = dockOp.SyncPeersAtomic(context.Background(), model.Node{
+		ID:         "dock-hot",
+		DeployMode: "docker",
+		SSH:        model.SSHConfig{Host: "203.0.113.18", DockerContainer: "tsubasax-node-jp"},
+	}, newPeers, true)
+	require.NoError(t, err)
+	joined := strings.Join(dockFS.commands, "\n")
+	require.Contains(t, joined, "'docker' 'exec' 'tsubasax-node-jp' '/usr/local/bin/tsubasax-node' 'reload'")
+	require.NotContains(t, joined, "'docker' 'restart'")
 }

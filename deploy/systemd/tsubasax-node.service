@@ -9,11 +9,14 @@ Type=exec
 Environment="GOGC=75"
 Environment="GOMEMLIMIT=307MiB"
 ExecStart=/usr/local/bin/tsubasa-tun -config /etc/tsubasax-node/server.toml
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
 KillSignal=SIGTERM
 TimeoutStopSec=20s
 LimitNOFILE=1048576
+RuntimeDirectory=tsubasax-node
+RuntimeDirectoryMode=0750
 
 # Least-privilege sandboxing: tsubasax-node manages sysctl and nftables separately.
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE

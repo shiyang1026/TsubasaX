@@ -5,10 +5,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -36,6 +38,14 @@ func TestGenerateAndInspectSelfSignedCert(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, info.SelfSigned)
 	assert.Len(t, info.SHA256Pin, 64)
+	block, _ := pem.Decode(certPEM)
+	require.NotNil(t, block)
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	require.NoError(t, err)
+	spkiDER, err := x509.MarshalPKIXPublicKey(leaf.PublicKey)
+	require.NoError(t, err)
+	wantSPKIPin := sha256.Sum256(spkiDER)
+	assert.Equal(t, hex.EncodeToString(wantSPKIPin[:]), info.SHA256Pin)
 	assert.Contains(t, info.DNSNames, "node.tsubasax.local")
 	assert.Contains(t, info.IPAddresses, "203.0.113.10")
 	assert.Greater(t, info.DaysRemaining, 360.0)

@@ -107,9 +107,12 @@ func TestRenderSystemdUnitsIncludeHardeningDirectives(t *testing.T) {
 	mainUnit := system.RenderMainService(system.MainUnitOptions{
 		TsubasaBin:     "/usr/local/bin/tsubasa-tun",
 		ServerTOMLPath: "/etc/tsubasax-node/server.toml",
-		GoMemLimit:     "307MiB",
+		GoGC:           100,
+		GoMemLimit:     "2048MiB",
 	})
-	assert.Contains(t, mainUnit, `Environment="GOMEMLIMIT=307MiB"`)
+	assert.Contains(t, mainUnit, `Environment="GOGC=100"`)
+	assert.Contains(t, mainUnit, `Environment="GOMEMLIMIT=2048MiB"`)
+	assert.Contains(t, mainUnit, "ExecReload=/bin/kill -HUP $MAINPID")
 	assert.Contains(t, mainUnit, "RuntimeDirectory=tsubasax-node")
 	assert.Contains(t, mainUnit, "RuntimeDirectoryMode=0750")
 	assert.Contains(t, mainUnit, "ProtectSystem=strict")
@@ -124,4 +127,19 @@ func TestRenderSystemdUnitsIncludeHardeningDirectives(t *testing.T) {
 
 	timer := system.RenderRenewTimer()
 	assert.Contains(t, timer, "RandomizedDelaySec=1h")
+
+	fbUnit := system.RenderFallbackService(system.FallbackUnitOptions{
+		NodeBin:    "/usr/local/bin/tsubasax-node",
+		ConfigDir:  "/etc/tsubasax-node",
+		StateDir:   "/var/lib/tsubasax-node",
+		GoGC:       75,
+		GoMemLimit: "512MiB",
+	})
+	assert.Contains(t, fbUnit, "ExecStart=/usr/local/bin/tsubasax-node fallback --config-dir /etc/tsubasax-node --state-dir /var/lib/tsubasax-node --log-format json")
+	assert.Contains(t, fbUnit, "ExecReload=/bin/kill -HUP $MAINPID")
+	assert.Contains(t, fbUnit, "AmbientCapabilities=CAP_NET_BIND_SERVICE")
+	assert.Contains(t, fbUnit, "PrivateDevices=yes")
+	assert.Contains(t, fbUnit, "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX")
+	assert.NotContains(t, fbUnit, "CAP_NET_ADMIN")
+	assert.NotContains(t, mainUnit, "PrivateDevices=yes")
 }

@@ -101,6 +101,10 @@ func (a *App) paths() config.Paths {
 	return a.Paths.Normalized()
 }
 
+func fallbackEnabled(cfg config.NodeConfig) bool {
+	return cfg.TCPPort > 0 && cfg.TLSMode != config.TLSModeNone
+}
+
 func (a *App) peerStore(cfg config.NodeConfig) *peers.Store {
 	p := a.paths()
 	return &peers.Store{
@@ -118,6 +122,7 @@ type InstallOptions struct {
 	Domain            string
 	SNI               string
 	UDPPort           uint16
+	UDPPortEnd        uint16
 	TCPPort           uint16
 	HopRange          string
 	TunName           string
@@ -199,22 +204,33 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 
 	var (
 		wasActive    bool
+		fbWasActive  bool
 		nftWasActive bool
 		hadNFTTable  bool
 	)
 	if cfg.DeployMode == config.DeployModeSystemd {
-		var allowedPID int
+		var (
+			udpAllowedPID int
+			tcpAllowedPID int
+		)
 		if a.Runner != nil {
 			_, wasActive = system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
+			_, fbWasActive = system.SystemctlIsActive(ctx, a.Runner, system.UnitFallbackService)
 			_, nftWasActive = system.SystemctlIsActive(ctx, a.Runner, system.UnitNFTService)
 			if exists, herr := netops.HasNFTablesTable(ctx, a.Runner); herr == nil {
 				hadNFTTable = exists
 			}
 			if wasActive {
-				allowedPID = system.SystemctlMainPID(ctx, a.Runner, system.UnitMainService)
+				udpAllowedPID = system.SystemctlMainPID(ctx, a.Runner, system.UnitMainService)
+			}
+			if fbWasActive {
+				tcpAllowedPID = system.SystemctlMainPID(ctx, a.Runner, system.UnitFallbackService)
+			} else if wasActive {
+				// Allow upgrading from legacy pre-v312 installs where tsubasa-tun held the TCP port.
+				tcpAllowedPID = udpAllowedPID
 			}
 		}
-		if err = a.preflightInstallPorts(ctx, cfg, allowedPID); err != nil {
+		if err = a.preflightInstallPorts(ctx, cfg, udpAllowedPID, tcpAllowedPID); err != nil {
 			return InstallResult{}, err
 		}
 	}
@@ -234,8 +250,20 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 
 	// Register bottom-of-stack rollbacks BEFORE mutating any file/unit so LIFO rollback
 	// restores previous configs, units, and daemon-reload first, then reloads the prior
-	// nftables rules and restarts the previously active service last.
+	// nftables rules and restarts the previously active services last.
+	var fbDisabledDuringInstall bool
 	if cfg.DeployMode == config.DeployModeSystemd && a.Runner != nil {
+		if fbWasActive {
+			tx.AddRollback("restart_previous_fallback_service", func() error {
+				cleanCtx := context.WithoutCancel(ctx)
+				if fbDisabledDuringInstall {
+					if eerr := system.SystemctlEnableNow(cleanCtx, a.Runner, system.UnitFallbackService); eerr != nil {
+						return eerr
+					}
+				}
+				return system.SystemctlRestart(cleanCtx, a.Runner, system.UnitFallbackService)
+			})
+		}
 		if wasActive {
 			tx.AddRollback("restart_previous_main_service", func() error {
 				return system.SystemctlRestart(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
@@ -304,7 +332,7 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 	// In systemd mode node.json is persisted once inside applySystemdHostSetup after
 	// firewall rule ownership is resolved so there is no redundant double write.
 	if cfg.DeployMode == config.DeployModeSystemd {
-		if serr := a.applySystemdHostSetup(ctx, &cfg, p, opts, inheritedFirewallRules, wasActive, nftWasActive, hadNFTTable, tx); serr != nil {
+		if serr := a.applySystemdHostSetup(ctx, &cfg, p, opts, inheritedFirewallRules, wasActive, fbWasActive, nftWasActive, hadNFTTable, &fbDisabledDuringInstall, tx); serr != nil {
 			return InstallResult{}, serr
 		}
 	} else {
@@ -386,6 +414,9 @@ func (a *App) buildInstallConfig(ctx context.Context, opts InstallOptions) (conf
 	if opts.UDPPort > 0 {
 		cfg.UDPPort = opts.UDPPort
 	}
+	if opts.UDPPortEnd > 0 && opts.UDPPortEnd != cfg.UDPPort {
+		cfg.UDPPortEnd = opts.UDPPortEnd
+	}
 	cfg.TCPPort = opts.TCPPort
 	if cfg.TCPPort == 0 && cfg.Domain == "" {
 		cfg.TLSMode = config.TLSModeNone
@@ -441,11 +472,10 @@ func (a *App) buildInstallConfig(ctx context.Context, opts InstallOptions) (conf
 	}
 	// Do not run modprobe during config construction (--dry-run, --skip-sysctl, docker mode).
 	profile := netops.ComputeTuningProfile(ramBytes, false, cfg.TunCIDR6 != "", cfg.ExternalInterface)
+	cfg.GoGC = profile.GoGC
 	cfg.GoMemLimit = profile.GoMemLimit
 	cfg.ConnWindow = profile.ConnWindow
-	if cfg.DeployMode == config.DeployModeSystemd {
-		cfg.ControlSocket = config.DefaultControlSocket
-	}
+	cfg.ControlSocket = config.DefaultControlSocket
 
 	if cfg.DeployMode == config.DeployModeSystemd && !opts.SkipFirewall && a.Runner != nil {
 		cfg.FirewallBackend = netops.DetectFirewall(ctx, a.Runner)
@@ -585,21 +615,27 @@ func (a *App) ensureInitialPeer(store *peers.Store, p config.Paths, peerName, pa
 	return created, nil
 }
 
-func (a *App) preflightInstallPorts(ctx context.Context, cfg config.NodeConfig, allowedPID int) error {
+func (a *App) preflightInstallPorts(ctx context.Context, cfg config.NodeConfig, udpAllowedPID, tcpAllowedPID int) error {
 	if a.CheckPortAvailable == nil {
 		return nil
 	}
-	if err := a.CheckPortAvailable(ctx, "udp", cfg.UDPPort, allowedPID); err != nil {
-		a.logger().Warn("port availability preflight failed",
-			logging.KeyEvent, "preflight_port_conflict",
-			"proto", "udp",
-			"port", cfg.UDPPort,
-			logging.KeyErr, err,
-		)
-		return err
+	udpEnd := cfg.EffectiveUDPPortEnd()
+	for port := cfg.UDPPort; ; port++ {
+		if err := a.CheckPortAvailable(ctx, "udp", port, udpAllowedPID); err != nil {
+			a.logger().Warn("port availability preflight failed",
+				logging.KeyEvent, "preflight_port_conflict",
+				"proto", "udp",
+				"port", port,
+				logging.KeyErr, err,
+			)
+			return err
+		}
+		if port == udpEnd {
+			break
+		}
 	}
 	if cfg.TCPPort > 0 {
-		if err := a.CheckPortAvailable(ctx, "tcp", cfg.TCPPort, allowedPID); err != nil {
+		if err := a.CheckPortAvailable(ctx, "tcp", cfg.TCPPort, tcpAllowedPID); err != nil {
 			a.logger().Warn("port availability preflight failed",
 				logging.KeyEvent, "preflight_port_conflict",
 				"proto", "tcp",
@@ -612,13 +648,15 @@ func (a *App) preflightInstallPorts(ctx context.Context, cfg config.NodeConfig, 
 	a.logger().Info("port availability preflight passed",
 		logging.KeyEvent, "preflight_ports_passed",
 		"udp_port", cfg.UDPPort,
+		"udp_port_end", cfg.EffectiveUDPPortEnd(),
 		"tcp_port", cfg.TCPPort,
-		"allowed_pid", allowedPID,
+		"udp_allowed_pid", udpAllowedPID,
+		"tcp_allowed_pid", tcpAllowedPID,
 	)
 	return nil
 }
 
-func (a *App) verifyMainServiceActive(ctx context.Context) error {
+func (a *App) verifyServiceActive(ctx context.Context, unit string) error {
 	if a.RestartVerifyDelay > 0 {
 		timer := time.NewTimer(a.RestartVerifyDelay)
 		select {
@@ -628,27 +666,27 @@ func (a *App) verifyMainServiceActive(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	state, active := system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
+	state, active := system.SystemctlIsActive(ctx, a.Runner, unit)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if active {
-		a.logger().Info("verified tsubasax-node service is active",
+		a.logger().Info("verified systemd service is active",
 			logging.KeyEvent, "service_verified_active",
-			"unit", system.UnitMainService,
+			"unit", unit,
 		)
 		return nil
 	}
-	recent := system.JournalRecentLines(ctx, a.Runner, system.UnitMainService, 10)
-	a.logger().Error("tsubasax-node service failed post-start liveness check",
+	recent := system.JournalRecentLines(ctx, a.Runner, unit, 10)
+	a.logger().Error("systemd service failed post-start liveness check",
 		logging.KeyEvent, "service_verify_failed",
-		"unit", system.UnitMainService,
+		"unit", unit,
 		"state", state,
 	)
 	if recent != "" {
-		return fmt.Errorf("%s failed to remain active (state=%s):\n%s", system.UnitMainService, state, recent)
+		return fmt.Errorf("%s failed to remain active (state=%s):\n%s", unit, state, recent)
 	}
-	return fmt.Errorf("%s failed to remain active (state=%s)", system.UnitMainService, state)
+	return fmt.Errorf("%s failed to remain active (state=%s)", unit, state)
 }
 
 func staleManagedFirewallRules(prev, current []config.ManagedFirewallRule) []config.ManagedFirewallRule {
@@ -675,8 +713,10 @@ func (a *App) applySystemdHostSetup(
 	opts InstallOptions,
 	inheritedFirewallRules []config.ManagedFirewallRule,
 	wasActive bool,
+	fbWasActive bool,
 	nftWasActive bool,
 	hadNFTTable bool,
+	fbDisabled *bool,
 	tx *system.Transaction,
 ) error {
 	if a.Runner == nil {
@@ -799,10 +839,40 @@ func (a *App) applySystemdHostSetup(
 	mainUnitContent := system.RenderMainService(system.MainUnitOptions{
 		TsubasaBin:     cfg.TsubasaBin,
 		ServerTOMLPath: p.ServerTOMLPath(),
+		GoGC:           cfg.GoGC,
 		GoMemLimit:     cfg.GoMemLimit,
 	})
 	if err := a.writeManagedFile(mainUnitPath, []byte(mainUnitContent), 0o644, tx); err != nil {
 		return err
+	}
+
+	fbUnitPath := system.UnitPath(a.SystemdDir, system.UnitFallbackService)
+	if fallbackEnabled(*cfg) {
+		fbUnitContent := system.RenderFallbackService(system.FallbackUnitOptions{
+			NodeBin:    a.NodeBin,
+			ConfigDir:  p.ConfigDir,
+			StateDir:   p.StateDir,
+			GoGC:       cfg.GoGC,
+			GoMemLimit: cfg.GoMemLimit,
+		})
+		if err := a.writeManagedFile(fbUnitPath, []byte(fbUnitContent), 0o644, tx); err != nil {
+			return err
+		}
+	} else if fileExists(fbUnitPath) {
+		origFBUnit, readErr := os.ReadFile(fbUnitPath)
+		if readErr != nil {
+			return fmt.Errorf("snapshot %s before removal: %w", fbUnitPath, readErr)
+		}
+		_ = system.SystemctlDisableStop(ctx, a.Runner, system.UnitFallbackService)
+		if fbDisabled != nil {
+			*fbDisabled = true
+		}
+		if rmErr := os.Remove(fbUnitPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", fbUnitPath, rmErr)
+		}
+		tx.AddRollback("restore_fallback_unit", func() error {
+			return system.WriteFileAtomic(fbUnitPath, origFBUnit, 0o644)
+		})
 	}
 
 	if cfg.TLSMode == config.TLSModeACME {
@@ -847,8 +917,27 @@ func (a *App) applySystemdHostSetup(
 		}
 	}
 
-	if err := a.verifyMainServiceActive(ctx); err != nil {
+	if err := a.verifyServiceActive(ctx, system.UnitMainService); err != nil {
 		return err
+	}
+
+	if fallbackEnabled(*cfg) {
+		if !fbWasActive {
+			tx.AddRollback("disable_fallback_service", func() error {
+				return system.SystemctlDisableStop(context.WithoutCancel(ctx), a.Runner, system.UnitFallbackService)
+			})
+		}
+		if err := system.SystemctlEnableNow(ctx, a.Runner, system.UnitFallbackService); err != nil {
+			return fmt.Errorf("enable %s: %w", system.UnitFallbackService, err)
+		}
+		if fbWasActive {
+			if err := system.SystemctlRestart(ctx, a.Runner, system.UnitFallbackService); err != nil {
+				return fmt.Errorf("restart %s: %w", system.UnitFallbackService, err)
+			}
+		}
+		if err := a.verifyServiceActive(ctx, system.UnitFallbackService); err != nil {
+			return err
+		}
 	}
 
 	if cfg.TLSMode == config.TLSModeACME {
@@ -1033,10 +1122,22 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 	}
 
 	if cfg.DeployMode == config.DeployModeSystemd {
-		if rerr := system.SystemctlRestart(ctx, a.Runner, system.UnitMainService); rerr != nil {
+		restartUnits := []string{system.UnitMainService}
+		if fallbackEnabled(cfg) && fileExists(system.UnitPath(a.SystemdDir, system.UnitFallbackService)) {
+			restartUnits = append(restartUnits, system.UnitFallbackService)
+		}
+		rollbackRestart := func() {
 			_ = tx.Rollback()
-			_ = system.SystemctlRestart(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
-			return UpgradeResult{}, fmt.Errorf("restart %s after upgrade: %w", system.UnitMainService, rerr)
+			cleanCtx := context.WithoutCancel(ctx)
+			for _, u := range restartUnits {
+				_ = system.SystemctlRestart(cleanCtx, a.Runner, u)
+			}
+		}
+		for _, u := range restartUnits {
+			if rerr := system.SystemctlRestart(ctx, a.Runner, u); rerr != nil {
+				rollbackRestart()
+				return UpgradeResult{}, fmt.Errorf("restart %s after upgrade: %w", u, rerr)
+			}
 		}
 		if a.RestartVerifyDelay > 0 {
 			timer := time.NewTimer(a.RestartVerifyDelay)
@@ -1044,16 +1145,16 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 			case <-timer.C:
 			case <-ctx.Done():
 				timer.Stop()
-				_ = tx.Rollback()
-				_ = system.SystemctlRestart(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
+				rollbackRestart()
 				return UpgradeResult{}, ctx.Err()
 			}
 		}
-		state, active := system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
-		if !active {
-			_ = tx.Rollback()
-			_ = system.SystemctlRestart(context.WithoutCancel(ctx), a.Runner, system.UnitMainService)
-			return UpgradeResult{}, fmt.Errorf("service %s unhealthy after upgrade (state=%s)", system.UnitMainService, state)
+		for _, u := range restartUnits {
+			state, active := system.SystemctlIsActive(ctx, a.Runner, u)
+			if !active {
+				rollbackRestart()
+				return UpgradeResult{}, fmt.Errorf("service %s unhealthy after upgrade (state=%s)", u, state)
+			}
 		}
 	}
 
@@ -1077,18 +1178,31 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 }
 
 type StatusReport struct {
-	DeployMode      string            `json:"deploy_mode"`
-	ServiceState    string            `json:"service_state"`
-	NFTServiceState string            `json:"nft_service_state,omitempty"`
-	NFTTableActive  bool              `json:"nft_table_active"`
-	PublicHost      string            `json:"public_host"`
-	UDPPort         uint16            `json:"udp_port"`
-	TCPPort         uint16            `json:"tcp_port,omitempty"`
-	HopRange        string            `json:"hop_range"`
-	TLSMode         string            `json:"tls_mode"`
-	CertInfo        *tlsutil.CertInfo `json:"cert_info,omitempty"`
-	PeerCount       int               `json:"peer_count"`
-	RevokedCount    int               `json:"revoked_count"`
+	DeployMode           string            `json:"deploy_mode"`
+	ServiceState         string            `json:"service_state"`
+	FallbackServiceState string            `json:"fallback_service_state,omitempty"`
+	NFTServiceState      string            `json:"nft_service_state,omitempty"`
+	NFTTableActive       bool              `json:"nft_table_active"`
+	PublicHost           string            `json:"public_host"`
+	UDPPort              uint16            `json:"udp_port"`
+	UDPPortEnd           uint16            `json:"udp_port_end,omitempty"`
+	TCPPort              uint16            `json:"tcp_port,omitempty"`
+	HopRange             string            `json:"hop_range"`
+	TLSMode              string            `json:"tls_mode"`
+	ControlSocket        string            `json:"control_socket,omitempty"`
+	CertInfo             *tlsutil.CertInfo `json:"cert_info,omitempty"`
+	PeerCount            int               `json:"peer_count"`
+	RevokedCount         int               `json:"revoked_count"`
+}
+
+type ReloadResult struct {
+	Method        string `json:"method"`
+	ControlSocket string `json:"control_socket,omitempty"`
+}
+
+type ProbeReport struct {
+	Status *StatusReport `json:"status,omitempty"`
+	Doctor DoctorReport  `json:"doctor"`
 }
 
 func (a *App) Status(ctx context.Context) (StatusReport, error) {
@@ -1097,19 +1211,27 @@ func (a *App) Status(ctx context.Context) (StatusReport, error) {
 	if err != nil {
 		return StatusReport{}, err
 	}
+	return a.collectStatus(ctx, cfg, p), nil
+}
 
+func (a *App) collectStatus(ctx context.Context, cfg config.NodeConfig, p config.Paths) StatusReport {
 	report := StatusReport{
-		DeployMode:   cfg.DeployMode,
-		ServiceState: "not-managed",
-		PublicHost:   cfg.PublicHost,
-		UDPPort:      cfg.UDPPort,
-		TCPPort:      cfg.TCPPort,
-		HopRange:     cfg.HopRange.String(),
-		TLSMode:      cfg.TLSMode,
+		DeployMode:    cfg.DeployMode,
+		ServiceState:  "not-managed",
+		PublicHost:    cfg.PublicHost,
+		UDPPort:       cfg.UDPPort,
+		UDPPortEnd:    cfg.UDPPortEnd,
+		TCPPort:       cfg.TCPPort,
+		HopRange:      cfg.HopRange.String(),
+		TLSMode:       cfg.TLSMode,
+		ControlSocket: cfg.ControlSocket,
 	}
 
 	if cfg.DeployMode == config.DeployModeSystemd {
 		report.ServiceState, _ = system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
+		if fallbackEnabled(cfg) {
+			report.FallbackServiceState, _ = system.SystemctlIsActive(ctx, a.Runner, system.UnitFallbackService)
+		}
 		report.NFTServiceState, _ = system.SystemctlIsActive(ctx, a.Runner, system.UnitNFTService)
 	}
 	if active, nerr := netops.HasNFTablesTable(ctx, a.Runner); nerr == nil {
@@ -1128,7 +1250,141 @@ func (a *App) Status(ctx context.Context) (StatusReport, error) {
 			}
 		}
 	}
-	return report, nil
+	return report
+}
+
+// Probe collects both Status and Doctor diagnostics in a single pass so remote
+// health checks avoid spawning two processes and repeating file/systemd/nft queries.
+func (a *App) Probe(ctx context.Context) ProbeReport {
+	p := a.paths()
+	doc := DoctorReport{Healthy: true}
+	add := func(name string, ok bool, detail string) {
+		doc.Checks = append(doc.Checks, DoctorCheck{Name: name, OK: ok, Detail: detail})
+		if !ok {
+			doc.Healthy = false
+		}
+	}
+
+	cfg, err := config.Load(p.NodeJSONPath())
+	if err != nil {
+		add("node_config", false, err.Error())
+		return ProbeReport{Doctor: doc}
+	}
+	add("node_config", true, p.NodeJSONPath())
+
+	st := StatusReport{
+		DeployMode:    cfg.DeployMode,
+		ServiceState:  "not-managed",
+		PublicHost:    cfg.PublicHost,
+		UDPPort:       cfg.UDPPort,
+		UDPPortEnd:    cfg.UDPPortEnd,
+		TCPPort:       cfg.TCPPort,
+		HopRange:      cfg.HopRange.String(),
+		TLSMode:       cfg.TLSMode,
+		ControlSocket: cfg.ControlSocket,
+	}
+
+	if info, statErr := os.Stat(cfg.TsubasaBin); statErr != nil || info.IsDir() {
+		add("tsubasa_binary", false, fmt.Sprintf("missing binary %s", cfg.TsubasaBin))
+	} else {
+		add("tsubasa_binary", true, cfg.TsubasaBin)
+	}
+
+	if fileExists(p.ServerTOMLPath()) {
+		add("server_toml", true, p.ServerTOMLPath())
+	} else {
+		add("server_toml", false, "missing "+p.ServerTOMLPath())
+	}
+
+	if list, perr := a.peerStore(cfg).List(); perr != nil {
+		add("peers_toml", false, perr.Error())
+	} else {
+		st.PeerCount = len(list)
+		for _, peer := range list {
+			if peer.Revoked() {
+				st.RevokedCount++
+			}
+		}
+		add("peers_toml", true, fmt.Sprintf("%d peer(s) valid", len(list)))
+	}
+
+	if a.TunDevicePath != "" {
+		if _, terr := os.Stat(a.TunDevicePath); terr != nil {
+			add("tun_device", false, fmt.Sprintf("%s unavailable: %v", a.TunDevicePath, terr))
+		} else {
+			add("tun_device", true, a.TunDevicePath)
+		}
+	}
+
+	if fwd, ferr := netops.ReadIPForwardEnabled(); ferr == nil {
+		if fwd {
+			add("ip_forward", true, "net.ipv4.ip_forward = 1")
+		} else {
+			add("ip_forward", false, "net.ipv4.ip_forward is 0")
+		}
+	}
+
+	if active, nerr := netops.HasNFTablesTable(ctx, a.Runner); nerr != nil {
+		add("nftables", false, nerr.Error())
+	} else {
+		st.NFTTableActive = active
+		if !active {
+			add("nftables", false, fmt.Sprintf("table inet %s is not loaded", netops.NFTTableName))
+		} else {
+			add("nftables", true, fmt.Sprintf("table inet %s loaded", netops.NFTTableName))
+		}
+	}
+
+	if cfg.TCPPort > 0 && cfg.TLSMode != config.TLSModeNone {
+		info, cerr := tlsutil.InspectCertFile(p.CertPath(), p.KeyPath(), a.now())
+		if cerr != nil {
+			add("tls_certificate", false, cerr.Error())
+		} else {
+			st.CertInfo = &info
+			if info.DaysRemaining <= 0 {
+				add("tls_certificate", false, "certificate expired")
+			} else if cfg.TLSMode == config.TLSModeACME && info.DaysRemaining < 14 {
+				add("tls_certificate", false, fmt.Sprintf("expires in %.1f days", info.DaysRemaining))
+			} else {
+				add("tls_certificate", true, fmt.Sprintf("%s (%.1f days remaining)", cfg.TLSMode, info.DaysRemaining))
+			}
+		}
+	}
+
+	if cfg.DeployMode == config.DeployModeSystemd {
+		state, active := system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
+		st.ServiceState = state
+		st.NFTServiceState, _ = system.SystemctlIsActive(ctx, a.Runner, system.UnitNFTService)
+		add("systemd_service", active, fmt.Sprintf("%s: %s", system.UnitMainService, state))
+		if fallbackEnabled(cfg) {
+			fbState, fbActive := system.SystemctlIsActive(ctx, a.Runner, system.UnitFallbackService)
+			st.FallbackServiceState = fbState
+			add("fallback_service", fbActive, fmt.Sprintf("%s: %s", system.UnitFallbackService, fbState))
+		}
+	} else if a.Runner != nil {
+		if _, ierr := a.Runner.Run(ctx, "ip", "link", "show", cfg.TunName); ierr != nil {
+			add("tun_interface", false, fmt.Sprintf("interface %s not active", cfg.TunName))
+		} else {
+			st.ServiceState = "active"
+			add("tun_interface", true, fmt.Sprintf("interface %s up", cfg.TunName))
+		}
+	}
+
+	return ProbeReport{
+		Status: &st,
+		Doctor: doc,
+	}
+}
+
+// Reload applies peers.toml changes to the running tsubasa-tun process via its
+// Unix control socket without interrupting active sessions, falling back to a
+// systemd restart only when the control socket is unavailable in systemd mode.
+func (a *App) Reload(ctx context.Context) (ReloadResult, error) {
+	cfg, err := config.Load(a.paths().NodeJSONPath())
+	if err != nil {
+		return ReloadResult{}, err
+	}
+	return a.reloadService(ctx, cfg)
 }
 
 type DoctorCheck struct {
@@ -1217,6 +1473,10 @@ func (a *App) Doctor(ctx context.Context) DoctorReport {
 	if cfg.DeployMode == config.DeployModeSystemd {
 		state, active := system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
 		add("systemd_service", active, fmt.Sprintf("%s: %s", system.UnitMainService, state))
+		if fallbackEnabled(cfg) {
+			fbState, fbActive := system.SystemctlIsActive(ctx, a.Runner, system.UnitFallbackService)
+			add("fallback_service", fbActive, fmt.Sprintf("%s: %s", system.UnitFallbackService, fbState))
+		}
 	} else if a.Runner != nil {
 		if _, ierr := a.Runner.Run(ctx, "ip", "link", "show", cfg.TunName); ierr != nil {
 			add("tun_interface", false, fmt.Sprintf("interface %s not active", cfg.TunName))
@@ -1371,18 +1631,19 @@ func (a *App) CertRenew(ctx context.Context, force bool) (CertRenewResult, error
 		return CertRenewResult{Renewed: false, CertInfo: info}, nil
 	}
 
-	// For tls-alpn-01 on port 443, stop the service first and guarantee restart with a non-cancelled context.
-	yieldedService := false
-	if cfg.DeployMode == config.DeployModeSystemd && cfg.ACMEChallenge == config.ACMEChallengeTLSALPN01 && cfg.TCPPort == 443 {
-		if serr := system.SystemctlStop(ctx, a.Runner, system.UnitMainService); serr != nil {
-			return CertRenewResult{}, fmt.Errorf("stop %s before tls-alpn-01 renewal: %w", system.UnitMainService, serr)
+	// For tls-alpn-01 on port 443, stop only the AnyTLS fallback service so UDP tsubasa-tun
+	// stays online without interruption, and guarantee restart with a non-cancelled context.
+	yieldedFallback := false
+	if cfg.DeployMode == config.DeployModeSystemd && fallbackEnabled(cfg) && cfg.ACMEChallenge == config.ACMEChallengeTLSALPN01 && cfg.TCPPort == 443 {
+		if serr := system.SystemctlStop(ctx, a.Runner, system.UnitFallbackService); serr != nil {
+			return CertRenewResult{}, fmt.Errorf("stop %s before tls-alpn-01 renewal: %w", system.UnitFallbackService, serr)
 		}
-		yieldedService = true
+		yieldedFallback = true
 		defer func() {
-			if yieldedService {
+			if yieldedFallback {
 				restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 				defer cancel()
-				_ = system.SystemctlStart(restoreCtx, a.Runner, system.UnitMainService)
+				_ = system.SystemctlStart(restoreCtx, a.Runner, system.UnitFallbackService)
 			}
 		}()
 	}
@@ -1427,15 +1688,17 @@ func (a *App) CertRenew(ctx context.Context, force bool) (CertRenewResult, error
 		return CertRenewResult{}, serr
 	}
 
-	if cfg.DeployMode == config.DeployModeSystemd {
-		if yieldedService {
-			yieldedService = false
-			if serr := system.SystemctlStart(ctx, a.Runner, system.UnitMainService); serr != nil {
-				return CertRenewResult{}, fmt.Errorf("start %s after renewal: %w", system.UnitMainService, serr)
+	if cfg.DeployMode == config.DeployModeSystemd && fallbackEnabled(cfg) {
+		if yieldedFallback {
+			if serr := system.SystemctlStart(ctx, a.Runner, system.UnitFallbackService); serr != nil {
+				return CertRenewResult{}, fmt.Errorf("start %s after renewal: %w", system.UnitFallbackService, serr)
 			}
+			yieldedFallback = false
 		} else {
-			if rerr := system.SystemctlRestart(ctx, a.Runner, system.UnitMainService); rerr != nil {
-				return CertRenewResult{}, fmt.Errorf("restart %s after renewal: %w", system.UnitMainService, rerr)
+			if rerr := system.SystemctlReload(ctx, a.Runner, system.UnitFallbackService); rerr != nil {
+				if fallbackErr := system.SystemctlRestart(ctx, a.Runner, system.UnitFallbackService); fallbackErr != nil {
+					return CertRenewResult{}, fmt.Errorf("reload %s after renewal: %w", system.UnitFallbackService, fallbackErr)
+				}
 			}
 		}
 	}
@@ -1456,6 +1719,7 @@ func (a *App) Uninstall(ctx context.Context, purge bool) error {
 	units := []string{
 		system.UnitRenewTimer,
 		system.UnitRenewService,
+		system.UnitFallbackService,
 		system.UnitMainService,
 		system.UnitNFTService,
 	}
@@ -1531,31 +1795,86 @@ func (a *App) detectBBR(ctx context.Context) bool {
 }
 
 func (a *App) maybeReloadService(ctx context.Context, cfg config.NodeConfig, noReload bool) error {
-	if noReload || cfg.DeployMode != config.DeployModeSystemd {
+	if noReload {
 		return nil
 	}
+	if cfg.DeployMode != config.DeployModeSystemd {
+		if sock := strings.TrimSpace(cfg.ControlSocket); sock != "" && fileExists(sock) {
+			if err := reloadViaControlSocket(ctx, sock); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if _, ok := errors.AsType[*controlReloadHTTPError](err); ok {
+					return err
+				}
+				a.logger().Warn("tsubasa control socket unavailable in non-systemd mode",
+					logging.KeyEvent, "control_reload_warning",
+					"control_socket", sock,
+					logging.KeyErr, err,
+				)
+			}
+		}
+		return nil
+	}
+	_, err := a.reloadService(ctx, cfg)
+	return err
+}
+
+func (a *App) reloadFallbackIfActive(ctx context.Context, cfg config.NodeConfig) {
+	if cfg.DeployMode != config.DeployModeSystemd || !fallbackEnabled(cfg) || a.Runner == nil {
+		return
+	}
+	if _, active := system.SystemctlIsActive(ctx, a.Runner, system.UnitFallbackService); !active {
+		return
+	}
+	if err := system.SystemctlReload(ctx, a.Runner, system.UnitFallbackService); err != nil {
+		a.logger().Warn("failed to hot-reload anytls fallback service peers",
+			logging.KeyEvent, "fallback_reload_warning",
+			"unit", system.UnitFallbackService,
+			logging.KeyErr, err,
+		)
+	}
+}
+
+func (a *App) reloadService(ctx context.Context, cfg config.NodeConfig) (ReloadResult, error) {
 	if sock := strings.TrimSpace(cfg.ControlSocket); sock != "" && fileExists(sock) {
 		err := reloadViaControlSocket(ctx, sock)
 		if err == nil {
+			a.reloadFallbackIfActive(ctx, cfg)
 			a.logger().Info("reloaded peers via tsubasa control socket without interrupting active sessions",
 				logging.KeyEvent, "peers_hot_reloaded",
 				"control_socket", sock,
 			)
-			return nil
+			return ReloadResult{Method: "control_socket", ControlSocket: sock}, nil
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return ReloadResult{}, ctx.Err()
+		}
+		if cfg.DeployMode != config.DeployModeSystemd {
+			return ReloadResult{}, fmt.Errorf("control socket reload %s: %w", sock, err)
 		}
 		a.logger().Warn("tsubasa control socket reload failed, falling back to systemd restart",
 			logging.KeyEvent, "control_reload_fallback",
 			"control_socket", sock,
 			logging.KeyErr, err,
 		)
+	} else if cfg.DeployMode != config.DeployModeSystemd {
+		return ReloadResult{}, errors.New("tsubasa control socket is unavailable for non-systemd hot reload")
 	}
 	if err := system.SystemctlRestart(ctx, a.Runner, system.UnitMainService); err != nil {
-		return fmt.Errorf("reload %s: %w", system.UnitMainService, err)
+		return ReloadResult{}, fmt.Errorf("reload %s: %w", system.UnitMainService, err)
 	}
-	return nil
+	a.reloadFallbackIfActive(ctx, cfg)
+	return ReloadResult{Method: "systemd_restart"}, nil
+}
+
+type controlReloadHTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *controlReloadHTTPError) Error() string {
+	return fmt.Sprintf("control reload returned HTTP %d: %s", e.StatusCode, e.Body)
 }
 
 func reloadViaControlSocket(ctx context.Context, socketPath string) error {
@@ -1582,7 +1901,10 @@ func reloadViaControlSocket(ctx context.Context, socketPath string) error {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("control reload returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return &controlReloadHTTPError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(body)),
+		}
 	}
 	return nil
 }
