@@ -25,6 +25,8 @@
 | 平台 | 流程文档 | 适用范围 |
 | :--- | :--- | :--- |
 | iOS | [docs/platforms/ios-development-workflow.md](docs/platforms/ios-development-workflow.md) | `apple/` 下 iOS UI/UX 重塑、设计系统演进、SwiftUI/Swift 6 工程实现、PacketTunnel 性能与内存治理及真机验收 |
+| macOS | [docs/platforms/macos-development-workflow.md](docs/platforms/macos-development-workflow.md) | `apple/Apps/macOS` 下 SwiftUI 桌面客户端、`SMAppService` 特权服务编排、签名公证与 Sparkle 分发 |
+| Windows | [docs/platforms/windows-development-workflow.md](docs/platforms/windows-development-workflow.md) | `desktop/crates/tsubasax-windows-ui` 下 gpui-kit 客户端 UI/UX、Windows 窗口与键盘规范、Helper 编排、性能治理与安装包分发 |
 
 ## 架构
 - 严格执行三层隔离：**Proxy Core**（裁剪版 `sing-box` Go 数据面 + 可插拔 `outbound/tsubasa`）/ **Platform Helper**（Rust 桌面特权服务 + 极薄移动端原生 VPN 壳）/ **UI**（Apple SwiftUI、Windows Rust `longbridge/gpui-kit`、Android Jetpack Compose）。
