@@ -124,10 +124,12 @@ struct Phase1ProtocolAndRuleSetContractTests {
         let probe = CoreSSOTDelayProbeRequest.from(
             config: config,
             nodeSecrets: [:],
-            targetNodes: ["JP-1"],
-            controlAddr: "",
-            bearerToken: nil,
-            platform: "ios"
+            options: CoreSSOTDelayProbeOptions(
+                targetNodes: ["JP-1"],
+                controlAddr: "",
+                bearerToken: nil,
+                platform: "ios"
+            )
         )
         #expect(probe.protocolDefaults?.fallbackTimeout == "6s")
         #expect(probe.nodes.first?.protocolOptions?.maxRate == "50M")

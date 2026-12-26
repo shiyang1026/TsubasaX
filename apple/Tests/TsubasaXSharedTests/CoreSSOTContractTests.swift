@@ -185,10 +185,12 @@ final class CoreSSOTContractTests: XCTestCase {
         let builtProbe = CoreSSOTDelayProbeRequest.from(
             config: factoryConfig,
             nodeSecrets: [activeNode.id: NodeSecretCredentials(password: "pw-1")],
-            targetNodes: [" Active ", ""],
-            controlAddr: "",
-            bearerToken: "   ",
-            platform: "ios"
+            options: CoreSSOTDelayProbeOptions(
+                targetNodes: [" Active ", ""],
+                controlAddr: "",
+                bearerToken: "   ",
+                platform: "ios"
+            )
         )
         XCTAssertEqual(builtProbe.platform, "ios")
         XCTAssertEqual(builtProbe.nodes.map(\.name), ["Active"])

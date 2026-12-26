@@ -254,7 +254,7 @@ public final class LiveLibtsubasaxServiceHandle: CoreServiceHandle, @unchecked S
     }
 
     public func closeConnectionsByRuleJSON(_ requestJSON: String) throws -> Data {
-        try service.closeMatchingConnectionsJSON(requestJSON)
+        try service.close(matchingConnectionsJSON: requestJSON)
     }
 
     public func tryRuleJSON(

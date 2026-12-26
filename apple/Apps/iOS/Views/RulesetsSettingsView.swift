@@ -105,8 +105,10 @@ struct RulesetsSettingsView: View {
             Text("自定义远程规则集 · \(appState.config.customRuleSets.count)")
         }
     }
+}
 
-    private func customRuleSetRow(_ item: CustomRuleSetConfig, record: RulesetRecord?) -> some View {
+private extension RulesetsSettingsView {
+    func customRuleSetRow(_ item: CustomRuleSetConfig, record: RulesetRecord?) -> some View {
         let updatedAt = record?.updatedAt ?? .distantPast
         let isDownloaded = (record?.size ?? 0) > 0 && updatedAt > Date(timeIntervalSince1970: 0)
         let hasError = !(record?.lastError ?? "").isEmpty
@@ -183,7 +185,7 @@ struct RulesetsSettingsView: View {
         }
     }
 
-    private func customSubtitle(item: CustomRuleSetConfig, record: RulesetRecord?, isDownloaded: Bool) -> String {
+    func customSubtitle(item: CustomRuleSetConfig, record: RulesetRecord?, isDownloaded: Bool) -> String {
         guard isDownloaded, let record else {
             return "\(item.format.displayTitle) · 待同步"
         }
@@ -191,7 +193,7 @@ struct RulesetsSettingsView: View {
         return "\(item.format.displayTitle) · \(size)"
     }
 
-    private func customEnabledBinding(for item: CustomRuleSetConfig) -> Binding<Bool> {
+    func customEnabledBinding(for item: CustomRuleSetConfig) -> Binding<Bool> {
         Binding(
             get: { item.enabled },
             set: { enabled in
@@ -200,7 +202,7 @@ struct RulesetsSettingsView: View {
         )
     }
 
-    private var deletionBinding: Binding<Bool> {
+    var deletionBinding: Binding<Bool> {
         Binding(
             get: { pendingDeletion != nil },
             set: { presented in
@@ -211,7 +213,7 @@ struct RulesetsSettingsView: View {
         )
     }
 
-    private func rulesetRow(_ rec: RulesetRecord) -> some View {
+    func rulesetRow(_ rec: RulesetRecord) -> some View {
         let isDownloaded = rec.size > 0 && rec.updatedAt > Date(timeIntervalSince1970: 0)
         let hasError = !(rec.lastError ?? "").isEmpty
 
@@ -260,24 +262,24 @@ struct RulesetsSettingsView: View {
         }
     }
 
-    private func subtitle(for rec: RulesetRecord, isDownloaded: Bool) -> String {
+    func subtitle(for rec: RulesetRecord, isDownloaded: Bool) -> String {
         guard isDownloaded else { return "待下载" }
         let origin = OutboundDisplayName.rulesetOriginTitle(for: rec.origin)
         let size = ByteRateFormatter.formatDecimalBytes(UInt64(max(0, rec.size)))
         return "\(origin) · \(size)"
     }
 
-    private func statusSymbol(isDownloaded: Bool, hasError: Bool) -> String {
+    func statusSymbol(isDownloaded: Bool, hasError: Bool) -> String {
         if hasError { return "exclamationmark.triangle.fill" }
         return isDownloaded ? "checkmark.circle.fill" : "icloud.and.arrow.down"
     }
 
-    private func statusColor(isDownloaded: Bool, hasError: Bool) -> Color {
+    func statusColor(isDownloaded: Bool, hasError: Bool) -> Color {
         if hasError { return TsubasaXPalette.warning(for: colorScheme) }
         return isDownloaded ? TsubasaXPalette.connected(for: colorScheme) : .secondary
     }
 
-    private var rulesetCadenceBinding: Binding<RulesetCadence> {
+    var rulesetCadenceBinding: Binding<RulesetCadence> {
         Binding(
             get: { appState.config.settings.rulesetCadence },
             set: { val in

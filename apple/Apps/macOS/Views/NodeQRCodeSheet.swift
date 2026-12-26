@@ -3,6 +3,7 @@ import CoreGraphics
 import SwiftUI
 import TsubasaXDesignSystem
 import TsubasaXDesktopCore
+import TsubasaXShared
 import UniformTypeIdentifiers
 
 struct NodeQRCodePayload: Identifiable, Equatable {

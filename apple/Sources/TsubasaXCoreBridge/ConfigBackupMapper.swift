@@ -185,8 +185,10 @@ public enum ConfigBackupMapper {
             nodeIDsNeedingPSKDerivation: needsDerivation
         )
     }
+}
 
-    private static func mergeManualNodes(
+private extension ConfigBackupMapper {
+    static func mergeManualNodes(
         _ incoming: [CoreSSOTAppNodeInput],
         into config: inout AppConfig,
         credentials: inout [BackupImportedCredential],
@@ -232,7 +234,7 @@ public enum ConfigBackupMapper {
         }
     }
 
-    private static func mergeSubscriptions(_ incoming: [CoreSSOTBackupSubscription], into config: inout AppConfig) {
+    static func mergeSubscriptions(_ incoming: [CoreSSOTBackupSubscription], into config: inout AppConfig) {
         var existingURLs = Set(config.subscriptions.map(\.url))
         for item in incoming {
             let trimmedURL = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -248,7 +250,7 @@ public enum ConfigBackupMapper {
         }
     }
 
-    private static func mergeCustomGroups(_ incoming: [CoreSSOTCustomGroupInput], into config: inout AppConfig) {
+    static func mergeCustomGroups(_ incoming: [CoreSSOTCustomGroupInput], into config: inout AppConfig) {
         var existingTags = Set(config.customGroups.map(\.tag))
         for item in incoming {
             let tag = item.tag.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -270,7 +272,7 @@ public enum ConfigBackupMapper {
         }
     }
 
-    private static func mergeUserRules(_ incoming: [CoreSSOTBackupUserRule], into config: inout AppConfig) {
+    static func mergeUserRules(_ incoming: [CoreSSOTBackupUserRule], into config: inout AppConfig) {
         for item in incoming {
             let expanded = expandRuleEntries(item)
             let isReject = item.reject ?? false
@@ -296,7 +298,7 @@ public enum ConfigBackupMapper {
         }
     }
 
-    private static func expandRuleEntries(_ item: CoreSSOTBackupUserRule) -> [(RuleMatcherKind, String)] {
+    static func expandRuleEntries(_ item: CoreSSOTBackupUserRule) -> [(RuleMatcherKind, String)] {
         if let rawKind = item.kind?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
            let kind = RuleMatcherKind(rawValue: rawKind),
            let pattern = item.pattern?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -324,7 +326,7 @@ public enum ConfigBackupMapper {
         return pairs
     }
 
-    private static func mergeCustomRuleSets(_ incoming: [CoreSSOTCustomRuleSetInput], into config: inout AppConfig) {
+    static func mergeCustomRuleSets(_ incoming: [CoreSSOTCustomRuleSetInput], into config: inout AppConfig) {
         var existingTags = Set(config.customRuleSets.map(\.tag))
         for item in incoming {
             let tag = item.tag.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -333,7 +335,7 @@ public enum ConfigBackupMapper {
         }
     }
 
-    private static func applyCoreSettings(
+    static func applyCoreSettings(
         _ incoming: CoreSSOTBackupCoreSettings,
         to settings: inout AppSettings,
         isReplace: Bool
@@ -359,24 +361,28 @@ public enum ConfigBackupMapper {
             settings.desktopNetwork.allowLAN = allowLAN
         }
         if let dns = incoming.dns {
-            if let disableFakeIP = dns.disableFakeIP { settings.dns.disableFakeIP = disableFakeIP }
-            if let v4 = dns.fakeIPv4Range, !v4.isEmpty { settings.dns.fakeIPv4Range = v4 }
-            if let v6 = dns.fakeIPv6Range, !v6.isEmpty { settings.dns.fakeIPv6Range = v6 }
-            if let rp = dns.remoteProtocol, let proto = RemoteDNSProtocol(rawValue: rp.lowercased()) {
-                settings.dns.remoteProtocol = proto
-            }
-            if let rs = dns.remoteServer, !rs.isEmpty { settings.dns.remoteServer = rs }
-            if let dp = dns.directProtocol, let proto = DirectDNSProtocol(rawValue: dp.lowercased()) {
-                settings.dns.directProtocol = proto
-            }
-            if let ds = dns.directServer, !ds.isEmpty { settings.dns.directServer = ds }
-            if let bs = dns.bootstrapServer { settings.dns.bootstrapServer = bs }
-            if let ipv6 = dns.enableIPv6 { settings.dns.enableIPv6 = ipv6 }
+            applyDNSSettings(dns, to: &settings.dns)
         }
         if let protocolDefaults = incoming.protocolDefaults?.normalized() {
             settings.protocolDefaults = protocolDefaults
         } else if isReplace {
             settings.protocolDefaults = nil
         }
+    }
+
+    static func applyDNSSettings(_ dns: CoreSSOTDNSInput, to target: inout DNSSettings) {
+        if let disableFakeIP = dns.disableFakeIP { target.disableFakeIP = disableFakeIP }
+        if let v4 = dns.fakeIPv4Range, !v4.isEmpty { target.fakeIPv4Range = v4 }
+        if let v6 = dns.fakeIPv6Range, !v6.isEmpty { target.fakeIPv6Range = v6 }
+        if let rp = dns.remoteProtocol, let proto = RemoteDNSProtocol(rawValue: rp.lowercased()) {
+            target.remoteProtocol = proto
+        }
+        if let rs = dns.remoteServer, !rs.isEmpty { target.remoteServer = rs }
+        if let dp = dns.directProtocol, let proto = DirectDNSProtocol(rawValue: dp.lowercased()) {
+            target.directProtocol = proto
+        }
+        if let ds = dns.directServer, !ds.isEmpty { target.directServer = ds }
+        if let bs = dns.bootstrapServer { target.bootstrapServer = bs }
+        if let ipv6 = dns.enableIPv6 { target.enableIPv6 = ipv6 }
     }
 }

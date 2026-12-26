@@ -42,6 +42,16 @@ public enum EphemeralDelayProbeError: LocalizedError, Sendable {
 // Serializes ephemeral tsubasax-core processes via an explicit FIFO queue so Swift actor
 // reentrancy at await points can never spawn overlapping cores or contend on temporary ports.
 public actor EphemeralDelayProbeRunner {
+    private struct ProbeExecutionContext {
+        let configURL: URL
+        let controlAddr: String
+        let bearerToken: String
+        let targetNodes: [String]
+        let testURL: String
+        let timeoutMS: Int
+        let maxConcurrency: Int
+    }
+
     private struct QueueWaiter {
         let id: UUID
         let continuation: CheckedContinuation<Void, any Error>
@@ -90,10 +100,12 @@ public actor EphemeralDelayProbeRunner {
         let request = CoreSSOTDelayProbeRequest.from(
             config: config,
             nodeSecrets: nodeSecrets,
-            targetNodes: normalizedTargets,
-            controlAddr: controlAddr,
-            bearerToken: bearerToken,
-            platform: "macos"
+            options: CoreSSOTDelayProbeOptions(
+                targetNodes: normalizedTargets,
+                controlAddr: controlAddr,
+                bearerToken: bearerToken,
+                platform: "macos"
+            )
         )
         let profileJSON = try await buildProfileOffActor(request: request)
         try Task.checkCancellation()
@@ -102,13 +114,15 @@ public actor EphemeralDelayProbeRunner {
         defer { try? FileManager.default.removeItem(at: tempConfigURL) }
 
         return try await executeProbeProcess(
-            configURL: tempConfigURL,
-            controlAddr: controlAddr,
-            bearerToken: bearerToken,
-            targetNodes: normalizedTargets,
-            testURL: testURL,
-            timeoutMS: timeoutMS,
-            maxConcurrency: maxConcurrency
+            ProbeExecutionContext(
+                configURL: tempConfigURL,
+                controlAddr: controlAddr,
+                bearerToken: bearerToken,
+                targetNodes: normalizedTargets,
+                testURL: testURL,
+                timeoutMS: timeoutMS,
+                maxConcurrency: maxConcurrency
+            )
         )
         #else
         _ = (config, nodeSecrets, targetNodes, testURL, timeoutMS, maxConcurrency)
@@ -197,18 +211,10 @@ public actor EphemeralDelayProbeRunner {
         return fileURL
     }
 
-    private func executeProbeProcess(
-        configURL: URL,
-        controlAddr: String,
-        bearerToken: String,
-        targetNodes: [String],
-        testURL: String,
-        timeoutMS: Int,
-        maxConcurrency: Int
-    ) async throws -> [String: Int?] {
+    private func executeProbeProcess(_ context: ProbeExecutionContext) async throws -> [String: Int?] {
         let process = Process()
         process.executableURL = coreExecutableURL
-        process.arguments = ["run", "-c", configURL.path]
+        process.arguments = ["run", "-c", context.configURL.path]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
 
@@ -236,17 +242,17 @@ public actor EphemeralDelayProbeRunner {
         defer { box.terminateAndReap() }
 
         let client = try ControlAPIClient(
-            credentials: ControlAPICredentials(addr: controlAddr, bearerToken: bearerToken)
+            credentials: ControlAPICredentials(addr: context.controlAddr, bearerToken: context.bearerToken)
         )
 
         return try await withTaskCancellationHandler {
             try await waitUntilReady(client: client, processBox: box, stderrBuffer: stderrBuffer)
             try Task.checkCancellation()
             return await client.testNodesConcurrently(
-                nodeNames: targetNodes,
-                testURL: testURL,
-                timeoutMS: timeoutMS,
-                maxConcurrency: maxConcurrency
+                nodeNames: context.targetNodes,
+                testURL: context.testURL,
+                timeoutMS: context.timeoutMS,
+                maxConcurrency: context.maxConcurrency
             )
         } onCancel: {
             box.terminateNow()

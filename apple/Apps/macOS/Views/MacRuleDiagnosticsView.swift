@@ -180,8 +180,10 @@ struct MacRuleDiagnosticsView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    private var dnsDecisionsCard: some View {
+private extension MacRuleDiagnosticsView {
+    var dnsDecisionsCard: some View {
         MacCard(padding: 0, cornerRadius: 14) {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
@@ -228,7 +230,7 @@ struct MacRuleDiagnosticsView: View {
         }
     }
 
-    private var decisionsHeader: some View {
+    var decisionsHeader: some View {
         HStack(spacing: 10) {
             Text("域名").frame(maxWidth: .infinity, alignment: .leading)
             Text("类型").frame(width: 42, alignment: .leading)
@@ -243,7 +245,7 @@ struct MacRuleDiagnosticsView: View {
         .frame(height: 28)
     }
 
-    private func decisionRow(_ record: DNSDecisionRecord, isStriped: Bool) -> some View {
+    func decisionRow(_ record: DNSDecisionRecord, isStriped: Bool) -> some View {
         let answersText = record.answers.isEmpty
             ? record.rcode
             : record.answers.prefix(2).joined(separator: ", ")
@@ -309,7 +311,7 @@ struct MacRuleDiagnosticsView: View {
     }
 
     @ViewBuilder
-    private func decisionContextMenu(for record: DNSDecisionRecord) -> some View {
+    func decisionContextMenu(for record: DNSDecisionRecord) -> some View {
         Button("试算此域名") {
             targetInput = record.domain
             Task { await runRuleTry() }
@@ -338,7 +340,7 @@ struct MacRuleDiagnosticsView: View {
         }
     }
 
-    private func emptyRow(_ text: String) -> some View {
+    func emptyRow(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 12))
             .foregroundStyle(MacPalette.secondaryText(scheme))
@@ -346,7 +348,7 @@ struct MacRuleDiagnosticsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func runRuleTry() async {
+    func runRuleTry() async {
         guard let client = appState.controlClient, appState.isActive else { return }
         let trimmed = targetInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -373,7 +375,7 @@ struct MacRuleDiagnosticsView: View {
         }
     }
 
-    private func loadDecisions() async {
+    func loadDecisions() async {
         guard let client = appState.controlClient, appState.isActive else { return }
         isLoadingDecisions = true
         decisionsError = nil
@@ -385,7 +387,7 @@ struct MacRuleDiagnosticsView: View {
         }
     }
 
-    private func clearDecisions() async {
+    func clearDecisions() async {
         guard let client = appState.controlClient, appState.isActive else { return }
         do {
             try await client.clearDNSDecisions()

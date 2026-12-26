@@ -69,10 +69,12 @@ public actor OfflineDelayProbeRunner {
             let request = CoreSSOTDelayProbeRequest.from(
                 config: config,
                 nodeSecrets: nodeSecrets,
-                targetNodes: batch,
-                controlAddr: "",
-                bearerToken: nil,
-                platform: platform
+                options: CoreSSOTDelayProbeOptions(
+                    targetNodes: batch,
+                    controlAddr: "",
+                    bearerToken: nil,
+                    platform: platform
+                )
             )
             let profile = try CoreSSOTBridge.buildDelayProbeProfile(request: request, runtime: runtime)
             let batchDelays = try await runBatch(

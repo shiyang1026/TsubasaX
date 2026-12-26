@@ -24,7 +24,7 @@ struct OfflineDelayProbeRunnerTests {
                 == ["JP-1", "SG-1"]
         )
         #expect(OfflineDelayProbeRunner.resolveTargetNodeTags(groupTag: "JP-1", config: config) == ["JP-1"])
-        #expect(OfflineDelayProbeRunner.resolveTargetNodeTags(groupTag: "Disabled", config: config) == [])
+        #expect(OfflineDelayProbeRunner.resolveTargetNodeTags(groupTag: "Disabled", config: config).isEmpty)
     }
 
     @Test func batchesTargetsClosesEachServiceAndFreesOSMemory() async throws {

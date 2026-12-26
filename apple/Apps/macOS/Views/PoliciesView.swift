@@ -177,8 +177,10 @@ struct PoliciesView: View {
             }
         }
     }
+}
 
-    private var displayGroupCards: [PolicyGroupCardModel] {
+private extension PoliciesView {
+    var displayGroupCards: [PolicyGroupCardModel] {
         let customByTag = Dictionary(uniqueKeysWithValues: appState.config.customGroups.map { ($0.tag, $0) })
         if !appState.groups.isEmpty {
             var cards: [PolicyGroupCardModel] = []
@@ -244,7 +246,7 @@ struct PoliciesView: View {
         return cards
     }
 
-    private func offlineCustomGroupCard(_ custom: CustomGroupConfig) -> PolicyGroupCardModel {
+    func offlineCustomGroupCard(_ custom: CustomGroupConfig) -> PolicyGroupCardModel {
         let now = appState.config.selectedMembers[custom.tag]
             ?? custom.defaultMember
             ?? custom.outbounds.first
@@ -259,7 +261,7 @@ struct PoliciesView: View {
         )
     }
 
-    private func groupCard(_ group: PolicyGroupCardModel, isSelected: Bool) -> some View {
+    func groupCard(_ group: PolicyGroupCardModel, isSelected: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let delay = MacOutboundNaming.delay(for: group.now, groupTag: group.tag, appState: appState)
         let refreshTarget = MacOutboundNaming.delayRefreshTarget(for: group.now, appState: appState)
@@ -332,7 +334,7 @@ struct PoliciesView: View {
         }
     }
 
-    private func presentQRCode(for node: TsubasaNode) {
+    func presentQRCode(for node: TsubasaNode) {
         guard let uri = appState.formatShareURI(for: node) else {
             appState.showToast("未找到该节点的本地密码，无法生成二维码", style: .warning)
             return
@@ -340,7 +342,7 @@ struct PoliciesView: View {
         qrCodePayload = NodeQRCodePayload(nodeName: node.name, shareURI: uri)
     }
 
-    private func delayRefreshAction(for target: MacDelayRefreshTarget?) -> (@MainActor () -> Void)? {
+    func delayRefreshAction(for target: MacDelayRefreshTarget?) -> (@MainActor () -> Void)? {
         guard let target else { return nil }
         let state = appState
         switch target {
@@ -351,7 +353,7 @@ struct PoliciesView: View {
         }
     }
 
-    private func isDelayRefreshing(for target: MacDelayRefreshTarget?) -> Bool {
+    func isDelayRefreshing(for target: MacDelayRefreshTarget?) -> Bool {
         switch target {
         case let .singleNode(name):
             return appState.testingNodes.contains(name)

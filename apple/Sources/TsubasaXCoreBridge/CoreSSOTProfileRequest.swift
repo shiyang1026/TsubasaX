@@ -232,6 +232,25 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
     }
 }
 
+public struct CoreSSOTDelayProbeOptions: Sendable, Equatable {
+    public let targetNodes: [String]?
+    public let controlAddr: String
+    public let bearerToken: String?
+    public let platform: String
+
+    public init(
+        targetNodes: [String]? = nil,
+        controlAddr: String = "",
+        bearerToken: String? = nil,
+        platform: String
+    ) {
+        self.targetNodes = targetNodes
+        self.controlAddr = controlAddr
+        self.bearerToken = bearerToken
+        self.platform = platform
+    }
+}
+
 public struct CoreSSOTDelayProbeRequest: Codable, Sendable, Equatable {
     public let platform: String?
     public let nodes: [CoreSSOTAppNodeInput]
@@ -276,21 +295,18 @@ public struct CoreSSOTDelayProbeRequest: Codable, Sendable, Equatable {
     public static func from(
         config: AppConfig,
         nodeSecrets: [UUID: NodeSecretCredentials],
-        targetNodes: [String]?,
-        controlAddr: String,
-        bearerToken: String?,
-        platform: String
+        options: CoreSSOTDelayProbeOptions
     ) -> CoreSSOTDelayProbeRequest {
-        let trimmedTargets = targetNodes?
+        let trimmedTargets = options.targetNodes?
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let trimmedURLTest = config.settings.urlTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedToken = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedToken = options.bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return CoreSSOTDelayProbeRequest(
-            platform: platform,
+            platform: options.platform,
             nodes: CoreSSOTProfileRequest.buildNodeInputs(config: config, nodeSecrets: nodeSecrets),
             targetNodes: (trimmedTargets?.isEmpty ?? true) ? nil : trimmedTargets,
-            controlAddr: controlAddr,
+            controlAddr: options.controlAddr,
             bearerToken: trimmedToken.isEmpty ? nil : trimmedToken,
             enableIPv6: config.settings.dns.enableIPv6,
             urlTestURL: trimmedURLTest.isEmpty ? nil : trimmedURLTest,

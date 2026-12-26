@@ -88,8 +88,10 @@ struct PoliciesSubscriptionsSection: View {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    private func subscriptionRow(_ sub: SubscriptionSource) -> some View {
+private extension PoliciesSubscriptionsSection {
+    func subscriptionRow(_ sub: SubscriptionSource) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -148,7 +150,7 @@ struct PoliciesSubscriptionsSection: View {
         .padding(.vertical, 11)
     }
 
-    private func subscriptionQuotaRow(_ info: SubscriptionUserInfo) -> some View {
+    func subscriptionQuotaRow(_ info: SubscriptionUserInfo) -> some View {
         let fraction = info.usageFraction
         let isExpired = info.isExpired()
         let barTint: Color = if isExpired || (fraction ?? 0) >= 0.95 {
@@ -193,7 +195,7 @@ struct PoliciesSubscriptionsSection: View {
         }
     }
 
-    private func formatExpiry(_ info: SubscriptionUserInfo) -> String? {
+    func formatExpiry(_ info: SubscriptionUserInfo) -> String? {
         guard let expire = info.expire else { return nil }
         if info.isExpired() {
             return "已过期（\(expire.formatted(date: .numeric, time: .omitted))）"
@@ -209,14 +211,16 @@ struct PoliciesSubscriptionsSection: View {
         return "到期 \(expire.formatted(date: .numeric, time: .omitted))"
     }
 
-    private func nodeRow(_ node: TsubasaNode) -> some View {
+    func nodeRow(_ node: TsubasaNode) -> some View {
         let delay = appState.nodeDelays[node.name].flatMap(\.self)
         let isTesting = appState.testingNodes.contains(node.name)
         return HStack(spacing: 10) {
             MacCheckbox(isOn: node.enabled, label: "启用 \(node.name)") { enabled in
                 var updated = node
                 updated.enabled = enabled
-                Task { await appState.saveManualNode(updated, password: "", viaPassword: "") }
+                let snapshot = updated
+                let state = appState
+                Task { @MainActor in await state.saveManualNode(snapshot, password: "", viaPassword: "") }
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(node.name)
@@ -238,9 +242,7 @@ struct PoliciesSubscriptionsSection: View {
                 member: node.name,
                 delayMS: delay,
                 isTesting: isTesting,
-                onTap: node.enabled
-                    ? { Task { await appState.testSingleNodeDelay(name: node.name) } }
-                    : nil
+                onTap: delayTapAction(for: node)
             )
             rowIconButton("link", help: "复制分享链接") {
                 appState.copyNodeShareURI(node)
@@ -257,7 +259,14 @@ struct PoliciesSubscriptionsSection: View {
         .padding(.vertical, 10)
     }
 
-    private func rowIconButton(
+    func delayTapAction(for node: TsubasaNode) -> (@MainActor () -> Void)? {
+        guard node.enabled else { return nil }
+        let state = appState
+        let name = node.name
+        return { Task { @MainActor in await state.testSingleNodeDelay(name: name) } }
+    }
+
+    func rowIconButton(
         _ symbol: String,
         help: String,
         destructive: Bool = false,

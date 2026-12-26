@@ -166,7 +166,9 @@ final class TsubasaXDesktopFeatureTests: XCTestCase {
         XCTAssertEqual(decoded, [uri])
         #endif
     }
+}
 
+final class TsubasaXDesktopSSOTContractTests: XCTestCase {
     func testRuleTryAndDNSDecisionsDecodeCoreSSOTContract() throws {
         let tryJSON = """
         {

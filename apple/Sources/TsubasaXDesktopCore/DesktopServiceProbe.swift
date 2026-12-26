@@ -62,8 +62,10 @@ public enum DesktopServiceProbe {
                 statusCode: statusCode,
                 urlLower: urlLower,
                 bodyLower: bodyLower,
-                urlMarkers: ["unsupported"],
-                bodyMarkers: ["not available in your country", "unsupported_country"],
+                matchers: WebRegionMatchers(
+                    urlMarkers: ["unsupported"],
+                    bodyMarkers: ["not available in your country", "unsupported_country"]
+                ),
                 latencyMS: latencyMS
             )
         case .netflixTitle:
@@ -73,8 +75,10 @@ public enum DesktopServiceProbe {
                 statusCode: statusCode,
                 urlLower: urlLower,
                 bodyLower: bodyLower,
-                urlMarkers: ["unavailable"],
-                bodyMarkers: ["not available in your region"],
+                matchers: WebRegionMatchers(
+                    urlMarkers: ["unavailable"],
+                    bodyMarkers: ["not available in your region"]
+                ),
                 latencyMS: latencyMS
             )
         case .regionText:
@@ -82,12 +86,14 @@ public enum DesktopServiceProbe {
                 statusCode: statusCode,
                 urlLower: urlLower,
                 bodyLower: bodyLower,
-                urlMarkers: ["not-available", "unavailable"],
-                bodyMarkers: [
-                    "not available in your country",
-                    "not available in your region",
-                    "unsupported_country",
-                ],
+                matchers: WebRegionMatchers(
+                    urlMarkers: ["not-available", "unavailable"],
+                    bodyMarkers: [
+                        "not available in your country",
+                        "not available in your region",
+                        "unsupported_country",
+                    ]
+                ),
                 latencyMS: latencyMS
             )
         }
@@ -184,20 +190,26 @@ public enum DesktopServiceProbe {
             return copy
         }
     }
+}
 
-    private static func classifyWebRegion(
+private struct WebRegionMatchers {
+    let urlMarkers: [String]
+    let bodyMarkers: [String]
+}
+
+private extension DesktopServiceProbe {
+    static func classifyWebRegion(
         statusCode: Int,
         urlLower: String,
         bodyLower: String,
-        urlMarkers: [String],
-        bodyMarkers: [String],
+        matchers: WebRegionMatchers,
         latencyMS: Int
     ) -> ServiceProbeClassification {
         if statusCode == 403 {
             return ServiceProbeClassification(status: .blocked, region: nil, exitIP: nil)
         }
-        let blockedByURL = urlMarkers.contains { urlLower.contains($0) }
-        let blockedByBody = bodyMarkers.contains { bodyLower.contains($0) }
+        let blockedByURL = matchers.urlMarkers.contains { urlLower.contains($0) }
+        let blockedByBody = matchers.bodyMarkers.contains { bodyLower.contains($0) }
         if blockedByURL || blockedByBody {
             return ServiceProbeClassification(status: .regionUnsupported, region: nil, exitIP: nil)
         }
@@ -207,7 +219,7 @@ public enum DesktopServiceProbe {
         return ServiceProbeClassification(status: .failed, region: nil, exitIP: nil)
     }
 
-    private static func probeBatch(
+    static func probeBatch(
         specs: [ServiceProbeSpec],
         using session: URLSession
     ) async -> [ServiceProbeResult] {
@@ -232,7 +244,7 @@ public enum DesktopServiceProbe {
         return specs.map { byID[$0.id] ?? failedResult(for: $0) }
     }
 
-    private static func probe(
+    static func probe(
         spec: ServiceProbeSpec,
         using session: URLSession
     ) async -> ServiceProbeResult {
@@ -272,7 +284,7 @@ public enum DesktopServiceProbe {
         }
     }
 
-    private static func fetchSharedCloudflareTrace(using session: URLSession) async -> (String?, String?) {
+    static func fetchSharedCloudflareTrace(using session: URLSession) async -> (String?, String?) {
         guard let url = URL(string: "https://www.cloudflare.com/cdn-cgi/trace") else {
             return (nil, nil)
         }
@@ -288,7 +300,7 @@ public enum DesktopServiceProbe {
         return parseCloudflareTrace(body)
     }
 
-    private static func readBoundedUTF8(
+    static func readBoundedUTF8(
         _ bytes: URLSession.AsyncBytes,
         maxBytes: Int
     ) async throws -> String {
@@ -300,10 +312,19 @@ public enum DesktopServiceProbe {
                 break
             }
         }
-        return String(decoding: buffer, as: UTF8.self)
+        if let decoded = String(bytes: buffer, encoding: .utf8) {
+            return decoded
+        }
+        // A byte-cap cut can split a trailing multi-byte UTF-8 sequence; trim up to 3 bytes to decode cleanly.
+        for trim in 1...min(3, buffer.count) {
+            if let decoded = String(bytes: buffer.dropLast(trim), encoding: .utf8) {
+                return decoded
+            }
+        }
+        return ""
     }
 
-    private static func bodyReadLimit(for kind: ServiceCheckKind) -> Int {
+    static func bodyReadLimit(for kind: ServiceCheckKind) -> Int {
         switch kind {
         case .reachability204, .reachability200, .netflixTitle:
             return 0
@@ -314,7 +335,7 @@ public enum DesktopServiceProbe {
         }
     }
 
-    private static func failedResult(for spec: ServiceProbeSpec) -> ServiceProbeResult {
+    static func failedResult(for spec: ServiceProbeSpec) -> ServiceProbeResult {
         ServiceProbeResult(
             id: spec.id,
             name: spec.name,
@@ -324,7 +345,7 @@ public enum DesktopServiceProbe {
         )
     }
 
-    private static func makeProbeSession(mixedProxyPort: UInt16?) -> URLSession {
+    static func makeProbeSession(mixedProxyPort: UInt16?) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = probeTimeoutSeconds
         cfg.timeoutIntervalForResource = probeTimeoutSeconds

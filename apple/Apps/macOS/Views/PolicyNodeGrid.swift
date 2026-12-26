@@ -163,10 +163,11 @@ struct PolicyNodeGrid: View {
         }
         .frame(maxWidth: .infinity, minHeight: 200)
     }
+}
 
-    private func tile(_ member: String, node: TsubasaNode?) -> some View {
+private extension PolicyNodeGrid {
+    func tile(_ member: String, node: TsubasaNode?) -> some View {
         let isSelected = member == group.now
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let delay = MacOutboundNaming.delay(for: member, groupTag: group.tag, appState: appState)
         let refreshTarget = MacOutboundNaming.delayRefreshTarget(for: member, appState: appState)
         let testing = isTileDelayRefreshing(for: refreshTarget)
@@ -181,8 +182,7 @@ struct PolicyNodeGrid: View {
                 node: node,
                 isSelected: isSelected,
                 delay: delay,
-                testing: testing,
-                shape: shape
+                testing: testing
             )
         }
         .buttonStyle(TsubasaXCardPressButtonStyle())
@@ -202,14 +202,14 @@ struct PolicyNodeGrid: View {
         }
     }
 
-    private func tileCardBody(
+    func tileCardBody(
         member: String,
         node: TsubasaNode?,
         isSelected: Bool,
         delay: Int?,
-        testing: Bool,
-        shape: RoundedRectangle
+        testing: Bool
     ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let title = MacOutboundNaming.isDirect(member) ? "直连" : MacOutboundNaming.display(member)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -252,7 +252,7 @@ struct PolicyNodeGrid: View {
     }
 
     @ViewBuilder
-    private func tileContextMenu(node: TsubasaNode?, refreshTarget: MacDelayRefreshTarget?) -> some View {
+    func tileContextMenu(node: TsubasaNode?, refreshTarget: MacDelayRefreshTarget?) -> some View {
         if case let .singleNode(nodeName) = refreshTarget {
             Button("延迟测试") {
                 let state = appState
@@ -274,7 +274,7 @@ struct PolicyNodeGrid: View {
         }
     }
 
-    private func tileDelayRefreshAction(for target: MacDelayRefreshTarget?) -> (@MainActor () -> Void)? {
+    func tileDelayRefreshAction(for target: MacDelayRefreshTarget?) -> (@MainActor () -> Void)? {
         guard let target else { return nil }
         let state = appState
         switch target {
@@ -285,7 +285,7 @@ struct PolicyNodeGrid: View {
         }
     }
 
-    private func isTileDelayRefreshing(for target: MacDelayRefreshTarget?) -> Bool {
+    func isTileDelayRefreshing(for target: MacDelayRefreshTarget?) -> Bool {
         switch target {
         case let .singleNode(name):
             return appState.testingNodes.contains(name)
@@ -296,7 +296,7 @@ struct PolicyNodeGrid: View {
         }
     }
 
-    private func subtitle(for member: String, node: TsubasaNode?) -> String {
+    func subtitle(for member: String, node: TsubasaNode?) -> String {
         if let node {
             return "\(node.transport.uppercased()) · \(DesktopServerAddress.host(of: node.server))"
         }
