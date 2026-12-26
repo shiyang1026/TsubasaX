@@ -652,14 +652,16 @@ jobs:
             $sumsContent = "$zipHash  $prefix-portable.zip`n$exeHash  $prefix-setup.exe`n"
             [System.IO.File]::WriteAllText((Join-Path $stage 'SHA256SUMS'), $sumsContent, [System.Text.UTF8Encoding]::new($false))
 
+            $global:LASTEXITCODE = 0
             & '.\deploy\scripts\render-windows-update-manifest.ps1' `
               -Version '0.0.1' `
               -TagName 'windows-v0.0.1' `
               -DistDir $stage `
               -ArtifactPrefix $prefix `
               -RequireWindowsTagPrefix
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+            $global:LASTEXITCODE = 0
             & '.\deploy\scripts\render-winget-manifest.ps1' `
               -Version '0.0.1' `
               -TagName 'windows-v0.0.1' `
@@ -667,7 +669,7 @@ jobs:
               -ArtifactPrefix $prefix `
               -OutDir (Join-Path $stage 'winget') `
               -SkipWingetValidate
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
           }

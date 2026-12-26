@@ -346,8 +346,9 @@ jobs:
           if ($env:WITHOUT_TSUBASA -eq 'true') {
             $scriptArgs.WithoutTsubasa = $true
           }
+          $global:LASTEXITCODE = 0
           & '.\deploy\scripts\build-windows-client.ps1' @scriptArgs
-          if ($LASTEXITCODE -ne 0) {
+          if ($LASTEXITCODE) {
             exit $LASTEXITCODE
           }
 
@@ -374,8 +375,9 @@ jobs:
           if ($env:IS_TAG_RELEASE -eq 'true') {
             $updateArgs.RequireWindowsTagPrefix = $true
           }
+          $global:LASTEXITCODE = 0
           & '.\deploy\scripts\render-windows-update-manifest.ps1' @updateArgs
-          if ($LASTEXITCODE -ne 0) {
+          if ($LASTEXITCODE) {
             exit $LASTEXITCODE
           }
 
@@ -390,8 +392,9 @@ jobs:
           if ($env:WITHOUT_TSUBASA -eq 'true') {
             $wingetArgs.WithoutTsubasa = $true
           }
+          $global:LASTEXITCODE = 0
           & '.\deploy\scripts\render-winget-manifest.ps1' @wingetArgs
-          if ($LASTEXITCODE -ne 0) {
+          if ($LASTEXITCODE) {
             exit $LASTEXITCODE
           }
 
@@ -453,8 +456,9 @@ jobs:
           if ($env:IS_TAG_RELEASE -eq 'true') {
             $verifyUpdateArgs.RequireWindowsTagPrefix = $true
           }
+          $global:LASTEXITCODE = 0
           & '.\deploy\scripts\render-windows-update-manifest.ps1' @verifyUpdateArgs
-          if ($LASTEXITCODE -ne 0) {
+          if ($LASTEXITCODE) {
             exit $LASTEXITCODE
           }
 
