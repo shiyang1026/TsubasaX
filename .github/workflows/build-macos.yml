@@ -77,7 +77,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: build-macos-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
