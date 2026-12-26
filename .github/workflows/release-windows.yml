@@ -268,11 +268,14 @@ jobs:
             "tsubasax-tsubasa-noncommercial-$semVer-windows-amd64"
           }
 
+          $isTagRelease = if ($env:EVENT_NAME -eq 'push' -and $env:REF_NAME.StartsWith('windows-v', [System.StringComparison]::Ordinal)) { 'true' } else { 'false' }
+
           "tag_name=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "semver=$semVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "is_prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "is_tag_release=$isTagRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "artifact_prefix=$bundlePrefix" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "tag=$rawTag semver=$semVer prerelease=$isPre prefix=$bundlePrefix"
+          Write-Host "tag=$rawTag semver=$semVer prerelease=$isPre tag_release=$isTagRelease prefix=$bundlePrefix"
 
       - name: Build Windows installer, portable archive, and checksums
         shell: pwsh
@@ -301,9 +304,56 @@ jobs:
             exit $LASTEXITCODE
           }
 
-      - name: Verify release artifacts and SHA256SUMS
+      - name: Generate Windows update manifest and Winget manifests
         shell: pwsh
         env:
+          SEMVER_VERSION: ${{ steps.meta.outputs.semver }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          IS_TAG_RELEASE: ${{ steps.meta.outputs.is_tag_release }}
+          ARTIFACT_PREFIX: ${{ steps.meta.outputs.artifact_prefix }}
+          WITHOUT_TSUBASA: ${{ inputs.without_tsubasa }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $PWD 'dist\windows-release'
+          $wingetDir = Join-Path $outDir 'winget'
+
+          $updateArgs = @{
+            Version        = $env:SEMVER_VERSION
+            TagName        = $env:TAG_NAME
+            DistDir        = $outDir
+            ArtifactPrefix = $env:ARTIFACT_PREFIX
+          }
+          if ($env:IS_TAG_RELEASE -eq 'true') {
+            $updateArgs.RequireWindowsTagPrefix = $true
+          }
+          & '.\deploy\scripts\render-windows-update-manifest.ps1' @updateArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          $wingetArgs = @{
+            Version        = $env:SEMVER_VERSION
+            TagName        = $env:TAG_NAME
+            DistDir        = $outDir
+            ArtifactPrefix = $env:ARTIFACT_PREFIX
+            OutDir         = $wingetDir
+            Repository     = $env:REPO_SLUG
+          }
+          if ($env:WITHOUT_TSUBASA -eq 'true') {
+            $wingetArgs.WithoutTsubasa = $true
+          }
+          & '.\deploy\scripts\render-winget-manifest.ps1' @wingetArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Verify release artifacts, SHA256SUMS, update manifest, and Winget manifests
+        shell: pwsh
+        env:
+          SEMVER_VERSION: ${{ steps.meta.outputs.semver }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          IS_TAG_RELEASE: ${{ steps.meta.outputs.is_tag_release }}
           ARTIFACT_PREFIX: ${{ steps.meta.outputs.artifact_prefix }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -311,8 +361,15 @@ jobs:
           $setupExe = Join-Path $outDir "$($env:ARTIFACT_PREFIX)-setup.exe"
           $portableZip = Join-Path $outDir "$($env:ARTIFACT_PREFIX)-portable.zip"
           $sumsFile = Join-Path $outDir 'SHA256SUMS'
+          $updateManifest = Join-Path $outDir 'tsubasax-windows-update.json'
+          $wingetDir = Join-Path $outDir 'winget'
+          $wingetFiles = @(
+            (Join-Path $wingetDir 'shiyang1026.TsubasaX.yaml'),
+            (Join-Path $wingetDir 'shiyang1026.TsubasaX.installer.yaml'),
+            (Join-Path $wingetDir 'shiyang1026.TsubasaX.locale.en-US.yaml')
+          )
 
-          foreach ($path in @($setupExe, $portableZip, $sumsFile)) {
+          foreach ($path in (@($setupExe, $portableZip, $sumsFile, $updateManifest) + $wingetFiles)) {
             if (-not (Test-Path $path) -or (Get-Item $path).Length -le 0) {
               throw "Missing or empty release artifact: $path"
             }
@@ -338,7 +395,24 @@ jobs:
               throw "SHA256 mismatch for $fileName (expected $expectedHash, got $actualHash)"
             }
           }
+
+          $verifyUpdateArgs = @{
+            Version        = $env:SEMVER_VERSION
+            TagName        = $env:TAG_NAME
+            DistDir        = $outDir
+            ArtifactPrefix = $env:ARTIFACT_PREFIX
+            ValidateOnly   = $true
+          }
+          if ($env:IS_TAG_RELEASE -eq 'true') {
+            $verifyUpdateArgs.RequireWindowsTagPrefix = $true
+          }
+          & '.\deploy\scripts\render-windows-update-manifest.ps1' @verifyUpdateArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
           Get-Content $sumsFile
+          Get-Content $updateManifest
 
       - name: Upload workflow artifact for manual dispatch runs
         if: github.event_name == 'workflow_dispatch'
@@ -349,6 +423,8 @@ jobs:
             dist/windows-release/*.exe
             dist/windows-release/*.zip
             dist/windows-release/SHA256SUMS
+            dist/windows-release/tsubasax-windows-update.json
+            dist/windows-release/winget/*.yaml
           retention-days: 14
           if-no-files-found: error
 
@@ -368,6 +444,8 @@ jobs:
           - **Installer**: ``$($env:ARTIFACT_PREFIX)-setup.exe`` (self-extracting archive launching the native TsubasaX Setup Wizard)
           - **Portable**: ``$($env:ARTIFACT_PREFIX)-portable.zip`` (extract and run ``tsubasax-windows-ui.exe``, data stays local)
           - **Checksums**: ``SHA256SUMS``
+          - **Auto-Update Manifest**: ``tsubasax-windows-update.json``
+          - **Winget Manifests**: ``shiyang1026.TsubasaX.yaml``, ``shiyang1026.TsubasaX.installer.yaml``, ``shiyang1026.TsubasaX.locale.en-US.yaml``
 
           ### Integrity Verification (PowerShell)
           ``````powershell
@@ -393,6 +471,10 @@ jobs:
             dist/windows-release/${{ steps.meta.outputs.artifact_prefix }}-setup.exe
             dist/windows-release/${{ steps.meta.outputs.artifact_prefix }}-portable.zip
             dist/windows-release/SHA256SUMS
+            dist/windows-release/tsubasax-windows-update.json
+            dist/windows-release/winget/shiyang1026.TsubasaX.yaml
+            dist/windows-release/winget/shiyang1026.TsubasaX.installer.yaml
+            dist/windows-release/winget/shiyang1026.TsubasaX.locale.en-US.yaml
 
       - name: Stop sccache server on self-hosted Windows
         if: always() && runner.environment == 'self-hosted'

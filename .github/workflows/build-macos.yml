@@ -158,6 +158,7 @@ jobs:
 
           variant_suffix = "-commercial" if without_tsubasa else ""
           dmg_name = f"TsubasaX-{marketing}-b{build_num}-macos-arm64{variant_suffix}.dmg"
+          release_tag = ref_name if is_tag_release else f"macos-v{marketing}"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"dist={dist}\n")
@@ -175,6 +176,7 @@ jobs:
               out.write(f"sparkle_pub={sparkle_pub}\n")
               out.write(f"publish_appcast={'true' if publish_appcast else 'false'}\n")
               out.write(f"dmg_name={dmg_name}\n")
+              out.write(f"release_tag={release_tag}\n")
           PY
 
       - name: Run SwiftPM unit tests
@@ -484,6 +486,29 @@ jobs:
           spctl -a -vv -t open --context context:primary-signature "$dmg_path"
           (cd apple/dist/macos-arm64 && shasum -a 256 "${DMG_NAME}" > SHA256SUMS)
 
+      - name: Render and validate Homebrew Cask manifest
+        shell: bash
+        env:
+          MARKETING_VERSION: ${{ steps.cfg.outputs.marketing_version }}
+          BUILD_NUM: ${{ steps.cfg.outputs.build_number }}
+          RELEASE_TAG: ${{ steps.cfg.outputs.release_tag }}
+          DMG_NAME: ${{ steps.cfg.outputs.dmg_name }}
+          BUNDLE_ID: ${{ steps.cfg.outputs.bundle_id }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          bash -n deploy/scripts/render-homebrew-cask.sh
+          bash deploy/scripts/render-homebrew-cask.sh \
+            --version "$MARKETING_VERSION" \
+            --build-number "$BUILD_NUM" \
+            --tag "$RELEASE_TAG" \
+            --dmg-name "$DMG_NAME" \
+            --sums-file "apple/dist/macos-arm64/SHA256SUMS" \
+            --output "apple/dist/macos-arm64/tsubasax.rb" \
+            --bundle-id "$BUNDLE_ID" \
+            --repo "$REPO_SLUG"
+          cat apple/dist/macos-arm64/tsubasax.rb
+
       - name: Upload macOS DMG workflow artifact
         uses: actions/upload-artifact@v5
         with:
@@ -491,6 +516,7 @@ jobs:
           path: |
             apple/dist/macos-arm64/*.dmg
             apple/dist/macos-arm64/SHA256SUMS
+            apple/dist/macos-arm64/tsubasax.rb
           retention-days: 30
           if-no-files-found: error
 
@@ -581,6 +607,7 @@ jobs:
           files: |
             apple/dist/macos-arm64/${{ steps.cfg.outputs.dmg_name }}
             apple/dist/macos-arm64/SHA256SUMS
+            apple/dist/macos-arm64/tsubasax.rb
 
       - name: Clean up temporary signing keychain
         if: always() && steps.cfg.outputs.signed == 'true'

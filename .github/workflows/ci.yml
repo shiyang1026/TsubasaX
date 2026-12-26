@@ -52,6 +52,9 @@ jobs:
               - '.github/workflows/ci.yml'
             desktop:
               - 'desktop/**'
+              - 'deploy/winget/**'
+              - 'deploy/scripts/render-windows-update-manifest.ps1'
+              - 'deploy/scripts/render-winget-manifest.ps1'
               - '.github/workflows/ci.yml'
             apple:
               - 'apple/**'
@@ -176,10 +179,20 @@ jobs:
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./pkg/logging/... ./server/...
 
           short_sha="${GITHUB_SHA:0:7}"
-          bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh
+          bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh deploy/scripts/render-homebrew-cask.sh
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh
+            shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh deploy/scripts/render-homebrew-cask.sh
           fi
+          cask_dir="$(mktemp -d)"
+          printf '%s  %s\n' "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "TsubasaX-0.0.1-b1-macos-arm64.dmg" > "${cask_dir}/SHA256SUMS"
+          bash deploy/scripts/render-homebrew-cask.sh \
+            --version "0.0.1" \
+            --build-number "1" \
+            --tag "macos-v0.0.1" \
+            --dmg-name "TsubasaX-0.0.1-b1-macos-arm64.dmg" \
+            --sums-file "${cask_dir}/SHA256SUMS" \
+            --output "${cask_dir}/tsubasax.rb"
+          rm -rf "$cask_dir"
           bash deploy/scripts/build-server-artifacts.sh "${short_sha:-dev}" server/dist
           for arch in amd64 arm64; do
             test -s "server/dist/tsubasax-node-${short_sha:-dev}-linux-${arch}.tar.gz"
@@ -620,6 +633,44 @@ jobs:
       - name: Run nextest
         working-directory: desktop
         run: cargo nextest run --workspace
+
+      - name: Validate Windows update and Winget manifest rendering
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'tsubasax-manifest-check'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          try {
+            $prefix = 'tsubasax-tsubasa-noncommercial-0.0.1-windows-amd64'
+            $zipPath = Join-Path $stage "$prefix-portable.zip"
+            $exePath = Join-Path $stage "$prefix-setup.exe"
+            [System.IO.File]::WriteAllText($zipPath, 'ci-dry-run-zip')
+            [System.IO.File]::WriteAllText($exePath, 'ci-dry-run-exe')
+            $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumsContent = "$zipHash  $prefix-portable.zip`n$exeHash  $prefix-setup.exe`n"
+            [System.IO.File]::WriteAllText((Join-Path $stage 'SHA256SUMS'), $sumsContent, [System.Text.UTF8Encoding]::new($false))
+
+            & '.\deploy\scripts\render-windows-update-manifest.ps1' `
+              -Version '0.0.1' `
+              -TagName 'windows-v0.0.1' `
+              -DistDir $stage `
+              -ArtifactPrefix $prefix `
+              -RequireWindowsTagPrefix
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            & '.\deploy\scripts\render-winget-manifest.ps1' `
+              -Version '0.0.1' `
+              -TagName 'windows-v0.0.1' `
+              -DistDir $stage `
+              -ArtifactPrefix $prefix `
+              -OutDir (Join-Path $stage 'winget') `
+              -SkipWingetValidate
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          }
 
       - name: Stop sccache server on self-hosted Windows
         if: always() && runner.environment == 'self-hosted'

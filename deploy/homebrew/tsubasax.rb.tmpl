@@ -1,0 +1,37 @@
+cask "tsubasax" do
+  version "{{VERSION}}"
+  sha256 "{{DMG_SHA256}}"
+
+  url "{{DMG_URL}}"
+  name "TsubasaX"
+  desc "Native macOS proxy client with System Proxy and TUN modes"
+  homepage "https://github.com/{{REPO}}"
+
+  livecheck do
+    url :homepage
+    regex(/^macos-v?(\d+(?:\.\d+)+)$/i)
+    strategy :github_releases
+  end
+
+  auto_updates true
+  depends_on macos: ">= :sonoma"
+  depends_on arch: :arm64
+
+  app "TsubasaX.app"
+
+  uninstall launchctl: "io.github.shiyang1026.tsubasax.helper",
+            quit:      "{{BUNDLE_ID}}"
+
+  zap delete: [
+        "/Library/Application Support/TsubasaX",
+        "/var/run/tsubasax",
+      ],
+      trash:  [
+        "~/Library/Application Support/TsubasaX",
+        "~/Library/Caches/TsubasaX",
+        "~/Library/Caches/{{BUNDLE_ID}}",
+        "~/Library/HTTPStorages/{{BUNDLE_ID}}",
+        "~/Library/Preferences/{{BUNDLE_ID}}.plist",
+        "~/Library/Saved Application State/{{BUNDLE_ID}}.savedState",
+      ]
+end

@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
+PackageIdentifier: shiyang1026.TsubasaX
+PackageVersion: {{VERSION}}
+PackageLocale: en-US
+Publisher: TsubasaX
+PublisherUrl: https://github.com/shiyang1026/TsubasaX
+PublisherSupportUrl: https://github.com/shiyang1026/TsubasaX/issues
+PackageName: TsubasaX
+PackageUrl: https://github.com/shiyang1026/TsubasaX
+License: {{LICENSE}}
+LicenseUrl: {{LICENSE_URL}}
+ShortDescription: Native Windows desktop client for TsubasaX proxy core with System Proxy and WinTun TUN modes.
+Description: |-
+  TsubasaX is a native desktop proxy client built with Rust gpui-kit and a
+  unified sing-box Go core. It supports System Proxy mode without elevation,
+  optional privileged WinTun TUN mode via TsubasaXHelper, rule-sets, policy
+  groups, subscriptions, and real-time telemetry.
+Moniker: tsubasax
+Tags:
+- proxy
+- vpn
+- tunnel
+- sing-box
+- tsubasa
+ReleaseNotesUrl: {{RELEASE_NOTES_URL}}
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0
