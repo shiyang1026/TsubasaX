@@ -1973,6 +1973,18 @@ mod tests {
         }
     }
 
+    fn setup_test_tempdir() -> tempfile::TempDir {
+        // Windows CI service accounts map %TEMP% under C:\Windows\ServiceProfiles,
+        // which validate_install_path intentionally rejects as WINDIR.
+        let workspace_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")));
+        let base = workspace_dir.join("target").join("tmp");
+        must_ok(fs::create_dir_all(&base), "create target/tmp");
+        must_ok(tempfile::tempdir_in(&base), "tempdir_in target/tmp")
+    }
+
     fn write_payload_files(dir: &Path, suffix: &str) {
         must_ok(fs::create_dir_all(dir), "create dir");
         must_ok(
@@ -1995,7 +2007,7 @@ mod tests {
 
     #[test]
     fn in_place_update_replaces_whitelist_and_preserves_portable_data() {
-        let root = must_ok(tempfile::tempdir(), "tempdir");
+        let root = setup_test_tempdir();
         let target = root.path().join("TsubasaX-Portable");
         let payload = root.path().join("update-payload");
 
@@ -2081,7 +2093,7 @@ mod tests {
     fn in_place_update_rolls_back_all_files_when_replace_is_blocked() {
         use std::os::windows::fs::OpenOptionsExt as _;
 
-        let root = must_ok(tempfile::tempdir(), "tempdir");
+        let root = setup_test_tempdir();
         let target = root.path().join("TsubasaX-Locked");
         let payload = root.path().join("payload-v2");
 
@@ -2143,7 +2155,7 @@ mod tests {
 
     #[test]
     fn in_place_update_rejects_missing_app_and_nested_payload() {
-        let root = must_ok(tempfile::tempdir(), "tempdir");
+        let root = setup_test_tempdir();
         let empty_target = root.path().join("EmptyDir");
         must_ok(fs::create_dir_all(&empty_target), "create empty target");
         let payload = root.path().join("payload");
@@ -2178,7 +2190,7 @@ mod tests {
 
     #[test]
     fn update_staging_dir_sits_in_temp_outside_portable_target_and_cleans_up() {
-        let root = must_ok(tempfile::tempdir(), "tempdir");
+        let root = setup_test_tempdir();
         let target = root.path().join("TsubasaX-Portable");
         write_payload_files(&target, "v1");
         must_ok(fs::write(target.join(".portable"), b"1"), "write .portable");
