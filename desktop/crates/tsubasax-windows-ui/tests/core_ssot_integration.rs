@@ -22,6 +22,18 @@ static COMPILED_CORE_BIN: OnceLock<PathBuf> = OnceLock::new();
 
 fn build_real_tsubasax_core_binary() -> &'static Path {
     COMPILED_CORE_BIN.get_or_init(|| {
+        if let Some(prebuilt) = std::env::var_os("TSUBASAX_TEST_CORE_BINARY") {
+            let path = PathBuf::from(prebuilt);
+            if !path.as_os_str().is_empty() {
+                assert!(
+                    path.is_file(),
+                    "TSUBASAX_TEST_CORE_BINARY does not exist: {}",
+                    path.display()
+                );
+                return path;
+            }
+        }
+
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let Some(repo_root) = manifest_dir.ancestors().nth(3) else {
             panic!("failed to resolve repository root from CARGO_MANIFEST_DIR");
@@ -35,10 +47,12 @@ fn build_real_tsubasax_core_binary() -> &'static Path {
 
         let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("core-ssot-e2e");
         assert!(std::fs::create_dir_all(&out_dir).is_ok());
+        // Scope fallback output by PID so parallel `cargo nextest` test processes never race on one file.
+        let pid = std::process::id();
         let bin_name = if cfg!(windows) {
-            "tsubasax-core-e2e.exe"
+            format!("tsubasax-core-e2e-{pid}.exe")
         } else {
-            "tsubasax-core-e2e"
+            format!("tsubasax-core-e2e-{pid}")
         };
         let bin_path = out_dir.join(bin_name);
 

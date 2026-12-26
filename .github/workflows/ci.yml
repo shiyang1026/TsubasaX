@@ -608,6 +608,15 @@ jobs:
         working-directory: desktop
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Prebuild tsubasax-core for Windows SSOT integration tests
+        working-directory: core
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outBin = Join-Path $env:RUNNER_TEMP 'tsubasax-core-e2e.exe'
+          go build -tags with_tsubasa,with_clash_api,with_gvisor,with_quic -o $outBin ./cmd/tsubasax-core
+          "TSUBASAX_TEST_CORE_BINARY=$outBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Run nextest
         working-directory: desktop
         run: cargo nextest run --workspace
