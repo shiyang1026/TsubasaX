@@ -14,4 +14,7 @@ require (
 
 require github.com/lmittmann/tint v1.2.1 // indirect
 
-replace github.com/shiyang1026/TsubasaX/pkg/logging => ../pkg/logging
+replace (
+	github.com/anytls/sing-anytls => ../third_party/sing-anytls
+	github.com/shiyang1026/TsubasaX/pkg/logging => ../pkg/logging
+)

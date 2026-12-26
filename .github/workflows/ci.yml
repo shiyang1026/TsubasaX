@@ -43,12 +43,14 @@ jobs:
               - 'pkg/**'
               - 'core/**'
               - 'server/**'
+              - 'third_party/**'
               - 'deploy/**'
               - '.github/workflows/ci.yml'
             core_mobile:
               - 'go.work'
               - 'pkg/logging/**'
               - 'core/**'
+              - 'third_party/**'
               - '.github/workflows/ci.yml'
             desktop:
               - 'desktop/**'
@@ -105,6 +107,7 @@ jobs:
           cache: ${{ runner.environment != 'self-hosted' }}
           cache-dependency-path: |
             pkg/logging/go.sum
+            third_party/sing-anytls/go.sum
             core/go.sum
             server/go.sum
 
@@ -165,6 +168,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          go test -race -count=1 ./third_party/sing-anytls/...
           go test -race -count=1 ./pkg/logging/... ./server/...
           go test -race -count=1 -tags "$CORE_TAGS" -ldflags "$CORE_LDFLAGS" ./core/...
           go test -count=1 -tags "${CORE_TAGS},with_low_memory" -ldflags "$CORE_LDFLAGS" ./core/...

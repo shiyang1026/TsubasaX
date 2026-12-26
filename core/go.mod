@@ -82,4 +82,7 @@ require (
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 )
 
-replace github.com/shiyang1026/TsubasaX/pkg/logging => ../pkg/logging
+replace (
+	github.com/anytls/sing-anytls => ../third_party/sing-anytls
+	github.com/shiyang1026/TsubasaX/pkg/logging => ../pkg/logging
+)

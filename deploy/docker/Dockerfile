@@ -13,6 +13,7 @@ ARG BUILD_COMMIT
 
 WORKDIR /src
 COPY pkg/logging ./pkg/logging
+COPY third_party/sing-anytls ./third_party/sing-anytls
 COPY server ./server
 
 WORKDIR /src/server

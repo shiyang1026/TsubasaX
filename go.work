@@ -4,4 +4,5 @@ use (
 	./core
 	./pkg/logging
 	./server
+	./third_party/sing-anytls
 )
