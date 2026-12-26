@@ -347,6 +347,10 @@ jobs:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 25
     env:
+      GO_VERSION: '1.27.5'
+      JAVA_VERSION: '17'
+      ANDROID_API_LEVEL: '26'
+      ANDROID_NDK_VERSION: r28
       GOMOBILE_VERSION: v0.1.13
     steps:
       - uses: actions/checkout@v7
@@ -355,88 +359,28 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.5'
+          go-version: ${{ env.GO_VERSION }}
           cache: ${{ runner.environment != 'self-hosted' }}
           cache-dependency-path: |
             pkg/logging/go.sum
             core/go.sum
 
-      - name: Detect preinstalled JDK 17 and Android SDK/NDK
-        id: detect_android
-        shell: bash
-        run: |
-          set -euo pipefail
-          has_jdk17=false
-          if command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1; then
-            java_ver="$(java -version 2>&1 || true)"
-            javac_ver="$(javac -version 2>&1 || true)"
-            if grep -q 'version "17\.' <<< "$java_ver" && grep -q ' 17\.' <<< "$javac_ver"; then
-              has_jdk17=true
-            fi
-          fi
-
-          sdk_path=""
-          for candidate in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk" "/opt/android-sdk"; do
-            if [ -z "$candidate" ] || [ ! -d "$candidate/platforms" ]; then
-              continue
-            fi
-            for jar in "$candidate"/platforms/android-*/android.jar; do
-              if [ ! -f "$jar" ]; then
-                continue
-              fi
-              api_dir="$(basename "$(dirname "$jar")")"
-              api_num="${api_dir#android-}"
-              if [[ "$api_num" =~ ^[0-9]+$ ]] && [ "$api_num" -ge 26 ]; then
-                sdk_path="$candidate"
-                break 2
-              fi
-            done
-          done
-
-          ndk_path=""
-          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -f "${ANDROID_NDK_HOME}/source.properties" ]; then
-            ndk_path="$ANDROID_NDK_HOME"
-          elif [ -n "$sdk_path" ] && [ -d "$sdk_path/ndk" ]; then
-            for props in "$sdk_path"/ndk/*/source.properties; do
-              if [ -f "$props" ]; then
-                ndk_path="$(dirname "$props")"
-                break
-              fi
-            done
-          fi
-
-          if [ -n "$sdk_path" ]; then
-            printf 'ANDROID_HOME=%s\n' "$sdk_path" >> "$GITHUB_ENV"
-          fi
-          if [ -n "$ndk_path" ]; then
-            printf 'ANDROID_NDK_HOME=%s\n' "$ndk_path" >> "$GITHUB_ENV"
-          fi
-
-          {
-            printf 'has_jdk17=%s\n' "$has_jdk17"
-            printf 'sdk_path=%s\n' "$sdk_path"
-            printf 'ndk_path=%s\n' "$ndk_path"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Setup OpenJDK 17
-        if: steps.detect_android.outputs.has_jdk17 != 'true'
+      - name: Setup OpenJDK
         uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: ${{ env.JAVA_VERSION }}
 
       - name: Setup Android SDK
-        if: steps.detect_android.outputs.sdk_path == ''
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platforms;android-26'
+          packages: platforms;android-${{ env.ANDROID_API_LEVEL }}
 
       - name: Setup Android NDK
         id: setup_ndk
-        if: steps.detect_android.outputs.ndk_path == ''
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: r28
+          ndk-version: ${{ env.ANDROID_NDK_VERSION }}
           link-to-sdk: false
 
       - name: Configure isolated caches and gomobile on Linux
@@ -475,17 +419,69 @@ jobs:
           fi
           printf '%s\n' "$gm_bin" >> "$GITHUB_PATH"
 
-      - name: Build and verify libtsubasax.aar
+      - name: Build and verify libtsubasax.aar (including 16 KB ELF alignment)
         shell: bash
         run: |
           set -euo pipefail
           short_sha="${GITHUB_SHA:0:7}"
           (cd core && go run ./cmd/build-libtsubasax -target android -platform android -version "${short_sha:-dev}")
           test -s core/dist/libtsubasax.aar
+
           aar_entries="$(unzip -Z1 core/dist/libtsubasax.aar)"
-          for expected in AndroidManifest.xml classes.jar jni/arm64-v8a/libtsubasax.so jni/armeabi-v7a/libtsubasax.so jni/x86_64/libtsubasax.so; do
-            grep -Fxq "$expected" <<< "$aar_entries"
-          done
+          grep -Fxq 'AndroidManifest.xml' <<< "$aar_entries"
+          grep -Fxq 'classes.jar' <<< "$aar_entries"
+          grep -Eq '^jni/arm64-v8a/[^/]+\.so$' <<< "$aar_entries"
+
+          readelf_cmd=()
+          if [ -n "${ANDROID_NDK_HOME:-}" ]; then
+            ndk_readelf="$(find "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt" -maxdepth 3 -type f -name llvm-readelf -executable -print -quit 2>/dev/null || true)"
+            if [ -n "$ndk_readelf" ]; then
+              readelf_cmd=("$ndk_readelf" --program-headers)
+            fi
+          fi
+          if [ "${#readelf_cmd[@]}" -eq 0 ] && command -v llvm-readelf >/dev/null 2>&1; then
+            readelf_cmd=(llvm-readelf --program-headers)
+          elif [ "${#readelf_cmd[@]}" -eq 0 ] && command -v readelf >/dev/null 2>&1; then
+            readelf_cmd=(readelf -lW)
+          elif [ "${#readelf_cmd[@]}" -eq 0 ]; then
+            echo "Neither llvm-readelf nor readelf is available to verify 16 KB ELF alignment." >&2
+            exit 1
+          fi
+
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "${verify_dir:-}"' EXIT
+          checked_64bit=0
+          while IFS= read -r entry; do
+            [ -z "$entry" ] && continue
+            checked_64bit=$((checked_64bit + 1))
+            so_path="${verify_dir}/target.so"
+            unzip -p core/dist/libtsubasax.aar "$entry" > "$so_path"
+            test -s "$so_path"
+            phdrs="$("${readelf_cmd[@]}" "$so_path")"
+            load_count=0
+            while IFS= read -r align; do
+              [ -z "$align" ] && continue
+              load_count=$((load_count + 1))
+              if [[ ! "$align" =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ ]]; then
+                echo "Unexpected ELF LOAD alignment '${align}' in ${entry}" >&2
+                exit 1
+              fi
+              align_dec=$((align))
+              if [ "$align_dec" -lt 16384 ] || [ $((align_dec % 16384)) -ne 0 ]; then
+                echo "FAIL: ${entry} LOAD segment alignment is ${align} (${align_dec} bytes), expected 16 KB (0x4000) alignment." >&2
+                exit 1
+              fi
+            done < <(awk '$1 == "LOAD" { print $NF }' <<< "$phdrs")
+            if [ "$load_count" -eq 0 ]; then
+              echo "FAIL: no ELF LOAD segments found in ${entry}" >&2
+              exit 1
+            fi
+            echo "Verified 16 KB ELF alignment for ${entry} (${load_count} LOAD segments)"
+          done < <(grep -E '^jni/(arm64-v8a|x86_64)/[^/]+\.so$' <<< "$aar_entries")
+          if [ "$checked_64bit" -eq 0 ]; then
+            echo "FAIL: no 64-bit native libraries found in core/dist/libtsubasax.aar" >&2
+            exit 1
+          fi
 
   rust-check-linux:
     name: Rust check (linux-x64)
@@ -862,27 +858,43 @@ jobs:
           test -f "${app_bundle}/Contents/Resources/PrivacyInfo.xcprivacy"
 
   android-check:
-    name: Android Kotlin checks
+    name: Android Kotlin checks and Debug APK build
     needs: scope
     if: needs.scope.outputs.android == 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
     timeout-minutes: 20
+    env:
+      JAVA_VERSION: '17'
+      ANDROID_API_LEVEL: '36'
     steps:
       - uses: actions/checkout@v7
         with:
           sparse-checkout: android
           persist-credentials: false
 
-      - name: Run Gradle format, lint and tests when Android project is initialized
+      - name: Setup OpenJDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platforms;android-${{ env.ANDROID_API_LEVEL }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-cleanup: on-success
+
+      - name: Run Gradle format, lint, unit tests and Debug APK build
+        working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f android/gradlew ]; then
-            chmod +x android/gradlew
-            (cd android && ./gradlew spotlessCheck detekt test --no-daemon --console=plain)
-          else
-            echo "Android Gradle project not yet initialized; skipping until #14."
-          fi
+          chmod +x gradlew
+          ./gradlew spotlessCheck detekt :core-model:test testDebugUnitTest assembleDebug --parallel --build-cache --no-daemon --console=plain
 
   ci-result:
     name: CI result

@@ -2,10 +2,11 @@
 # TsubasaX — Orthogonal Monorepo Makefile
 #
 # Axes:
-#   1. Scope      : core | desktop | apple | server | pkg | deploy | dev
+#   1. Scope      : core | desktop | apple | android | server | pkg | deploy | dev
 #   2. Lifecycle  : fmt | fmt-check | lint | test | build | check | clean
 #   3. Parameters : PROFILE=debug|release, PLATFORM=<os/arch>, VERSION=dev,
 #                   IOS_PLATFORMS=ios,iossimulator, IOS_DEST=<xcodebuild dest>,
+#                   ANDROID_PLATFORMS=android/arm64|android,
 #                   DEVICE=<devicectl id>, DEV_DIR=.dev-run, LOG_LEVEL=info
 # ==============================================================================
 
@@ -42,10 +43,11 @@ CONTROL_ADDR  ?= 127.0.0.1:8080
 CONTROL_TOKEN ?= dev-admin-token
 ARGS          ?=
 
-IOS_PLATFORMS ?= ios,iossimulator
-IOS_DEST      ?= generic/platform=iOS Simulator
-IOS_BUNDLE_ID ?= io.github.shiyang1026.tsubasax.ios
-DEVICE        ?=
+IOS_PLATFORMS     ?= ios,iossimulator
+IOS_DEST          ?= generic/platform=iOS Simulator
+IOS_BUNDLE_ID     ?= io.github.shiyang1026.tsubasax.ios
+ANDROID_PLATFORMS ?= android/arm64
+DEVICE            ?=
 
 GO            ?= go
 GOFMT         ?= gofmt
@@ -56,16 +58,20 @@ SWIFTFORMAT   ?= swiftformat
 SWIFTLINT     ?= swiftlint
 XCODEGEN      ?= xcodegen
 XCODEBUILD    ?= xcodebuild
+GRADLEW       ?= ./gradlew
+GRADLE_ARGS   ?= --no-daemon --console=plain
 NEXTEST       ?= $(shell $(CARGO) nextest --version >/dev/null 2>&1 && echo 1 || echo 0)
 
 ifeq ($(PROFILE),release)
   CARGO_PROFILE_FLAG := --release
   CARGO_TARGET_DIR   := desktop/target/release
   XCODE_CONFIG       := Release
+  ANDROID_BUILD_TASK := assembleRelease
 else
   CARGO_PROFILE_FLAG :=
   CARGO_TARGET_DIR   := desktop/target/debug
   XCODE_CONFIG       := Debug
+  ANDROID_BUILD_TASK := assembleDebug
 endif
 
 CORE_BIN_PATH    := core/dist/tsubasax-core-$(HOST_OS)-$(HOST_ARCH)$(EXE)
@@ -112,7 +118,7 @@ clean: core/clean desktop/clean server/clean $(APPLE_CLEAN_TARGET) dev/clean ## 
 
 ##@ Proxy Core (core/)
 
-.PHONY: core/fmt core/fmt-check core/lint core/test core/build core/build-ios core/clean
+.PHONY: core/fmt core/fmt-check core/lint core/test core/build core/build-ios core/build-android core/clean
 core/fmt: ## Format Go sources in core/
 	cd core && $(GOFMT) -w .
 
@@ -130,6 +136,9 @@ core/build: ## Build tsubasax-core binary for PLATFORM (default: host)
 
 core/build-ios: ## Build iOS libtsubasax.xcframework (IOS_PLATFORMS=ios,iossimulator|ios)
 	cd core && $(GO) run ./cmd/build-libtsubasax -target ios -platform $(IOS_PLATFORMS) -version $(VERSION)
+
+core/build-android: ## Build Android libtsubasax.aar (ANDROID_PLATFORMS=android/arm64|android)
+	cd core && $(GO) run ./cmd/build-libtsubasax -target android -platform $(ANDROID_PLATFORMS) -version $(VERSION)
 
 core/clean: ## Remove core/dist build artifacts
 	rm -rf core/dist
@@ -215,6 +224,27 @@ apple/run: ## Install and launch built iOS .app on device (requires DEVICE=<id>)
 
 apple/clean: ## Remove apple SwiftPM, XcodeGen, and DerivedData outputs
 	rm -rf apple/.build apple/TsubasaX.xcodeproj apple/TsubasaXMac.xcodeproj "$(IOS_DERIVED_DIR)" "$(MAC_DERIVED_DIR)"
+
+##@ Android Client (android/)
+
+.PHONY: android/fmt android/fmt-check android/lint android/test android/build android/clean
+android/fmt: ## Format Kotlin and Gradle sources in android/
+	cd android && $(GRADLEW) spotlessApply $(GRADLE_ARGS)
+
+android/fmt-check: ## Check Kotlin and Gradle formatting in android/
+	cd android && $(GRADLEW) spotlessCheck $(GRADLE_ARGS)
+
+android/lint: ## Run Detekt static analysis in android/
+	cd android && $(GRADLEW) detekt $(GRADLE_ARGS)
+
+android/test: ## Run Android JVM and debug unit tests in android/
+	cd android && $(GRADLEW) :core-model:test testDebugUnitTest $(GRADLE_ARGS)
+
+android/build: ## Build Android APK in android/ (PROFILE=debug|release)
+	cd android && $(GRADLEW) $(ANDROID_BUILD_TASK) $(GRADLE_ARGS)
+
+android/clean: ## Clean Gradle build outputs in android/
+	cd android && $(GRADLEW) clean $(GRADLE_ARGS)
 
 ##@ Control Plane & Node CLI (server/)
 
