@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	boxlog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	tun "github.com/sagernet/sing-tun"
@@ -148,13 +149,38 @@ func parseConfigLogPolicy(configContent string) (boxlog.Level, bool) {
 	return level, false
 }
 
-// WriteMessage filters by configured log.level in Go before crossing CGo into Swift/Java,
-// because sing-box observable logger delivers all levels unfiltered to PlatformWriter.
+// WriteMessage filters by configured log.level and strips ANSI CSI color escapes in Go before
+// crossing CGo into Swift/Java, because sing-box's observable logger delivers all levels unfiltered
+// and its platformFormatter emits ANSI escapes unconditionally regardless of LogOptions.DisableColor.
 func (w *platformLogWriter) WriteMessage(level boxlog.Level, message string) {
 	if w.disabled || level > w.maxLevel {
 		return
 	}
-	w.iif.WriteLog(int32(level), message)
+	w.iif.WriteLog(int32(level), stripANSIEscapes(message))
+}
+
+func stripANSIEscapes(s string) string {
+	if strings.IndexByte(s, '\x1b') < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+				j++
+			}
+			if j < len(s) {
+				j++
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
 }
 
 var (
@@ -364,8 +390,26 @@ func (p *platformAdapter) RequestPermissionForWIFIState() error { return nil }
 func (p *platformAdapter) ReadWIFIState(context.Context) adapter.WIFIState {
 	return adapter.WIFIState{}
 }
-func (p *platformAdapter) UsePlatformConnectionOwnerFinder() bool { return false }
+
+// sing-box unconditionally enables needFindProcess on Android whenever PlatformInterface is present
+// and falls back to Linux NETLINK_SOCK_DIAG (rejected by Android 10+ SELinux) if this returns false;
+// returning an empty owner with UserId=-1 avoids netlink EACCES spam on every connection.
+func (p *platformAdapter) UsePlatformConnectionOwnerFinder() bool {
+	return platformConnectionOwnerFinderEnabled(C.IsAndroid)
+}
+
 func (p *platformAdapter) FindConnectionOwner(*adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
+	return platformConnectionOwner(C.IsAndroid)
+}
+
+func platformConnectionOwnerFinderEnabled(isAndroid bool) bool {
+	return isAndroid
+}
+
+func platformConnectionOwner(isAndroid bool) (*adapter.ConnectionOwner, error) {
+	if isAndroid {
+		return &adapter.ConnectionOwner{UserId: -1}, nil
+	}
 	return nil, os.ErrInvalid
 }
 func (p *platformAdapter) UsePlatformWIFIMonitor() bool  { return false }

@@ -42,24 +42,26 @@ const (
 	ModeGlobal OutboundMode = "Global"
 	ModeDirect OutboundMode = "Direct"
 
-	DNSProtocolDoH             RemoteDNSProtocol = "doh"
-	DNSProtocolDoT             RemoteDNSProtocol = "dot"
-	DNSProtocolDoQ             RemoteDNSProtocol = "doq"
-	DirectDNSDoH               DirectDNSProtocol = "doh"
-	DirectDNSDoT               DirectDNSProtocol = "dot"
-	DirectDNSUDP               DirectDNSProtocol = "udp"
-	DirectDNSLocal             DirectDNSProtocol = "local"
-	DefaultURLTest             string            = "https://www.gstatic.com/generate_204"
-	DefaultFakeIPv4            string            = "198.18.0.0/15"
-	DefaultFakeIPv6            string            = "fc00::/18"
-	DefaultFakeIPTTL           uint32            = 1
-	DefaultTUNIPv4             string            = "172.19.0.1/30"
-	DefaultTUNIPv6             string            = "fdfe:dcba:9876::1/126"
-	DefaultMixedHost           string            = "127.0.0.1"
-	DefaultMixedPort           uint16            = 7890
-	DefaultIOSTUNMTU           uint32            = 4064
-	DefaultIOSDNSCacheCapacity uint32            = 1024
-	ServiceOOMKiller           string            = "oom-killer"
+	DNSProtocolDoH                 RemoteDNSProtocol = "doh"
+	DNSProtocolDoT                 RemoteDNSProtocol = "dot"
+	DNSProtocolDoQ                 RemoteDNSProtocol = "doq"
+	DirectDNSDoH                   DirectDNSProtocol = "doh"
+	DirectDNSDoT                   DirectDNSProtocol = "dot"
+	DirectDNSUDP                   DirectDNSProtocol = "udp"
+	DirectDNSLocal                 DirectDNSProtocol = "local"
+	DefaultURLTest                 string            = "https://www.gstatic.com/generate_204"
+	DefaultFakeIPv4                string            = "198.18.0.0/15"
+	DefaultFakeIPv6                string            = "fc00::/18"
+	DefaultFakeIPTTL               uint32            = 1
+	DefaultTUNIPv4                 string            = "172.19.0.1/30"
+	DefaultTUNIPv6                 string            = "fdfe:dcba:9876::1/126"
+	DefaultMixedHost               string            = "127.0.0.1"
+	DefaultMixedPort               uint16            = 7890
+	DefaultIOSTUNMTU               uint32            = 4064
+	DefaultAndroidTUNMTU           uint32            = 1500
+	DefaultIOSDNSCacheCapacity     uint32            = 1024
+	DefaultAndroidDNSCacheCapacity uint32            = 2048
+	ServiceOOMKiller               string            = "oom-killer"
 )
 
 const (
@@ -337,6 +339,9 @@ func buildInbounds(platform Platform, mode InboundMode, cfg Config) ([]map[strin
 			if platform == PlatformDesktop {
 				stack = "mixed"
 			} else {
+				// On Android non-root VpnService, excluding the app's own UID blocks system/mixed TCP
+				// SYN-ACK writeback into tun0, while sing-tun GVisor.Start() sets isLocalStack=true
+				// (32 KiB default / 128 KiB max TCP buffers).
 				stack = "gvisor"
 			}
 		}
@@ -364,6 +369,8 @@ func buildInbounds(platform Platform, mode InboundMode, cfg Config) ([]map[strin
 			tunInbound["mtu"] = cfg.TUN.MTU
 		} else if platform == PlatformIOS {
 			tunInbound["mtu"] = DefaultIOSTUNMTU
+		} else if platform == PlatformAndroid {
+			tunInbound["mtu"] = DefaultAndroidTUNMTU
 		}
 		if len(cfg.TUN.IncludePackage) > 0 {
 			tunInbound["include_package"] = cfg.TUN.IncludePackage
@@ -813,7 +820,7 @@ func buildAnyTLSOutboundFromTsubasa(tag, rawServer, password string, obj map[str
 	}
 
 	minIdle := 1
-	if platform == PlatformIOS {
+	if platform == PlatformIOS || platform == PlatformAndroid {
 		minIdle = 0
 	}
 	return map[string]any{
@@ -1050,23 +1057,37 @@ func buildDNS(platform Platform, cfg Config, ruleSetTags map[string]struct{}) (m
 		"strategy":        strategy,
 		"reverse_mapping": true,
 	}
-	if platform == PlatformIOS {
+	switch platform {
+	case PlatformIOS:
 		dnsDoc["cache_capacity"] = DefaultIOSDNSCacheCapacity
+	case PlatformAndroid:
+		dnsDoc["cache_capacity"] = DefaultAndroidDNSCacheCapacity
 	}
 	return dnsDoc, localDNSTag, nil
 }
 
 func buildServices(platform Platform) []map[string]any {
-	if platform != PlatformIOS {
+	switch platform {
+	case PlatformIOS:
+		return []map[string]any{
+			{
+				"type":          C.TypeOOMKiller,
+				"tag":           ServiceOOMKiller,
+				"memory_limit":  "50MB",
+				"safety_margin": "8MB",
+			},
+		}
+	case PlatformAndroid:
+		return []map[string]any{
+			{
+				"type":          C.TypeOOMKiller,
+				"tag":           ServiceOOMKiller,
+				"memory_limit":  strconv.Itoa(DefaultAndroidOOMMemoryLimitMB) + "MB",
+				"safety_margin": strconv.Itoa(DefaultAndroidOOMSafetyMarginMB) + "MB",
+			},
+		}
+	default:
 		return nil
-	}
-	return []map[string]any{
-		{
-			"type":          C.TypeOOMKiller,
-			"tag":           ServiceOOMKiller,
-			"memory_limit":  "50MB",
-			"safety_margin": "8MB",
-		},
 	}
 }
 
@@ -1345,8 +1366,13 @@ func buildRoute(
 		"final":                   GroupDefault,
 		"default_domain_resolver": DNSServerBootstrap,
 	}
-	if platform == PlatformDesktop {
+	switch platform {
+	case PlatformDesktop:
 		route["find_process"] = true
+		route["auto_detect_interface"] = true
+	case PlatformAndroid:
+		// sing-box DefaultDialer only attaches PlatformInterface.AutoDetectInterfaceControl
+		// (Android VpnService.protect) when route.auto_detect_interface is enabled.
 		route["auto_detect_interface"] = true
 	}
 	if len(cfg.RuleSets) > 0 {

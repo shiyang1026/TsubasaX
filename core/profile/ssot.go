@@ -25,10 +25,13 @@ const (
 	AppPlatformDesktop = "desktop"
 	AppPlatformAndroid = "android"
 
-	DefaultIOSConservativeTUNMTU uint32 = 1280
-	DefaultDesktopTUNMTU         uint32 = 1500
-	DefaultOOMMemoryLimitMB      int    = 50
-	DefaultOOMSafetyMarginMB     int    = 5
+	DefaultIOSConservativeTUNMTU     uint32 = 1280
+	DefaultAndroidConservativeTUNMTU uint32 = 1280
+	DefaultDesktopTUNMTU             uint32 = 1500
+	DefaultOOMMemoryLimitMB          int    = 50
+	DefaultOOMSafetyMarginMB         int    = 5
+	DefaultAndroidOOMMemoryLimitMB   int    = 256
+	DefaultAndroidOOMSafetyMarginMB  int    = 32
 )
 
 var (
@@ -44,6 +47,23 @@ var (
 	}
 	defaultMacOSTUNExcludeIPv6 = []string{
 		"fc00::/7",
+		"fe80::/10",
+		"ff00::/8",
+	}
+	// Keep RFC 2544 (198.18.0.0/15) routable so DefaultFakeIPv4 enters TUN on Android.
+	defaultAndroidTUNExcludeIPv4 = []string{
+		"10.0.0.0/8",
+		"100.64.0.0/10",
+		"127.0.0.0/8",
+		"169.254.0.0/16",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"224.0.0.0/4",
+		"255.255.255.255/32",
+	}
+	// Exclude fd00::/8 (LAN ULA) instead of fc00::/7 so DefaultFakeIPv6 (fc00::/18) stays routable into TUN.
+	defaultAndroidTUNExcludeIPv6 = []string{
+		"fd00::/8",
 		"fe80::/10",
 		"ff00::/8",
 	}
@@ -294,8 +314,10 @@ func BuildAppProfile(req AppProfileRequest) (AppProfileResponse, error) {
 	if len(resolvedCustom) > 0 {
 		injectCustomRuleSetRouteRules(routeSection, resolvedCustom)
 	}
-	if corePlatform == PlatformIOS && !req.DNS.EnableIPv6 {
-		// Prepend IPv6 reject before sniff so sing-box PreMatch rejects IPv6 at L3 on iOS.
+	if (corePlatform == PlatformIOS || corePlatform == PlatformAndroid) && !req.DNS.EnableIPv6 {
+		// Prepend IPv6 reject before sniff: iOS always binds a TUN IPv6 address to capture and drop
+		// IPv6 at L3; Android omits TUN IPv6 so VpnService natively blocks AF_INET6 when allowFamily(AF_INET6)
+		// is not called, and this rule provides L3 defense-in-depth for mixed-in or literal IPv6 traffic.
 		existingRules, _ := routeSection["rules"].([]map[string]any)
 		prefixed := make([]map[string]any, 0, len(existingRules)+1)
 		prefixed = append(prefixed, map[string]any{
@@ -575,16 +597,27 @@ func buildAppLog(platform Platform, req AppProfileRequest) map[string]any {
 }
 
 func buildAppServices(platform Platform, req AppProfileRequest) []map[string]any {
-	if platform != PlatformIOS {
+	var defaultLimitMB, defaultMarginMB int
+	switch platform {
+	case PlatformIOS:
+		defaultLimitMB = DefaultOOMMemoryLimitMB
+		defaultMarginMB = DefaultOOMSafetyMarginMB
+	case PlatformAndroid:
+		// On Linux/Android, sing-box oom-killer reads /proc/self/statm VmRSS (which includes
+		// shared ART/Framework pages alongside private Go heap), so the last-resort threshold
+		// sits above idle VmRSS while PSS stays bounded via mixed stack + GOMEMLIMIT.
+		defaultLimitMB = DefaultAndroidOOMMemoryLimitMB
+		defaultMarginMB = DefaultAndroidOOMSafetyMarginMB
+	default:
 		return nil
 	}
 	limitMB := req.OOMMemoryLimitMB
 	if limitMB <= 0 {
-		limitMB = DefaultOOMMemoryLimitMB
+		limitMB = defaultLimitMB
 	}
 	marginMB := req.OOMSafetyMarginMB
 	if marginMB <= 0 {
-		marginMB = DefaultOOMSafetyMarginMB
+		marginMB = defaultMarginMB
 	}
 	return []map[string]any{
 		{
@@ -634,28 +667,34 @@ func buildAppTUNInbound(appPlatform string, req AppProfileRequest) (map[string]a
 	if ipv4 == "" {
 		ipv4 = DefaultTUNIPv4
 	}
-	if _, err := netip.ParsePrefix(ipv4); err != nil {
+	v4Prefix, err := netip.ParsePrefix(ipv4)
+	if err != nil {
 		return nil, fmt.Errorf("invalid tun ipv4 address %q: %w", ipv4, err)
 	}
 	addrs := []string{ipv4}
+	tunPrefixes := []netip.Prefix{v4Prefix}
 
 	ipv6 := strings.TrimSpace(tun.IPv6Address)
 	if appPlatform == AppPlatformIOS {
 		if ipv6 == "" {
 			ipv6 = DefaultTUNIPv6
 		}
-		if _, err := netip.ParsePrefix(ipv6); err != nil {
-			return nil, fmt.Errorf("invalid tun ipv6 address %q: %w", ipv6, err)
+		v6Prefix, v6Err := netip.ParsePrefix(ipv6)
+		if v6Err != nil {
+			return nil, fmt.Errorf("invalid tun ipv6 address %q: %w", ipv6, v6Err)
 		}
 		addrs = append(addrs, ipv6)
+		tunPrefixes = append(tunPrefixes, v6Prefix)
 	} else if req.DNS.EnableIPv6 {
 		if ipv6 == "" {
 			ipv6 = DefaultTUNIPv6
 		}
-		if _, err := netip.ParsePrefix(ipv6); err != nil {
-			return nil, fmt.Errorf("invalid tun ipv6 address %q: %w", ipv6, err)
+		v6Prefix, v6Err := netip.ParsePrefix(ipv6)
+		if v6Err != nil {
+			return nil, fmt.Errorf("invalid tun ipv6 address %q: %w", ipv6, v6Err)
 		}
 		addrs = append(addrs, ipv6)
+		tunPrefixes = append(tunPrefixes, v6Prefix)
 	}
 
 	stack := strings.ToLower(strings.TrimSpace(tun.Stack))
@@ -669,6 +708,9 @@ func buildAppTUNInbound(appPlatform string, req AppProfileRequest) (map[string]a
 		}
 	case AppPlatformAndroid:
 		if stack == "" {
+			// On Android non-root VpnService, addDisallowedApplication(self) excludes the :vpn UID
+			// from VPN policy routing so system/mixed TCP listener SYN-ACK cannot route back to tun0;
+			// sing-tun GVisor.Start() already caps TCP buffers at 32 KiB / 128 KiB via isLocalStack=true.
 			stack = "gvisor"
 		}
 	default:
@@ -717,6 +759,23 @@ func buildAppTUNInbound(appPlatform string, req AppProfileRequest) (map[string]a
 			}
 		}
 		tunInbound["mtu"] = mtu
+	case AppPlatformAndroid:
+		mtu := tun.MTU
+		if mtu == 0 {
+			if tun.ConservativeMTU {
+				mtu = DefaultAndroidConservativeTUNMTU
+			} else {
+				mtu = DefaultAndroidTUNMTU
+			}
+		} else if mtu < 576 {
+			mtu = 576
+		}
+		tunInbound["mtu"] = mtu
+		if len(tun.RouteExcludeAddress) > 0 {
+			tunInbound["route_exclude_address"] = slices.Clone(tun.RouteExcludeAddress)
+		} else {
+			tunInbound["route_exclude_address"] = buildAndroidDefaultTUNExcludes(tunPrefixes, req.DNS)
+		}
 	case AppPlatformMacOS:
 		mtu := tun.MTU
 		if mtu == 0 {
@@ -752,6 +811,78 @@ func buildAppTUNInbound(appPlatform string, req AppProfileRequest) (map[string]a
 		tunInbound["exclude_package"] = slices.Clone(tun.ExcludePackage)
 	}
 	return tunInbound, nil
+}
+
+func subtractPrefix(base, cut netip.Prefix) []netip.Prefix {
+	base = base.Masked()
+	cut = cut.Masked()
+	if !base.Overlaps(cut) {
+		return []netip.Prefix{base}
+	}
+	if cut.Bits() <= base.Bits() {
+		return nil
+	}
+	rawBytes := cut.Addr().AsSlice()
+	out := make([]netip.Prefix, 0, cut.Bits()-base.Bits())
+	for bit := base.Bits(); bit < cut.Bits(); bit++ {
+		sibling := slices.Clone(rawBytes)
+		sibling[bit/8] ^= byte(0x80) >> (bit % 8)
+		addr, ok := netip.AddrFromSlice(sibling)
+		if !ok {
+			continue
+		}
+		out = append(out, netip.PrefixFrom(addr, bit+1).Masked())
+	}
+	return out
+}
+
+// buildAndroidDefaultTUNExcludes builds Android private/LAN route exclusions while carving out
+// active TUN subnets (so TUN address and next-IP DNS hijack stay in GetInet4/6RouteRange and
+// bypass API 33+ excludeRoute) and active FakeIP ranges.
+func buildAndroidDefaultTUNExcludes(tunPrefixes []netip.Prefix, dnsCfg AppDNSInput) []string {
+	rawExcludes := slices.Clone(defaultAndroidTUNExcludeIPv4)
+	if dnsCfg.EnableIPv6 {
+		rawExcludes = append(rawExcludes, defaultAndroidTUNExcludeIPv6...)
+	}
+
+	prefixes := make([]netip.Prefix, 0, len(rawExcludes))
+	for _, raw := range rawExcludes {
+		prefixes = append(prefixes, netip.MustParsePrefix(raw))
+	}
+
+	keepRouted := slices.Clone(tunPrefixes)
+	if !dnsCfg.DisableFakeIP {
+		fakeV4 := strings.TrimSpace(dnsCfg.FakeIPv4Range)
+		if fakeV4 == "" {
+			fakeV4 = DefaultFakeIPv4
+		}
+		if pfx, err := netip.ParsePrefix(fakeV4); err == nil {
+			keepRouted = append(keepRouted, pfx)
+		}
+		if dnsCfg.EnableIPv6 {
+			fakeV6 := strings.TrimSpace(dnsCfg.FakeIPv6Range)
+			if fakeV6 == "" {
+				fakeV6 = DefaultFakeIPv6
+			}
+			if pfx, err := netip.ParsePrefix(fakeV6); err == nil {
+				keepRouted = append(keepRouted, pfx)
+			}
+		}
+	}
+
+	for _, cut := range keepRouted {
+		next := make([]netip.Prefix, 0, len(prefixes))
+		for _, base := range prefixes {
+			next = append(next, subtractPrefix(base, cut)...)
+		}
+		prefixes = next
+	}
+
+	out := make([]string, 0, len(prefixes))
+	for _, pfx := range prefixes {
+		out = append(out, pfx.String())
+	}
+	return out
 }
 
 func buildAppOutbounds(platform Platform, req AppProfileRequest) ([]any, map[string]struct{}, []string, error) {

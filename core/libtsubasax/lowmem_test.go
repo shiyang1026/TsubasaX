@@ -1,6 +1,7 @@
 package libtsubasax
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -28,6 +29,8 @@ func saveAndRestoreFullRuntime(t *testing.T) {
 func TestComputeSoftMemoryLimitBoundaries(t *testing.T) {
 	assert.Equal(t, int64(0), computeSoftMemoryLimit(0, true))
 	assert.Equal(t, int64(26<<20), computeSoftMemoryLimit(50<<20, true))
+	assert.Equal(t, int64(24<<20), computeSoftMemoryLimit(48<<20, true))
+	assert.Equal(t, int64(40<<20), computeSoftMemoryLimit(64<<20, true))
 	assert.Equal(t, int64(40<<20), computeSoftMemoryLimit(50<<20, false))
 	assert.Equal(t, int64(10<<20), computeSoftMemoryLimit(20<<20, true))
 	assert.Equal(t, int64(12<<20), computeSoftMemoryLimit(24<<20, true))
@@ -39,6 +42,30 @@ func TestComputeSoftMemoryLimitBoundaries(t *testing.T) {
 		assert.GreaterOrEqual(t, cur, prev, "soft limit must be monotonic at %d MiB", mb)
 		prev = cur
 	}
+}
+
+func TestParseProcMemoryKiB(t *testing.T) {
+	smapsRollup := []byte("00400000-7fff0000 ---p 00000000 00:00 0 [rollup]\n" +
+		"Rss:              142800 kB\n" +
+		"Pss:               38400 kB\n" +
+		"Pss_Anon:          24576 kB\n")
+	pss, ok := parseProcMemoryKiB(smapsRollup, "Pss:")
+	require.True(t, ok)
+	assert.Equal(t, uint64(38400*1024), pss)
+
+	procStatus := []byte("Name:\ttsubasax:vpn\nVmRSS:\t  142800 kB\nRssAnon:\t   24576 kB\n")
+	anon, ok := parseProcMemoryKiB(procStatus, "RssAnon:")
+	require.True(t, ok)
+	assert.Equal(t, uint64(24576*1024), anon)
+
+	_, ok = parseProcMemoryKiB(procStatus, "Pss:")
+	assert.False(t, ok)
+
+	_, ok = parseProcMemoryKiB([]byte("Pss: not-a-number kB\n"), "Pss:")
+	assert.False(t, ok)
+
+	_, ok = parseProcMemoryKiB(nil, "Pss:")
+	assert.False(t, ok)
 }
 
 func TestSetupAppliesLowMemoryDefaultsAndExplicitOverrides(t *testing.T) {
@@ -184,19 +211,21 @@ func TestEngineInstanceMemoryPressureNotifiesPluginHook(t *testing.T) {
 
 type recordingLogPlatform struct {
 	fakePlatformInterface
-	levels []int32
+	levels   []int32
+	messages []string
 }
 
-func (r *recordingLogPlatform) WriteLog(level int32, _ string) {
+func (r *recordingLogPlatform) WriteLog(level int32, message string) {
 	r.levels = append(r.levels, level)
+	r.messages = append(r.messages, message)
 }
 
 func TestPlatformLogWriterFiltersByConfiguredLevel(t *testing.T) {
 	rec := &recordingLogPlatform{}
 	w := newPlatformLogWriter(rec, `{"log":{"level":"info"}}`)
-	w.WriteMessage(boxlog.LevelError, "err")
+	w.WriteMessage(boxlog.LevelError, "\x1b[31mERROR\x1b[0m err")
 	w.WriteMessage(boxlog.LevelWarn, "warn")
-	w.WriteMessage(boxlog.LevelInfo, "info")
+	w.WriteMessage(boxlog.LevelInfo, "\x1b[36mINFO\x1b[0m[\x1b[38;5;123m0001\x1b[0m] info")
 	w.WriteMessage(boxlog.LevelDebug, "debug-filtered")
 	w.WriteMessage(boxlog.LevelTrace, "trace-filtered")
 	assert.Equal(t, []int32{
@@ -204,6 +233,11 @@ func TestPlatformLogWriterFiltersByConfiguredLevel(t *testing.T) {
 		int32(boxlog.LevelWarn),
 		int32(boxlog.LevelInfo),
 	}, rec.levels)
+	assert.Equal(t, []string{
+		"ERROR err",
+		"warn",
+		"INFO[0001] info",
+	}, rec.messages)
 
 	recDisabled := &recordingLogPlatform{}
 	wDisabled := newPlatformLogWriter(recDisabled, `{"log":{"disabled":true,"level":"debug"}}`)
@@ -230,6 +264,19 @@ func TestPlatformLogWriterFiltersByConfiguredLevel(t *testing.T) {
 	lvlMalformed, disMalformed := parseConfigLogPolicy(`not-json`)
 	assert.Equal(t, boxlog.LevelInfo, lvlMalformed)
 	assert.False(t, disMalformed)
+}
+
+func TestPlatformConnectionOwnerFinderAndroidContract(t *testing.T) {
+	assert.True(t, platformConnectionOwnerFinderEnabled(true))
+	owner, err := platformConnectionOwner(true)
+	require.NoError(t, err)
+	require.NotNil(t, owner)
+	assert.Equal(t, int32(-1), owner.UserId)
+
+	assert.False(t, platformConnectionOwnerFinderEnabled(false))
+	ownerNonAndroid, err := platformConnectionOwner(false)
+	assert.Nil(t, ownerNonAndroid)
+	require.ErrorIs(t, err, os.ErrInvalid)
 }
 
 func BenchmarkMemoryPressureRecovery(b *testing.B) {

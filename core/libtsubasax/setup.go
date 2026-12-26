@@ -7,6 +7,8 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/sagernet/sing-box/service/oomkiller"
@@ -187,7 +189,7 @@ func toEnginePressureLevel(level int32) engine.MemoryPressureLevel {
 }
 
 func FreeOSMemory() {
-	debug.FreeOSMemory()
+	engine.ReclaimOSMemory(0)
 }
 
 func HandleMemoryPressure(level int32) {
@@ -207,7 +209,7 @@ func HandleMemoryPressure(level int32) {
 }
 
 func ReadProcessFootprint() int64 {
-	return clampUint64ToInt64(memory.Total())
+	return clampUint64ToInt64(processFootprintBytes())
 }
 
 func ReadMemoryStats() *MemoryStats {
@@ -219,11 +221,30 @@ func ReadMemoryStats() *MemoryStats {
 		HeapIdle:         clampUint64ToInt64(ms.HeapIdle),
 		HeapReleased:     clampUint64ToInt64(ms.HeapReleased),
 		HeapSys:          clampUint64ToInt64(ms.HeapSys),
-		ProcessFootprint: clampUint64ToInt64(memory.Total()),
+		ProcessFootprint: clampUint64ToInt64(processFootprintBytes()),
 		AvailableMemory:  clampUint64ToInt64(memory.Available()),
 		NumGoroutine:     clampInt32(runtime.NumGoroutine()),
 		GoMaxProcs:       clampInt32(runtime.GOMAXPROCS(0)),
 	}
+}
+
+func parseProcMemoryKiB(content []byte, field string) (uint64, bool) {
+	for line := range strings.SplitSeq(string(content), "\n") {
+		rest, ok := strings.CutPrefix(line, field)
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			return 0, false
+		}
+		kb, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return kb * 1024, true
+	}
+	return 0, false
 }
 
 func clampUint64ToInt64(v uint64) int64 {

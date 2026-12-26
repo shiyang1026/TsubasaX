@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,6 +29,52 @@ var (
 	}
 	mobileBuildTags = append(append([]string(nil), desktopBuildTags...), "with_low_memory")
 )
+
+const androidPageSizeLDFlag = "-Wl,-z,max-page-size=16384"
+
+func mergeAndroidCGOLDFlags(existing string) string {
+	fields := strings.Fields(existing)
+	if slices.Contains(fields, androidPageSizeLDFlag) {
+		return strings.TrimSpace(existing)
+	}
+	if len(fields) == 0 {
+		return androidPageSizeLDFlag
+	}
+	return strings.TrimSpace(existing) + " " + androidPageSizeLDFlag
+}
+
+func buildIOSEnv(baseEnv []string) []string {
+	out := make([]string, 0, len(baseEnv)+1)
+	for _, entry := range baseEnv {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(k, "GOWORK") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, "GOWORK=off")
+}
+
+func buildAndroidEnv(baseEnv []string) []string {
+	out := make([]string, 0, len(baseEnv)+2)
+	var cgoLDFlags string
+	for _, entry := range baseEnv {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(k, "CGO_LDFLAGS") {
+			cgoLDFlags = v
+			continue
+		}
+		if ok && strings.EqualFold(k, "GOWORK") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(
+		out,
+		"CGO_LDFLAGS="+mergeAndroidCGOLDFlags(cgoLDFlags),
+		"GOWORK=off",
+	)
+}
 
 type buildConfig struct {
 	target     string
@@ -213,7 +260,7 @@ func buildIOS(cfg buildConfig) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	// Disable go.work so gomobile generates a self-contained binding go.mod against core/go.mod.
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	cmd.Env = buildIOSEnv(os.Environ())
 	return cmd.Run()
 }
 
@@ -252,7 +299,7 @@ func buildAndroid(cfg buildConfig) error {
 	cmd := exec.Command(gomobileBin, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	// Disable go.work so gomobile generates a self-contained binding go.mod against core/go.mod.
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	// Disable go.work for self-contained gomobile binding and enforce Android 15+ 16 KB ELF LOAD alignment.
+	cmd.Env = buildAndroidEnv(os.Environ())
 	return cmd.Run()
 }

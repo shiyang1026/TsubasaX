@@ -19,6 +19,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	C "github.com/sagernet/sing-box/constant"
 	boxlog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/memory"
 	M "github.com/sagernet/sing/common/metadata"
@@ -132,9 +133,16 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLog
 		idleWakeCh: make(chan struct{}, 1),
 	}
 	if rc.lowMemory {
+		memProvider := memory.Total
+		if C.IsAndroid {
+			// On Android, memory.Total() reads /proc/self/statm VmRSS (inflated by shared
+			// ART/Zygote pages), which would falsely pin uploadPacer at its high brake.
+			// memory.Inuse() tracks Go's retained heap/stack directly against GOMEMLIMIT.
+			memProvider = memory.Inuse
+		}
 		ob.pacer = newUploadPacer(uploadPacerConfig{
 			rttProvider: ob.currentRTT,
-			memProvider: memory.Total,
+			memProvider: memProvider,
 		})
 	}
 	for _, w := range warnings {

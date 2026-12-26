@@ -2,6 +2,7 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -33,4 +34,90 @@ func TestResolveBuildTags(t *testing.T) {
 	withoutPlugin := resolveBuildTags(desktopBuildTags, false)
 	assert.False(t, slices.Contains(withoutPlugin, "with_tsubasa"))
 	assert.Equal(t, len(desktopBuildTags)-1, len(withoutPlugin))
+
+	mobileWithPlugin := resolveBuildTags(mobileBuildTags, true)
+	assert.True(t, slices.Contains(mobileWithPlugin, "with_low_memory"))
+	assert.True(t, slices.Contains(mobileWithPlugin, "with_tsubasa"))
+
+	mobileWithoutPlugin := resolveBuildTags(mobileBuildTags, false)
+	assert.True(t, slices.Contains(mobileWithoutPlugin, "with_low_memory"))
+	assert.False(t, slices.Contains(mobileWithoutPlugin, "with_tsubasa"))
+	assert.Equal(t, len(mobileBuildTags)-1, len(mobileWithoutPlugin))
+}
+
+func TestBuildAndroidEnvCGOLDFlags(t *testing.T) {
+	findEnv := func(env []string, key string) (string, int) {
+		var val string
+		count := 0
+		for _, entry := range env {
+			k, v, ok := strings.Cut(entry, "=")
+			if ok && strings.EqualFold(k, key) {
+				val = v
+				count++
+			}
+		}
+		return val, count
+	}
+
+	cases := []struct {
+		name           string
+		baseEnv        []string
+		wantCGOLDFlags string
+	}{
+		{
+			name:           "absent CGO_LDFLAGS injects 16KB page size flag",
+			baseEnv:        []string{"PATH=/usr/bin"},
+			wantCGOLDFlags: androidPageSizeLDFlag,
+		},
+		{
+			name:           "empty or whitespace CGO_LDFLAGS injects cleanly without leading space",
+			baseEnv:        []string{"CGO_LDFLAGS=   "},
+			wantCGOLDFlags: androidPageSizeLDFlag,
+		},
+		{
+			name:           "existing CGO_LDFLAGS preserves flags and appends 16KB alignment",
+			baseEnv:        []string{"CGO_LDFLAGS=-Wl,--as-needed -L/opt/lib"},
+			wantCGOLDFlags: "-Wl,--as-needed -L/opt/lib " + androidPageSizeLDFlag,
+		},
+		{
+			name:           "already present 16KB flag is not duplicated",
+			baseEnv:        []string{"CGO_LDFLAGS=-Wl,--as-needed " + androidPageSizeLDFlag + " -Wl,--gc-sections"},
+			wantCGOLDFlags: "-Wl,--as-needed " + androidPageSizeLDFlag + " -Wl,--gc-sections",
+		},
+		{
+			name:           "case-insensitive duplicate key on Windows is normalized",
+			baseEnv:        []string{"cgo_ldflags=-Wl,--as-needed", "GOWORK=auto"},
+			wantCGOLDFlags: "-Wl,--as-needed " + androidPageSizeLDFlag,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origCopy := slices.Clone(tc.baseEnv)
+			got := buildAndroidEnv(tc.baseEnv)
+			assert.Equal(t, origCopy, tc.baseEnv, "must not mutate caller environment slice")
+
+			gotLD, ldCount := findEnv(got, "CGO_LDFLAGS")
+			assert.Equal(t, 1, ldCount)
+			assert.Equal(t, tc.wantCGOLDFlags, gotLD)
+
+			gotWork, workCount := findEnv(got, "GOWORK")
+			assert.Equal(t, 1, workCount)
+			assert.Equal(t, "off", gotWork)
+		})
+	}
+
+	t.Run("iOS env sets GOWORK=off without injecting Android ELF page-size flag", func(t *testing.T) {
+		base := []string{"PATH=/usr/bin", "GOWORK=auto"}
+		got := buildIOSEnv(base)
+		gotWork, workCount := findEnv(got, "GOWORK")
+		assert.Equal(t, 1, workCount)
+		assert.Equal(t, "off", gotWork)
+
+		_, ldCount := findEnv(got, "CGO_LDFLAGS")
+		assert.Equal(t, 0, ldCount)
+		for _, entry := range got {
+			assert.NotContains(t, entry, androidPageSizeLDFlag)
+		}
+	})
 }

@@ -919,3 +919,59 @@ func TestProfileFallbackTimeoutAndAlsoValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestProfileAndroidRouteAndTUNContract(t *testing.T) {
+	_, err := profile.Build(profile.Config{
+		Platform:    profile.PlatformAndroid,
+		InboundMode: profile.InboundTUN,
+		UserRules: []profile.UserRule{
+			{ProcessName: []string{"com.example.app"}, Outbound: profile.OutboundDirect},
+		},
+	})
+	require.ErrorIs(t, err, profile.ErrUnsupportedProcessRule)
+
+	raw, err := profile.Build(profile.Config{
+		Platform:     profile.PlatformAndroid,
+		InboundMode:  profile.InboundTUN,
+		OutboundMode: profile.ModeRule,
+		Nodes:        []profile.NodeOutbound{testDirectNode("hk-01")},
+		TUN: profile.TUNConfig{
+			AutoRoute:      true,
+			StrictRoute:    true,
+			ExcludePackage: []string{"io.github.shiyang1026.tsubasax"},
+		},
+		LogDisabled: true,
+	})
+	require.NoError(t, err)
+
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc))
+
+	inbounds := doc["inbounds"].([]any)
+	require.Len(t, inbounds, 1)
+	tunIn := inbounds[0].(map[string]any)
+	assert.Equal(t, "gvisor", tunIn["stack"])
+	assert.Equal(t, float64(profile.DefaultAndroidTUNMTU), tunIn["mtu"])
+	assert.Equal(t, []any{"io.github.shiyang1026.tsubasax"}, tunIn["exclude_package"])
+
+	dnsDoc := doc["dns"].(map[string]any)
+	assert.Equal(t, float64(profile.DefaultAndroidDNSCacheCapacity), dnsDoc["cache_capacity"])
+
+	services := doc["services"].([]any)
+	require.Len(t, services, 1)
+	oomSvc := services[0].(map[string]any)
+	assert.Equal(t, "oom-killer", oomSvc["type"])
+	assert.Equal(t, profile.ServiceOOMKiller, oomSvc["tag"])
+	assert.Equal(t, "256MB", oomSvc["memory_limit"])
+	assert.Equal(t, "32MB", oomSvc["safety_margin"])
+
+	routeDoc := doc["route"].(map[string]any)
+	assert.Equal(t, true, routeDoc["auto_detect_interface"], "Android must enable auto_detect_interface so sing-box DefaultDialer invokes VpnService.protect")
+	assert.Nil(t, routeDoc["find_process"], "Android does not enable find_process")
+
+	require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+		ConfigJSON: raw,
+		WorkingDir: t.TempDir(),
+		TempDir:    t.TempDir(),
+	}))
+}

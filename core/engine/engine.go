@@ -298,6 +298,12 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode config: %w", err)
 	}
+	if opts.PlatformLogWriter != nil {
+		if parsed.Log == nil {
+			parsed.Log = &option.LogOptions{}
+		}
+		parsed.Log.DisableColor = true
+	}
 
 	runCtx, cancel := context.WithCancel(regCtx)
 	runCtx = service.ContextWithDefaultRegistry(runCtx)

@@ -5,10 +5,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 
+	tun "github.com/sagernet/sing-tun"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -443,4 +445,242 @@ func TestBuildAppProfileProtocolTuningAndCustomRuleSets(t *testing.T) {
 		TempDir:              t.TempDir(),
 		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
 	}))
+}
+
+func TestBuildAppProfileAndroidContract(t *testing.T) {
+	const pskHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	// Process rule on Android must fail.
+	_, err := profile.BuildAppProfile(profile.AppProfileRequest{
+		Platform: profile.AppPlatformAndroid,
+		Nodes: []profile.AppNodeInput{
+			{Name: "Tokyo", Server: "198.51.100.10:15300", PSK: pskHex},
+		},
+		UserRules: []profile.AppUserRule{
+			{Kind: "PROCESS-NAME", Pattern: "com.android.chrome", Outbound: profile.GroupDefault},
+		},
+	})
+	require.ErrorIs(t, err, profile.ErrUnsupportedProcessRule)
+
+	fakeIPv4Prefix := netip.MustParsePrefix(profile.DefaultFakeIPv4)
+	fakeIPv6Prefix := netip.MustParsePrefix(profile.DefaultFakeIPv6)
+	defaultTUNV4 := netip.MustParsePrefix(profile.DefaultTUNIPv4)
+	defaultTUNV6 := netip.MustParsePrefix(profile.DefaultTUNIPv6)
+	defaultTUNV4DNS := defaultTUNV4.Addr().Next()
+	defaultTUNV6DNS := defaultTUNV6.Addr().Next()
+
+	prefixesContainAddr := func(prefixes []netip.Prefix, addr netip.Addr) bool {
+		for _, p := range prefixes {
+			if p.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("default IPv4-only Android TUN excludes LAN without FakeIP or TUN DNS overlap and enables protect path", func(t *testing.T) {
+		resp, buildErr := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:     profile.AppPlatformAndroid,
+			OutboundMode: "rule",
+			Nodes: []profile.AppNodeInput{
+				{
+					Name:      "Edge-Auto",
+					Server:    "198.51.100.10:443",
+					Password:  "auto-secret",
+					PSK:       pskHex,
+					Transport: "auto",
+					SNI:       "edge.example.com",
+				},
+			},
+			TUN: profile.AppTUNInput{
+				ExcludePackage: []string{"io.github.shiyang1026.tsubasax"},
+			},
+			CacheFilePath: "/data/user/0/io.github.shiyang1026.tsubasax/cache/cache.db",
+		})
+		require.NoError(t, buildErr)
+		assert.Equal(t, []string{"198.51.100.10"}, resp.ServerHosts)
+
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resp.ConfigJSON), &doc))
+
+		inbounds := doc["inbounds"].([]any)
+		require.Len(t, inbounds, 1)
+		tunIn := inbounds[0].(map[string]any)
+		assert.Equal(t, "gvisor", tunIn["stack"])
+		assert.Equal(t, float64(profile.DefaultAndroidTUNMTU), tunIn["mtu"])
+		assert.Equal(t, true, tunIn["auto_route"])
+		assert.Equal(t, true, tunIn["strict_route"])
+		assert.Equal(t, []any{profile.DefaultTUNIPv4}, tunIn["address"], "Android IPv4-only must omit TUN IPv6 address")
+		assert.Equal(t, []any{"io.github.shiyang1026.tsubasax"}, tunIn["exclude_package"])
+
+		dnsDoc := doc["dns"].(map[string]any)
+		assert.Equal(t, float64(profile.DefaultAndroidDNSCacheCapacity), dnsDoc["cache_capacity"])
+
+		services := doc["services"].([]any)
+		require.Len(t, services, 1)
+		oomSvc := services[0].(map[string]any)
+		assert.Equal(t, "oom-killer", oomSvc["type"])
+		assert.Equal(t, profile.ServiceOOMKiller, oomSvc["tag"])
+		assert.Equal(t, "256MB", oomSvc["memory_limit"])
+		assert.Equal(t, "32MB", oomSvc["safety_margin"])
+
+		outbounds := doc["outbounds"].([]any)
+		var anytlsMinIdle any
+		for _, item := range outbounds {
+			m := item.(map[string]any)
+			if m["tag"] == "Edge-Auto::anytls" {
+				anytlsMinIdle = m["min_idle_session"]
+			}
+		}
+		assert.Equal(t, float64(0), anytlsMinIdle)
+
+		excludes := toStringSlice(tunIn["route_exclude_address"])
+		require.NotEmpty(t, excludes)
+		excludePrefixes := make([]netip.Prefix, 0, len(excludes))
+		for _, cidr := range excludes {
+			pfx, parseErr := netip.ParsePrefix(cidr)
+			require.NoError(t, parseErr)
+			assert.True(t, pfx.Addr().Is4(), "IPv4-only mode should emit IPv4 exclude prefixes only")
+			assert.False(t, pfx.Overlaps(fakeIPv4Prefix), "exclude %s must not overlap FakeIPv4 %s", cidr, profile.DefaultFakeIPv4)
+			assert.False(t, pfx.Overlaps(defaultTUNV4), "exclude %s must not overlap TUN subnet %s", cidr, profile.DefaultTUNIPv4)
+			assert.False(t, pfx.Contains(defaultTUNV4DNS), "exclude %s must not cover TUN hijack DNS %s", cidr, defaultTUNV4DNS)
+			excludePrefixes = append(excludePrefixes, pfx)
+		}
+		for _, lanIP := range []string{"10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.1.1", "172.16.0.1", "172.19.0.4", "172.31.255.254", "192.168.1.1", "224.0.0.1", "255.255.255.255"} {
+			assert.True(t, prefixesContainAddr(excludePrefixes, netip.MustParseAddr(lanIP)), "LAN IP %s must remain excluded", lanIP)
+		}
+
+		// Verify sing-tun BuildAutoRouteRanges(true) keeps TUN subnet, hijack DNS, and FakeIPv4 routable into TUN.
+		tunOpts := tun.Options{
+			Inet4Address:             []netip.Prefix{defaultTUNV4},
+			AutoRoute:                true,
+			Inet4RouteExcludeAddress: excludePrefixes,
+		}
+		routeRanges, rangeErr := tunOpts.BuildAutoRouteRanges(true)
+		require.NoError(t, rangeErr)
+		assert.True(t, prefixesContainAddr(routeRanges, defaultTUNV4.Addr()), "TUN IPv4 address must stay in auto-route ranges")
+		assert.True(t, prefixesContainAddr(routeRanges, defaultTUNV4DNS), "TUN IPv4 hijack DNS must stay in auto-route ranges")
+		assert.True(t, prefixesContainAddr(routeRanges, netip.MustParseAddr("198.18.0.1")), "FakeIPv4 must stay in auto-route ranges")
+		assert.False(t, prefixesContainAddr(routeRanges, netip.MustParseAddr("192.168.1.1")), "LAN IP must be excluded from auto-route ranges")
+		assert.False(t, prefixesContainAddr(routeRanges, netip.MustParseAddr("172.16.0.1")), "non-TUN 172.16/12 IP must be excluded from auto-route ranges")
+
+		routeDoc := doc["route"].(map[string]any)
+		assert.Equal(t, true, routeDoc["auto_detect_interface"])
+		assert.Nil(t, routeDoc["find_process"])
+		rules := routeDoc["rules"].([]any)
+		require.NotEmpty(t, rules)
+		firstRule := rules[0].(map[string]any)
+		assert.Equal(t, float64(6), firstRule["ip_version"])
+		assert.Equal(t, "reject", firstRule["action"])
+
+		require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+			ConfigJSON:           []byte(resp.ConfigJSON),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		}))
+	})
+
+	t.Run("MTU conservative mode, lower bound clamp, explicit stack/OOM/route_exclude_address overrides", func(t *testing.T) {
+		conservativeResp, buildErr := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform: profile.AppPlatformAndroid,
+			Nodes:    []profile.AppNodeInput{{Name: "N1", Server: "198.51.100.10:15300", PSK: pskHex}},
+			TUN: profile.AppTUNInput{
+				Stack:               "mixed",
+				ConservativeMTU:     true,
+				RouteExcludeAddress: []string{"192.168.1.0/24"},
+			},
+			OOMMemoryLimitMB:  192,
+			OOMSafetyMarginMB: 24,
+		})
+		require.NoError(t, buildErr)
+		var conservativeDoc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(conservativeResp.ConfigJSON), &conservativeDoc))
+		tunIn := conservativeDoc["inbounds"].([]any)[0].(map[string]any)
+		assert.Equal(t, "mixed", tunIn["stack"])
+		assert.Equal(t, float64(profile.DefaultAndroidConservativeTUNMTU), tunIn["mtu"])
+		assert.Equal(t, []any{"192.168.1.0/24"}, tunIn["route_exclude_address"])
+		oomSvc := conservativeDoc["services"].([]any)[0].(map[string]any)
+		assert.Equal(t, "192MB", oomSvc["memory_limit"])
+		assert.Equal(t, "24MB", oomSvc["safety_margin"])
+
+		clampedResp, buildErr := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform: profile.AppPlatformAndroid,
+			Nodes:    []profile.AppNodeInput{{Name: "N1", Server: "198.51.100.10:15300", PSK: pskHex}},
+			TUN: profile.AppTUNInput{
+				MTU: 300,
+			},
+		})
+		require.NoError(t, buildErr)
+		var clampedDoc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(clampedResp.ConfigJSON), &clampedDoc))
+		clampedTUN := clampedDoc["inbounds"].([]any)[0].(map[string]any)
+		assert.Equal(t, float64(576), clampedTUN["mtu"])
+	})
+
+	t.Run("IPv6 enabled binds dual-stack TUN, omits leading IPv6 reject, and preserves FakeIPv6 routing", func(t *testing.T) {
+		resp, buildErr := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform: profile.AppPlatformAndroid,
+			Nodes:    []profile.AppNodeInput{{Name: "N1", Server: "198.51.100.10:15300", PSK: pskHex}},
+			DNS: profile.AppDNSInput{
+				EnableIPv6: true,
+			},
+			TUN: profile.AppTUNInput{
+				MTU: 1420,
+			},
+		})
+		require.NoError(t, buildErr)
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resp.ConfigJSON), &doc))
+
+		tunIn := doc["inbounds"].([]any)[0].(map[string]any)
+		assert.Equal(t, float64(1420), tunIn["mtu"])
+		assert.Equal(t, []any{profile.DefaultTUNIPv4, profile.DefaultTUNIPv6}, tunIn["address"])
+
+		excludes := toStringSlice(tunIn["route_exclude_address"])
+		v4Excludes := make([]netip.Prefix, 0, len(excludes))
+		v6Excludes := make([]netip.Prefix, 0, len(excludes))
+		for _, cidr := range excludes {
+			pfx, parseErr := netip.ParsePrefix(cidr)
+			require.NoError(t, parseErr)
+			assert.False(t, pfx.Overlaps(fakeIPv4Prefix), "exclude %s must not overlap FakeIPv4", cidr)
+			assert.False(t, pfx.Overlaps(fakeIPv6Prefix), "exclude %s must not overlap FakeIPv6 %s", cidr, profile.DefaultFakeIPv6)
+			assert.False(t, pfx.Overlaps(defaultTUNV4), "exclude %s must not overlap TUN IPv4 subnet", cidr)
+			assert.False(t, pfx.Overlaps(defaultTUNV6), "exclude %s must not overlap TUN IPv6 subnet", cidr)
+			if pfx.Addr().Is4() {
+				v4Excludes = append(v4Excludes, pfx)
+			} else {
+				v6Excludes = append(v6Excludes, pfx)
+			}
+		}
+		for _, lanV6 := range []string{"fd00::1", "fdfe:dcba:9876::4", "fe80::1", "ff02::1"} {
+			assert.True(t, prefixesContainAddr(v6Excludes, netip.MustParseAddr(lanV6)), "IPv6 LAN/local %s must remain excluded", lanV6)
+		}
+
+		tunOpts := tun.Options{
+			Inet4Address:             []netip.Prefix{defaultTUNV4},
+			Inet6Address:             []netip.Prefix{defaultTUNV6},
+			AutoRoute:                true,
+			Inet4RouteExcludeAddress: v4Excludes,
+			Inet6RouteExcludeAddress: v6Excludes,
+		}
+		routeRanges, rangeErr := tunOpts.BuildAutoRouteRanges(true)
+		require.NoError(t, rangeErr)
+		assert.True(t, prefixesContainAddr(routeRanges, defaultTUNV4DNS), "TUN IPv4 hijack DNS must stay routable")
+		assert.True(t, prefixesContainAddr(routeRanges, defaultTUNV6DNS), "TUN IPv6 hijack DNS must stay routable")
+		assert.True(t, prefixesContainAddr(routeRanges, netip.MustParseAddr("fc00::1")), "FakeIPv6 must stay routable")
+		assert.False(t, prefixesContainAddr(routeRanges, netip.MustParseAddr("fd00::1")), "non-TUN ULA IPv6 must remain excluded")
+
+		routeDoc := doc["route"].(map[string]any)
+		rules := routeDoc["rules"].([]any)
+		firstRule := rules[0].(map[string]any)
+		assert.NotEqual(t, float64(6), firstRule["ip_version"])
+
+		require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+			ConfigJSON:           []byte(resp.ConfigJSON),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		}))
+	})
 }
