@@ -26,6 +26,8 @@ struct MacSettingsView: View {
 
 struct GeneralSettingsTab: View {
     @Bindable var appState: MacAppState
+    @State private var showExportSheet = false
+    @State private var showImportSheet = false
 
     var body: some View {
         Form {
@@ -80,8 +82,28 @@ struct GeneralSettingsTab: View {
                     appState.persistConfig()
                 }
             }
+
+            Section("配置备份与迁移") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("跨端配置备份")
+                        Text("导出或导入手动节点、订阅源、规则、策略组与核心设置")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("导出配置…") { showExportSheet = true }
+                    Button("导入配置…") { showImportSheet = true }
+                }
+            }
         }
         .macSettingsForm()
+        .sheet(isPresented: $showExportSheet) {
+            ConfigExportSheet(appState: appState)
+        }
+        .sheet(isPresented: $showImportSheet) {
+            ConfigImportSheet(appState: appState)
+        }
     }
 }
 
@@ -289,108 +311,6 @@ private struct BypassListEditorSheet: View {
     }
 }
 
-struct DNSAndCoreSettingsTab: View {
-    @Bindable var appState: MacAppState
-    @State private var directServerText = ""
-    @FocusState private var isDirectServerFocused: Bool
-
-    var body: some View {
-        Form {
-            Section("DNS 解析") {
-                Toggle(
-                    "启用 FakeIP 加速",
-                    isOn: Binding(
-                        get: { !appState.config.settings.dns.disableFakeIP },
-                        set: { enabled in
-                            appState.config.settings.dns.disableFakeIP = !enabled
-                            appState.persistConfig()
-                            Task { await appState.reloadRunningCoreIfNeeded() }
-                        }
-                    )
-                )
-
-                Toggle("启用 IPv6 解析", isOn: $appState.config.settings.dns.enableIPv6)
-                    .onChange(of: appState.config.settings.dns.enableIPv6) {
-                        appState.persistConfig()
-                        Task { await appState.reapplyInboundSettingsIfActive() }
-                    }
-
-                Picker("远程 DNS", selection: $appState.config.settings.dns.remoteProtocol) {
-                    ForEach(RemoteDNSProtocol.allCases) { proto in
-                        Text("\(proto.displayName) · \(appState.config.settings.dns.remoteServer)")
-                            .tag(proto)
-                    }
-                }
-                .onChange(of: appState.config.settings.dns.remoteProtocol) {
-                    appState.persistConfig()
-                    Task { await appState.reloadRunningCoreIfNeeded() }
-                }
-
-                LabeledContent("直连 DNS") {
-                    TextField("", text: $directServerText, prompt: Text("223.5.5.5"))
-                        .textFieldStyle(.roundedBorder)
-                        .multilineTextAlignment(.trailing)
-                        .font(.system(size: 12, design: .monospaced))
-                        .frame(width: 140)
-                        .focused($isDirectServerFocused)
-                        .onSubmit { applyDirectServerChange() }
-                        .onChange(of: isDirectServerFocused) { _, focused in
-                            if !focused { applyDirectServerChange() }
-                        }
-                }
-            }
-
-            Section("维护") {
-                Picker("日志级别", selection: $appState.config.settings.logLevel) {
-                    Text("警告").tag("warn")
-                    Text("信息").tag("info")
-                    Text("错误").tag("error")
-                    Text("调试").tag("debug")
-                }
-                .onChange(of: appState.config.settings.logLevel) {
-                    appState.persistConfig()
-                    Task { await appState.reloadRunningCoreIfNeeded() }
-                }
-
-                Picker("规则集自动更新", selection: $appState.config.settings.rulesetCadence) {
-                    Text("每周").tag(RulesetCadence.weekly)
-                    Text("每日").tag(RulesetCadence.daily)
-                    Text("仅手动").tag(RulesetCadence.manual)
-                }
-                .onChange(of: appState.config.settings.rulesetCadence) {
-                    appState.persistConfig()
-                }
-
-                HStack {
-                    Text("网络与诊断")
-                    Spacer()
-                    Button("修复网络") {
-                        Task { await appState.repairNetwork() }
-                    }
-                    Button("导出诊断包…") {
-                        appState.exportDiagnosticBundle()
-                    }
-                }
-            }
-        }
-        .macSettingsForm()
-        .onAppear { directServerText = appState.config.settings.dns.directServer }
-        .onDisappear { applyDirectServerChange() }
-    }
-
-    private func applyDirectServerChange() {
-        let trimmed = directServerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            directServerText = appState.config.settings.dns.directServer
-            return
-        }
-        guard trimmed != appState.config.settings.dns.directServer else { return }
-        appState.config.settings.dns.directServer = trimmed
-        appState.persistConfig()
-        Task { await appState.reloadRunningCoreIfNeeded() }
-    }
-}
-
 struct UpdateSettingsTab: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var appState: MacAppState
@@ -462,15 +382,5 @@ extension View {
             .font(.system(size: 12.5))
             .controlSize(.small)
             .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-extension RemoteDNSProtocol {
-    var displayName: String {
-        switch self {
-        case .doh: return "DoH"
-        case .dot: return "DoT"
-        case .doq: return "DoQ"
-        }
     }
 }

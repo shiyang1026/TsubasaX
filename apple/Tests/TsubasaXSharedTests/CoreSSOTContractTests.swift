@@ -171,6 +171,33 @@ final class CoreSSOTContractTests: XCTestCase {
         XCTAssertEqual(emptyHostsResp.serverHosts, [])
     }
 
+    func testDelayProbeFactoryFiltersActiveNodesAndForwardsOptions() {
+        var factoryConfig = AppConfig()
+        let activeNode = TsubasaNode(name: "Active", server: "198.51.100.30:443", derivedPSK: samplePSK)
+        let disabledNode = TsubasaNode(
+            name: "Disabled",
+            server: "198.51.100.31:443",
+            derivedPSK: samplePSK,
+            enabled: false
+        )
+        factoryConfig.nodes = [activeNode, disabledNode]
+        factoryConfig.settings.dns.enableIPv6 = true
+        let builtProbe = CoreSSOTDelayProbeRequest.from(
+            config: factoryConfig,
+            nodeSecrets: [activeNode.id: NodeSecretCredentials(password: "pw-1")],
+            targetNodes: [" Active ", ""],
+            controlAddr: "",
+            bearerToken: "   ",
+            platform: "ios"
+        )
+        XCTAssertEqual(builtProbe.platform, "ios")
+        XCTAssertEqual(builtProbe.nodes.map(\.name), ["Active"])
+        XCTAssertEqual(builtProbe.nodes.first?.password, "pw-1")
+        XCTAssertEqual(builtProbe.targetNodes, ["Active"])
+        XCTAssertNil(builtProbe.bearerToken)
+        XCTAssertEqual(builtProbe.enableIPv6, true)
+    }
+
     private func makeIOSFixture() -> (AppConfig, ProfileRenderOptions) {
         let node = TsubasaNode(
             name: "Edge-Auto",

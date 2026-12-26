@@ -10,6 +10,9 @@ public enum AppMessageAction: String, Codable, Sendable {
     case selectOutbound = "select_outbound"
     case closeConnection = "close_connection"
     case closeAllConnections = "close_all_connections"
+    case closeConnectionsByRule = "close_connections_by_rule"
+    case tryRule = "try_rule"
+    case dnsDecisions = "dns_decisions"
     case urlTestOutbound = "url_test_outbound"
     case urlTestGroup = "url_test_group"
     case resetNetwork = "reset_network"
@@ -28,6 +31,12 @@ public struct AppMessageRequest: Codable, Sendable, Equatable {
     public let sinceSeq: UInt64?
     public let tag: String?
     public let routePath: String?
+    public let payloadJSON: String?
+    public let domain: String?
+    public let ip: String?
+    public let network: String?
+    public let process: String?
+    public let port: Int32?
 
     public init(
         action: AppMessageAction,
@@ -40,7 +49,13 @@ public struct AppMessageRequest: Codable, Sendable, Equatable {
         limit: Int32? = nil,
         sinceSeq: UInt64? = nil,
         tag: String? = nil,
-        routePath: String? = nil
+        routePath: String? = nil,
+        payloadJSON: String? = nil,
+        domain: String? = nil,
+        ip: String? = nil,
+        network: String? = nil,
+        process: String? = nil,
+        port: Int32? = nil
     ) {
         self.action = action
         self.mode = mode
@@ -53,6 +68,12 @@ public struct AppMessageRequest: Codable, Sendable, Equatable {
         self.sinceSeq = sinceSeq
         self.tag = tag
         self.routePath = routePath
+        self.payloadJSON = payloadJSON
+        self.domain = domain
+        self.ip = ip
+        self.network = network
+        self.process = process
+        self.port = port
     }
 
     public static var status: AppMessageRequest {
@@ -77,6 +98,31 @@ public struct AppMessageRequest: Codable, Sendable, Equatable {
 
     public static func selectOutbound(group: String, outbound: String) -> AppMessageRequest {
         AppMessageRequest(action: .selectOutbound, group: group, outbound: outbound)
+    }
+
+    public static func closeConnectionsByRule(matcherJSON: String) -> AppMessageRequest {
+        AppMessageRequest(action: .closeConnectionsByRule, payloadJSON: matcherJSON)
+    }
+
+    public static func tryRule(
+        domain: String = "",
+        ip: String = "",
+        network: String = "tcp",
+        process: String = "",
+        port: Int32 = 443
+    ) -> AppMessageRequest {
+        AppMessageRequest(
+            action: .tryRule,
+            domain: domain,
+            ip: ip,
+            network: network,
+            process: process,
+            port: port
+        )
+    }
+
+    public static func dnsDecisions(limit: Int32 = 64) -> AppMessageRequest {
+        AppMessageRequest(action: .dnsDecisions, limit: limit)
     }
 }
 

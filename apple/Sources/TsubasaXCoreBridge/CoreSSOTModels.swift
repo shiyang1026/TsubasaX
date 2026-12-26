@@ -12,6 +12,7 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
     public let pin: String?
     public let look: String?
     public let via: String?
+    public let also: String?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -24,6 +25,7 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
         case pin
         case look
         case via
+        case also
     }
 
     public init(
@@ -36,7 +38,8 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
         sni: String? = nil,
         pin: String? = nil,
         look: String? = nil,
-        via: String? = nil
+        via: String? = nil,
+        also: String? = nil
     ) {
         self.name = name
         self.server = server
@@ -48,6 +51,7 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
         self.pin = pin
         self.look = look
         self.via = via
+        self.also = also
     }
 
     public init(parsed: ParsedTsubasaURI) {
@@ -61,7 +65,8 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
             sni: parsed.sni.isEmpty ? nil : parsed.sni,
             pin: parsed.pin.isEmpty ? nil : parsed.pin,
             look: parsed.look.isEmpty ? nil : parsed.look,
-            via: parsed.via.isEmpty ? nil : parsed.via
+            via: parsed.via.isEmpty ? nil : parsed.via,
+            also: parsed.also.isEmpty ? nil : parsed.also
         )
     }
 
@@ -77,6 +82,7 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
         pin = try container.decodeIfPresent(String.self, forKey: .pin)
         look = try container.decodeIfPresent(String.self, forKey: .look)
         via = try container.decodeIfPresent(String.self, forKey: .via)
+        also = try container.decodeIfPresent(String.self, forKey: .also)
     }
 
     public func toParsedTsubasaURI() -> ParsedTsubasaURI {
@@ -90,7 +96,8 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
             sni: sni ?? "",
             pin: pin ?? "",
             look: look ?? "",
-            via: via ?? ""
+            via: via ?? "",
+            also: also ?? ""
         )
     }
 }
@@ -125,6 +132,8 @@ public struct CoreSSOTAppNodeInput: Codable, Sendable, Equatable {
     public let sni: String?
     public let pin: String?
     public let look: String?
+    public let also: [String]?
+    public let protocolOptions: TsubasaProtocolOptions?
     public let enabled: Bool?
 
     enum CodingKeys: String, CodingKey {
@@ -141,6 +150,8 @@ public struct CoreSSOTAppNodeInput: Codable, Sendable, Equatable {
         case sni
         case pin
         case look
+        case also
+        case protocolOptions = "protocol"
         case enabled
     }
 
@@ -158,6 +169,8 @@ public struct CoreSSOTAppNodeInput: Codable, Sendable, Equatable {
         sni: String? = nil,
         pin: String? = nil,
         look: String? = nil,
+        also: [String]? = nil,
+        protocolOptions: TsubasaProtocolOptions? = nil,
         enabled: Bool? = nil
     ) {
         self.name = name
@@ -173,6 +186,8 @@ public struct CoreSSOTAppNodeInput: Codable, Sendable, Equatable {
         self.sni = sni
         self.pin = pin
         self.look = look
+        self.also = also
+        self.protocolOptions = protocolOptions
         self.enabled = enabled
     }
 }

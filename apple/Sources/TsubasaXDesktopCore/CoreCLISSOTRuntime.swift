@@ -65,18 +65,55 @@ public struct CoreCLISSOTRuntime: CoreRuntimeProvider {
         try runSubcommand("format-uri", input: Data(nodeJSON.utf8))
     }
 
+    public func syncRulesetsJSON(_ requestJSON: String) throws -> String {
+        try runSubcommand("ruleset-sync", input: Data(requestJSON.utf8), timeoutOverride: 90)
+    }
+
+    public func rulesetStatusJSON(_ requestJSON: String) throws -> String {
+        try runSubcommand("ruleset-status", input: Data(requestJSON.utf8))
+    }
+
+    public func deleteRulesetJSON(_ requestJSON: String) throws -> String {
+        try runSubcommand("ruleset-delete", input: Data(requestJSON.utf8))
+    }
+
+    public func deleteCustomRuleset(directory: String, tag: String) throws {
+        struct DeleteInput: Encodable {
+            let dir: String
+            let tag: String
+        }
+        let payload = try JSONEncoder().encode(DeleteInput(dir: directory, tag: tag))
+        _ = try runSubcommand("ruleset-delete", input: payload)
+    }
+
+    public func exportConfigBackupJSON(_ requestJSON: String) throws -> String {
+        try runSubcommand("export-backup", input: Data(requestJSON.utf8))
+    }
+
+    public func validateConfigBackupJSON(_ backupJSON: String) throws -> String {
+        try runSubcommand("validate-backup", input: Data(backupJSON.utf8))
+    }
+
     public func readMemoryStats() -> MemoryStatsSnapshot {
         MemoryStatsSnapshot()
     }
 
     public func freeOSMemory() {}
 
-    private func runSubcommand(_ subcommand: String, input: Data) throws -> String {
+    private func runSubcommand(
+        _ subcommand: String,
+        input: Data,
+        timeoutOverride: TimeInterval? = nil
+    ) throws -> String {
         #if os(macOS)
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
             throw CoreBridgeError.runtimeUnavailable
         }
-        let result = try executeProcess(subcommand: subcommand, input: input)
+        let result = try executeProcess(
+            subcommand: subcommand,
+            input: input,
+            timeout: timeoutOverride ?? timeoutSeconds
+        )
         if result.status != 0 {
             let errText = String(data: result.stderr, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -104,7 +141,7 @@ public struct CoreCLISSOTRuntime: CoreRuntimeProvider {
         let stderr: Data
     }
 
-    private func executeProcess(subcommand: String, input: Data) throws -> ProcessResult {
+    private func executeProcess(subcommand: String, input: Data, timeout: TimeInterval) throws -> ProcessResult {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = [subcommand]
@@ -154,7 +191,7 @@ public struct CoreCLISSOTRuntime: CoreRuntimeProvider {
             stderrBox.set(stderrHandle.value.readDataToEndOfFile())
         }
 
-        if exited.wait(timeout: .now() + max(0.5, timeoutSeconds)) == .timedOut {
+        if exited.wait(timeout: .now() + max(0.5, timeout)) == .timedOut {
             process.terminate()
             _ = exited.wait(timeout: .now() + 1.0)
             _ = ioGroup.wait(timeout: .now() + 1.0)

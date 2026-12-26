@@ -191,8 +191,8 @@ public enum MacPollingCoordinator {
 }
 
 public enum SubscriptionFetchResult: Sendable, Equatable {
-    case notModified
-    case updated(nodes: [ParsedTsubasaURI], etag: String?)
+    case notModified(userInfo: SubscriptionUserInfo?)
+    case updated(nodes: [ParsedTsubasaURI], etag: String?, userInfo: SubscriptionUserInfo?)
 }
 
 public enum SubscriptionFetchError: LocalizedError, Sendable {
@@ -270,8 +270,10 @@ public enum SubscriptionFetcher {
         guard let http = response as? HTTPURLResponse else {
             throw SubscriptionFetchError.transport("非 HTTP 响应")
         }
+        let userInfo = http.value(forHTTPHeaderField: SubscriptionUserInfo.headerName)
+            .flatMap(SubscriptionUserInfo.parse)
         if http.statusCode == 304 {
-            return .notModified
+            return .notModified(userInfo: userInfo)
         }
         guard (200...299).contains(http.statusCode) else {
             throw SubscriptionFetchError.httpError(http.statusCode)
@@ -286,7 +288,7 @@ public enum SubscriptionFetcher {
             try TsubasaURIParser.parseSubscription(data)
         }
         let newETag = http.value(forHTTPHeaderField: "ETag")
-        return .updated(nodes: parsed, etag: newETag)
+        return .updated(nodes: parsed, etag: newETag, userInfo: userInfo)
     }
 }
 

@@ -120,6 +120,56 @@ public final class LiveLibtsubasaxRuntime: CoreRuntimeProvider, @unchecked Senda
         return result
     }
 
+    public func validateAndCompileRuleSet(data: Data, format: String) throws -> Data {
+        var err: NSError?
+        guard let compiled = LibtsubasaxValidateAndCompileRuleSet(data, format, &err) else {
+            throw err ?? CoreBridgeError.coreFailure("规则集校验与编译失败")
+        }
+        return compiled
+    }
+
+    public func syncRulesetsJSON(_ requestJSON: String) throws -> String {
+        var err: NSError?
+        let result = LibtsubasaxSyncRulesetsJSON(requestJSON, &err)
+        if let err {
+            throw err
+        }
+        return result
+    }
+
+    public func deleteCustomRuleset(directory: String, tag: String) throws {
+        var err: NSError?
+        guard LibtsubasaxDeleteCustomRuleset(directory, tag, &err) else {
+            throw err ?? CoreBridgeError.coreFailure("删除自定义规则集失败")
+        }
+    }
+
+    public func exportConfigBackupJSON(_ requestJSON: String) throws -> String {
+        var err: NSError?
+        let result = LibtsubasaxExportConfigBackupJSON(requestJSON, &err)
+        if let err {
+            throw err
+        }
+        return result
+    }
+
+    public func validateConfigBackupJSON(_ backupJSON: String) throws -> String {
+        var err: NSError?
+        let result = LibtsubasaxValidateConfigBackupJSON(backupJSON, &err)
+        if let err {
+            throw err
+        }
+        return result
+    }
+
+    public func makeDetachedService(configJSON: String) throws -> any CoreServiceHandle {
+        var err: NSError?
+        guard let boxService = LibtsubasaxNewService(configJSON, nil, &err) else {
+            throw err ?? CoreBridgeError.coreFailure("创建离线测速核心服务失败")
+        }
+        return LiveLibtsubasaxServiceHandle(service: boxService)
+    }
+
     public func readProcessFootprint() -> UInt64 {
         UInt64(max(0, LibtsubasaxReadProcessFootprint()))
     }
@@ -201,6 +251,24 @@ public final class LiveLibtsubasaxServiceHandle: CoreServiceHandle, @unchecked S
 
     public func closeAllConnections() throws {
         try service.closeAllConnections()
+    }
+
+    public func closeConnectionsByRuleJSON(_ requestJSON: String) throws -> Data {
+        try service.closeMatchingConnectionsJSON(requestJSON)
+    }
+
+    public func tryRuleJSON(
+        domain: String,
+        ip: String,
+        network: String,
+        process: String,
+        port: Int32
+    ) throws -> Data {
+        try service.tryRuleJSON(domain, ip: ip, network: network, process: process, port: port)
+    }
+
+    public func dnsDecisionsJSON(limit: Int32) throws -> Data {
+        try service.dnsDecisionsJSON(limit)
     }
 
     public func urlTestOutbound(tag: String, url: String, timeoutMS: Int32) throws -> Int32 {

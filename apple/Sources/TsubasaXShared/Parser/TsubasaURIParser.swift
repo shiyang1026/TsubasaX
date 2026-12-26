@@ -11,6 +11,7 @@ public struct ParsedTsubasaURI: Sendable, Equatable {
     public let pin: String
     public let look: String
     public let via: String
+    public let also: String
 
     public init(
         name: String,
@@ -22,7 +23,8 @@ public struct ParsedTsubasaURI: Sendable, Equatable {
         sni: String = "",
         pin: String = "",
         look: String = "",
-        via: String = ""
+        via: String = "",
+        also: String = ""
     ) {
         self.name = name
         self.server = server
@@ -34,10 +36,15 @@ public struct ParsedTsubasaURI: Sendable, Equatable {
         self.pin = pin
         self.look = look
         self.via = via
+        self.also = also
     }
 
     public func toNode(derivedPSK: String, derivedViaPSK: String = "", subscriptionID: UUID? = nil) -> TsubasaNode {
-        TsubasaNode(
+        let parsedAlso = also
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return TsubasaNode(
             name: name,
             server: server,
             derivedPSK: derivedPSK,
@@ -48,6 +55,7 @@ public struct ParsedTsubasaURI: Sendable, Equatable {
             sni: sni,
             pin: pin,
             look: look,
+            also: parsedAlso,
             subscriptionID: subscriptionID,
             enabled: true
         )

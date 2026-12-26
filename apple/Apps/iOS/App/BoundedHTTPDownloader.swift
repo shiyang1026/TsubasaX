@@ -21,6 +21,7 @@ struct BoundedDownloadResult {
     let data: Data?
     let etag: String?
     let notModified: Bool
+    let subscriptionUserInfoHeader: String?
 }
 
 enum BoundedHTTPDownloader {
@@ -67,6 +68,7 @@ private final class ChunkedDownloadDelegate: NSObject, @unchecked Sendable {
     private var redirectCount = 0
     private var statusCode: Int?
     private var responseETag: String?
+    private var responseUserInfo: String?
     private var buffer = Data()
     private var pendingError: (any Error)?
     private var continuation: CheckedContinuation<BoundedDownloadResult, any Error>?
@@ -178,6 +180,7 @@ extension ChunkedDownloadDelegate: URLSessionDataDelegate {
             lock.lock()
             statusCode = 304
             responseETag = previousETag
+            responseUserInfo = http.value(forHTTPHeaderField: "Subscription-Userinfo")
             lock.unlock()
             completionHandler(.allow)
             return
@@ -195,6 +198,7 @@ extension ChunkedDownloadDelegate: URLSessionDataDelegate {
         lock.lock()
         statusCode = http.statusCode
         responseETag = http.value(forHTTPHeaderField: "ETag")
+        responseUserInfo = http.value(forHTTPHeaderField: "Subscription-Userinfo")
         if http.expectedContentLength > 0 {
             buffer.reserveCapacity(Int(min(UInt64(http.expectedContentLength), maxBytes)))
         }
@@ -223,6 +227,7 @@ extension ChunkedDownloadDelegate: URLSessionDataDelegate {
         let explicitErr = pendingError
         let code = statusCode
         let etag = responseETag
+        let userInfoHeader = responseUserInfo
         let data = buffer
         let cont = finishLocked()
         lock.unlock()
@@ -234,9 +239,23 @@ extension ChunkedDownloadDelegate: URLSessionDataDelegate {
         } else if let error {
             cont.resume(throwing: error)
         } else if code == 304 {
-            cont.resume(returning: BoundedDownloadResult(data: nil, etag: etag, notModified: true))
+            cont.resume(
+                returning: BoundedDownloadResult(
+                    data: nil,
+                    etag: etag,
+                    notModified: true,
+                    subscriptionUserInfoHeader: userInfoHeader
+                )
+            )
         } else if code == 200 {
-            cont.resume(returning: BoundedDownloadResult(data: data, etag: etag, notModified: false))
+            cont.resume(
+                returning: BoundedDownloadResult(
+                    data: data,
+                    etag: etag,
+                    notModified: false,
+                    subscriptionUserInfoHeader: userInfoHeader
+                )
+            )
         } else {
             cont.resume(throwing: BoundedDownloadError.invalidResponse)
         }

@@ -143,7 +143,7 @@ extension NodesView {
                         }
                         .buttonStyle(TsubasaXCardPressButtonStyle())
                         .contextMenu {
-                            if appState.isTunnelActive {
+                            if appState.config.hasActiveNodes, !appState.isTransitioning {
                                 Button("测速该组", systemImage: "speedometer") {
                                     Task { await appState.testGroupDelay(groupTag: group.tag) }
                                 }
@@ -234,7 +234,7 @@ extension NodesView {
                 } label: {
                     Image(systemName: "speedometer")
                 }
-                .disabled(!appState.isTunnelActive)
+                .disabled(appState.isTransitioning)
                 .accessibilityLabel("全部测速")
             }
 

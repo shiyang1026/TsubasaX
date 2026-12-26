@@ -10,6 +10,8 @@ struct PolicyNodeGrid: View {
     @Binding var filterText: String
     @Binding var sortByLatency: Bool
     let columns: [GridItem]
+    let onShowQRCode: (TsubasaNode) -> Void
+    let onEditNode: (TsubasaNode) -> Void
 
     var body: some View {
         let members = orderedMembers
@@ -21,6 +23,14 @@ struct PolicyNodeGrid: View {
                 Text("\(members.count) 项")
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(MacPalette.tertiaryText(scheme))
+                if !group.isSelectable {
+                    Text("\(group.displayType)（自动调度）")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(MacPalette.secondaryText(scheme))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(MacPalette.subtleFill(scheme), in: Capsule())
+                }
                 Spacer()
                 filterField
                 sortButton
@@ -130,8 +140,8 @@ struct PolicyNodeGrid: View {
             .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .disabled(!appState.isActive || appState.config.activeNodes.isEmpty || testing)
-        .help(testing ? "正在测速…" : "延迟测试 (⌘⇧T)")
+        .disabled(appState.config.activeNodes.isEmpty || testing)
+        .help(testing ? "正在测速…" : (appState.isActive ? "延迟测试 (⌘⇧T)" : "离线延迟测试 (⌘⇧T)"))
         .accessibilityLabel("延迟测试")
     }
 
@@ -158,52 +168,22 @@ struct PolicyNodeGrid: View {
         let isSelected = member == group.now
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let delay = MacOutboundNaming.delay(for: member, groupTag: group.tag, appState: appState)
-        let title = MacOutboundNaming.isDirect(member) ? "直连" : MacOutboundNaming.display(member)
         let refreshTarget = MacOutboundNaming.delayRefreshTarget(for: member, appState: appState)
         let testing = isTileDelayRefreshing(for: refreshTarget)
         let refreshAction = tileDelayRefreshAction(for: refreshTarget)
 
         return Button {
+            guard group.isSelectable else { return }
             Task { await appState.selectGroupMember(groupTag: group.tag, memberTag: member) }
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Text(title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(MacPalette.primaryText(scheme))
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    if isSelected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(MacPalette.brand(scheme))
-                    }
-                }
-                HStack {
-                    Text(subtitle(for: member, node: node))
-                        .font(.system(size: 11))
-                        .foregroundStyle(MacPalette.secondaryText(scheme))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    PolicyDelayText(member: member, delayMS: delay, isTesting: testing)
-                        .hidden()
-                }
-            }
-            .padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isSelected ? PolicyTileStyle.selectedFill(scheme) : MacPalette.cardSurface(scheme), in: shape)
-            .overlay(
-                shape.strokeBorder(
-                    isSelected ? MacPalette.brand(scheme) : MacPalette.separator(scheme),
-                    lineWidth: isSelected ? 1.4 : 0.7
-                )
+            tileCardBody(
+                member: member,
+                node: node,
+                isSelected: isSelected,
+                delay: delay,
+                testing: testing,
+                shape: shape
             )
-            .shadow(
-                color: scheme == .dark ? .clear : Color.black.opacity(isSelected ? 0.02 : 0.03),
-                radius: 6,
-                y: 2
-            )
-            .contentShape(shape)
         }
         .buttonStyle(TsubasaXCardPressButtonStyle())
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -218,18 +198,84 @@ struct PolicyNodeGrid: View {
             .padding(.trailing, 8)
         }
         .contextMenu {
-            if case let .singleNode(nodeName) = refreshTarget {
-                Button("延迟测试") {
-                    let state = appState
-                    Task { @MainActor in await state.testSingleNodeDelay(name: nodeName) }
+            tileContextMenu(node: node, refreshTarget: refreshTarget)
+        }
+    }
+
+    private func tileCardBody(
+        member: String,
+        node: TsubasaNode?,
+        isSelected: Bool,
+        delay: Int?,
+        testing: Bool,
+        shape: RoundedRectangle
+    ) -> some View {
+        let title = MacOutboundNaming.isDirect(member) ? "直连" : MacOutboundNaming.display(member)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(MacPalette.primaryText(scheme))
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(MacPalette.brand(scheme))
                 }
-                .disabled(!appState.isActive || appState.testingNodes.contains(nodeName))
+            }
+            HStack {
+                Text(subtitle(for: member, node: node))
+                    .font(.system(size: 11))
+                    .foregroundStyle(MacPalette.secondaryText(scheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                PolicyDelayText(member: member, delayMS: delay, isTesting: testing)
+                    .hidden()
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isSelected ? PolicyTileStyle.selectedFill(scheme) : MacPalette.cardSurface(scheme), in: shape)
+        .overlay(
+            shape.strokeBorder(
+                isSelected ? MacPalette.brand(scheme) : MacPalette.separator(scheme),
+                lineWidth: isSelected ? 1.4 : 0.7
+            )
+        )
+        .shadow(
+            color: scheme == .dark ? .clear : Color.black.opacity(isSelected ? 0.02 : 0.03),
+            radius: 6,
+            y: 2
+        )
+        .contentShape(shape)
+    }
+
+    @ViewBuilder
+    private func tileContextMenu(node: TsubasaNode?, refreshTarget: MacDelayRefreshTarget?) -> some View {
+        if case let .singleNode(nodeName) = refreshTarget {
+            Button("延迟测试") {
+                let state = appState
+                Task { @MainActor in await state.testSingleNodeDelay(name: nodeName) }
+            }
+            .disabled(appState.testingNodes.contains(nodeName))
+        }
+        if let node {
+            Divider()
+            Button("复制分享链接") {
+                appState.copyNodeShareURI(node)
+            }
+            Button("显示二维码…") {
+                onShowQRCode(node)
+            }
+            Button("编辑节点…") {
+                onEditNode(node)
             }
         }
     }
 
     private func tileDelayRefreshAction(for target: MacDelayRefreshTarget?) -> (@MainActor () -> Void)? {
-        guard appState.isActive, let target else { return nil }
+        guard let target else { return nil }
         let state = appState
         switch target {
         case let .singleNode(name):

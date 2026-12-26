@@ -267,6 +267,45 @@ public struct CoreRulesetRecord: Codable, Sendable, Equatable, Identifiable {
         case lastError = "last_error"
     }
 
+    public init(
+        tag: String,
+        path: String = "",
+        url: String = "",
+        origin: String = "",
+        sha256: String = "",
+        etag: String = "",
+        size: Int64 = 0,
+        updatedAt: String = "",
+        lastAttemptAt: String = "",
+        lastError: String = ""
+    ) {
+        self.tag = tag
+        self.path = path
+        self.url = url
+        self.origin = origin
+        self.sha256 = sha256
+        self.etag = etag
+        self.size = size
+        self.updatedAt = updatedAt
+        self.lastAttemptAt = lastAttemptAt
+        self.lastError = lastError
+    }
+
+    public init(record: RulesetRecord) {
+        self.init(
+            tag: record.tag,
+            path: record.path,
+            url: record.url,
+            origin: record.origin,
+            sha256: record.sha256,
+            etag: record.etag ?? "",
+            size: record.size,
+            updatedAt: record.updatedAt.ISO8601Format(),
+            lastAttemptAt: record.lastAttemptAt?.ISO8601Format() ?? "",
+            lastError: record.lastError ?? ""
+        )
+    }
+
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tag = try c.decode(String.self, forKey: .tag)

@@ -13,6 +13,8 @@ public struct TsubasaNode: Codable, Sendable, Equatable, Identifiable {
     public var sni: String
     public var pin: String
     public var look: String
+    public var also: [String]
+    public var protocolOptions: TsubasaProtocolOptions?
     public var subscriptionID: UUID?
     public var enabled: Bool
 
@@ -28,6 +30,8 @@ public struct TsubasaNode: Codable, Sendable, Equatable, Identifiable {
         sni: String = "",
         pin: String = "",
         look: String = "",
+        also: [String] = [],
+        protocolOptions: TsubasaProtocolOptions? = nil,
         subscriptionID: UUID? = nil,
         enabled: Bool = true
     ) {
@@ -42,8 +46,29 @@ public struct TsubasaNode: Codable, Sendable, Equatable, Identifiable {
         self.sni = sni
         self.pin = pin
         self.look = look
+        self.also = also
+        self.protocolOptions = protocolOptions
         self.subscriptionID = subscriptionID
         self.enabled = enabled
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        server = try container.decode(String.self, forKey: .server)
+        derivedPSK = try container.decodeIfPresent(String.self, forKey: .derivedPSK) ?? ""
+        derivedViaPSK = try container.decodeIfPresent(String.self, forKey: .derivedViaPSK) ?? ""
+        transport = try container.decodeIfPresent(String.self, forKey: .transport) ?? "udp"
+        obfs = try container.decodeIfPresent(Bool.self, forKey: .obfs) ?? false
+        obfsPrefix = try container.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? ""
+        sni = try container.decodeIfPresent(String.self, forKey: .sni) ?? ""
+        pin = try container.decodeIfPresent(String.self, forKey: .pin) ?? ""
+        look = try container.decodeIfPresent(String.self, forKey: .look) ?? ""
+        also = try container.decodeIfPresent([String].self, forKey: .also) ?? []
+        protocolOptions = try container.decodeIfPresent(TsubasaProtocolOptions.self, forKey: .protocolOptions)
+        subscriptionID = try container.decodeIfPresent(UUID.self, forKey: .subscriptionID)
+        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
     }
 }
 
@@ -57,6 +82,7 @@ public struct SubscriptionSource: Codable, Sendable, Equatable, Identifiable {
     public var lastError: String?
     public var nodeCount: Int
     public var enabled: Bool
+    public var userInfo: SubscriptionUserInfo?
 
     public init(
         id: UUID = UUID(),
@@ -67,7 +93,8 @@ public struct SubscriptionSource: Codable, Sendable, Equatable, Identifiable {
         lastUpdatedAt: Date? = nil,
         lastError: String? = nil,
         nodeCount: Int = 0,
-        enabled: Bool = true
+        enabled: Bool = true,
+        userInfo: SubscriptionUserInfo? = nil
     ) {
         self.id = id
         self.name = name
@@ -78,6 +105,7 @@ public struct SubscriptionSource: Codable, Sendable, Equatable, Identifiable {
         self.lastError = lastError
         self.nodeCount = nodeCount
         self.enabled = enabled
+        self.userInfo = userInfo
     }
 }
 
@@ -191,6 +219,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var subscriptions: [SubscriptionSource]
     public var customGroups: [CustomGroupConfig]
     public var userRules: [UserRule]
+    public var customRuleSets: [CustomRuleSetConfig]
     public var selectedMembers: [String: String]
     public var settings: AppSettings
 
@@ -200,6 +229,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         subscriptions: [SubscriptionSource] = [],
         customGroups: [CustomGroupConfig] = [],
         userRules: [UserRule] = [],
+        customRuleSets: [CustomRuleSetConfig] = [],
         selectedMembers: [String: String] = [:],
         settings: AppSettings = AppSettings()
     ) {
@@ -208,8 +238,21 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.subscriptions = subscriptions
         self.customGroups = customGroups
         self.userRules = userRules
+        self.customRuleSets = customRuleSets
         self.selectedMembers = selectedMembers
         self.settings = settings
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        nodes = try container.decodeIfPresent([TsubasaNode].self, forKey: .nodes) ?? []
+        subscriptions = try container.decodeIfPresent([SubscriptionSource].self, forKey: .subscriptions) ?? []
+        customGroups = try container.decodeIfPresent([CustomGroupConfig].self, forKey: .customGroups) ?? []
+        userRules = try container.decodeIfPresent([UserRule].self, forKey: .userRules) ?? []
+        customRuleSets = try container.decodeIfPresent([CustomRuleSetConfig].self, forKey: .customRuleSets) ?? []
+        selectedMembers = try container.decodeIfPresent([String: String].self, forKey: .selectedMembers) ?? [:]
+        settings = try container.decodeIfPresent(AppSettings.self, forKey: .settings) ?? AppSettings()
     }
 
     public func migrated() -> (config: AppConfig, didMigrate: Bool) {
@@ -306,6 +349,15 @@ public struct AppConfig: Codable, Sendable, Equatable {
                !activeTags.contains(rule.outbound)
             {
                 userRules[idx].enabled = false
+                disabled += 1
+            }
+        }
+        for idx in customRuleSets.indices {
+            let ruleSet = customRuleSets[idx]
+            if ruleSet.enabled, !ruleSet.reject,
+               !activeTags.contains(ruleSet.outbound)
+            {
+                customRuleSets[idx].enabled = false
                 disabled += 1
             }
         }

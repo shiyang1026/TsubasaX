@@ -1,9 +1,11 @@
 import SwiftUI
 import TsubasaXShared
 
-// Streamlined link topology card: semantic RTT center halo ring, speedtest trigger, and L1 link stats.
+// Streamlined link topology card: semantic RTT center halo ring, speedtest trigger, and L1/L2 link stats.
 public struct TsubasaXRouteTopologyCard: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isDetailsExpanded = false
 
     private let isActive: Bool
     private let outboundMode: OutboundMode
@@ -43,6 +45,10 @@ public struct TsubasaXRouteTopologyCard: View {
                 headerRow
                 topologyStrip
                 compactFooterRow
+                if isActive, isDetailsExpanded, let telemetry {
+                    TsubasaXLinkTelemetryDetailsView(telemetry: telemetry)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                }
             }
         }
     }
@@ -54,6 +60,27 @@ public struct TsubasaXRouteTopologyCard: View {
                 .foregroundStyle(.secondary)
 
             Spacer()
+
+            if isActive, telemetry != nil {
+                Button {
+                    withAnimation(reduceMotion ? .easeInOut(duration: 0.16) : .snappy(duration: 0.24)) {
+                        isDetailsExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(isDetailsExpanded ? "收起指标" : "协议指标")
+                            .font(.caption.weight(.medium))
+                        Image(systemName: isDetailsExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.secondary)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.vertical, -10)
+                .accessibilityLabel(isDetailsExpanded ? "收起协议指标" : "展开协议指标")
+            }
 
             Button(action: onSpeedTest) {
                 Image(systemName: "speedometer")
@@ -193,11 +220,20 @@ extension TsubasaXRouteTopologyCard {
             return (outboundMode == .direct || resolvedNodeName == "直连") ? "直连模式" : "链路已建立"
         }
         let loss = String(format: "%.1f%%", telemetry.lossRate * 100)
+        var parts = ["丢包 \(loss)"]
         if telemetry.fecEnabled {
-            let fec = String(format: "%.1f%%", telemetry.fecRepairRate * 100)
-            return "丢包 \(loss) · 纠错 \(fec)"
+            let label = telemetry.harqEnabled ? "HARQ" : "纠错"
+            parts.append("\(label) \(String(format: "%.1f%%", telemetry.fecRepairRate * 100))")
         }
-        return "丢包 \(loss) · \(telemetry.secured ? "已加密" : "握手中")"
+        if telemetry.btlBwMbps > 0 {
+            parts.append(TsubasaTelemetryFormatter.bandwidth(telemetry.btlBwMbps))
+        }
+        if telemetry.fallbackActive || telemetry.fallbackCount > 0 {
+            parts.append("回退 \(telemetry.fallbackCount)")
+        } else if !telemetry.fecEnabled, telemetry.btlBwMbps <= 0 {
+            parts.append(telemetry.secured ? "已加密" : "握手中")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var lossColor: Color {

@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 private enum RulesSegment: String, CaseIterable, Identifiable {
     case customRules
     case rulesets
+    case diagnostics
 
     var id: String {
         rawValue
@@ -17,6 +18,7 @@ private enum RulesSegment: String, CaseIterable, Identifiable {
         switch self {
         case .customRules: return "自定义规则"
         case .rulesets: return "规则集"
+        case .diagnostics: return "试算与 DNS"
         }
     }
 }
@@ -37,7 +39,10 @@ struct RulesView: View {
     @State private var searchText = ""
     @State private var showNewRuleSheet = false
     @State private var editingRule: UserRule?
-    @State private var prefilledProcessName: String?
+    @State private var prefilledRuleKind: RuleMatcherKind = .domainSuffix
+    @State private var prefilledRulePattern = ""
+    @State private var showNewCustomRuleSet = false
+    @State private var editingCustomRuleSet: CustomRuleSetConfig?
 
     var body: some View {
         MacPageScaffold(title: MacNavigationTab.rules.title) {
@@ -48,7 +53,17 @@ struct RulesView: View {
                 case .customRules:
                     rulesTableCard
                 case .rulesets:
-                    RulesetsListView(appState: appState)
+                    MacRulesetsView(
+                        appState: appState,
+                        onAddCustomRuleSet: { showNewCustomRuleSet = true },
+                        onEditCustomRuleSet: { editingCustomRuleSet = $0 }
+                    )
+                case .diagnostics:
+                    MacRuleDiagnosticsView(appState: appState) { kind, pattern in
+                        prefilledRuleKind = kind
+                        prefilledRulePattern = pattern
+                        showNewRuleSheet = true
+                    }
                 }
             }
             .padding(.horizontal, MacLayout.pageHorizontalPadding)
@@ -59,8 +74,8 @@ struct RulesView: View {
             RuleEditorSheet(
                 appState: appState,
                 existingRule: nil,
-                initialKind: prefilledProcessName != nil ? .processName : .domainSuffix,
-                initialPattern: prefilledProcessName ?? ""
+                initialKind: prefilledRuleKind,
+                initialPattern: prefilledRulePattern
             )
         }
         .sheet(item: $editingRule) { rule in
@@ -70,6 +85,12 @@ struct RulesView: View {
                 initialKind: rule.kind,
                 initialPattern: rule.pattern
             )
+        }
+        .sheet(isPresented: $showNewCustomRuleSet) {
+            CustomRuleSetEditorSheet(appState: appState, existing: nil)
+        }
+        .sheet(item: $editingCustomRuleSet) { ruleSet in
+            CustomRuleSetEditorSheet(appState: appState, existing: ruleSet)
         }
     }
 
@@ -84,12 +105,15 @@ struct RulesView: View {
             if segment == .customRules {
                 MacSearchPill(prompt: "搜索规则", text: $searchText, width: 150)
                 addRuleMenu
-            } else {
+            } else if segment == .rulesets {
                 MacGlassIconGroup(height: 28) {
-                    MacGlassIconButton(systemImage: "arrow.clockwise", help: "更新全部规则集") {
-                        Task { await appState.updateRulesets() }
+                    MacGlassIconButton(systemImage: "arrow.clockwise", help: "同步全部规则集") {
+                        Task { await appState.syncCustomRulesets(tags: nil, includeBuiltin: true) }
                     }
-                    .disabled(!appState.isActive || appState.isUpdatingRulesets)
+                    .disabled(appState.isUpdatingRulesets)
+                    MacGlassIconButton(systemImage: "plus", help: "添加自定义远程规则集") {
+                        showNewCustomRuleSet = true
+                    }
                 }
             }
         }
@@ -99,7 +123,8 @@ struct RulesView: View {
         MacGlassPill {
             Menu {
                 Button("新建分流规则…") {
-                    prefilledProcessName = nil
+                    prefilledRuleKind = .domainSuffix
+                    prefilledRulePattern = ""
                     showNewRuleSheet = true
                 }
                 Button("从「应用程序」选取 App…") {
@@ -198,15 +223,18 @@ struct RulesView: View {
     private var footer: some View {
         let total = appState.config.userRules.count
         let enabled = appState.config.userRules.count(where: \.enabled)
+        let builtinReady = appState.rulesets.count(where: { CustomRuleSetConfig.builtinTags.contains($0.tag) })
+        let customCount = appState.config.customRuleSets.count
         let totalBytes = appState.rulesets.reduce(UInt64(0)) { $0 + UInt64(max(0, $1.size)) }
         let size = totalBytes > 0 ? "（\(ByteRateFormatter.formatBytes(totalBytes))）" : ""
+        let customSuffix = customCount > 0 ? " · \(customCount) 自定义" : ""
         return HStack {
             Text("\(total) 条规则 · \(enabled) 条生效 · 按序号自上而下匹配")
             Spacer()
             Button {
                 segment = .rulesets
             } label: {
-                Text("内置规则集 \(appState.rulesets.count)/3 已就绪\(size)")
+                Text("内置规则集 \(builtinReady)/3 已就绪\(customSuffix)\(size)")
             }
             .buttonStyle(.plain)
         }
@@ -319,68 +347,8 @@ extension RulesView {
 
         let executableName = (Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleExecutable") as? String)
             ?? appURL.deletingPathExtension().lastPathComponent
-        prefilledProcessName = executableName
+        prefilledRuleKind = .processName
+        prefilledRulePattern = executableName
         showNewRuleSheet = true
-    }
-}
-
-private struct RulesetsListView: View {
-    @Environment(\.colorScheme) private var scheme
-    let appState: MacAppState
-
-    private let entries: [(String, String)] = [
-        (TsubasaXConstants.rulesetGeositeCN, "中国大陆常用域名直连"),
-        (TsubasaXConstants.rulesetGeoIPCN, "中国大陆 IP 段直连"),
-        (TsubasaXConstants.rulesetGeositeAI, "海外 AI 服务专线分流"),
-    ]
-
-    var body: some View {
-        ScrollView {
-            MacCard(padding: 0, cornerRadius: 14) {
-                VStack(spacing: 0) {
-                    ForEach(Array(entries.enumerated()), id: \.element.0) { index, entry in
-                        if index > 0 {
-                            Rectangle().fill(MacPalette.separator(scheme)).frame(height: 0.5).padding(.leading, 16)
-                        }
-                        row(tag: entry.0, description: entry.1)
-                    }
-                }
-            }
-        }
-    }
-
-    private func row(tag: String, description: String) -> some View {
-        let record = appState.rulesets.first(where: { $0.tag == tag })
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(tag)
-                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(MacPalette.primaryText(scheme))
-                Text(description)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(MacPalette.secondaryText(scheme))
-            }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 2) {
-                if let record {
-                    Text(ByteRateFormatter.formatBytes(UInt64(max(0, record.size))))
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(MacPalette.secondaryText(scheme))
-                    Text(record.updatedAt.isEmpty ? "已就绪" : record.updatedAt)
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(MacPalette.tertiaryText(scheme))
-                } else {
-                    Text("核心启动后自动加载")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(MacPalette.tertiaryText(scheme))
-                }
-            }
-            MacSmallButton(title: "更新") {
-                Task { await appState.updateRulesets(tag: tag) }
-            }
-            .disabled(!appState.isActive || appState.isUpdatingRulesets)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
     }
 }

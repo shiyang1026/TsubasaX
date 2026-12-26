@@ -168,6 +168,73 @@ public struct LibtsubasaxDirectSSOTRuntime: CoreRuntimeProvider {
         #endif
     }
 
+    public func validateAndCompileRuleSet(data: Data, format: String) throws -> Data {
+        #if canImport(Libtsubasax)
+        var err: NSError?
+        guard let compiled = LibtsubasaxValidateAndCompileRuleSet(data, format, &err) else {
+            throw err ?? CoreBridgeError.coreFailure("规则集校验与编译失败")
+        }
+        return compiled
+        #else
+        _ = (data, format)
+        throw CoreBridgeError.runtimeUnavailable
+        #endif
+    }
+
+    public func syncRulesetsJSON(_ requestJSON: String) throws -> String {
+        #if canImport(Libtsubasax)
+        var err: NSError?
+        let result = LibtsubasaxSyncRulesetsJSON(requestJSON, &err)
+        if let err {
+            throw err
+        }
+        return result
+        #else
+        _ = requestJSON
+        throw CoreBridgeError.runtimeUnavailable
+        #endif
+    }
+
+    public func deleteCustomRuleset(directory: String, tag: String) throws {
+        #if canImport(Libtsubasax)
+        var err: NSError?
+        guard LibtsubasaxDeleteCustomRuleset(directory, tag, &err) else {
+            throw err ?? CoreBridgeError.coreFailure("删除自定义规则集失败")
+        }
+        #else
+        _ = (directory, tag)
+        throw CoreBridgeError.runtimeUnavailable
+        #endif
+    }
+
+    public func exportConfigBackupJSON(_ requestJSON: String) throws -> String {
+        #if canImport(Libtsubasax)
+        var err: NSError?
+        let result = LibtsubasaxExportConfigBackupJSON(requestJSON, &err)
+        if let err {
+            throw err
+        }
+        return result
+        #else
+        _ = requestJSON
+        throw CoreBridgeError.runtimeUnavailable
+        #endif
+    }
+
+    public func validateConfigBackupJSON(_ backupJSON: String) throws -> String {
+        #if canImport(Libtsubasax)
+        var err: NSError?
+        let result = LibtsubasaxValidateConfigBackupJSON(backupJSON, &err)
+        if let err {
+            throw err
+        }
+        return result
+        #else
+        _ = backupJSON
+        throw CoreBridgeError.runtimeUnavailable
+        #endif
+    }
+
     public func readMemoryStats() -> MemoryStatsSnapshot {
         #if canImport(Libtsubasax)
         guard let raw = LibtsubasaxReadMemoryStats() else {
@@ -288,6 +355,39 @@ public enum CoreSSOTBridge {
         }
     }
 
+    public static func syncRulesets(
+        request: CoreSSOTRulesetSyncRequest,
+        runtime: any CoreRuntimeProvider = defaultRuntime
+    ) throws -> CoreSSOTRulesetSyncResponse {
+        let requestJSON = try encodeJSONString(request)
+        let responseJSON = try runtime.syncRulesetsJSON(requestJSON)
+        let decoder = AtomicFileStore.makeDefaultDecoder()
+        guard let data = responseJSON.data(using: .utf8) else {
+            throw CoreBridgeError.coreFailure("规则集同步响应 UTF-8 解码失败")
+        }
+        do {
+            return try decoder.decode(CoreSSOTRulesetSyncResponse.self, from: data)
+        } catch {
+            throw CoreBridgeError.coreFailure("规则集同步响应解析失败：\(error.localizedDescription)")
+        }
+    }
+
+    public static func exportConfigBackup(
+        request: CoreSSOTBackupExportRequest,
+        runtime: any CoreRuntimeProvider = defaultRuntime
+    ) throws -> String {
+        let requestJSON = try encodeJSONString(request)
+        return try runtime.exportConfigBackupJSON(requestJSON)
+    }
+
+    public static func validateConfigBackup(
+        _ backupJSON: String,
+        runtime: any CoreRuntimeProvider = defaultRuntime
+    ) throws -> CoreSSOTBackupValidationResult {
+        let responseJSON = try runtime.validateConfigBackupJSON(backupJSON)
+        return try decodeJSONString(CoreSSOTBackupValidationResult.self, from: responseJSON)
+    }
+
     private static func validateNodeFallback(_ item: ParsedTsubasaURI) throws -> ParsedTsubasaURI {
         try TsubasaURIParser.validate(item)
         let normalizedServer = try TsubasaURIParser.normalizeHostPortStrict(item.server)
@@ -314,7 +414,8 @@ public enum CoreSSOTBridge {
             sni: normalizedSNI,
             pin: normalizedPin,
             look: normalizedLook,
-            via: item.via
+            via: item.via,
+            also: item.also
         )
     }
 

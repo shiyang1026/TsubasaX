@@ -268,6 +268,21 @@ public extension RulesetStore {
         )
     }
 
+    func removeRecord(tag: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        try? fileManager.removeItem(at: fileURL(for: tag))
+        try? fileManager.removeItem(at: backupURL(for: tag))
+        try? fileManager.removeItem(at: directory.appendingPathComponent("\(tag).json"))
+        var records = loadRecordsLocked()
+        records.removeAll { $0.tag == tag }
+        try? AtomicFileStore.encodeAndWriteAtomic(
+            RulesetManifest(records: records),
+            to: manifestURL,
+            fileManager: fileManager
+        )
+    }
+
     func removeBackups() {
         lock.lock()
         defer { lock.unlock() }

@@ -1,4 +1,5 @@
 import Foundation
+import TsubasaXCoreBridge
 import TsubasaXShared
 
 public final class ControlAPIClient: Sendable {
@@ -147,6 +148,76 @@ public final class ControlAPIClient: Sendable {
         _ = try await request(method: "DELETE", path: "/connections")
     }
 
+    public func closeConnectionsByRule(
+        _ matcher: ConnectionRuleMatcher
+    ) async throws -> CloseConnectionsByRuleResponse {
+        let body = try JSONEncoder().encode(matcher)
+        let data = try await request(method: "POST", path: "/tsubasax/connections/close-by-rule", body: body)
+        return try decode(CloseConnectionsByRuleResponse.self, from: data)
+    }
+
+    public func tryRule(
+        domain: String? = nil,
+        ip: String? = nil,
+        port: Int = 443,
+        network: String = "tcp",
+        process: String? = nil
+    ) async throws -> RuleTryResult {
+        var query: [URLQueryItem] = []
+        if let domain, !domain.isEmpty {
+            query.append(URLQueryItem(name: "domain", value: domain))
+        }
+        if let ip, !ip.isEmpty {
+            query.append(URLQueryItem(name: "ip", value: ip))
+        }
+        if port > 0 {
+            query.append(URLQueryItem(name: "port", value: String(port)))
+        }
+        if !network.isEmpty {
+            query.append(URLQueryItem(name: "network", value: network))
+        }
+        if let process, !process.isEmpty {
+            query.append(URLQueryItem(name: "process", value: process))
+        }
+        let data = try await request(method: "GET", path: "/tsubasax/rules/try", queryItems: query)
+        return try decode(RuleTryResult.self, from: data)
+    }
+
+    public func fetchDNSDecisions(limit: Int? = nil, query filter: String? = nil) async throws -> DNSDecisionsSnapshot {
+        var items: [URLQueryItem] = []
+        if let limit, limit > 0 {
+            items.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        if let filter {
+            let trimmed = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                items.append(URLQueryItem(name: "q", value: trimmed))
+            }
+        }
+        let data = try await request(method: "GET", path: "/tsubasax/dns/decisions", queryItems: items)
+        return try decode(DNSDecisionsSnapshot.self, from: data, decoder: AtomicFileStore.makeDefaultDecoder())
+    }
+
+    public func clearDNSDecisions() async throws {
+        _ = try await request(method: "DELETE", path: "/tsubasax/dns/decisions")
+    }
+
+    public func syncRulesets(_ syncRequest: CoreSSOTRulesetSyncRequest) async throws -> DesktopRulesetSyncResponse {
+        let body = try JSONEncoder().encode(syncRequest)
+        let data = try await request(
+            method: "POST",
+            path: "/tsubasax/rulesets/sync",
+            body: body,
+            timeout: 90
+        )
+        return try decode(DesktopRulesetSyncResponse.self, from: data)
+    }
+
+    public func deleteCustomRuleset(tag: String) async throws {
+        let query = [URLQueryItem(name: "tag", value: tag)]
+        _ = try await request(method: "DELETE", path: "/tsubasax/rulesets", queryItems: query)
+    }
+
     public func fetchRulesets() async throws -> CoreRulesetsSnapshot {
         let data = try await request(method: "GET", path: "/tsubasax/rulesets")
         return try decode(CoreRulesetsSnapshot.self, from: data)
@@ -288,9 +359,13 @@ extension ControlAPIClient {
         return data
     }
 
-    private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    private func decode<T: Decodable>(
+        _ type: T.Type,
+        from data: Data,
+        decoder: JSONDecoder = JSONDecoder()
+    ) throws -> T {
         do {
-            return try JSONDecoder().decode(type, from: data)
+            return try decoder.decode(type, from: data)
         } catch {
             throw ControlAPIError.decodingFailed(error.localizedDescription)
         }

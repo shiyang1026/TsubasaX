@@ -43,12 +43,15 @@ struct ObservabilityView: View {
                     }
                 }
 
-                if appState.observabilitySegment == .connections {
+                switch appState.observabilitySegment {
+                case .connections:
                     ConnectionsListSection(
                         searchText: searchText,
                         onSelect: { inspectingConnection = $0 }
                     )
-                } else {
+                case .dns:
+                    DNSDiagnosticsSection(searchText: searchText)
+                case .logs:
                     LogsListSection(searchText: searchText, logLevelFilter: $logLevelFilter)
                 }
             }
@@ -106,7 +109,14 @@ struct ObservabilityView: View {
     }
 
     private var searchPrompt: String {
-        appState.observabilitySegment == .connections ? "域名、IP、规则或出口" : "日志关键词"
+        switch appState.observabilitySegment {
+        case .connections:
+            return "域名、IP、规则或出口"
+        case .dns:
+            return "过滤域名、解析结果、DNS 或规则"
+        case .logs:
+            return "日志关键词"
+        }
     }
 }
 
@@ -117,7 +127,8 @@ private struct ObservabilityToolbarControls: View {
     let onRequestClearHistory: @MainActor () -> Void
 
     var body: some View {
-        if appState.observabilitySegment == .connections {
+        switch appState.observabilitySegment {
+        case .connections, .dns:
             Menu {
                 if appState.isTunnelActive {
                     Button("回收扩展内存", systemImage: "memorychip") {
@@ -135,7 +146,7 @@ private struct ObservabilityToolbarControls: View {
                 Image(systemName: "ellipsis.circle")
             }
             .accessibilityLabel("更多操作")
-        } else {
+        case .logs:
             Menu {
                 Button("清空当前屏幕", systemImage: "eraser") {
                     appState.clearVisibleLogs()

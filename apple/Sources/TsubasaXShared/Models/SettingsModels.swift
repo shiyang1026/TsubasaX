@@ -318,6 +318,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var mobileNetwork: MobileNetworkSettings
     public var desktopNetwork: DesktopNetworkSettings
     public var desktopPreferences: DesktopPreferences
+    public var protocolDefaults: TsubasaProtocolOptions?
     public var onboardingCompleted: Bool
 
     public init(
@@ -331,6 +332,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         mobileNetwork: MobileNetworkSettings = MobileNetworkSettings(),
         desktopNetwork: DesktopNetworkSettings = DesktopNetworkSettings(),
         desktopPreferences: DesktopPreferences = DesktopPreferences(),
+        protocolDefaults: TsubasaProtocolOptions? = nil,
         onboardingCompleted: Bool = false
     ) {
         self.theme = theme
@@ -343,6 +345,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.mobileNetwork = mobileNetwork
         self.desktopNetwork = desktopNetwork
         self.desktopPreferences = desktopPreferences
+        self.protocolDefaults = protocolDefaults
         self.onboardingCompleted = onboardingCompleted
     }
 
@@ -361,6 +364,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
             ?? DesktopNetworkSettings()
         desktopPreferences = try container.decodeIfPresent(DesktopPreferences.self, forKey: .desktopPreferences)
             ?? DesktopPreferences()
+        protocolDefaults = try container.decodeIfPresent(TsubasaProtocolOptions.self, forKey: .protocolDefaults)
         onboardingCompleted = try container.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? false
     }
 }

@@ -41,6 +41,14 @@ struct UserRulesView: View {
         .searchable(text: $searchText, prompt: "搜索域名、IP 或目标策略")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    appState.observabilitySegment = .dns
+                    appState.selectedTab = .observability
+                } label: {
+                    Image(systemName: "magnifyingglass.circle")
+                }
+                .accessibilityLabel("规则试算与 DNS 决策")
+
                 if !isFiltering {
                     EditButton()
                 }
@@ -299,6 +307,16 @@ private struct UserRuleEditorSheet: View {
             appState.config.userRules.append(rule)
         }
         appState.saveConfig(requiresReconnect: true)
+        if enabled, appState.isTunnelActive {
+            let ruleKind = kind
+            let rulePattern = trimmed
+            Task {
+                let closed = await appState.closeConnectionsMatching(kind: ruleKind, pattern: rulePattern)
+                if closed > 0 {
+                    appState.showToast("已断开 \(closed) 条匹配存量连接", style: .success)
+                }
+            }
+        }
         dismiss()
     }
 }

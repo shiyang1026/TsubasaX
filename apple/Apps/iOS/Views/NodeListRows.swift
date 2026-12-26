@@ -60,6 +60,11 @@ struct SubscriptionHeaderRow: View {
                 }
             }
 
+            if let userInfo = sub.userInfo {
+                TsubasaXSubscriptionUserInfoBar(userInfo: userInfo, now: appState.lastForegroundDate)
+                    .padding(.leading, 20)
+            }
+
             if let err = sub.lastError, !err.isEmpty {
                 Text(err)
                     .font(.caption2)
@@ -109,20 +114,20 @@ struct NodePoolRowView: View {
                     LatencyBadgeView(
                         delayMS: delay,
                         isTesting: testing,
-                        isDisabled: !appState.isTunnelActive
+                        isDisabled: appState.isTransitioning
                     )
                     .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(!appState.isTunnelActive)
+                .disabled(appState.isTransitioning)
                 .accessibilityLabel("测速 \(node.name)")
             }
         }
         .opacity(node.enabled ? 1.0 : 0.48)
         .padding(.vertical, 2)
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            if appState.isTunnelActive, node.enabled {
+            if !appState.isTransitioning, node.enabled {
                 Button("测速") {
                     Task { await appState.testNodeDelay(tag: node.name) }
                 }
@@ -182,7 +187,7 @@ struct PolicyGroupDetailView: View {
                                 delayMS: appState.telemetry.nodeDelays[member],
                                 isTesting: appState.telemetry.testingNodeTags.contains(member),
                                 isSelected: member == selectedMember,
-                                isDisabled: !appState.isTunnelActive
+                                isDisabled: appState.isTransitioning
                             )
                         }
                         .buttonStyle(TsubasaXCardPressButtonStyle())
@@ -204,7 +209,7 @@ struct PolicyGroupDetailView: View {
                 } label: {
                     Image(systemName: "speedometer")
                 }
-                .disabled(!appState.isTunnelActive)
+                .disabled(appState.isTransitioning || !appState.config.hasActiveNodes)
                 .accessibilityLabel("测速")
             }
         }

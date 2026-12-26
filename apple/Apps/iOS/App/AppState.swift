@@ -45,6 +45,7 @@ enum RootTab: String, CaseIterable, Hashable, Identifiable {
 
 enum ObservabilitySegment: String, CaseIterable, Identifiable {
     case connections = "连接"
+    case dns = "DNS"
     case logs = "日志"
 
     var id: String {
@@ -96,6 +97,7 @@ final class AppState {
     let appLogStore: TsubasaXRollingLogStore
     let tunnelClient: TunnelManagerClient
     let coreRuntime: any CoreRuntimeProvider
+    let offlineProbeRunner: OfflineDelayProbeRunner
 
     let logger = TsubasaXLogging.logger(category: "AppState")
     let decoder = AtomicFileStore.makeDefaultDecoder()
@@ -103,6 +105,7 @@ final class AppState {
     var isConfiguringVPNPreferences = false
     var pollingGeneration: UInt64 = 0
     var pollingTask: Task<Void, Never>?
+    var offlineProbeTask: Task<Void, Never>?
     var isForeground = true
     private var didBootstrap = false
     var lastDueRefreshCheckAt = Date.distantPast
@@ -121,9 +124,21 @@ final class AppState {
         appLogStore = TsubasaXRollingLogStore(directory: resolvedPaths.appLogsDirectory, prefix: "tsubasax-app")
         tunnelClient = TunnelManagerClient()
         #if canImport(Libtsubasax)
-        coreRuntime = LiveLibtsubasaxRuntime()
+        let liveRuntime = LiveLibtsubasaxRuntime()
+        coreRuntime = liveRuntime
+        offlineProbeRunner = OfflineDelayProbeRunner(
+            runtime: liveRuntime,
+            prepareRuntime: {
+                try liveRuntime.configure(
+                    paths: resolvedPaths,
+                    memoryLimitBytes: TsubasaXConstants.extensionMemoryHardLimitBytes
+                )
+            }
+        )
         #else
-        coreRuntime = UnavailableCoreRuntime()
+        let unavailable = UnavailableCoreRuntime()
+        coreRuntime = unavailable
+        offlineProbeRunner = OfflineDelayProbeRunner(runtime: unavailable)
         #endif
 
         let loaded = configStore.load()
@@ -252,6 +267,7 @@ final class AppState {
             telemetry.pauseDeltaSampling()
         case .background:
             isForeground = false
+            cancelOfflineProbe()
             stopPolling()
             telemetry.pauseDeltaSampling()
             persistConfigSafelyInBackground()
@@ -275,6 +291,7 @@ extension AppState {
 
     func connect() async {
         guard !isTransitioning else { return }
+        cancelOfflineProbe()
         guard config.hasActiveNodes else {
             lastErrorMessage = "请先导入订阅或添加至少一个可用节点"
             selectedTab = .nodes

@@ -311,6 +311,7 @@ extension MacAppState {
 
     func handleSystemWillSleep() {
         isSystemAsleep = true
+        cancelSubscriptionAutoRefresh()
         recordAppLog(level: "info", message: "系统即将休眠，暂停所有前端流与轮询")
     }
 
@@ -321,6 +322,7 @@ extension MacAppState {
             helperMode = conn.mode
             await syncFromHelperStatus(client: conn.client)
         }
+        scheduleSubscriptionAutoRefresh()
     }
 
     func handleNetworkPathSignatureChanged(_ signature: String, satisfied: Bool) async {
@@ -345,6 +347,7 @@ extension MacAppState {
             approvalPollTask = nil
             credentialRefreshTask?.cancel()
             credentialRefreshTask = nil
+            cancelSubscriptionAutoRefresh()
             stopAllLiveSubscriptions()
             pathMonitor?.cancel()
             pathMonitor = nil
@@ -357,46 +360,6 @@ extension MacAppState {
         }
         shutdownTask = task
         await task.value
-    }
-
-    func exportDiagnosticBundle() {
-        let panel = NSSavePanel()
-        panel.title = "导出脱敏诊断包"
-        panel.nameFieldStringValue = "tsubasax-diagnostic-\(Int(Date().timeIntervalSince1970)).txt"
-        panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let destination = panel.url else { return }
-
-        let env = DiagnosticEnvironmentInfo(
-            appVersion: appVersionString,
-            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-            coreVersion: helperStatus?.helperVersion ?? "unknown"
-        )
-        let recentMemLogs = logStore.entries.suffix(400).map { entry in
-            "[\(logStore.formatTimestamp(entry.timestamp))] [\(entry.badgeText)] \(entry.message)"
-        }.joined(separator: "\n")
-
-        let input = DiagnosticBundleInput(
-            config: config,
-            environment: env,
-            statusSnapshot: nil,
-            crashHistory: CrashHistoryRecord(),
-            appLogStore: rollingLogStore,
-            extensionLogTail: recentMemLogs
-        )
-        do {
-            let tempOut = try DiagnosticBundleBuilder.buildRedactedBundle(
-                input: input,
-                outputDirectory: paths.tempDirectory
-            )
-            let fm = FileManager.default
-            if fm.fileExists(atPath: destination.path) {
-                try fm.removeItem(at: destination)
-            }
-            try fm.moveItem(at: tempOut, to: destination)
-            showToast("已导出脱敏诊断包", style: .success)
-        } catch {
-            presentError(error, context: "导出诊断包失败")
-        }
     }
 
     @discardableResult

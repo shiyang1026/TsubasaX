@@ -38,10 +38,19 @@ struct PendingExternalImport: Identifiable {
 }
 
 extension AppState {
-    func addNode(from parsed: ParsedTsubasaURI, subscriptionID: UUID?) async throws {
+    func addNode(
+        from parsed: ParsedTsubasaURI,
+        subscriptionID: UUID?,
+        protocolOptions: TsubasaProtocolOptions? = nil
+    ) async throws {
         let hadActiveNodes = config.hasActiveNodes
         let derived = try await deriveNodesOffMainActor([parsed], subscriptionID: subscriptionID)
-        guard let first = derived.first else { return }
+        guard var first = derived.first else { return }
+        if let normalizedOptions = protocolOptions?.normalized() {
+            var updatedNode = first.node
+            updatedNode.protocolOptions = normalizedOptions
+            first = DerivedNodePair(node: updatedNode, password: first.password, viaPassword: first.viaPassword)
+        }
         storeDerivedSecrets([first])
         config.nodes.append(first.node)
         config.deduplicateNodeNames()
@@ -129,9 +138,10 @@ extension AppState {
             sni: trimmedSNI,
             pin: normalizedPin,
             look: trimmedLook,
-            via: effectiveVia
+            via: effectiveVia,
+            also: draft.also.joined(separator: ",")
         )
-        _ = try CoreSSOTBridge.validateNode(validationDraft, runtime: coreRuntime)
+        let validated = try CoreSSOTBridge.validateNode(validationDraft, runtime: coreRuntime)
 
         let normalizedTransport = draft.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let existingVia = keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id)) ?? ""
@@ -170,6 +180,11 @@ extension AppState {
         config.nodes[curIdx].sni = trimmedSNI
         config.nodes[curIdx].pin = normalizedPin
         config.nodes[curIdx].look = trimmedLook
+        config.nodes[curIdx].also = validated.also
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        config.nodes[curIdx].protocolOptions = draft.protocolOptions?.normalized()
         config.deduplicateNodeNames()
         let resolvedName = config.nodes[curIdx].name
         if oldName != resolvedName {
@@ -214,7 +229,8 @@ extension AppState {
             sni: node.sni,
             pin: node.pin,
             look: node.look,
-            via: via
+            via: via,
+            also: node.also.joined(separator: ",")
         )
         return (try? CoreSSOTBridge.formatURI(item, runtime: coreRuntime)) ?? TsubasaURIParser.formatURI(item)
     }

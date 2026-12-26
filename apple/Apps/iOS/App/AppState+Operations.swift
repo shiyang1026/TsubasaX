@@ -13,6 +13,8 @@ struct ManualNodeDraft {
     let pin: String
     let look: String
     let via: String
+    var also: [String] = []
+    var protocolOptions: TsubasaProtocolOptions?
     var clearVia = false
 }
 
@@ -89,10 +91,11 @@ extension AppState {
             sni: draft.sni.trimmingCharacters(in: .whitespacesAndNewlines),
             pin: normalizedPin,
             look: draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-            via: draft.via.trimmingCharacters(in: .whitespacesAndNewlines)
+            via: draft.via.trimmingCharacters(in: .whitespacesAndNewlines),
+            also: draft.also.joined(separator: ",")
         )
         let validated = try CoreSSOTBridge.validateNode(parsed, runtime: coreRuntime)
-        try await addNode(from: validated, subscriptionID: nil)
+        try await addNode(from: validated, subscriptionID: nil, protocolOptions: draft.protocolOptions)
     }
 
     func addSubscription(name: String, urlString: String, cadence: SubscriptionCadence) async throws {
@@ -135,6 +138,7 @@ extension AppState {
         source.etag = fetched.etag
         source.lastUpdatedAt = Date()
         source.nodeCount = derivedNodes.count
+        source.userInfo = fetched.subscriptionUserInfoHeader.flatMap(SubscriptionUserInfo.parse)
         config.subscriptions.append(source)
         config.replaceSubscriptionNodes(subscriptionID: source.id, imported: derivedNodes.map(\.node))
         config.disableOrphanedUserRules()
@@ -183,10 +187,14 @@ extension AppState {
 
         do {
             let fetched = try await fetchSubscriptionData(url: url, etag: source.etag)
+            let parsedUserInfo = fetched.subscriptionUserInfoHeader.flatMap(SubscriptionUserInfo.parse)
             guard let data = fetched.data else {
                 if let curIdx = config.subscriptions.firstIndex(where: { $0.id == id }) {
                     config.subscriptions[curIdx].lastUpdatedAt = Date()
                     config.subscriptions[curIdx].lastError = nil
+                    if let parsedUserInfo {
+                        config.subscriptions[curIdx].userInfo = parsedUserInfo
+                    }
                     saveConfig()
                 }
                 return
@@ -206,6 +214,7 @@ extension AppState {
             config.subscriptions[curIdx].etag = fetched.etag
             config.subscriptions[curIdx].lastUpdatedAt = Date()
             config.subscriptions[curIdx].lastError = nil
+            config.subscriptions[curIdx].userInfo = parsedUserInfo
             config.settings.onboardingCompleted = true
             syncSelectedDefaultMember()
             try configStore.save(config)
@@ -254,7 +263,11 @@ extension AppState {
     }
 
     func testNodeDelay(tag: String) async {
-        guard isTunnelActive, !telemetry.testingNodeTags.contains(tag) else { return }
+        guard !isTransitioning, !telemetry.testingNodeTags.contains(tag) else { return }
+        guard isTunnelActive else {
+            await runOfflineDelayProbe(targetTags: [tag])
+            return
+        }
         telemetry.testingNodeTags.insert(tag)
         defer { telemetry.testingNodeTags.remove(tag) }
         do {
@@ -275,7 +288,12 @@ extension AppState {
     }
 
     func testGroupDelay(groupTag: String) async {
-        guard isTunnelActive else { return }
+        guard !isTransitioning else { return }
+        guard isTunnelActive else {
+            let targets = OfflineDelayProbeRunner.resolveTargetNodeTags(groupTag: groupTag, config: config)
+            await runOfflineDelayProbe(targetTags: targets)
+            return
+        }
         let members = telemetry.groups.first(where: { $0.tag == groupTag })?.all ?? []
         for member in members {
             telemetry.testingNodeTags.insert(member)
@@ -419,7 +437,7 @@ extension AppState {
         let viaPSK: String
     }
 
-    private func ensureAllActiveNodesHaveDerivedPSK() async throws {
+    func ensureAllActiveNodesHaveDerivedPSK() async throws {
         var missing: [PendingPSKDerivation] = []
         for idx in config.nodes.indices where config.nodes[idx].enabled && config.nodes[idx].derivedPSK.isEmpty {
             let transport = config.nodes[idx].transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

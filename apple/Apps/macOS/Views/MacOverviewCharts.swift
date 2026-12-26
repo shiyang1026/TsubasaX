@@ -6,22 +6,27 @@ import TsubasaXShared
 struct MacRouteTopologyCard: View {
     @Environment(\.colorScheme) private var scheme
     let isActive: Bool
+    let canSpeedTest: Bool
     let outboundMode: OutboundMode
     let outboundLabel: String
     let resolvedNodeName: String
     let telemetry: TsubasaOutboundTelemetry?
     let linkHealth: LinkHealthStatus
     let isTesting: Bool
+    @Binding var showTelemetryDetails: Bool
     let onSpeedTest: @MainActor () -> Void
 
     var body: some View {
         MacCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 8) {
                     Text("链路拓扑")
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(MacPalette.secondaryText(scheme))
                     Spacer()
+                    if isActive, telemetry != nil {
+                        detailsToggleButton
+                    }
                     speedTestButton
                 }
 
@@ -52,7 +57,11 @@ struct MacRouteTopologyCard: View {
                     .font(.system(size: 11.5).monospacedDigit())
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
+
+                if isActive, let telemetry {
+                    telemetryHighlightsRow(TsubasaLinkDetails(telemetry: telemetry))
+                }
 
                 HStack {
                     Text(leftSummary)
@@ -70,6 +79,61 @@ struct MacRouteTopologyCard: View {
         }
     }
 
+    private var detailsToggleButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                showTelemetryDetails.toggle()
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(showTelemetryDetails ? "收起详情" : "链路详情")
+                    .font(.system(size: 11.5, weight: .medium))
+                Image(systemName: showTelemetryDetails ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(MacPalette.secondaryText(scheme))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("展开或收起多路径、逐跳、带宽与 FEC/HARQ 遥测")
+    }
+
+    private func telemetryHighlightsRow(_ details: TsubasaLinkDetails) -> some View {
+        HStack(spacing: 6) {
+            if let bw = details.bandwidthMbps {
+                miniChip(TsubasaTelemetryFormatter.bandwidth(bw), tint: MacPalette.secondaryText(scheme))
+            }
+            if !details.paths.isEmpty {
+                miniChip("\(details.activePathCount)/\(details.paths.count) 路", tint: MacPalette.secondaryText(scheme))
+            }
+            if !details.hops.isEmpty {
+                miniChip("\(details.hops.count) 跳中继", tint: MacPalette.secondaryText(scheme))
+            }
+            if details.fecEnabled || details.harqEnabled {
+                let tag = details.harqEnabled ? "HARQ" : "FEC"
+                let text = details.fecRecoveryRate.map { "\(tag) \(TsubasaTelemetryFormatter.percent($0))" } ?? tag
+                miniChip(text, tint: MacPalette.connected(scheme))
+            }
+            if details.fallbackState == .anyTLSFallback || details.fallbackCount > 0 {
+                let text = details.fallbackCount > 0
+                    ? "AnyTLS 回退 \(details.fallbackCount)"
+                    : "AnyTLS 回退"
+                miniChip(text, tint: MacPalette.warning(scheme))
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func miniChip(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(MacPalette.subtleFill(scheme), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .lineLimit(1)
+    }
+
     private var speedTestButton: some View {
         Button(action: onSpeedTest) {
             HStack(spacing: 4) {
@@ -80,15 +144,15 @@ struct MacRouteTopologyCard: View {
                     Image(systemName: "speedometer")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
-                Text("测速")
+                Text(isActive ? "测速" : "离线测速")
                     .font(.system(size: 11.5, weight: .medium))
             }
-            .foregroundStyle(isActive ? MacPalette.brand(scheme) : MacPalette.tertiaryText(scheme))
+            .foregroundStyle(canSpeedTest ? MacPalette.brand(scheme) : MacPalette.tertiaryText(scheme))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!isActive || isTesting)
-        .help("全部节点测速 (⌘⇧T)")
+        .disabled(!canSpeedTest || isTesting)
+        .help(isActive ? "全部节点测速 (⌘⇧T)" : "离线延迟测速 (⌘⇧T)")
     }
 
     private var topologyLine: some View {

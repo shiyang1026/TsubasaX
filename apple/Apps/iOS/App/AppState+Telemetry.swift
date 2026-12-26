@@ -77,9 +77,12 @@ extension AppState {
                 await pollStatusOnce()
                 guard !Task.isCancelled else { break }
                 if selectedTab == .observability {
-                    if observabilitySegment == .connections {
+                    switch observabilitySegment {
+                    case .connections:
                         await refreshConnections()
-                    } else if observabilitySegment == .logs {
+                    case .dns:
+                        await refreshDNSDecisions()
+                    case .logs:
                         await refreshLogsIncremental()
                     }
                 }
@@ -167,6 +170,82 @@ extension AppState {
             return
         } catch {
             recordAppLog(level: "warn", event: "refresh_logs_failed", message: error.localizedDescription)
+        }
+    }
+
+    func refreshDNSDecisions(limit: Int32 = 64) async {
+        guard isTunnelActive else { return }
+        do {
+            let reply = try await tunnelClient.sendMessage(.dnsDecisions(limit: limit))
+            guard !Task.isCancelled, let json = reply.payloadJSON, let data = json.data(using: .utf8) else { return }
+            let parsed = try decoder.decode(DNSDecisionsSnapshot.self, from: data)
+            telemetry.applyDNSDecisions(parsed)
+        } catch is CancellationError {
+            return
+        } catch {
+            recordAppLog(level: "warn", event: "refresh_dns_decisions_failed", message: error.localizedDescription)
+        }
+    }
+
+    func tryRule(
+        domain: String,
+        ip: String = "",
+        network: String = "tcp",
+        port: Int32 = 443
+    ) async throws -> RuleTryResult {
+        guard isTunnelActive else {
+            throw NSError(
+                domain: "io.github.shiyang1026.tsubasax",
+                code: 3010,
+                userInfo: [NSLocalizedDescriptionKey: "请先开启隧道再执行实时规则试算"]
+            )
+        }
+        let reply = try await tunnelClient.sendMessage(
+            .tryRule(domain: domain, ip: ip, network: network, port: port)
+        )
+        guard let json = reply.payloadJSON, let data = json.data(using: .utf8) else {
+            throw NSError(
+                domain: "io.github.shiyang1026.tsubasax",
+                code: 3011,
+                userInfo: [NSLocalizedDescriptionKey: "核心未返回规则试算结果"]
+            )
+        }
+        return try decoder.decode(RuleTryResult.self, from: data)
+    }
+
+    @discardableResult
+    func closeConnectionsMatching(kind: RuleMatcherKind, pattern: String) async -> Int {
+        guard isTunnelActive else { return 0 }
+        let matcher = ConnectionRuleMatcher.from(kind: kind, pattern: pattern)
+        guard let encoded = try? JSONEncoder().encode(matcher),
+              let matcherJSON = String(data: encoded, encoding: .utf8)
+        else {
+            return 0
+        }
+        do {
+            let reply = try await tunnelClient.sendMessage(.closeConnectionsByRule(matcherJSON: matcherJSON))
+            guard let json = reply.payloadJSON, let data = json.data(using: .utf8) else {
+                await refreshConnections()
+                return 0
+            }
+            let result = try decoder.decode(CloseConnectionsByRuleResponse.self, from: data)
+            if result.closed > 0 {
+                recordAppLog(
+                    level: "info",
+                    event: "connections_closed_by_rule",
+                    message: "新建/修改规则后已断开匹配存量连接",
+                    context: ["kind": kind.rawValue, "closed": "\(result.closed)"]
+                )
+            }
+            await refreshConnections()
+            return result.closed
+        } catch {
+            recordAppLog(
+                level: "warn",
+                event: "close_connections_by_rule_failed",
+                message: error.localizedDescription
+            )
+            return 0
         }
     }
 }

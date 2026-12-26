@@ -10,6 +10,7 @@ struct NetworkAndDNSSettingsView: View {
     @State private var directServer = ""
     @State private var bootstrapServer = ""
     @State private var urlTestURL = ""
+    @State private var protocolDraft = ProtocolOptionsDraft()
     @State private var didLoad = false
     @State private var errorMessage: String?
 
@@ -73,6 +74,12 @@ struct NetworkAndDNSSettingsView: View {
                 }
             }
 
+            ProtocolOptionsDisclosureSection(
+                draft: $protocolDraft,
+                isNodeLevel: false,
+                isEditable: true
+            )
+
             if let errorMessage {
                 Section {
                     TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
@@ -88,11 +95,13 @@ struct NetworkAndDNSSettingsView: View {
                     directServer = defaultDNS.directServer
                     bootstrapServer = defaultDNS.bootstrapServer
                     urlTestURL = TsubasaXConstants.defaultURLTest
+                    protocolDraft = ProtocolOptionsDraft()
                     errorMessage = nil
                     appState.config.settings.dns = defaultDNS
                     appState.config.settings.mobileNetwork = defaultMobile
                     appState.config.settings.urlTestURL = TsubasaXConstants.defaultURLTest
                     appState.config.settings.logLevel = AppSettings.defaultLogLevel
+                    appState.config.settings.protocolDefaults = nil
                     appState.saveConfig(requiresReconnect: true)
                 }
             }
@@ -106,6 +115,7 @@ struct NetworkAndDNSSettingsView: View {
             directServer = appState.config.settings.dns.directServer
             bootstrapServer = appState.config.settings.dns.bootstrapServer
             urlTestURL = appState.config.settings.urlTestURL
+            protocolDraft = ProtocolOptionsDraft(options: appState.config.settings.protocolDefaults)
         }
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
@@ -145,10 +155,19 @@ struct NetworkAndDNSSettingsView: View {
             }
         }
 
+        let parsedProtocolDefaults: TsubasaProtocolOptions?
+        do {
+            parsedProtocolDefaults = try protocolDraft.buildOptions()
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+
         appState.config.settings.dns.remoteServer = trimmedRemote
         appState.config.settings.dns.directServer = trimmedDirect
         appState.config.settings.dns.bootstrapServer = trimmedBootstrap
         appState.config.settings.urlTestURL = trimmedTestURL.isEmpty ? TsubasaXConstants.defaultURLTest : trimmedTestURL
+        appState.config.settings.protocolDefaults = parsedProtocolDefaults
         appState.saveConfig(requiresReconnect: true)
         dismiss()
     }

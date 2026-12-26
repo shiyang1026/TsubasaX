@@ -7,6 +7,7 @@ struct OverviewView: View {
     @Environment(\.colorScheme) private var scheme
     let appState: MacAppState
     let telemetry: MacTelemetryStore
+    @State private var showTelemetryDetails = false
 
     var body: some View {
         MacPageScaffold(title: MacNavigationTab.overview.title) {
@@ -22,6 +23,10 @@ struct OverviewView: View {
                     }
                     .fixedSize(horizontal: false, vertical: true)
 
+                    if appState.isActive, showTelemetryDetails, let detailTelemetry = telemetry.tsubasaTelemetry {
+                        MacTsubasaTelemetryDetailsCard(telemetry: detailTelemetry)
+                    }
+
                     activitySection
 
                     HStack(alignment: .top, spacing: 14) {
@@ -31,6 +36,8 @@ struct OverviewView: View {
                             .frame(maxHeight: .infinity)
                     }
                     .fixedSize(horizontal: false, vertical: true)
+
+                    OverviewServiceProbeCard(appState: appState)
                 }
                 .padding(.horizontal, MacLayout.pageHorizontalPadding)
                 .padding(.top, 2)
@@ -65,12 +72,14 @@ struct OverviewView: View {
     private var topologyCard: some View {
         MacRouteTopologyCard(
             isActive: appState.isActive,
+            canSpeedTest: appState.config.hasActiveNodes,
             outboundMode: appState.activeOutboundMode,
             outboundLabel: appState.defaultGroupSelectedLabel,
             resolvedNodeName: appState.resolvedDefaultNodeName,
             telemetry: telemetry.tsubasaTelemetry,
             linkHealth: telemetry.linkHealth,
             isTesting: appState.isTestingAllNodes,
+            showTelemetryDetails: $showTelemetryDetails,
             onSpeedTest: {
                 Task { await appState.testAllNodesDelay() }
             }

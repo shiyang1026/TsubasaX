@@ -1,7 +1,9 @@
+import AppKit
 import SwiftUI
 import TsubasaXCoreBridge
 import TsubasaXDesignSystem
 import TsubasaXShared
+import UniformTypeIdentifiers
 
 struct AddSubscriptionSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -65,12 +67,13 @@ struct ImportURISheet: View {
 
     @State private var rawText = ""
     @State private var errorMessage: String?
+    @State private var isDecodingQR = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("导入 tsubasa:// 节点链接")
                 .font(.headline)
-            Text("支持单条或多行 tsubasa:// 链接，或 Base64 编码的订阅文本。")
+            Text("支持单条或多行 tsubasa:// 链接、Base64 订阅文本，或从剪贴板与本地图片识别二维码。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -86,12 +89,23 @@ struct ImportURISheet: View {
                 TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
             }
 
-            HStack {
-                Button("粘贴剪贴板") {
+            HStack(spacing: 8) {
+                Button("粘贴文本") {
                     if let text = NSPasteboard.general.string(forType: .string) {
                         rawText = text
+                        errorMessage = nil
+                    } else {
+                        errorMessage = "剪贴板中没有文本内容"
                     }
                 }
+                Button("剪贴板识码") {
+                    scanQRFromPasteboard()
+                }
+                .disabled(isDecodingQR)
+                Button("图片识码…") {
+                    scanQRFromImageFile()
+                }
+                .disabled(isDecodingQR)
                 Spacer()
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -108,14 +122,62 @@ struct ImportURISheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
+                .disabled(isDecodingQR)
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 540)
+    }
+
+    private func scanQRFromPasteboard() {
+        guard let imageData = appState.pasteboardImageData() else {
+            errorMessage = "剪贴板中没有可用的图片"
+            return
+        }
+        decodeQRImageData(imageData)
+    }
+
+    private func scanQRFromImageFile() {
+        let panel = NSOpenPanel()
+        panel.title = "选择包含节点二维码的图片"
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let fileURL = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            decodeQRImageData(data)
+        } catch {
+            errorMessage = "读取图片失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func decodeQRImageData(_ imageData: Data) {
+        isDecodingQR = true
+        errorMessage = nil
+        Task {
+            defer { isDecodingQR = false }
+            do {
+                let payloads = try await appState.decodeQRPayloads(from: imageData)
+                let joined = payloads.joined(separator: "\n")
+                if rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    rawText = joined
+                } else {
+                    rawText += "\n" + joined
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 }
 
 struct ManualNodeEditorSheet: View {
+    private struct NodeLookOption: Hashable {
+        let value: String
+        let title: String
+    }
+
     @Environment(\.dismiss) private var dismiss
     let appState: MacAppState
     let existingNode: TsubasaNode?
@@ -125,13 +187,22 @@ struct ManualNodeEditorSheet: View {
     @State private var password = ""
     @State private var transport = "udp"
     @State private var obfs = false
+    @State private var obfsPrefix = "tls"
     @State private var sni = ""
     @State private var pin = ""
     @State private var look = ""
     @State private var viaPassword = ""
+    @State private var alsoText = ""
+    @State private var protocolDraft = ProtocolOptionsDraft()
+    @State private var isProtocolExpanded = false
     @State private var errorMessage: String?
 
     private let transports = ["udp", "tcp", "auto", "faketcp", "faketcp-auto"]
+    private static let lookOptions = [
+        NodeLookOption(value: "", title: "关闭"),
+        NodeLookOption(value: "quic", title: "QUIC"),
+        NodeLookOption(value: "tls", title: "TLS"),
+    ]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -151,12 +222,32 @@ struct ManualNodeEditorSheet: View {
                     }
                 }
 
-                Section("高级选项") {
-                    Toggle("启用混淆（Obfs）", isOn: $obfs)
+                Section("高级传输与伪装") {
+                    Toggle("启用流量混淆", isOn: $obfs)
+                    if obfs {
+                        Picker("混淆前缀", selection: $obfsPrefix) {
+                            Text("TLS 记录头").tag("tls")
+                            Text("随机负载").tag("none")
+                        }
+                    }
                     TextField("SNI", text: $sni, prompt: Text("可选"))
                     TextField("TLS Pin（SHA-256）", text: $pin, prompt: Text("可选 64 位十六进制"))
-                    TextField("伪装模式（look）", text: $look, prompt: Text("可选"))
+                    Picker("外层伪装", selection: $look) {
+                        ForEach(lookPickerOptions, id: \.value) { option in
+                            Text(option.title).tag(option.value)
+                        }
+                    }
                     SecureField("中继密钥（via）", text: $viaPassword, prompt: Text("可选"))
+                }
+
+                Section {
+                    DisclosureGroup("高级协议参数（覆写全局）", isExpanded: $isProtocolExpanded) {
+                        MacProtocolOptionsFields(
+                            draft: $protocolDraft,
+                            alsoText: $alsoText,
+                            allowsAlso: allowsAlsoInput
+                        )
+                    }
                 }
 
                 if let errorMessage {
@@ -177,18 +268,37 @@ struct ManualNodeEditorSheet: View {
             }
             .padding(16)
         }
-        .frame(width: 460, height: 420)
+        .frame(width: 480, height: 500)
         .onAppear {
             if let existing = existingNode {
                 name = existing.name
                 server = existing.server
                 transport = existing.transport
                 obfs = existing.obfs
+                obfsPrefix = existing.obfsPrefix.lowercased() == "none" ? "none" : "tls"
                 sni = existing.sni
                 pin = existing.pin
-                look = existing.look
+                look = existing.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                alsoText = existing.also.joined(separator: ",")
+                protocolDraft = ProtocolOptionsDraft(options: existing.protocolOptions)
             }
         }
+    }
+
+    // Per core-proto #18, `also` is only valid for UDP / FakeTCP-Auto without relay `via`.
+    private var allowsAlsoInput: Bool {
+        let normalizedTransport = transport.lowercased()
+        let hasVia = !viaPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(existingNode?.derivedViaPSK.isEmpty ?? true)
+        return (normalizedTransport == "udp" || normalizedTransport == "faketcp-auto") && !hasVia
+    }
+
+    // Keeps an unrecognized legacy look value selectable so opening the editor never silently rewrites it.
+    private var lookPickerOptions: [NodeLookOption] {
+        if Self.lookOptions.contains(where: { $0.value == look }) {
+            return Self.lookOptions
+        }
+        return Self.lookOptions + [NodeLookOption(value: look, title: look)]
     }
 
     private func save() {
@@ -215,8 +325,16 @@ struct ManualNodeEditorSheet: View {
             }
             let hasExistingVia = !existingVia.isEmpty || !(existingNode?.derivedViaPSK.isEmpty ?? true)
             let effectiveVia = cleanVia.isEmpty ? (hasExistingVia ? "placeholder" : "") : cleanVia
-            let existingObfsPrefix = existingNode?.obfsPrefix ?? ""
-            let effectiveObfsPrefix = obfs ? (existingObfsPrefix.isEmpty ? "tls" : existingObfsPrefix) : ""
+            let effectiveObfsPrefix = obfs ? obfsPrefix : ""
+            let parsedAlso: [String] = if allowsAlsoInput {
+                alsoText
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            } else {
+                []
+            }
+            let protocolOverrides = try protocolDraft.buildOptions()
             let validationItem = ParsedTsubasaURI(
                 name: finalName,
                 server: normalizedServer,
@@ -227,7 +345,8 @@ struct ManualNodeEditorSheet: View {
                 sni: cleanSNI,
                 pin: normalizedPin,
                 look: cleanLook,
-                via: effectiveVia
+                via: effectiveVia,
+                also: parsedAlso.joined(separator: ",")
             )
             _ = try CoreSSOTBridge.validateNode(validationItem, runtime: appState.ssotRuntime)
 
@@ -243,6 +362,8 @@ struct ManualNodeEditorSheet: View {
                 sni: cleanSNI,
                 pin: normalizedPin,
                 look: cleanLook,
+                also: parsedAlso,
+                protocolOptions: protocolOverrides,
                 subscriptionID: existingNode?.subscriptionID,
                 enabled: existingNode?.enabled ?? true
             )

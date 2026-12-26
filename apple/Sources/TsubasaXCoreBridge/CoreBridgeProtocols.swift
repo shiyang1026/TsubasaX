@@ -38,6 +38,12 @@ public protocol CoreRuntimeProvider: Sendable {
     func parseTsubasaSubscriptionJSON(_ data: Data) throws -> String
     func validateTsubasaNodeJSON(_ nodeJSON: String) throws -> String
     func formatTsubasaURIJSON(_ nodeJSON: String) throws -> String
+    func validateAndCompileRuleSet(data: Data, format: String) throws -> Data
+    func syncRulesetsJSON(_ requestJSON: String) throws -> String
+    func deleteCustomRuleset(directory: String, tag: String) throws
+    func exportConfigBackupJSON(_ requestJSON: String) throws -> String
+    func validateConfigBackupJSON(_ backupJSON: String) throws -> String
+    func makeDetachedService(configJSON: String) throws -> any CoreServiceHandle
     func readProcessFootprint() -> UInt64
     func readMemoryStats() -> MemoryStatsSnapshot
     func freeOSMemory()
@@ -71,6 +77,30 @@ public extension CoreRuntimeProvider {
     func formatTsubasaURIJSON(_: String) throws -> String {
         throw CoreBridgeError.runtimeUnavailable
     }
+
+    func validateAndCompileRuleSet(data _: Data, format _: String) throws -> Data {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func syncRulesetsJSON(_: String) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func deleteCustomRuleset(directory _: String, tag _: String) throws {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func exportConfigBackupJSON(_: String) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func validateConfigBackupJSON(_: String) throws -> String {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func makeDetachedService(configJSON _: String) throws -> any CoreServiceHandle {
+        throw CoreBridgeError.runtimeUnavailable
+    }
 }
 
 public protocol CoreServiceHandle: Sendable {
@@ -87,8 +117,31 @@ public protocol CoreServiceHandle: Sendable {
     func selectOutbound(group: String, outbound: String) throws
     func closeConnection(id: String) throws
     func closeAllConnections() throws
+    func closeConnectionsByRuleJSON(_ requestJSON: String) throws -> Data
+    func tryRuleJSON(domain: String, ip: String, network: String, process: String, port: Int32) throws -> Data
+    func dnsDecisionsJSON(limit: Int32) throws -> Data
     func urlTestOutbound(tag: String, url: String, timeoutMS: Int32) throws -> Int32
     func urlTestGroupJSON(group: String, url: String, timeoutMS: Int32) throws -> Data
+}
+
+public extension CoreServiceHandle {
+    func closeConnectionsByRuleJSON(_: String) throws -> Data {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func tryRuleJSON(
+        domain _: String,
+        ip _: String,
+        network _: String,
+        process _: String,
+        port _: Int32
+    ) throws -> Data {
+        throw CoreBridgeError.runtimeUnavailable
+    }
+
+    func dnsDecisionsJSON(limit _: Int32) throws -> Data {
+        throw CoreBridgeError.runtimeUnavailable
+    }
 }
 
 public struct UnavailableCoreRuntime: CoreRuntimeProvider {
@@ -228,6 +281,18 @@ public enum AppMessageRouter {
             let routePath = resolveTelemetryRoute(from: request)
             let data = try service.queryControlRoute(path: routePath)
             return .success(payloadJSON: String(data: data, encoding: .utf8))
+        case .tryRule:
+            let data = try service.tryRuleJSON(
+                domain: request.domain ?? "",
+                ip: request.ip ?? "",
+                network: request.network ?? "tcp",
+                process: request.process ?? "",
+                port: request.port ?? 443
+            )
+            return .success(payloadJSON: String(data: data, encoding: .utf8))
+        case .dnsDecisions:
+            let data = try service.dnsDecisionsJSON(limit: request.limit ?? 64)
+            return .success(payloadJSON: String(data: data, encoding: .utf8))
         case .logs:
             return .success()
         default:
@@ -266,6 +331,12 @@ extension AppMessageRouter {
         case .closeAllConnections:
             try service.closeAllConnections()
             return .success()
+        case .closeConnectionsByRule:
+            guard let matcherJSON = request.payloadJSON, !matcherJSON.isEmpty else {
+                return .failure("缺少规则匹配参数")
+            }
+            let data = try service.closeConnectionsByRuleJSON(matcherJSON)
+            return .success(payloadJSON: String(data: data, encoding: .utf8))
         case .urlTestOutbound:
             return try dispatchURLTestOutbound(request: request, service: service)
         case .urlTestGroup:

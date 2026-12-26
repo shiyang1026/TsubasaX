@@ -18,6 +18,8 @@ extension AppState {
         switch observabilitySegment {
         case .connections:
             await refreshConnections()
+        case .dns:
+            await refreshDNSDecisions()
         case .logs:
             await refreshLogsIncremental()
         }
@@ -50,7 +52,16 @@ extension AppState {
         config.userRules.insert(rule, at: 0)
         saveConfig(requiresReconnect: true)
         let actionLabel = OutboundDisplayName.ruleActionTitle(reject: reject, outbound: outbound)
-        showToast("已添加规则：\(pattern) › \(actionLabel)", style: .success)
+        if isTunnelActive {
+            Task { [weak self] in
+                guard let self else { return }
+                let closed = await closeConnectionsMatching(kind: kind, pattern: pattern)
+                let suffix = closed > 0 ? "（已断开 \(closed) 条存量连接）" : ""
+                showToast("已添加规则：\(pattern) › \(actionLabel)\(suffix)", style: .success)
+            }
+        } else {
+            showToast("已添加规则：\(pattern) › \(actionLabel)", style: .success)
+        }
     }
 
     func recordAppLog(
@@ -98,11 +109,13 @@ extension AppState {
         let coordinator = stateCoordinator
         let rulesets = rulesetStore
         let diagDir = paths.privateCacheRoot.appendingPathComponent("diagnostics", isDirectory: true)
+        let backupDir = paths.privateCacheRoot.appendingPathComponent("backups", isDirectory: true)
         await Task.detached(priority: .utility) {
             logStore.removeAll()
             coordinator.clearExtensionLogTail()
             rulesets.removeBackups()
             try? FileManager.default.removeItem(at: diagDir)
+            try? FileManager.default.removeItem(at: backupDir)
         }.value
         exportedDiagnosticURL = nil
         telemetry.clearVisibleLogs()
@@ -279,6 +292,7 @@ extension AppState {
         if anyUpdated, isTunnelActive {
             hasPendingConfigChanges = true
         }
+        _ = await syncCustomRuleSets(config.customRuleSets.filter(\.enabled))
     }
 
     @discardableResult
@@ -334,6 +348,7 @@ extension AppState {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
+        cancelOfflineProbe()
         if isTunnelActive || isTransitioning {
             await disconnect(userInitiated: false)
         } else {
@@ -362,7 +377,9 @@ extension AppState {
             lStore.removeAll()
             coordinator.resetCrashHistory()
             let diagDir = containerPaths.privateCacheRoot.appendingPathComponent("diagnostics", isDirectory: true)
+            let backupDir = containerPaths.privateCacheRoot.appendingPathComponent("backups", isDirectory: true)
             try? FileManager.default.removeItem(at: diagDir)
+            try? FileManager.default.removeItem(at: backupDir)
             try? FileManager.default.removeItem(at: containerPaths.sharedRuntimeProfileURL)
             try? FileManager.default.removeItem(at: containerPaths.sharedRuntimeMetaURL)
             try? FileManager.default.removeItem(at: containerPaths.sharedStatusSnapshotURL)

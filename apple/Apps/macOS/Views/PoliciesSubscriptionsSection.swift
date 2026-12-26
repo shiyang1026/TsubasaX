@@ -1,13 +1,16 @@
 import SwiftUI
 import TsubasaXDesignSystem
+import TsubasaXDesktopCore
 import TsubasaXShared
 
 struct PoliciesSubscriptionsSection: View {
     @Environment(\.colorScheme) private var scheme
     let appState: MacAppState
     let onAddSubscription: () -> Void
+    let onEditSubscription: (SubscriptionSource) -> Void
     let onNewNode: () -> Void
     let onEditNode: (TsubasaNode) -> Void
+    let onShowQRCode: (TsubasaNode) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -87,42 +90,129 @@ struct PoliciesSubscriptionsSection: View {
     }
 
     private func subscriptionRow(_ sub: SubscriptionSource) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(sub.name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(MacPalette.primaryText(scheme))
-                    if let err = sub.lastError, !err.isEmpty {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(MacPalette.warning(scheme))
-                            .help(err)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(sub.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MacPalette.primaryText(scheme))
+                        Text(sub.cadence.desktopTitle)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(MacPalette.secondaryText(scheme))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(MacPalette.subtleFill(scheme), in: Capsule())
+                        if !sub.enabled {
+                            Text("已停用")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(MacPalette.warning(scheme))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(MacPalette.warning(scheme).opacity(0.14), in: Capsule())
+                        }
+                        if let err = sub.lastError, !err.isEmpty {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(MacPalette.warning(scheme))
+                                .help(err)
+                        }
                     }
+                    Text(TsubasaXLogging.redactText(sub.url))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(MacPalette.secondaryText(scheme))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                Text(TsubasaXLogging.redactText(sub.url))
-                    .font(.system(size: 11, design: .monospaced))
+                .opacity(sub.enabled ? 1 : 0.65)
+                Spacer(minLength: 12)
+                Text("\(sub.nodeCount) 节点")
+                    .font(.system(size: 11.5).monospacedDigit())
                     .foregroundStyle(MacPalette.secondaryText(scheme))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                rowIconButton("pencil", help: "编辑订阅") {
+                    onEditSubscription(sub)
+                }
+                rowIconButton("arrow.clockwise", help: "刷新订阅") {
+                    Task { await appState.refreshSubscription(id: sub.id) }
+                }
+                rowIconButton("trash", help: "删除订阅及其节点", destructive: true) {
+                    Task { await appState.deleteSubscription(id: sub.id) }
+                }
             }
-            Spacer(minLength: 12)
-            Text("\(sub.nodeCount) 节点")
-                .font(.system(size: 11.5).monospacedDigit())
-                .foregroundStyle(MacPalette.secondaryText(scheme))
-            rowIconButton("arrow.clockwise", help: "刷新订阅") {
-                Task { await appState.refreshSubscription(id: sub.id) }
-            }
-            rowIconButton("trash", help: "删除订阅及其节点", destructive: true) {
-                Task { await appState.deleteSubscription(id: sub.id) }
+
+            if let info = sub.userInfo {
+                subscriptionQuotaRow(info)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
     }
 
+    private func subscriptionQuotaRow(_ info: SubscriptionUserInfo) -> some View {
+        let fraction = info.usageFraction
+        let isExpired = info.isExpired()
+        let barTint: Color = if isExpired || (fraction ?? 0) >= 0.95 {
+            MacPalette.danger(scheme)
+        } else if (fraction ?? 0) >= 0.80 {
+            MacPalette.warning(scheme)
+        } else {
+            MacPalette.brand(scheme)
+        }
+
+        return VStack(alignment: .leading, spacing: 5) {
+            if let fraction {
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(MacPalette.subtleFill(scheme))
+                        Capsule()
+                            .fill(barTint)
+                            .frame(width: max(3, proxy.size.width * CGFloat(fraction)))
+                    }
+                }
+                .frame(height: 5)
+            }
+
+            HStack(spacing: 10) {
+                if info.hasQuota {
+                    let used = ByteRateFormatter.formatBytes(info.usedBytes)
+                    let total = ByteRateFormatter.formatBytes(info.total)
+                    Text("已用 \(used) / \(total)")
+                        .foregroundStyle(MacPalette.secondaryText(scheme))
+                } else if info.usedBytes > 0 {
+                    Text("已用 \(ByteRateFormatter.formatBytes(info.usedBytes))")
+                        .foregroundStyle(MacPalette.secondaryText(scheme))
+                }
+                Spacer()
+                if let expiryText = formatExpiry(info) {
+                    Text(expiryText)
+                        .foregroundStyle(isExpired ? MacPalette.danger(scheme) : MacPalette.tertiaryText(scheme))
+                }
+            }
+            .font(.system(size: 11).monospacedDigit())
+        }
+    }
+
+    private func formatExpiry(_ info: SubscriptionUserInfo) -> String? {
+        guard let expire = info.expire else { return nil }
+        if info.isExpired() {
+            return "已过期（\(expire.formatted(date: .numeric, time: .omitted))）"
+        }
+        if let days = info.daysUntilExpiry() {
+            if days == 0 {
+                return "今日到期"
+            }
+            if days <= 30 {
+                return "剩余 \(days) 天（\(expire.formatted(date: .numeric, time: .omitted))）"
+            }
+        }
+        return "到期 \(expire.formatted(date: .numeric, time: .omitted))"
+    }
+
     private func nodeRow(_ node: TsubasaNode) -> some View {
-        HStack(spacing: 12) {
+        let delay = appState.nodeDelays[node.name].flatMap(\.self)
+        let isTesting = appState.testingNodes.contains(node.name)
+        return HStack(spacing: 10) {
             MacCheckbox(isOn: node.enabled, label: "启用 \(node.name)") { enabled in
                 var updated = node
                 updated.enabled = enabled
@@ -138,11 +228,25 @@ struct PoliciesSubscriptionsSection: View {
                     .lineLimit(1)
             }
             .opacity(node.enabled ? 1 : 0.6)
-            Spacer(minLength: 12)
+            Spacer(minLength: 10)
             if node.subscriptionID != nil {
                 Text("订阅")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(MacPalette.tertiaryText(scheme))
+            }
+            PolicyDelayText(
+                member: node.name,
+                delayMS: delay,
+                isTesting: isTesting,
+                onTap: node.enabled
+                    ? { Task { await appState.testSingleNodeDelay(name: node.name) } }
+                    : nil
+            )
+            rowIconButton("link", help: "复制分享链接") {
+                appState.copyNodeShareURI(node)
+            }
+            rowIconButton("qrcode", help: "显示节点二维码") {
+                onShowQRCode(node)
             }
             MacSmallButton(title: "编辑") { onEditNode(node) }
             rowIconButton("trash", help: "删除节点", destructive: true) {

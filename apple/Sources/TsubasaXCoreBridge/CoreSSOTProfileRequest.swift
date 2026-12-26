@@ -9,7 +9,9 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
     public let selectedMembers: [String: String]?
     public let customGroups: [CoreSSOTCustomGroupInput]?
     public let userRules: [CoreSSOTUserRuleInput]?
+    public let customRuleSets: [CoreSSOTCustomRuleSetInput]?
     public let dns: CoreSSOTDNSInput?
+    public let protocolDefaults: TsubasaProtocolOptions?
     public let mixedPort: UInt16?
     public let allowLAN: Bool?
     public let tun: CoreSSOTTUNInput?
@@ -30,7 +32,9 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         case selectedMembers = "selected_members"
         case customGroups = "custom_groups"
         case userRules = "user_rules"
+        case customRuleSets = "custom_rule_sets"
         case dns
+        case protocolDefaults = "protocol_defaults"
         case mixedPort = "mixed_port"
         case allowLAN = "allow_lan"
         case tun
@@ -52,7 +56,9 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         selectedMembers: [String: String]? = nil,
         customGroups: [CoreSSOTCustomGroupInput]? = nil,
         userRules: [CoreSSOTUserRuleInput]? = nil,
+        customRuleSets: [CoreSSOTCustomRuleSetInput]? = nil,
         dns: CoreSSOTDNSInput? = nil,
+        protocolDefaults: TsubasaProtocolOptions? = nil,
         mixedPort: UInt16? = nil,
         allowLAN: Bool? = nil,
         tun: CoreSSOTTUNInput? = nil,
@@ -72,7 +78,9 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         self.selectedMembers = selectedMembers
         self.customGroups = customGroups
         self.userRules = userRules
+        self.customRuleSets = customRuleSets
         self.dns = dns
+        self.protocolDefaults = protocolDefaults
         self.mixedPort = mixedPort
         self.allowLAN = allowLAN
         self.tun = tun
@@ -90,7 +98,9 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         let nodes = buildNodeInputs(config: config, nodeSecrets: options.nodeSecrets)
         let customGroups = buildCustomGroupInputs(config.customGroups)
         let userRules = buildUserRuleInputs(config.userRules)
+        let customRuleSets = config.customRuleSets.map(CoreSSOTCustomRuleSetInput.init(config:))
         let dns = buildDNSInput(config.settings.dns)
+        let protocolDefaults = config.settings.protocolDefaults?.normalized()
         let tun = buildTUNInput(config: config, isIOS: options.isIOS)
         let desktop = config.settings.desktopNetwork
         let trimmedLogLevel = config.settings.logLevel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -104,7 +114,9 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
             selectedMembers: config.selectedMembers.isEmpty ? nil : config.selectedMembers,
             customGroups: customGroups.isEmpty ? nil : customGroups,
             userRules: userRules.isEmpty ? nil : userRules,
+            customRuleSets: customRuleSets.isEmpty ? nil : customRuleSets,
             dns: dns,
+            protocolDefaults: protocolDefaults,
             mixedPort: options.isIOS ? nil : (desktop.mixedPort > 0 ? desktop.mixedPort : 7890),
             allowLAN: options.isIOS ? nil : desktop.allowLAN,
             tun: tun,
@@ -117,7 +129,7 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         )
     }
 
-    private static func buildNodeInputs(
+    static func buildNodeInputs(
         config: AppConfig,
         nodeSecrets: [UUID: NodeSecretCredentials]
     ) -> [CoreSSOTAppNodeInput] {
@@ -127,6 +139,9 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
             let viaPassword = secret?.viaPassword.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let psk = node.derivedPSK.trimmingCharacters(in: .whitespacesAndNewlines)
             let viaPSK = node.derivedViaPSK.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedAlso = node.also
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
             return CoreSSOTAppNodeInput(
                 name: node.name,
                 server: node.server,
@@ -140,6 +155,8 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
                 sni: node.sni.isEmpty ? nil : node.sni,
                 pin: node.pin.isEmpty ? nil : node.pin,
                 look: node.look.isEmpty ? nil : node.look,
+                also: cleanedAlso.isEmpty ? nil : cleanedAlso,
+                protocolOptions: node.protocolOptions?.normalized(),
                 enabled: node.enabled
             )
         }
@@ -223,6 +240,7 @@ public struct CoreSSOTDelayProbeRequest: Codable, Sendable, Equatable {
     public let bearerToken: String?
     public let enableIPv6: Bool?
     public let urlTestURL: String?
+    public let protocolDefaults: TsubasaProtocolOptions?
 
     enum CodingKeys: String, CodingKey {
         case platform
@@ -232,6 +250,7 @@ public struct CoreSSOTDelayProbeRequest: Codable, Sendable, Equatable {
         case bearerToken = "bearer_token"
         case enableIPv6 = "enable_ipv6"
         case urlTestURL = "url_test_url"
+        case protocolDefaults = "protocol_defaults"
     }
 
     public init(
@@ -241,7 +260,8 @@ public struct CoreSSOTDelayProbeRequest: Codable, Sendable, Equatable {
         controlAddr: String,
         bearerToken: String? = nil,
         enableIPv6: Bool? = nil,
-        urlTestURL: String? = nil
+        urlTestURL: String? = nil,
+        protocolDefaults: TsubasaProtocolOptions? = nil
     ) {
         self.platform = platform
         self.nodes = nodes
@@ -250,6 +270,32 @@ public struct CoreSSOTDelayProbeRequest: Codable, Sendable, Equatable {
         self.bearerToken = bearerToken
         self.enableIPv6 = enableIPv6
         self.urlTestURL = urlTestURL
+        self.protocolDefaults = protocolDefaults
+    }
+
+    public static func from(
+        config: AppConfig,
+        nodeSecrets: [UUID: NodeSecretCredentials],
+        targetNodes: [String]?,
+        controlAddr: String,
+        bearerToken: String?,
+        platform: String
+    ) -> CoreSSOTDelayProbeRequest {
+        let trimmedTargets = targetNodes?
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let trimmedURLTest = config.settings.urlTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return CoreSSOTDelayProbeRequest(
+            platform: platform,
+            nodes: CoreSSOTProfileRequest.buildNodeInputs(config: config, nodeSecrets: nodeSecrets),
+            targetNodes: (trimmedTargets?.isEmpty ?? true) ? nil : trimmedTargets,
+            controlAddr: controlAddr,
+            bearerToken: trimmedToken.isEmpty ? nil : trimmedToken,
+            enableIPv6: config.settings.dns.enableIPv6,
+            urlTestURL: trimmedURLTest.isEmpty ? nil : trimmedURLTest,
+            protocolDefaults: config.settings.protocolDefaults?.normalized()
+        )
     }
 }
 

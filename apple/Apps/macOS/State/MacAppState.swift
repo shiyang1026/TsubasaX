@@ -29,6 +29,7 @@ final class MacAppState {
     let paths: MacAppPaths
     let secretStore: DesktopSecretFileStore
     let ssotRuntime: any CoreRuntimeProvider
+    let offlineProbeRunner: EphemeralDelayProbeRunner
     let rollingLogStore: TsubasaXRollingLogStore
     let rulesetStore: RulesetStore
     let helperManager: HelperLifecycleManager
@@ -54,9 +55,12 @@ final class MacAppState {
     var nodeDelays: [String: Int?] = [:]
     var testingNodes: Set<String> = []
     var rulesets: [CoreRulesetRecord] = []
+    var customRulesetErrors: [String: String] = [:]
     var isRefreshingSubscriptions = false
     var isUpdatingRulesets = false
     var isTestingAllNodes = false
+    var serviceProbeResults: [ServiceProbeResult] = DesktopServiceProbe.initialResults()
+    var isProbingServices = false
 
     var toast: TsubasaXToastItem?
     var actionBanner: MacActionBanner?
@@ -105,6 +109,8 @@ final class MacAppState {
     var approvalPollTask: Task<Void, Never>?
     var toastDismissTask: Task<Void, Never>?
     var credentialRefreshTask: Task<Void, Never>?
+    var subscriptionRefreshTask: Task<Void, Never>?
+    var subscriptionLastAttemptAt: [UUID: Date] = [:]
     var shutdownTask: Task<Void, Never>?
     var pathMonitor: NWPathMonitor?
     var lowPowerObserver: NSObjectProtocol?
@@ -117,7 +123,13 @@ final class MacAppState {
     ) {
         self.paths = paths
         self.secretStore = secretStore ?? DesktopSecretFileStore(fileURL: paths.secretsURL)
-        self.ssotRuntime = ssotRuntime ?? CoreCLISSOTRuntime(executableURL: paths.bundledCoreURL)
+        let resolvedRuntime = ssotRuntime ?? CoreCLISSOTRuntime(executableURL: paths.bundledCoreURL)
+        self.ssotRuntime = resolvedRuntime
+        offlineProbeRunner = EphemeralDelayProbeRunner(
+            coreExecutableURL: paths.bundledCoreURL,
+            tempDirectory: paths.tempDirectory,
+            ssotRuntime: resolvedRuntime
+        )
         paths.ensureDirectoriesExist()
 
         rollingLogStore = TsubasaXRollingLogStore(directory: paths.logsDirectory)
@@ -214,6 +226,7 @@ final class MacAppState {
             }
             await syncFromHelperStatus(client: conn.client)
         }
+        scheduleSubscriptionAutoRefresh()
     }
 
     func persistConfig() {
@@ -309,24 +322,43 @@ extension MacAppState {
         }
     }
 
-    func renderCoreBaseConfigFile(forPrivilegedDaemon: Bool) throws -> URL {
-        paths.ensureDirectoriesExist()
+    func collectAllManualNodeSecrets() -> [UUID: NodeSecretCredentials] {
         var secrets: [UUID: NodeSecretCredentials] = [:]
-        var missingSecretNodes: [String] = []
+        for node in config.nodes where node.subscriptionID == nil {
+            let pass = secretStore.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: node.id)) ?? ""
+            let via = secretStore.getSecret(
+                account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: node.id)
+            ) ?? ""
+            if !pass.isEmpty || !via.isEmpty {
+                secrets[node.id] = NodeSecretCredentials(password: pass, viaPassword: via)
+            }
+        }
+        return secrets
+    }
+
+    func collectActiveNodeSecrets() -> (secrets: [UUID: NodeSecretCredentials], missingNodes: [String]) {
+        var secrets: [UUID: NodeSecretCredentials] = [:]
+        var missingNodes: [String] = []
         for node in config.activeNodes {
             let pass = secretStore.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: node.id)) ?? ""
             let via = secretStore.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(
                 nodeID: node.id
             )) ?? ""
             if pass.isEmpty, node.derivedPSK.isEmpty {
-                missingSecretNodes.append(node.name)
+                missingNodes.append(node.name)
             }
             if !pass.isEmpty || !via.isEmpty {
                 secrets[node.id] = NodeSecretCredentials(password: pass, viaPassword: via)
             }
         }
-        if !missingSecretNodes.isEmpty {
-            throw MacConfigValidationError.missingNodeCredentials(missingSecretNodes)
+        return (secrets, missingNodes)
+    }
+
+    func renderCoreBaseConfigFile(forPrivilegedDaemon: Bool) throws -> URL {
+        paths.ensureDirectoriesExist()
+        let collected = collectActiveNodeSecrets()
+        if !collected.missingNodes.isEmpty {
+            throw MacConfigValidationError.missingNodeCredentials(collected.missingNodes)
         }
         // Keep root daemon cache.db inside helper's root-owned workdir so dropping back to
         // unprivileged user-mode never encounters root-owned cache files under ~/Library/Caches.
@@ -337,7 +369,7 @@ extension MacAppState {
                 isIOS: false,
                 cacheFilePath: cachePath,
                 rulesetDirectory: nil,
-                nodeSecrets: secrets
+                nodeSecrets: collected.secrets
             ),
             runtime: ssotRuntime
         )

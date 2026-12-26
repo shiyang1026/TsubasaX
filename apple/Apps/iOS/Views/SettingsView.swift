@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
     @State private var showDiagnosticSheet = false
+    @State private var showConfigBackupSheet = false
     @State private var showClearCacheConfirmation = false
     @State private var showClearAllConfirmation = false
 
@@ -24,6 +25,10 @@ struct SettingsView: View {
                     .environment(appState)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: $showConfigBackupSheet) {
+                ConfigBackupSheet()
+                    .environment(appState)
             }
             .confirmationDialog(
                 "清理缓存与日志？",
@@ -132,6 +137,20 @@ struct SettingsView: View {
 
     private var dataSection: some View {
         Section("数据") {
+            Button {
+                showConfigBackupSheet = true
+            } label: {
+                HStack(spacing: 12) {
+                    TsubasaXIconBadge(
+                        "arrow.up.arrow.down.circle.fill",
+                        tint: TsubasaXPalette.badgeBlue(for: colorScheme)
+                    )
+                    Text("配置导出与导入")
+                        .foregroundStyle(.primary)
+                }
+            }
+            .disabled(appState.isBusy)
+
             Button {
                 showClearCacheConfirmation = true
             } label: {

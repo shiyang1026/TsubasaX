@@ -11,6 +11,7 @@ final class TunnelTelemetryStore {
     var resolvedDefaultNode = ""
     var groups: [GroupSnapshotInfo] = []
     var connections = ConnectionsSnapshotEnvelope()
+    var dnsDecisions = DNSDecisionsSnapshot()
     var logs: [TsubasaXLogEntry] = []
     var trafficSamples: [TrafficSample] = []
     var nodeDelays: [String: Int] = [:]
@@ -215,6 +216,12 @@ final class TunnelTelemetryStore {
         }
     }
 
+    func applyDNSDecisions(_ parsed: DNSDecisionsSnapshot) {
+        if dnsDecisions != parsed {
+            dnsDecisions = parsed
+        }
+    }
+
     func appendLiveLogs(_ incoming: [TsubasaXLogEntry]) {
         guard !incoming.isEmpty else { return }
         if let newest = incoming.last?.seq {
@@ -252,6 +259,7 @@ final class TunnelTelemetryStore {
         resolvedDefaultNode = ""
         groups = []
         connections = ConnectionsSnapshotEnvelope()
+        dnsDecisions = DNSDecisionsSnapshot()
         trafficSamples = []
         testingNodeTags = []
         logs = []

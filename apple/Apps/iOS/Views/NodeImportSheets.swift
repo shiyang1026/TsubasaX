@@ -185,6 +185,7 @@ struct AddManualNodeSheet: View {
     @State private var pin = ""
     @State private var look = ""
     @State private var via = ""
+    @State private var protocolDraft = ProtocolOptionsDraft()
     @State private var isSubmitting = false
     @State private var errorMessage: String?
 
@@ -228,6 +229,12 @@ struct AddManualNodeSheet: View {
                     SecureField("中继跳密码（可选）", text: $via)
                 }
 
+                ProtocolOptionsDisclosureSection(
+                    draft: $protocolDraft,
+                    isNodeLevel: true,
+                    isEditable: true
+                )
+
                 if let errorMessage {
                     Section {
                         TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
@@ -259,6 +266,9 @@ struct AddManualNodeSheet: View {
         errorMessage = nil
         defer { isSubmitting = false }
         do {
+            let hasVia = !via.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let parsedAlso = try protocolDraft.parsedAlsoList(transport: transport, hasVia: hasVia)
+            let parsedOptions = try protocolDraft.buildOptions(nodeContext: (look: look, hasVia: hasVia))
             try await appState.addManualNode(
                 ManualNodeDraft(
                     name: name,
@@ -270,7 +280,9 @@ struct AddManualNodeSheet: View {
                     sni: sni,
                     pin: pin,
                     look: look,
-                    via: via
+                    via: via,
+                    also: parsedAlso,
+                    protocolOptions: parsedOptions
                 )
             )
             dismiss()

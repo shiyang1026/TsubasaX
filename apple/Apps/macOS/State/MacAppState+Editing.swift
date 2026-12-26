@@ -36,13 +36,12 @@ extension MacAppState {
     }
 
     func testAllNodesDelay() async {
-        guard let client = controlClient, isActive else {
-            showToast("请先启动代理后再测速", style: .warning)
-            return
-        }
         guard !isTestingAllNodes else { return }
         let names = config.activeNodes.map(\.name)
-        guard !names.isEmpty else { return }
+        guard !names.isEmpty else {
+            showToast("暂无可测速的启用节点", style: .warning)
+            return
+        }
 
         isTestingAllNodes = true
         testingNodes.formUnion(names)
@@ -52,27 +51,66 @@ extension MacAppState {
         }
 
         let testURL = config.settings.urlTestURL.isEmpty ? TsubasaXConstants.defaultURLTest : config.settings.urlTestURL
-        let results = await client.testNodesConcurrently(nodeNames: names, testURL: testURL)
-        for (name, delay) in results {
-            nodeDelays[name] = delay
+        if let client = controlClient, isActive {
+            let results = await client.testNodesConcurrently(nodeNames: names, testURL: testURL)
+            for (name, delay) in results {
+                nodeDelays[name] = delay
+            }
+            if let fetchedGroups = try? await client.fetchGroups() {
+                groups = fetchedGroups
+            }
+            showToast("已完成 \(names.count) 个节点测速", style: .success)
+            return
         }
-        if let fetchedGroups = try? await client.fetchGroups() {
-            groups = fetchedGroups
+
+        do {
+            let results = try await runOfflineDelayProbe(targetNodes: names, testURL: testURL)
+            for (name, delay) in results {
+                nodeDelays[name] = delay
+            }
+            let reachableCount = results.values.compactMap(\.self).count
+            showToast("离线测速完成：\(reachableCount)/\(names.count) 个节点可达", style: .success)
+        } catch {
+            presentError(error, context: "离线测速失败")
         }
-        showToast("已完成 \(names.count) 个节点测速", style: .success)
     }
 
     func testSingleNodeDelay(name: String) async {
-        guard let client = controlClient, isActive else {
-            showToast("请先启动代理后再测速", style: .warning)
-            return
-        }
+        guard !testingNodes.contains(name) else { return }
         testingNodes.insert(name)
         defer { testingNodes.remove(name) }
 
         let testURL = config.settings.urlTestURL.isEmpty ? TsubasaXConstants.defaultURLTest : config.settings.urlTestURL
-        let delay = try? await client.testProxyDelay(proxyName: name, testURL: testURL)
-        nodeDelays[name] = delay
+        if let client = controlClient, isActive {
+            let delay = try? await client.testProxyDelay(proxyName: name, testURL: testURL)
+            nodeDelays[name] = delay
+            return
+        }
+
+        do {
+            let results = try await runOfflineDelayProbe(targetNodes: [name], testURL: testURL)
+            nodeDelays[name] = results[name].flatMap(\.self)
+        } catch {
+            presentError(error, context: "离线测速失败")
+        }
+    }
+
+    private func runOfflineDelayProbe(targetNodes: [String], testURL: String) async throws -> [String: Int?] {
+        let collected = collectActiveNodeSecrets()
+        if !collected.missingNodes.isEmpty {
+            throw MacConfigValidationError.missingNodeCredentials(collected.missingNodes)
+        }
+        recordAppLog(
+            level: "info",
+            message: "开始离线测速（\(targetNodes.count) 个节点）",
+            event: "offline_delay_probe_started"
+        )
+        return try await offlineProbeRunner.probeNodes(
+            config: config,
+            nodeSecrets: collected.secrets,
+            targetNodes: targetNodes,
+            testURL: testURL
+        )
     }
 
     func importFromClipboard() async {
@@ -131,6 +169,7 @@ extension MacAppState {
         config.subscriptions.append(source)
         persistConfig()
         await refreshSubscription(id: source.id)
+        scheduleSubscriptionAutoRefresh()
     }
 
     func refreshAllSubscriptions() async {
@@ -179,8 +218,10 @@ extension MacAppState {
         }
         config.nodes.removeAll { $0.subscriptionID == id }
         config.subscriptions.removeAll { $0.id == id }
+        subscriptionLastAttemptAt.removeValue(forKey: id)
         config.disableOrphanedUserRules()
         persistConfig()
+        scheduleSubscriptionAutoRefresh()
         if isActive {
             await reloadRunningCoreIfNeeded()
         }
@@ -233,18 +274,38 @@ extension MacAppState {
             config.userRules.append(rule)
         }
         persistConfig()
-        showToast("规则已添加", style: .success)
         if isActive {
             await reloadRunningCoreIfNeeded()
+            let closed = rule.enabled ? await closeConnectionsMatchingRule(rule) : 0
+            if closed > 0 {
+                showToast("规则已生效，已断开 \(closed) 条存量连接", style: .success)
+            } else {
+                showToast("规则已添加", style: .success)
+            }
+        } else {
+            showToast("规则已添加", style: .success)
         }
     }
 
     func updateUserRule(_ rule: UserRule) async {
         guard let idx = config.userRules.firstIndex(where: { $0.id == rule.id }) else { return }
+        let previous = config.userRules[idx]
         config.userRules[idx] = rule
         persistConfig()
         if isActive {
             await reloadRunningCoreIfNeeded()
+            guard previous.enabled || rule.enabled else { return }
+            var closed = 0
+            if rule.enabled {
+                closed += await closeConnectionsMatchingRule(rule)
+            }
+            let matcherChanged = previous.kind != rule.kind || previous.pattern != rule.pattern
+            if previous.enabled, !rule.enabled || matcherChanged {
+                closed += await closeConnectionsMatchingRule(previous)
+            }
+            if closed > 0 {
+                showToast("规则已更新，已断开 \(closed) 条存量连接", style: .success)
+            }
         }
     }
 
@@ -341,23 +402,30 @@ extension MacAppState {
         }
     }
 
-    private func refreshSingleSubscriptionInternal(id: UUID) async -> Bool {
+    func refreshSingleSubscriptionInternal(id: UUID, silent: Bool = false) async -> Bool {
         guard let idx = config.subscriptions.firstIndex(where: { $0.id == id }) else {
             return false
         }
         let sub = config.subscriptions[idx]
+        subscriptionLastAttemptAt[id] = Date()
         do {
             let outcome = try await SubscriptionFetcher.fetch(
                 rawURL: sub.url,
                 etag: sub.etag,
                 ssotRuntime: ssotRuntime
             )
-            switch outcome {
-            case .notModified:
-                config.subscriptions[idx].lastUpdatedAt = Date()
-                config.subscriptions[idx].lastError = nil
+            guard let liveIdx = config.subscriptions.firstIndex(where: { $0.id == id }) else {
                 return false
-            case let .updated(parsed, etag):
+            }
+            switch outcome {
+            case let .notModified(userInfo):
+                config.subscriptions[liveIdx].lastUpdatedAt = Date()
+                config.subscriptions[liveIdx].lastError = nil
+                if let userInfo {
+                    config.subscriptions[liveIdx].userInfo = userInfo
+                }
+                return false
+            case let .updated(parsed, etag, userInfo):
                 let oldIDs = config.nodes.filter { $0.subscriptionID == id }.map(\.id)
                 let imported = try buildAndStoreNodes(parsed, subscriptionID: id)
                 config.replaceSubscriptionNodes(subscriptionID: id, imported: imported)
@@ -365,15 +433,26 @@ extension MacAppState {
                     secretStore.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: oldID))
                     secretStore.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: oldID))
                 }
-                config.subscriptions[idx].etag = etag
-                config.subscriptions[idx].lastUpdatedAt = Date()
-                config.subscriptions[idx].lastError = nil
+                config.subscriptions[liveIdx].etag = etag
+                config.subscriptions[liveIdx].lastUpdatedAt = Date()
+                config.subscriptions[liveIdx].lastError = nil
+                config.subscriptions[liveIdx].userInfo = userInfo
                 config.disableOrphanedUserRules()
                 return true
             }
         } catch {
-            config.subscriptions[idx].lastError = error.localizedDescription
-            presentError(error, context: "刷新订阅 \(sub.name) 失败")
+            if let liveIdx = config.subscriptions.firstIndex(where: { $0.id == id }) {
+                config.subscriptions[liveIdx].lastError = error.localizedDescription
+            }
+            if silent {
+                recordAppLog(
+                    level: "warn",
+                    message: "后台刷新订阅 \(sub.name) 失败：\(error.localizedDescription)",
+                    event: "subscription_auto_refresh_failed"
+                )
+            } else {
+                presentError(error, context: "刷新订阅 \(sub.name) 失败")
+            }
             return false
         }
     }
