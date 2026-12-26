@@ -10,6 +10,7 @@ pub mod shell;
 pub mod theme;
 
 use std::cell::Cell;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -22,6 +23,8 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
@@ -30,9 +33,11 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowVisibility, div, px,
 };
 
-use crate::model::{GROUP_DEFAULT, SubscriptionSource, UiInboundMode};
+use crate::diagnostics::redact_text;
+use crate::model::{GROUP_DEFAULT, SubscriptionCadence, SubscriptionSource, UiInboundMode};
 use crate::platform_win::{self, TrayAction, WindowsTray};
 use crate::presentation::is_valid_http_url;
+use crate::qr::{DeepLinkPayload, parse_deep_link_url};
 use crate::runtime::{AppController, RuntimeSnapshot, UiCommand};
 use crate::service_probe::ServiceProbeStatus;
 use crate::ui::components::{
@@ -60,6 +65,7 @@ pub enum PolicySegment {
 pub enum RuleSegment {
     Custom,
     Rulesets,
+    DnsDiag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +115,11 @@ pub struct TsubasaXAppView {
     pub sort_nodes_by_latency: bool,
     pub rule_segment: RuleSegment,
     pub rule_search_input: Entity<InputState>,
+    pub rule_try_domain_input: Entity<InputState>,
+    pub rule_try_network_udp: bool,
+    pub dns_decision_search_input: Entity<InputState>,
+    pub settings_advanced_proto_open: bool,
+    pub pending_deep_link: Option<String>,
     pub connection_scope: ConnectionScope,
     pub connection_sort: (ConnectionSortColumn, bool),
     pub selected_connection: Option<String>,
@@ -133,6 +144,7 @@ impl TsubasaXAppView {
     pub fn new(
         controller: AppController,
         start_minimized: bool,
+        initial_open_url: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -152,6 +164,11 @@ impl TsubasaXAppView {
         let log_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("过滤关键字"));
         let node_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选节点"));
         let rule_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索规则"));
+        let rule_try_domain_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入域名或 IP，例如 openai.com 或 8.8.8.8")
+        });
+        let dns_decision_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("过滤域名或规则"));
         let welcome_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://… 或 tsubasa://…"));
         let focus_handle = cx.focus_handle();
@@ -202,6 +219,23 @@ impl TsubasaXAppView {
                 }
             },
         );
+        let sub_rule_try = cx.subscribe_in(
+            &rule_try_domain_input,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit_rule_try(cx),
+                _ => {}
+            },
+        );
+        let sub_dns_search = cx.subscribe(
+            &dns_decision_search_input,
+            |_this, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let sub_welcome = cx.subscribe_in(
             &welcome_input,
             window,
@@ -243,6 +277,11 @@ impl TsubasaXAppView {
             sort_nodes_by_latency: false,
             rule_segment: RuleSegment::Custom,
             rule_search_input,
+            rule_try_domain_input,
+            rule_try_network_udp: false,
+            dns_decision_search_input,
+            settings_advanced_proto_open: false,
+            pending_deep_link: initial_open_url,
             connection_scope: ConnectionScope::All,
             connection_sort: (ConnectionSortColumn::Download, false),
             selected_connection: None,
@@ -264,6 +303,8 @@ impl TsubasaXAppView {
                 sub_log,
                 sub_node_filter,
                 sub_rule_search,
+                sub_rule_try,
+                sub_dns_search,
                 sub_welcome,
                 sub_visibility,
                 sub_appearance,
@@ -373,6 +414,19 @@ impl TsubasaXAppView {
 
         for action in WindowsTray::poll_actions() {
             self.handle_tray_action(action, window, cx);
+            needs_notify = true;
+        }
+
+        if let Some(url) = self.pending_deep_link.take() {
+            self.apply_window_visibility(true, window, cx);
+            window.activate_window();
+            self.open_deep_link_confirmation_dialog(&url, window, cx);
+            needs_notify = true;
+        }
+        for url in platform_win::poll_deep_links() {
+            self.apply_window_visibility(true, window, cx);
+            window.activate_window();
+            self.open_deep_link_confirmation_dialog(&url, window, cx);
             needs_notify = true;
         }
 
@@ -539,19 +593,70 @@ impl TsubasaXAppView {
     }
 
     pub fn open_add_subscription_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("订阅名称"));
-        let url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("https://control.example.com/sub/<token>")
+        self.open_subscription_editor_dialog(None, window, cx);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn open_subscription_editor_dialog(
+        &mut self,
+        existing: Option<SubscriptionSource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_edit = existing.is_some();
+        let initial_name = existing
+            .as_ref()
+            .map_or_else(String::new, |s| s.name.clone());
+        let initial_url = existing
+            .as_ref()
+            .map_or_else(String::new, |s| s.url.clone());
+        let initial_cadence = existing
+            .as_ref()
+            .map_or(SubscriptionCadence::Daily, |s| s.cadence);
+        let initial_enabled = existing.as_ref().is_none_or(|s| s.enabled);
+
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("订阅名称")
+                .default_value(initial_name)
         });
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://control.example.com/sub/<token>")
+                .default_value(initial_url)
+        });
+        let cadence_state = cx.new(|_| initial_cadence);
+        let enabled_state = cx.new(|_| initial_enabled);
         let focus_once = Cell::new(true);
         let ctrl = self.controller.clone();
+        let existing_rc = Rc::new(existing);
+        let title = if is_edit {
+            "编辑订阅"
+        } else {
+            "添加订阅"
+        };
+        let ok_label = if is_edit { "保存" } else { "添加并拉取" };
 
         window.open_dialog(cx, move |dialog, window, cx| {
             if focus_once.replace(false) {
                 url_input.focus_handle(cx).focus(window, cx);
             }
+            let cur_cadence = *cadence_state.read(cx);
+            let cur_enabled = *enabled_state.read(cx);
+            let cadence_idx = match cur_cadence {
+                SubscriptionCadence::Manual => 0,
+                SubscriptionCadence::Every6Hours => 1,
+                SubscriptionCadence::Daily => 2,
+                SubscriptionCadence::Weekly => 3,
+            };
+            let cadence_for_tab = cadence_state.clone();
+            let enabled_for_sw = enabled_state.clone();
+
             let name_ok = name_input.clone();
             let url_ok = url_input.clone();
+            let cadence_ok = cadence_state.clone();
+            let enabled_ok = enabled_state.clone();
+            let existing_ok = Rc::clone(&existing_rc);
             let ctrl_ok = ctrl.clone();
 
             let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
@@ -570,32 +675,169 @@ impl TsubasaXAppView {
                 } else {
                     name_raw.trim().to_string()
                 };
-                let source = SubscriptionSource::new(name, trimmed_url.to_string());
-                ctrl_ok.send(UiCommand::AddSubscription {
-                    source,
-                    refresh_now: true,
-                });
+                let cadence = *cadence_ok.read(cx);
+                let enabled = *enabled_ok.read(cx);
+
+                if let Some(prev) = existing_ok.as_ref().as_ref() {
+                    let mut updated = prev.clone();
+                    updated.name = name;
+                    updated.url = trimmed_url.to_string();
+                    updated.cadence = cadence;
+                    updated.enabled = enabled;
+                    ctrl_ok.send(UiCommand::UpdateSubscription(updated));
+                    window.push_notification(Notification::success("订阅已保存"), cx);
+                } else {
+                    let mut source = SubscriptionSource::new(name, trimmed_url.to_string());
+                    source.cadence = cadence;
+                    source.enabled = enabled;
+                    ctrl_ok.send(UiCommand::AddSubscription {
+                        source,
+                        refresh_now: enabled,
+                    });
+                }
                 true
             });
             let on_key = Rc::clone(&on_confirm);
 
             dialog
-                .title("添加订阅")
+                .w(px(460.0))
+                .title(title)
                 .child(
                     v_flex()
                         .gap_3()
-                        .child(Label::new("名称").text_xs())
-                        .child(Input::new(&name_input))
-                        .child(Label::new("订阅链接").text_xs())
-                        .child(Input::new(&url_input)),
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("名称").text_xs())
+                                .child(Input::new(&name_input).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("订阅链接").text_xs())
+                                .child(Input::new(&url_input).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("自动更新周期").text_xs())
+                                .child(
+                                    TabBar::new("sub-editor-cadence")
+                                        .segmented()
+                                        .small()
+                                        .selected_index(cadence_idx)
+                                        .on_click(move |idx: &usize, window, cx| {
+                                            let next = match *idx {
+                                                0 => SubscriptionCadence::Manual,
+                                                1 => SubscriptionCadence::Every6Hours,
+                                                3 => SubscriptionCadence::Weekly,
+                                                _ => SubscriptionCadence::Daily,
+                                            };
+                                            cadence_for_tab.update(cx, |v, cx| {
+                                                *v = next;
+                                                cx.notify();
+                                            });
+                                            window.refresh();
+                                        })
+                                        .child(Tab::new().label("手动"))
+                                        .child(Tab::new().label("每 6 小时"))
+                                        .child(Tab::new().label("每日"))
+                                        .child(Tab::new().label("每周")),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .py_0p5()
+                                .child(Label::new("启用此订阅").text_xs())
+                                .child(
+                                    Switch::new("sub-editor-enabled")
+                                        .small()
+                                        .checked(cur_enabled)
+                                        .accessibility_label("启用此订阅")
+                                        .on_change(move |checked: &bool, window, cx| {
+                                            enabled_for_sw.update(cx, |v, cx| {
+                                                *v = *checked;
+                                                cx.notify();
+                                            });
+                                            window.refresh();
+                                        }),
+                                ),
+                        ),
                 )
                 .button_props(
                     DialogButtonProps::default()
                         .show_cancel(true)
                         .on_ok(move |_, window, cx| on_key(window, cx)),
                 )
-                .footer(build_dialog_footer("取消", "添加并拉取", on_confirm))
+                .footer(build_dialog_footer("取消", ok_label, on_confirm))
         });
+    }
+
+    pub fn open_deep_link_confirmation_dialog(
+        &self,
+        raw_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match parse_deep_link_url(raw_url) {
+            Ok(DeepLinkPayload::Node(node)) => {
+                let title = format!("导入外部节点「{}」？", node.name);
+                let mut detail = format!(
+                    "服务器：{} · 传输：{}",
+                    node.server,
+                    node.transport.to_ascii_uppercase()
+                );
+                if node.obfs {
+                    detail.push_str(" · 已启用混淆");
+                }
+                if !node.look.is_empty() {
+                    let _ = write!(detail, " · 伪装：{}", node.look);
+                }
+                detail.push_str("\n确认将此通过外部链接传入的节点添加到本地配置？");
+                let ctrl = self.controller.clone();
+                let node_for_add = *node;
+                self.confirm_action(
+                    title,
+                    detail,
+                    "导入节点",
+                    false,
+                    window,
+                    cx,
+                    move || {
+                        ctrl.send(UiCommand::AddNode(node_for_add.clone()));
+                    },
+                );
+            }
+            Ok(DeepLinkPayload::Subscription { url, name }) => {
+                let title = format!("导入外部订阅「{name}」？");
+                let detail = format!(
+                    "订阅地址：{}\n确认添加该订阅并立即拉取节点列表？",
+                    redact_text(&url)
+                );
+                let ctrl = self.controller.clone();
+                self.confirm_action(
+                    title,
+                    detail,
+                    "导入订阅",
+                    false,
+                    window,
+                    cx,
+                    move || {
+                        let source = SubscriptionSource::new(name.clone(), url.clone());
+                        ctrl.send(UiCommand::AddSubscription {
+                            source,
+                            refresh_now: true,
+                        });
+                    },
+                );
+            }
+            Err(err) => {
+                self.push_toast(false, &format!("外部链接无效：{err}"), window, cx);
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]

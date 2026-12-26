@@ -165,7 +165,7 @@ impl AppPaths {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoadedConfig {
     pub config: AppConfig,
     pub recovered_from_backup: bool,

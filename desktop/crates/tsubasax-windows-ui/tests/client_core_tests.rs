@@ -1025,7 +1025,7 @@ async fn control_api_http_ws_and_subscription_fetch_work_end_to_end() {
     let Ok(outcome) = fetch_subscription(&sub_url, None).await else {
         panic!("fetch_subscription 200 failed");
     };
-    let SubscriptionFetchOutcome::Updated { nodes, etag } = outcome else {
+    let SubscriptionFetchOutcome::Updated { nodes, etag, .. } = outcome else {
         panic!("expected Updated outcome");
     };
     assert_eq!(nodes.len(), 1);
@@ -1034,7 +1034,10 @@ async fn control_api_http_ws_and_subscription_fetch_work_end_to_end() {
     let Ok(not_mod) = fetch_subscription(&sub_url, etag.as_deref()).await else {
         panic!("fetch_subscription 304 failed");
     };
-    assert_eq!(not_mod, SubscriptionFetchOutcome::NotModified);
+    assert_eq!(
+        not_mod,
+        SubscriptionFetchOutcome::NotModified { user_info: None }
+    );
 
     // Reject unsupported scheme
     assert!(
@@ -1589,4 +1592,298 @@ fn node_rename_migrates_selected_members_and_user_rules() {
     );
     assert_eq!(cfg.user_rules[0].outbound, "New-HK");
     assert_eq!(cfg.disable_orphaned_user_rules(), 0);
+}
+
+#[test]
+fn subscription_userinfo_parses_standard_and_edge_cases() {
+    use tsubasax_windows_ui::model::SubscriptionUserInfo;
+
+    let parsed = SubscriptionUserInfo::parse(
+        "upload=1048576; DOWNLOAD=2097152; total=1.073741824e9; expire=1893456000",
+    );
+    let Some(info) = parsed else {
+        panic!("expected valid SubscriptionUserInfo");
+    };
+    assert_eq!(info.upload, 1_048_576);
+    assert_eq!(info.download, 2_097_152);
+    assert_eq!(info.total, 1_073_741_824);
+    assert_eq!(info.used(), 3_145_728);
+    assert_eq!(info.expire, Some(1_893_456_000));
+    assert!(info.usage_ratio().is_some_and(|r| r > 0.0 && r < 0.01));
+
+    let no_expire = SubscriptionUserInfo::parse("upload=10; download=20; total=0; expire=0");
+    let Some(info2) = no_expire else {
+        panic!("expected SubscriptionUserInfo with expire=0");
+    };
+    assert_eq!(info2.expire, None);
+    assert_eq!(info2.usage_ratio(), None);
+
+    assert!(SubscriptionUserInfo::parse("foo=bar; baz=123").is_none());
+    assert!(SubscriptionUserInfo::parse("").is_none());
+}
+
+#[test]
+fn allow_lan_and_protocol_tuning_and_custom_rulesets_propagate_to_ssot_and_local_profile() {
+    use tsubasax_windows_ui::core_ssot::AppProfileRequest;
+    use tsubasax_windows_ui::model::{
+        CustomRuleSetConfig, CustomRuleSetFormat, ProtocolTuning, is_valid_custom_ruleset_tag,
+    };
+    use tsubasax_windows_ui::profile_gen::{ProfileRenderPaths, generate_core_profile_json};
+
+    assert!(is_valid_custom_ruleset_tag("custom-ads_1.0"));
+    assert!(!is_valid_custom_ruleset_tag(".hidden"));
+    assert!(!is_valid_custom_ruleset_tag("bad..tag"));
+    assert!(!is_valid_custom_ruleset_tag("geosite-cn"));
+    assert!(!is_valid_custom_ruleset_tag("geoip-cn"));
+    assert!(!is_valid_custom_ruleset_tag("geosite-ai"));
+
+    let mut cfg = AppConfig::default();
+    cfg.settings.allow_lan = true;
+    cfg.settings.protocol_defaults = ProtocolTuning {
+        paths: Some(3),
+        hop: "30s".to_string(),
+        fec: Some(true),
+        harq: Some(true),
+        max_rate: "50M".to_string(),
+        http3_downgrade: Some(true),
+        ..ProtocolTuning::default()
+    };
+    let mut node = TsubasaNode::new("JP-01".into(), "jp.example.com:443".into(), "pass".into());
+    node.transport = "udp".to_string();
+    node.also = vec!["1.2.3.4".to_string(), "5.6.7.8:8443".to_string()];
+    node.protocol.max_rate = "0".to_string();
+    cfg.nodes.push(node);
+    cfg.custom_rule_sets.push(CustomRuleSetConfig::new(
+        "custom-ads".to_string(),
+        "https://example.com/ads.srs".to_string(),
+        CustomRuleSetFormat::Binary,
+        String::new(),
+        true,
+    ));
+
+    let paths = ProfileRenderPaths {
+        cache_file_path: None,
+        ruleset_dir: None,
+    };
+    let req = AppProfileRequest::from_app_config(&cfg, &paths);
+    assert!(req.allow_lan);
+    assert_eq!(
+        req.protocol_defaults.as_ref().and_then(|p| p.paths),
+        Some(3)
+    );
+    assert_eq!(req.nodes[0].also, vec!["1.2.3.4", "5.6.7.8:8443"]);
+    assert_eq!(
+        req.nodes[0].protocol.as_ref().map(|p| p.max_rate.as_str()),
+        Some("0")
+    );
+    assert_eq!(req.custom_rule_sets.len(), 1);
+    assert_eq!(req.custom_rule_sets[0].tag, "custom-ads");
+    assert!(req.custom_rule_sets[0].reject);
+
+    let Ok(rendered) = generate_core_profile_json(&cfg, &paths) else {
+        panic!("local profile generation failed");
+    };
+    let Ok(val): Result<serde_json::Value, _> = serde_json::from_str(&rendered) else {
+        panic!("rendered profile JSON invalid");
+    };
+    assert_eq!(val["inbounds"][0]["listen"], "0.0.0.0");
+    let jp = &val["outbounds"][0];
+    assert_eq!(jp["paths"], 3);
+    assert_eq!(jp["hop"], "30s");
+    assert_eq!(jp["max_rate"], "0");
+    assert_eq!(jp["also"][0], "1.2.3.4");
+}
+
+#[test]
+fn config_backup_redaction_validation_and_merge_overwrite() {
+    use tsubasax_windows_ui::core_ssot::{
+        BackupExportMode, BackupImportMode, apply_backup_to_app_config,
+        build_config_backup_from_app_config, validate_backup_local,
+    };
+    use tsubasax_windows_ui::model::{CustomGroupConfig, CustomGroupType, SubscriptionSource};
+
+    let mut cfg = AppConfig::default();
+    cfg.settings.allow_lan = true;
+    cfg.settings.mixed_port = 8890;
+    cfg.nodes.push(TsubasaNode::new(
+        "Manual-JP".into(),
+        "jp.example.com:443".into(),
+        "top-secret-pw".into(),
+    ));
+    let sub = SubscriptionSource::new(
+        "MainSub".into(),
+        "https://ctrl.example.com/sub/my-secret-token?key=abc&foo=1".into(),
+    );
+    let mut sub_node =
+        TsubasaNode::new("Sub-HK".into(), "hk.example.com:443".into(), "subpw".into());
+    sub_node.subscription_id = Some(sub.id);
+    cfg.subscriptions.push(sub);
+    cfg.nodes.push(sub_node);
+    cfg.custom_groups.push(CustomGroupConfig {
+        id: uuid::Uuid::new_v4(),
+        tag: "流媒体".into(),
+        group_type: CustomGroupType::Selector,
+        outbounds: vec!["Manual-JP".into()],
+        default_member: Some("Manual-JP".into()),
+        url: None,
+        interval: None,
+        tolerance_ms: None,
+        strategy: None,
+        interrupt_exist_connections: true,
+    });
+
+    let redacted = build_config_backup_from_app_config(&cfg, BackupExportMode::Redacted);
+    assert!(redacted.redacted);
+    assert_eq!(redacted.manual_nodes.len(), 1);
+    assert!(redacted.manual_nodes[0].password.is_none());
+    assert!(redacted.subscriptions[0].url.contains("/sub/REDACTED"));
+    assert!(redacted.subscriptions[0].url.contains("key=REDACTED"));
+    assert!(!redacted.subscriptions[0].url.contains("my-secret-token"));
+
+    let Ok(bytes) = serde_json::to_vec(&redacted) else {
+        panic!("serialize redacted backup failed");
+    };
+    let Ok(validated) = validate_backup_local(&bytes) else {
+        panic!("validate_backup_local failed");
+    };
+    assert!(validated.valid);
+    assert_eq!(validated.summary.manual_node_count, 1);
+    assert_eq!(validated.summary.nodes_missing_credentials, 1);
+    assert_eq!(validated.summary.subscriptions_redacted, 1);
+
+    // Unsupported future schema_version must be rejected.
+    assert!(validate_backup_local(br#"{"schema_version":99}"#).is_err());
+
+    // Merging a redacted backup over an existing config preserves existing node passwords, enabled state & sub URLs.
+    let mut target = cfg.clone();
+    apply_backup_to_app_config(&mut target, &redacted, BackupImportMode::Merge);
+    let merged_jp = target.nodes.iter().find(|n| n.name == "Manual-JP");
+    assert_eq!(
+        merged_jp.map(|n| n.password.as_str()),
+        Some("top-secret-pw")
+    );
+    assert_eq!(merged_jp.map(|n| n.enabled), Some(true));
+    assert!(target.subscriptions[0].url.contains("my-secret-token"));
+
+    // Overwrite with a redacted backup disables manual nodes lacking credentials and disables orphaned rules.
+    let mut cfg_with_rule = cfg.clone();
+    cfg_with_rule.user_rules.push(UserRule::new(
+        RuleMatcherKind::DomainSuffix,
+        "orphan.example".into(),
+        "Manual-JP".into(),
+        false,
+    ));
+    let redacted_with_rule =
+        build_config_backup_from_app_config(&cfg_with_rule, BackupExportMode::Redacted);
+    let mut fresh = AppConfig::default();
+    apply_backup_to_app_config(&mut fresh, &redacted_with_rule, BackupImportMode::Overwrite);
+    assert_eq!(fresh.nodes.len(), 1);
+    assert_eq!(fresh.nodes[0].name, "Manual-JP");
+    assert_eq!(fresh.nodes[0].password, "");
+    assert!(!fresh.nodes[0].enabled);
+    assert_eq!(fresh.user_rules.len(), 1);
+    assert!(!fresh.user_rules[0].enabled);
+
+    // Overwrite mode replaces the full config.
+    let full = build_config_backup_from_app_config(&cfg, BackupExportMode::WithCredentials);
+    assert!(!full.redacted);
+    assert_eq!(
+        full.manual_nodes[0].password.as_deref(),
+        Some("top-secret-pw")
+    );
+    let mut wiped = AppConfig::default();
+    wiped.nodes.push(TsubasaNode::new(
+        "Old".into(),
+        "1.1.1.1:443".into(),
+        "old".into(),
+    ));
+    apply_backup_to_app_config(&mut wiped, &full, BackupImportMode::Overwrite);
+    assert_eq!(wiped.nodes.len(), 1);
+    assert_eq!(wiped.nodes[0].name, "Manual-JP");
+    assert_eq!(wiped.settings.mixed_port, 8890);
+    assert!(wiped.settings.allow_lan);
+}
+
+#[test]
+fn custom_group_rename_and_delete_migrate_references() {
+    use tsubasax_windows_ui::model::{CustomGroupConfig, CustomGroupType};
+    use tsubasax_windows_ui::runtime::{
+        delete_custom_group_in_config, update_custom_group_in_config,
+    };
+
+    let mut cfg = AppConfig::default();
+    let group_id = uuid::Uuid::new_v4();
+    cfg.custom_groups.push(CustomGroupConfig {
+        id: group_id,
+        tag: "Media".into(),
+        group_type: CustomGroupType::Selector,
+        outbounds: vec!["direct".into()],
+        default_member: Some("direct".into()),
+        url: None,
+        interval: None,
+        tolerance_ms: None,
+        strategy: None,
+        interrupt_exist_connections: false,
+    });
+    cfg.selected_members
+        .insert("Media".to_string(), "direct".to_string());
+    cfg.user_rules.push(UserRule::new(
+        RuleMatcherKind::DomainSuffix,
+        "netflix.com".into(),
+        "Media".into(),
+        false,
+    ));
+
+    let mut renamed = cfg.custom_groups[0].clone();
+    renamed.tag = "Streaming".into();
+    update_custom_group_in_config(&mut cfg, renamed);
+    assert_eq!(cfg.user_rules[0].outbound, "Streaming");
+    assert_eq!(
+        cfg.selected_members.get("Streaming").map(String::as_str),
+        Some("direct")
+    );
+    assert!(cfg.is_valid_rule_outbound("Streaming"));
+
+    delete_custom_group_in_config(&mut cfg, group_id);
+    assert_eq!(cfg.custom_groups.len(), 0);
+    assert!(!cfg.selected_members.contains_key("Streaming"));
+    assert_eq!(cfg.disable_orphaned_user_rules(), 1);
+    assert!(!cfg.user_rules[0].enabled);
+}
+
+#[test]
+fn telemetry_decodes_hops_window_max_wire_and_fallback_active() {
+    use tsubasax_windows_ui::control_api::OutboundTelemetry;
+
+    let raw = r#"{
+        "tag": "JP-01",
+        "channel_mode": "udp_streams_bbr",
+        "transport": "auto",
+        "active_transport": "udp",
+        "btlbw_mbps": 128.5,
+        "max_wire": 1350,
+        "window_lo": 1100,
+        "window_hi": 1350,
+        "fec_enabled": true,
+        "harq_enabled": true,
+        "fec_repair_rate": 0.042,
+        "fallback_count": 2,
+        "fallback_active": true,
+        "http3_downgrade_count": 7,
+        "paths": [{"id":1,"active":true,"dead":false,"rtt_ms":34.2,"loss_rate":0.01,"known":true,"loss_in_rate":0.02,"in_known":true,"pressed":false,"sent":100,"received":98}],
+        "hops": [{"hop":1,"min_rtt_ms":12.5,"loss_rate":0.0,"btlbw_mbps":200.0,"window_lo":1200,"window_hi":1400}]
+    }"#;
+    let Ok(tele): Result<OutboundTelemetry, _> = serde_json::from_str(raw) else {
+        panic!("telemetry decode failed");
+    };
+    assert_eq!(tele.max_wire, 1350);
+    assert_eq!(tele.window_lo, 1100);
+    assert_eq!(tele.window_hi, 1350);
+    assert!(tele.fallback_active);
+    assert_eq!(tele.fallback_count, 2);
+    assert_eq!(tele.http3_downgrade_count, 7);
+    assert_eq!(tele.paths.len(), 1);
+    assert!(tele.paths[0].in_known);
+    assert_eq!(tele.hops.len(), 1);
+    assert_eq!(tele.hops[0].hop, 1);
 }

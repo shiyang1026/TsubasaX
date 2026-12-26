@@ -32,7 +32,10 @@ const MAX_INSTALL_PATH_CHARS: usize = 180;
 #[cfg(target_os = "windows")]
 const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\TsubasaX";
 #[cfg(target_os = "windows")]
+const URL_SCHEMES: &[&str] = &["tsubasa", "tsubasax"];
+#[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WAIT_PID_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardMode {
@@ -61,6 +64,47 @@ pub struct InstallReceipt {
     pub app_exe: PathBuf,
     pub upgraded: bool,
     pub files_installed: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InPlaceUpdateOptions {
+    pub payload_dir: PathBuf,
+    pub target_dir: PathBuf,
+    pub wait_pid: Option<u32>,
+    pub new_version: Option<String>,
+    pub relaunch: bool,
+    pub sandbox_mode: bool,
+}
+
+#[must_use]
+pub fn update_staging_dir(version: &str) -> PathBuf {
+    let sanitized: String = version
+        .trim()
+        .trim_start_matches('v')
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let folder = if sanitized.is_empty() {
+        format!("v-{}", Uuid::new_v4().simple())
+    } else {
+        format!("v{sanitized}")
+    };
+    std::env::temp_dir().join("tsubasax-updates").join(folder)
+}
+
+#[derive(Debug, Clone)]
+pub struct InPlaceUpdateReceipt {
+    pub target_dir: PathBuf,
+    pub app_exe: PathBuf,
+    pub files_updated: usize,
+    pub portable_preserved: bool,
     pub warnings: Vec<String>,
 }
 
@@ -476,6 +520,11 @@ pub fn run_transactional_install(
             if let Err(err) = register_windows_uninstall_entry(&target, payload_bytes) {
                 warnings.push(format!("写入系统已安装应用登记失败: {err}"));
             }
+            if let Err(err) = register_url_schemes(&target.join(APP_UI_EXE)) {
+                warnings.push(format!(
+                    "注册 URL 协议 (tsubasa:// / tsubasax://) 失败: {err}"
+                ));
+            }
             if let Err(err) = create_windows_shortcuts(&target, opts.create_desktop_shortcut) {
                 warnings.push(format!("创建快捷方式失败: {err}"));
             }
@@ -613,6 +662,7 @@ pub fn run_safe_uninstall(
                 remove_windows_shortcuts(&mut report);
                 let _ = crate::platform_win::set_launch_at_startup(false, false);
                 remove_windows_uninstall_entry(&mut report);
+                report.removed_items.extend(unregister_url_schemes());
             } else if let Some(reg) = &registered {
                 report.warnings.push(format!(
                     "系统登记的安装目录为 {}，本次仅清理目标目录，已保留另一安装位置的快捷方式与系统登记。",
@@ -668,6 +718,310 @@ pub fn run_safe_uninstall(
     report
 }
 
+pub fn register_url_schemes(exe_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let icon_value = format!("\"{}\",0", exe_path.display());
+        let command_value = format!("\"{}\" --open-url \"%1\"", exe_path.display());
+
+        for scheme in URL_SCHEMES {
+            let base_subkey = format!(r"Software\Classes\{scheme}");
+            let (scheme_key, _) = hkcu
+                .create_subkey_with_flags(&base_subkey, KEY_WRITE)
+                .map_err(|err| format!("创建注册表键 HKCU\\{base_subkey} 失败: {err}"))?;
+            scheme_key
+                .set_value("", &"URL:TsubasaX Protocol")
+                .map_err(|err| format!("写入 {scheme} 协议描述失败: {err}"))?;
+            scheme_key
+                .set_value("URL Protocol", &"")
+                .map_err(|err| format!("写入 {scheme} URL Protocol 标记失败: {err}"))?;
+
+            let (icon_key, _) = scheme_key
+                .create_subkey_with_flags("DefaultIcon", KEY_WRITE)
+                .map_err(|err| format!("创建 {scheme} DefaultIcon 键失败: {err}"))?;
+            icon_key
+                .set_value("", &icon_value)
+                .map_err(|err| format!("写入 {scheme} DefaultIcon 值失败: {err}"))?;
+
+            let (cmd_key, _) = scheme_key
+                .create_subkey_with_flags(r"shell\open\command", KEY_WRITE)
+                .map_err(|err| format!("创建 {scheme} 打开命令键失败: {err}"))?;
+            cmd_key
+                .set_value("", &command_value)
+                .map_err(|err| format!("写入 {scheme} 打开命令失败: {err}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exe_path;
+        Ok(())
+    }
+}
+
+#[must_use]
+pub fn unregister_url_schemes() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let mut removed = Vec::new();
+        for scheme in URL_SCHEMES {
+            let subkey = format!(r"Software\Classes\{scheme}");
+            if hkcu.delete_subkey_all(&subkey).is_ok() {
+                removed.push(format!("URL 协议处理程序 (HKCU\\{subkey})"));
+            }
+        }
+        removed
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn run_in_place_update(
+    opts: &InPlaceUpdateOptions,
+    on_progress: impl Fn(InstallProgress),
+) -> Result<InPlaceUpdateReceipt, InstallError> {
+    let emit = |percent: u8, msg: &str| {
+        on_progress(InstallProgress {
+            percent,
+            message: msg.to_string(),
+        });
+    };
+
+    emit(5, "正在校验更新载荷与目标目录…");
+    let (target, files_to_update, portable_preserved) = validate_in_place_update_preflight(opts)?;
+    let app_exe = target.join(APP_UI_EXE);
+    let mut warnings = Vec::new();
+    let mut helper_service_stopped = false;
+
+    if let Some(pid) = opts.wait_pid
+        && pid != 0
+        && pid != std::process::id()
+    {
+        emit(14, "正在等待当前 TsubasaX 进程退出…");
+        wait_for_process_exit(pid, WAIT_PID_TIMEOUT);
+    }
+
+    if !opts.sandbox_mode {
+        emit(20, "正在停止代理核心与残留进程…");
+        graceful_stop_core_via_ipc();
+        if !portable_preserved {
+            helper_service_stopped = stop_helper_service_if_running(&mut warnings);
+        }
+        stop_processes_in_dir(&target);
+    }
+
+    let tx_id = Uuid::new_v4().simple().to_string();
+    let backup_dir = target.join(format!(".tsubasax-update-backup-{tx_id}"));
+
+    emit(32, "正在备份现有程序文件…");
+    let backup_plan = match backup_existing_whitelist_files(&target, &backup_dir, &files_to_update)
+    {
+        Ok(plan) => plan,
+        Err(err) => {
+            recover_after_update_failure(helper_service_stopped, opts.relaunch, &app_exe);
+            return Err(err);
+        }
+    };
+
+    let files_updated = match replace_whitelist_files_with_rollback(
+        &opts.payload_dir,
+        &target,
+        &backup_dir,
+        &backup_plan,
+        &tx_id,
+        &emit,
+    ) {
+        Ok(count) => count,
+        Err(err) => {
+            recover_after_update_failure(helper_service_stopped, opts.relaunch, &app_exe);
+            return Err(err);
+        }
+    };
+
+    emit(84, "正在清理更新备份与暂存目录…");
+    if let Err(blocked) = remove_dir_safe(&backup_dir) {
+        warnings.push(format!(
+            "更新备份目录暂未完全清理（{} 个文件被占用）: {}",
+            blocked.len(),
+            backup_dir.display()
+        ));
+    }
+    cleanup_temp_update_staging(&opts.payload_dir, &mut warnings);
+
+    if helper_service_stopped {
+        emit(88, "正在重新启动 TsubasaXHelper 特权服务…");
+        restart_helper_service(&mut warnings);
+    }
+
+    if !portable_preserved && !opts.sandbox_mode {
+        emit(92, "正在刷新系统登记与 URL 协议指向…");
+        #[cfg(target_os = "windows")]
+        {
+            let payload_bytes = calculate_payload_bytes(&target);
+            if let Err(err) = update_windows_uninstall_metadata(
+                &target,
+                payload_bytes,
+                opts.new_version.as_deref(),
+            ) {
+                warnings.push(format!("刷新已安装应用登记信息失败: {err}"));
+            }
+            if let Err(err) = register_url_schemes(&app_exe) {
+                warnings.push(format!(
+                    "刷新 URL 协议 (tsubasa:// / tsubasax://) 失败: {err}"
+                ));
+            }
+        }
+    }
+
+    if opts.relaunch {
+        emit(96, "正在启动更新后的 TsubasaX…");
+        if let Err(err) = launch_installed_app(&app_exe) {
+            warnings.push(format!("更新已完成但自动重启失败: {err}"));
+        }
+    }
+
+    emit(100, "更新已完成");
+    Ok(InPlaceUpdateReceipt {
+        target_dir: target,
+        app_exe,
+        files_updated,
+        portable_preserved,
+        warnings,
+    })
+}
+
+fn recover_after_update_failure(helper_service_stopped: bool, relaunch: bool, app_exe: &Path) {
+    if helper_service_stopped {
+        let mut ignored = Vec::new();
+        restart_helper_service(&mut ignored);
+    }
+    if relaunch {
+        let _ = launch_installed_app(app_exe);
+    }
+}
+
+fn cleanup_temp_update_staging(payload_dir: &Path, warnings: &mut Vec<String>) {
+    let staging_root = std::env::temp_dir().join("tsubasax-updates");
+    if !is_path_within(payload_dir, &staging_root) {
+        return;
+    }
+    let dir_to_remove = payload_dir
+        .parent()
+        .filter(|p| !paths_equivalent(p, &staging_root) && is_path_within(p, &staging_root))
+        .unwrap_or(payload_dir);
+    if let Err(blocked) = remove_dir_safe(dir_to_remove) {
+        warnings.push(format!(
+            "更新暂存目录未完全清理（{} 个文件被占用）: {}",
+            blocked.len(),
+            dir_to_remove.display()
+        ));
+    }
+}
+
+fn stop_helper_service_if_running(warnings: &mut Vec<String>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        if crate::platform_win::query_helper_service_state()
+            != crate::platform_win::HelperServiceState::Running
+        {
+            return false;
+        }
+        let sc_exe = crate::platform_win::system32_binary("sc.exe");
+        let direct_ok = std::process::Command::new(&sc_exe)
+            .args(["stop", "TsubasaXHelper"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !direct_ok {
+            let args = vec!["stop".to_string(), "TsubasaXHelper".to_string()];
+            if let Err(err) = crate::platform_win::run_elevated_process(&sc_exe, &args) {
+                warnings.push(format!("停止 TsubasaXHelper 特权服务失败: {err}"));
+                return false;
+            }
+        }
+        for _ in 0..40 {
+            if crate::platform_win::query_helper_service_state()
+                != crate::platform_win::HelperServiceState::Running
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = warnings;
+        false
+    }
+}
+
+fn restart_helper_service(warnings: &mut Vec<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        let sc_exe = crate::platform_win::system32_binary("sc.exe");
+        let direct_ok = std::process::Command::new(&sc_exe)
+            .args(["start", "TsubasaXHelper"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !direct_ok {
+            let args = vec!["start".to_string(), "TsubasaXHelper".to_string()];
+            if let Err(err) = crate::platform_win::run_elevated_process(&sc_exe, &args) {
+                warnings.push(format!("重启 TsubasaXHelper 特权服务失败: {err}"));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = warnings;
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn relaunch_updater_from_temp(
+    payload_dir: &Path,
+    target_dir: &Path,
+    new_version: Option<&str>,
+) -> Result<(), String> {
+    let current_exe =
+        std::env::current_exe().map_err(|err| format!("无法获取当前程序路径: {err}"))?;
+    let current_pid = std::process::id();
+    let temp_exe = std::env::temp_dir().join(format!("tsubasax-updater-{current_pid}.exe"));
+    fs::copy(&current_exe, &temp_exe)
+        .map_err(|err| format!("无法复制临时更新程序至 {}: {err}", temp_exe.display()))?;
+
+    let mut cmd = std::process::Command::new(&temp_exe);
+    cmd.arg("--apply-update")
+        .arg("--payload-dir")
+        .arg(payload_dir)
+        .arg("--install-dir")
+        .arg(target_dir)
+        .arg("--wait-pid")
+        .arg(current_pid.to_string())
+        .arg("--cleanup-self");
+    if let Some(version) = new_version.map(str::trim).filter(|v| !v.is_empty()) {
+        cmd.arg("--new-version").arg(version);
+    }
+    cmd.spawn()
+        .map_err(|err| format!("启动临时更新进程失败: {err}"))?;
+    Ok(())
+}
+
 /// If the current executable resides inside `install_dir`, copies itself to `%TEMP%`
 /// and spawns the temporary copy so `install_dir` can be deleted without self-locking.
 #[cfg(target_os = "windows")]
@@ -713,7 +1067,9 @@ pub fn schedule_temp_self_delete() {
     let Some(name) = exe.file_name().and_then(|s| s.to_str()) else {
         return;
     };
-    if !name.starts_with("tsubasax-uninstall-") || !is_path_within(&exe, &std::env::temp_dir()) {
+    let allowed_prefix =
+        name.starts_with("tsubasax-uninstall-") || name.starts_with("tsubasax-updater-");
+    if !allowed_prefix || !is_path_within(&exe, &std::env::temp_dir()) {
         return;
     }
     let cmd_exe = crate::platform_win::system32_binary("cmd.exe");
@@ -1336,4 +1692,525 @@ fn install_helper_service_from_dir(target_dir: &Path) -> Result<(), String> {
         "rollback:5".to_string(),
     ];
     crate::platform_win::run_elevated_process(&helper_exe, &args)
+}
+
+fn validate_in_place_update_preflight(
+    opts: &InPlaceUpdateOptions,
+) -> Result<(PathBuf, Vec<&'static str>, bool), InstallError> {
+    for req in REQUIRED_PAYLOAD_FILES {
+        let src = opts.payload_dir.join(req);
+        if !src.is_file() {
+            return Err(InstallError {
+                summary: "更新包缺少必要程序文件。".to_string(),
+                detail: format!("未找到更新载荷文件: {}", src.display()),
+                backup_dir: None,
+            });
+        }
+    }
+
+    // In-place updates must preserve portable installations, so validate path safety
+    // without calling validate_install_path_and_ownership (which rejects .portable).
+    let target =
+        validate_install_path(&opts.target_dir.to_string_lossy()).map_err(|msg| InstallError {
+            summary: msg.clone(),
+            detail: format!(
+                "更新目标路径校验失败: {} -> {msg}",
+                opts.target_dir.display()
+            ),
+            backup_dir: None,
+        })?;
+
+    let meta = fs::symlink_metadata(&target).map_err(|err| InstallError {
+        summary: "目标程序目录不存在或无法访问。".to_string(),
+        detail: format!("{}: {err}", target.display()),
+        backup_dir: None,
+    })?;
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return Err(InstallError {
+            summary: "目标路径不是普通文件夹。".to_string(),
+            detail: target.display().to_string(),
+            backup_dir: None,
+        });
+    }
+    if !target.join(APP_UI_EXE).is_file() {
+        return Err(InstallError {
+            summary: "目标目录未包含 TsubasaX 主程序，拒绝执行原地更新。".to_string(),
+            detail: format!("缺少 {}", target.join(APP_UI_EXE).display()),
+            backup_dir: None,
+        });
+    }
+    if is_path_within(&opts.payload_dir, &target) || is_path_within(&target, &opts.payload_dir) {
+        return Err(InstallError {
+            summary: "更新载荷目录不能与目标程序目录重叠或嵌套。".to_string(),
+            detail: format!(
+                "载荷目录 {} 与目标目录 {} 存在包含关系",
+                opts.payload_dir.display(),
+                target.display()
+            ),
+            backup_dir: None,
+        });
+    }
+    verify_directory_writable(&target).map_err(|msg| InstallError {
+        summary: msg.clone(),
+        detail: format!("目标目录不可写: {} -> {msg}", target.display()),
+        backup_dir: None,
+    })?;
+
+    let files_to_update: Vec<&'static str> = REQUIRED_PAYLOAD_FILES
+        .iter()
+        .chain(OPTIONAL_PAYLOAD_FILES.iter())
+        .copied()
+        .filter(|name| opts.payload_dir.join(name).is_file())
+        .collect();
+    let portable_preserved = is_portable_directory(&target);
+
+    Ok((target, files_to_update, portable_preserved))
+}
+
+fn backup_existing_whitelist_files(
+    target: &Path,
+    backup_dir: &Path,
+    files_to_update: &[&'static str],
+) -> Result<Vec<(&'static str, bool)>, InstallError> {
+    fs::create_dir_all(backup_dir).map_err(|err| InstallError {
+        summary: "无法创建更新备份目录。".to_string(),
+        detail: format!("{}: {err}", backup_dir.display()),
+        backup_dir: None,
+    })?;
+
+    let mut plan = Vec::with_capacity(files_to_update.len());
+    for &file_name in files_to_update {
+        let dst = target.join(file_name);
+        if dst.exists() {
+            let meta = fs::symlink_metadata(&dst).map_err(|err| {
+                let _ = remove_dir_safe(backup_dir);
+                InstallError {
+                    summary: "无法读取现有程序文件元数据。".to_string(),
+                    detail: format!("{}: {err}", dst.display()),
+                    backup_dir: None,
+                }
+            })?;
+            if is_reparse_or_symlink(&meta) || !meta.is_file() {
+                let _ = remove_dir_safe(backup_dir);
+                return Err(InstallError {
+                    summary: "目标目录中存在非普通文件项，已中止更新。".to_string(),
+                    detail: dst.display().to_string(),
+                    backup_dir: None,
+                });
+            }
+            let backup_path = backup_dir.join(file_name);
+            if let Err(err) = fs::copy(&dst, &backup_path) {
+                let _ = remove_dir_safe(backup_dir);
+                return Err(InstallError {
+                    summary: "备份旧版本程序文件失败，未修改任何现有文件。".to_string(),
+                    detail: format!(
+                        "备份 {} -> {} 失败: {err}",
+                        dst.display(),
+                        backup_path.display()
+                    ),
+                    backup_dir: None,
+                });
+            }
+            plan.push((file_name, true));
+        } else {
+            plan.push((file_name, false));
+        }
+    }
+    Ok(plan)
+}
+
+fn replace_whitelist_files_with_rollback(
+    payload_dir: &Path,
+    target: &Path,
+    backup_dir: &Path,
+    backup_plan: &[(&'static str, bool)],
+    tx_id: &str,
+    emit: &impl Fn(u8, &str),
+) -> Result<usize, InstallError> {
+    let mut replaced: Vec<(&'static str, bool)> = Vec::with_capacity(backup_plan.len());
+    let total = backup_plan.len().max(1);
+
+    for (idx, &(file_name, existed_before)) in backup_plan.iter().enumerate() {
+        let src = payload_dir.join(file_name);
+        let staged_tmp = target.join(format!(".tsubasax-update-tmp-{tx_id}-{file_name}"));
+        let dst = target.join(file_name);
+
+        let step_err = match fs::copy(&src, &staged_tmp) {
+            Ok(_) => match rename_with_windows_retry(&staged_tmp, &dst) {
+                Ok(()) => None,
+                Err(err) => {
+                    let _ = fs::remove_file(&staged_tmp);
+                    Some(format!(
+                        "替换 {} 失败: {err}（可能有进程正在占用该文件）",
+                        dst.display()
+                    ))
+                }
+            },
+            Err(err) => {
+                let _ = fs::remove_file(&staged_tmp);
+                Some(format!("写入暂存文件 {} 失败: {err}", staged_tmp.display()))
+            }
+        };
+
+        if let Some(detail) = step_err {
+            let rollback_ok = rollback_in_place_update(target, backup_dir, &replaced);
+            let retained_backup = if rollback_ok {
+                let _ = remove_dir_safe(backup_dir);
+                None
+            } else {
+                Some(backup_dir.to_path_buf())
+            };
+            return Err(InstallError {
+                summary: if retained_backup.is_some() {
+                    "原地更新失败且部分文件回滚未完成，已保留备份目录。".to_string()
+                } else {
+                    "原地更新失败，已自动回滚至原版本文件。".to_string()
+                },
+                detail,
+                backup_dir: retained_backup,
+            });
+        }
+
+        replaced.push((file_name, existed_before));
+        let pct = 38u8.saturating_add(u8::try_from(((idx + 1) * 42) / total).unwrap_or(42));
+        emit(pct, &format!("正在更新文件 ({file_name})…"));
+    }
+
+    Ok(replaced.len())
+}
+
+fn rollback_in_place_update(
+    target: &Path,
+    backup_dir: &Path,
+    replaced: &[(&'static str, bool)],
+) -> bool {
+    let mut all_ok = true;
+    for &(file_name, existed_before) in replaced.iter().rev() {
+        let dst = target.join(file_name);
+        if existed_before {
+            let backup_file = backup_dir.join(file_name);
+            if rename_with_windows_retry(&backup_file, &dst).is_err()
+                && fs::copy(&backup_file, &dst).is_err()
+            {
+                all_ok = false;
+            }
+        } else if dst.exists() && fs::remove_file(&dst).is_err() {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
+fn wait_for_process_exit(pid: u32, timeout: Duration) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(10_000);
+        let ps_exe = crate::platform_win::system32_binary(r"WindowsPowerShell\v1.0\powershell.exe");
+        let script = r"
+$p = Get-Process -Id ([int]$env:TSUBASAX_WAIT_PID) -ErrorAction SilentlyContinue
+if ($p) {
+    $null = $p.WaitForExit([int]$env:TSUBASAX_WAIT_MS)
+}
+";
+        let _ = std::process::Command::new(ps_exe)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("TSUBASAX_WAIT_PID", pid.to_string())
+            .env("TSUBASAX_WAIT_MS", timeout_ms.to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let start = std::time::Instant::now();
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        while proc_dir.exists() && start.elapsed() < timeout {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn update_windows_uninstall_metadata(
+    target_dir: &Path,
+    payload_bytes: u64,
+    new_version: Option<&str>,
+) -> Result<(), String> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey_with_flags(UNINSTALL_SUBKEY, KEY_READ | KEY_WRITE) else {
+        return Ok(());
+    };
+    if let Ok(registered_loc) = key.get_value::<String, _>("InstallLocation")
+        && !registered_loc.trim().is_empty()
+        && !paths_equivalent(Path::new(registered_loc.trim()), target_dir)
+    {
+        return Ok(());
+    }
+    let est_kb = u32::try_from((payload_bytes / 1024).max(1)).unwrap_or(u32::MAX);
+    let display_version = new_version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(APP_VERSION);
+    key.set_value("DisplayVersion", &display_version)
+        .map_err(|err| err.to_string())?;
+    key.set_value("EstimatedSize", &est_kb)
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn must_ok<T, E: std::fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
+        match res {
+            Ok(v) => v,
+            Err(err) => panic!("{ctx}: {err:?}"),
+        }
+    }
+
+    fn write_payload_files(dir: &Path, suffix: &str) {
+        must_ok(fs::create_dir_all(dir), "create dir");
+        must_ok(
+            fs::write(dir.join(APP_UI_EXE), format!("ui-{suffix}")),
+            "write ui",
+        );
+        must_ok(
+            fs::write(dir.join(APP_HELPER_EXE), format!("helper-{suffix}")),
+            "write helper",
+        );
+        must_ok(
+            fs::write(dir.join(APP_CORE_EXE), format!("core-{suffix}")),
+            "write core",
+        );
+        must_ok(
+            fs::write(dir.join("NOTICE.txt"), format!("notice-{suffix}")),
+            "write notice",
+        );
+    }
+
+    #[test]
+    fn in_place_update_replaces_whitelist_and_preserves_portable_data() {
+        let root = must_ok(tempfile::tempdir(), "tempdir");
+        let target = root.path().join("TsubasaX-Portable");
+        let payload = root.path().join("update-payload");
+
+        write_payload_files(&target, "v1");
+        must_ok(fs::write(target.join(".portable"), b"1"), "write .portable");
+        let data_cfg_dir = target.join("data").join("config");
+        must_ok(fs::create_dir_all(&data_cfg_dir), "create data dir");
+        must_ok(
+            fs::write(data_cfg_dir.join("config.json"), br#"{"profile":"keep"}"#),
+            "write user config",
+        );
+
+        write_payload_files(&payload, "v2");
+        must_ok(
+            fs::write(payload.join("THIRD-PARTY-LICENSES.txt"), b"licenses-v2"),
+            "write new optional file",
+        );
+        must_ok(
+            fs::write(payload.join(".portable"), b"should-not-overwrite"),
+            "write decoy portable",
+        );
+
+        let opts = InPlaceUpdateOptions {
+            payload_dir: payload,
+            target_dir: target.clone(),
+            wait_pid: None,
+            new_version: Some("1.2.3".to_string()),
+            relaunch: false,
+            sandbox_mode: true,
+        };
+        let receipt = must_ok(run_in_place_update(&opts, |_| {}), "run in-place update");
+
+        assert!(receipt.portable_preserved);
+        assert_eq!(receipt.files_updated, 5);
+        assert_eq!(receipt.app_exe, target.join(APP_UI_EXE));
+        assert_eq!(
+            must_ok(fs::read_to_string(target.join(APP_UI_EXE)), "read ui"),
+            "ui-v2"
+        );
+        assert_eq!(
+            must_ok(
+                fs::read_to_string(target.join(APP_HELPER_EXE)),
+                "read helper"
+            ),
+            "helper-v2"
+        );
+        assert_eq!(
+            must_ok(fs::read_to_string(target.join(APP_CORE_EXE)), "read core"),
+            "core-v2"
+        );
+        assert_eq!(
+            must_ok(
+                fs::read_to_string(target.join("THIRD-PARTY-LICENSES.txt")),
+                "read optional"
+            ),
+            "licenses-v2"
+        );
+        assert_eq!(
+            must_ok(fs::read(target.join(".portable")), "read .portable"),
+            b"1"
+        );
+        assert_eq!(
+            must_ok(
+                fs::read(data_cfg_dir.join("config.json")),
+                "read portable config"
+            ),
+            br#"{"profile":"keep"}"#
+        );
+
+        let leftover_backups: Vec<_> = must_ok(fs::read_dir(&target), "read target dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".tsubasax-update-")
+            })
+            .collect();
+        assert!(leftover_backups.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn in_place_update_rolls_back_all_files_when_replace_is_blocked() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let root = must_ok(tempfile::tempdir(), "tempdir");
+        let target = root.path().join("TsubasaX-Locked");
+        let payload = root.path().join("payload-v2");
+
+        write_payload_files(&target, "v1");
+        must_ok(fs::write(target.join(".portable"), b"1"), "write .portable");
+        write_payload_files(&payload, "v2");
+        must_ok(
+            fs::write(payload.join("THIRD-PARTY-LICENSES.txt"), b"added-v2"),
+            "write added optional",
+        );
+
+        // Hold FILE_SHARE_READ only on core exe (mirrors a running executable on Windows):
+        // backup copy succeeds, UI & helper get replaced first, then core rename fails and triggers rollback.
+        let lock_guard = must_ok(
+            OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(target.join(APP_CORE_EXE)),
+            "lock core exe",
+        );
+
+        let opts = InPlaceUpdateOptions {
+            payload_dir: payload,
+            target_dir: target.clone(),
+            wait_pid: None,
+            new_version: Some("1.2.3".to_string()),
+            relaunch: false,
+            sandbox_mode: true,
+        };
+        let Err(err) = run_in_place_update(&opts, |_| {}) else {
+            panic!("expected update failure when core exe is locked");
+        };
+        assert!(err.backup_dir.is_none());
+
+        drop(lock_guard);
+
+        // Already-replaced files MUST be rolled back to v1; newly added optional file MUST not linger.
+        assert_eq!(
+            must_ok(fs::read_to_string(target.join(APP_UI_EXE)), "read ui"),
+            "ui-v1"
+        );
+        assert_eq!(
+            must_ok(
+                fs::read_to_string(target.join(APP_HELPER_EXE)),
+                "read helper"
+            ),
+            "helper-v1"
+        );
+        assert_eq!(
+            must_ok(fs::read_to_string(target.join(APP_CORE_EXE)), "read core"),
+            "core-v1"
+        );
+        assert!(!target.join("THIRD-PARTY-LICENSES.txt").exists());
+        assert_eq!(
+            must_ok(fs::read(target.join(".portable")), "read .portable"),
+            b"1"
+        );
+    }
+
+    #[test]
+    fn in_place_update_rejects_missing_app_and_nested_payload() {
+        let root = must_ok(tempfile::tempdir(), "tempdir");
+        let empty_target = root.path().join("EmptyDir");
+        must_ok(fs::create_dir_all(&empty_target), "create empty target");
+        let payload = root.path().join("payload");
+        write_payload_files(&payload, "v2");
+
+        // Target missing tsubasax-windows-ui.exe
+        let opts = InPlaceUpdateOptions {
+            payload_dir: payload,
+            target_dir: empty_target,
+            wait_pid: None,
+            new_version: None,
+            relaunch: false,
+            sandbox_mode: true,
+        };
+        assert!(run_in_place_update(&opts, |_| {}).is_err());
+
+        // Payload nested inside target
+        let target = root.path().join("AppDir");
+        write_payload_files(&target, "v1");
+        let nested_payload = target.join("nested-payload");
+        write_payload_files(&nested_payload, "v2");
+        let nested_opts = InPlaceUpdateOptions {
+            payload_dir: nested_payload,
+            target_dir: target,
+            wait_pid: None,
+            new_version: None,
+            relaunch: false,
+            sandbox_mode: true,
+        };
+        assert!(run_in_place_update(&nested_opts, |_| {}).is_err());
+    }
+
+    #[test]
+    fn update_staging_dir_sits_in_temp_outside_portable_target_and_cleans_up() {
+        let root = must_ok(tempfile::tempdir(), "tempdir");
+        let target = root.path().join("TsubasaX-Portable");
+        write_payload_files(&target, "v1");
+        must_ok(fs::write(target.join(".portable"), b"1"), "write .portable");
+
+        let unique_ver = format!("9.9.9-test-{}", Uuid::new_v4().simple());
+        let staging = update_staging_dir(&unique_ver);
+        assert!(is_path_within(
+            &staging,
+            &std::env::temp_dir().join("tsubasax-updates")
+        ));
+        assert!(!is_path_within(&staging, &target));
+
+        let payload = staging.join("payload");
+        write_payload_files(&payload, "v2");
+
+        let opts = InPlaceUpdateOptions {
+            payload_dir: payload,
+            target_dir: target.clone(),
+            wait_pid: None,
+            new_version: Some(unique_ver),
+            relaunch: false,
+            sandbox_mode: true,
+        };
+        let receipt = must_ok(
+            run_in_place_update(&opts, |_| {}),
+            "portable update from temp staging dir must succeed",
+        );
+        assert!(receipt.portable_preserved);
+        assert_eq!(
+            must_ok(fs::read_to_string(target.join(APP_UI_EXE)), "read ui"),
+            "ui-v2"
+        );
+        assert!(!staging.exists());
+    }
 }

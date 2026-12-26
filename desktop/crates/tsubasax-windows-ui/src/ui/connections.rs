@@ -154,7 +154,9 @@ pub fn render_connections(
         .then(|| render_inspector_pane(view, selected_conn, compact, cx));
 
     grouped_card(cx).h_full().min_h_0().child(
-        h_flex()
+        div()
+            .flex()
+            .flex_row()
             .w_full()
             .flex_1()
             .min_h_0()
@@ -182,6 +184,7 @@ fn render_table_pane(
     let header = h_flex()
         .w_full()
         .h(px(30.0))
+        .flex_shrink_0()
         .px(px(14.0))
         .gap(px(8.0))
         .items_center()
@@ -278,6 +281,7 @@ fn render_table_pane(
         div()
             .id("conns-table-scroll")
             .flex_1()
+            .w_full()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(list)
@@ -296,6 +300,7 @@ fn render_table_pane(
     let footer = h_flex()
         .w_full()
         .h(px(30.0))
+        .flex_shrink_0()
         .px(px(14.0))
         .justify_between()
         .items_center()
@@ -322,6 +327,7 @@ fn render_table_pane(
 
     v_flex()
         .flex_1()
+        .h_full()
         .min_w_0()
         .min_h_0()
         .child(header)

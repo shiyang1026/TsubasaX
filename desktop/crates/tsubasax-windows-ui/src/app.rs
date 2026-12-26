@@ -69,11 +69,13 @@ gpui_kit::assets::icon_assets!(
         ClipboardPaste,
         Copy,
         Download,
+        ExternalLink,
         FileText,
         FolderOpen,
         Gauge,
         GitBranch,
         Globe,
+        Image,
         Info,
         Layers,
         Link,
@@ -87,7 +89,9 @@ gpui_kit::assets::icon_assets!(
         Play,
         Plus,
         Power,
+        QrCode,
         RefreshCw,
+        ScanQrCode,
         ScrollText,
         Search,
         Server,
@@ -170,18 +174,23 @@ impl TsubasaXShellView {
 
 #[cfg(target_os = "windows")]
 pub fn run_shell(endpoint: &Endpoint) {
-    run_shell_with_options(endpoint, false);
+    run_shell_with_options(endpoint, false, None);
 }
 
 #[cfg(target_os = "windows")]
-pub fn run_shell_with_options(endpoint: &Endpoint, start_minimized: bool) {
+pub fn run_shell_with_options(
+    endpoint: &Endpoint,
+    start_minimized: bool,
+    initial_open_url: Option<String>,
+) {
+    crate::platform_win::start_deep_link_listener();
     let endpoint = endpoint.clone();
     application().with_assets(TsubasaXAssets).run(move |cx| {
         init(cx);
         crate::ui::shell::bind_keys(cx);
         let controller = match crate::runtime::AppController::spawn_with_visibility(
             endpoint.clone(),
-            !start_minimized,
+            !start_minimized || initial_open_url.is_some(),
         ) {
             Ok(ctrl) => ctrl,
             Err(err) => {
@@ -194,9 +203,15 @@ pub fn run_shell_with_options(endpoint: &Endpoint, start_minimized: bool) {
                 return;
             }
         };
+        if !controller.paths().portable
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let _ = crate::setup_engine::register_url_schemes(&exe);
+        }
         let initial_font_size = controller.snapshot().config.settings.ui_font_size;
         crate::ui::theme::install_tsubasax_themes(cx, initial_font_size);
 
+        let show_now = !start_minimized || initial_open_url.is_some();
         let bounds = Bounds::centered(
             None,
             size(
@@ -211,14 +226,16 @@ pub fn run_shell_with_options(endpoint: &Endpoint, start_minimized: bool) {
                 width: px(layout::WINDOW_MIN_WIDTH),
                 height: px(layout::WINDOW_MIN_HEIGHT),
             }),
-            show: !start_minimized,
-            focus: !start_minimized,
+            show: show_now,
+            focus: show_now,
             ..TitleBar::window_options()
         };
 
         open_window(options, cx, move |window, cx| {
             window.set_window_title("TsubasaX");
-            cx.new(|cx| crate::ui::TsubasaXAppView::new(controller, start_minimized, window, cx))
+            cx.new(|cx| {
+                crate::ui::TsubasaXAppView::new(controller, !show_now, initial_open_url, window, cx)
+            })
         })
         .detach_and_log_err(cx);
     });
@@ -257,11 +274,15 @@ pub fn run_setup_wizard(config: crate::ui::setup_wizard::SetupWizardLaunchConfig
 
 #[cfg(not(target_os = "windows"))]
 pub fn run_shell(endpoint: &Endpoint) {
-    run_shell_with_options(endpoint, false);
+    run_shell_with_options(endpoint, false, None);
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn run_shell_with_options(endpoint: &Endpoint, _start_minimized: bool) {
+pub fn run_shell_with_options(
+    endpoint: &Endpoint,
+    _start_minimized: bool,
+    _initial_open_url: Option<String>,
+) {
     tracing::warn!(
         event = "ui_shell_unsupported_platform",
         endpoint = %endpoint,

@@ -10,7 +10,7 @@ use tsubasax_ipc::Endpoint;
 use tsubasax_logging::FileRotationConfig;
 use tsubasax_windows_ui::app::run_shell_with_options;
 use tsubasax_windows_ui::model::ThemePreference;
-use tsubasax_windows_ui::setup_engine::WizardMode;
+use tsubasax_windows_ui::setup_engine::{InPlaceUpdateOptions, WizardMode};
 use tsubasax_windows_ui::storage::AppPaths;
 
 #[allow(clippy::struct_excessive_bools)]
@@ -18,6 +18,10 @@ struct CliArgs {
     endpoint: Endpoint,
     minimized: bool,
     wizard_mode: Option<WizardMode>,
+    apply_update: bool,
+    new_version: Option<String>,
+    wait_pid: Option<u32>,
+    open_url: Option<String>,
     payload_dir: Option<PathBuf>,
     install_dir: Option<PathBuf>,
     sandbox: bool,
@@ -32,6 +36,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
         endpoint: Endpoint::default_local(),
         minimized: false,
         wizard_mode: None,
+        apply_update: false,
+        new_version: None,
+        wait_pid: None,
+        open_url: None,
         payload_dir: None,
         install_dir: None,
         sandbox: false,
@@ -50,8 +58,30 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
             "--minimized" => cli.minimized = true,
             "--install-wizard" => cli.wizard_mode = Some(WizardMode::Install),
             "--uninstall-wizard" => cli.wizard_mode = Some(WizardMode::Uninstall),
+            "--apply-update" => cli.apply_update = true,
             "--sandbox" => cli.sandbox = true,
             "--cleanup-self" => cli.cleanup_self = true,
+            "--wait-pid" => {
+                let Some(raw) = iter.next() else {
+                    return Err("--wait-pid requires a numeric PID".to_string());
+                };
+                let pid = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --wait-pid value: {raw}"))?;
+                cli.wait_pid = Some(pid);
+            }
+            "--new-version" => {
+                let Some(raw) = iter.next() else {
+                    return Err("--new-version requires a value".to_string());
+                };
+                cli.new_version = Some(raw);
+            }
+            "--open-url" => {
+                let Some(raw) = iter.next() else {
+                    return Err("--open-url requires a URL".to_string());
+                };
+                cli.open_url = Some(raw);
+            }
             "--endpoint" => {
                 let Some(raw) = iter.next() else {
                     return Err("--endpoint requires a value".to_string());
@@ -82,12 +112,47 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
                 };
                 cli.theme_raw = Some(raw);
             }
+            other if other.starts_with("tsubasa://") || other.starts_with("tsubasax://") => {
+                cli.open_url = Some(other.to_string());
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
     Ok(cli)
 }
 
+fn run_apply_update_cli(cli: &CliArgs) -> ExitCode {
+    let Some(payload_dir) = cli.payload_dir.clone() else {
+        eprintln!("--apply-update requires --payload-dir");
+        return ExitCode::from(2);
+    };
+    let Some(target_dir) = cli.install_dir.clone() else {
+        eprintln!("--apply-update requires --install-dir");
+        return ExitCode::from(2);
+    };
+    let opts = InPlaceUpdateOptions {
+        payload_dir,
+        target_dir,
+        new_version: cli.new_version.clone(),
+        wait_pid: cli.wait_pid,
+        relaunch: !cli.sandbox,
+        sandbox_mode: cli.sandbox,
+    };
+    let result = tsubasax_windows_ui::setup_engine::run_in_place_update(&opts, |_| {});
+    #[cfg(target_os = "windows")]
+    if cli.cleanup_self {
+        tsubasax_windows_ui::setup_engine::schedule_temp_self_delete();
+    }
+    match result {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{}", err.format_report());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let cli = match parse_args(std::env::args().skip(1)) {
         Ok(cli) => cli,
@@ -99,8 +164,19 @@ fn main() -> ExitCode {
 
     if cli.help {
         println!(
-            "Usage: tsubasax-windows-ui [--endpoint <path|pipe>] [--minimized] [--install-wizard | --uninstall-wizard] [--payload-dir <dir>] [--install-dir <dir>] [--sandbox] [--theme auto|light|dark]"
+            "Usage: tsubasax-windows-ui [--endpoint <path|pipe>] [--minimized] [--open-url <tsubasa://|tsubasax://>] [--apply-update --payload-dir <dir> --install-dir <dir> [--wait-pid <pid>]] [--install-wizard | --uninstall-wizard] [--sandbox] [--theme auto|light|dark]"
         );
+        return ExitCode::SUCCESS;
+    }
+
+    if cli.apply_update {
+        return run_apply_update_cli(&cli);
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(ref url) = cli.open_url
+        && tsubasax_windows_ui::platform_win::try_forward_deep_link(url)
+    {
         return ExitCode::SUCCESS;
     }
 
@@ -181,8 +257,9 @@ fn main() -> ExitCode {
         event = "ui_shell_starting",
         endpoint = %cli.endpoint,
         minimized = cli.minimized,
+        has_open_url = cli.open_url.is_some(),
         "starting tsubasax-windows-ui gpui-kit shell"
     );
-    run_shell_with_options(&cli.endpoint, cli.minimized);
+    run_shell_with_options(&cli.endpoint, cli.minimized, cli.open_url);
     ExitCode::SUCCESS
 }

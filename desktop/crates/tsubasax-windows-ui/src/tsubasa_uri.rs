@@ -170,6 +170,7 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
     let mut raw_pin = String::new();
     let mut look = String::new();
     let mut via = String::new();
+    let mut raw_also = String::new();
 
     for (k, v) in parsed.query_pairs() {
         match k.as_ref() {
@@ -179,6 +180,7 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
             "pin" => raw_pin = v.trim().to_string(),
             "look" => look = v.trim().to_ascii_lowercase(),
             "via" => via = v.into_owned(),
+            "also" => raw_also = v.trim().to_string(),
             _ => {}
         }
     }
@@ -252,6 +254,19 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| normalized_server.clone());
 
+    let also: Vec<String> = raw_also
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if !also.is_empty()
+        && (!via.is_empty()
+            || !matches!(transport.as_str(), TRANSPORT_UDP | TRANSPORT_FAKETCP_AUTO))
+    {
+        return Err(TsubasaUriError::IncompatibleVia(transport));
+    }
+
     let mut node = TsubasaNode::new(name, normalized_server, password);
     node.transport = transport;
     node.obfs = obfs;
@@ -260,6 +275,7 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
     node.pin = pin;
     node.look = look;
     node.via = via;
+    node.also = also;
     Ok(node)
 }
 
@@ -294,6 +310,9 @@ pub fn format_tsubasa_uri(node: &TsubasaNode) -> String {
         }
         if !node.via.is_empty() {
             pairs.append_pair("via", &node.via);
+        }
+        if !node.also.is_empty() {
+            pairs.append_pair("also", &node.also.join(","));
         }
     }
     if url.query().is_some_and(str::is_empty) {

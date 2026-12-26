@@ -13,10 +13,15 @@ use tsubasax_ipc::{
 use uuid::Uuid;
 
 use crate::control_api::{
-    ActiveConnection, ControlApiClient, GroupInfo, OutboundTelemetry, RulesetUpdateOutcome,
-    RulesetsSnapshot, SubscriptionFetchOutcome, TrafficTick, fetch_subscription,
+    ActiveConnection, CloseConnectionsByRuleRequest, ControlApiClient, CustomRulesetSourceInput,
+    DnsDecisionsSnapshot, GroupInfo, OutboundTelemetry, RuleTryResult, RulesetSyncPayload,
+    RulesetUpdateOutcome, RulesetsSnapshot, SubscriptionFetchOutcome, TrafficTick,
+    fetch_subscription,
 };
-use crate::core_ssot::{build_delay_probe_json_prefer_ssot_async, build_profile_json_prefer_ssot};
+use crate::core_ssot::{
+    BackupImportMode, ConfigBackup, CoreSsotClient, apply_backup_to_app_config,
+    build_delay_probe_json_prefer_ssot_async, build_profile_json_prefer_ssot,
+};
 use crate::diagnostics::{
     LogEntry, LogLevel, LogRingBuffer, enforce_log_retention, export_redacted_bundle,
 };
@@ -24,8 +29,8 @@ use crate::ipc_bridge::{
     UI_CLIENT_NAME, UI_CLIENT_VERSION, UiConnectionState, format_status_summary,
 };
 use crate::model::{
-    AppConfig, AppSettings, GROUP_DEFAULT, SubscriptionSource, TsubasaNode, UiInboundMode,
-    UiOutboundMode, UserRule,
+    AppConfig, AppSettings, CustomGroupConfig, CustomRuleSetConfig, GROUP_DEFAULT,
+    SubscriptionSource, SubscriptionUserInfo, TsubasaNode, UiInboundMode, UiOutboundMode, UserRule,
 };
 use crate::presentation::{
     LastSessionSummary, LinkHealthEvaluator, LinkHealthStatus, SUB_OUTBOUND_SUFFIX_ANYTLS,
@@ -40,6 +45,30 @@ use crate::storage::{
     AppPaths, dir_size_bytes, enforce_ruleset_cache_budget, load_config, save_config,
     write_text_atomic,
 };
+use crate::updater::{
+    UpdateCheckOutcome, UpdateReleaseInfo, check_for_updates, download_and_extract_update,
+};
+
+#[derive(Debug, Clone, Default)]
+pub enum UpdateUiState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        current_version: String,
+    },
+    Available(UpdateReleaseInfo),
+    Downloading {
+        release: UpdateReleaseInfo,
+        downloaded: u64,
+        total: u64,
+    },
+    ReadyToApply {
+        release: UpdateReleaseInfo,
+        payload_dir: PathBuf,
+    },
+    Error(String),
+}
 
 pub const TRAFFIC_HISTORY_LEN: usize = 60;
 const DEFAULT_STOP_GRACE_MS: u64 = 5_000;
@@ -74,6 +103,10 @@ pub struct RuntimeSnapshot {
     pub probing_services: bool,
     pub telemetry: Vec<OutboundTelemetry>,
     pub rulesets: RulesetsSnapshot,
+    pub custom_ruleset_errors: BTreeMap<String, String>,
+    pub dns_decisions: DnsDecisionsSnapshot,
+    pub rule_try_result: Option<Result<RuleTryResult, String>>,
+    pub update_state: UpdateUiState,
     pub connections: Vec<ActiveConnection>,
     pub logs: Vec<LogEntry>,
     pub log_dir_bytes: u64,
@@ -111,6 +144,10 @@ impl RuntimeSnapshot {
             probing_services: false,
             telemetry: Vec::new(),
             rulesets: RulesetsSnapshot::default(),
+            custom_ruleset_errors: BTreeMap::new(),
+            dns_decisions: DnsDecisionsSnapshot::default(),
+            rule_try_result: None,
+            update_state: UpdateUiState::Idle,
             connections: Vec::new(),
             logs: Vec::new(),
             log_dir_bytes: 0,
@@ -209,9 +246,13 @@ pub enum UiCommand {
         source: SubscriptionSource,
         refresh_now: bool,
     },
+    UpdateSubscription(SubscriptionSource),
     DeleteSubscription(Uuid),
     RefreshSubscription(Uuid),
     RefreshAllSubscriptions,
+    AddCustomGroup(CustomGroupConfig),
+    UpdateCustomGroup(CustomGroupConfig),
+    DeleteCustomGroup(Uuid),
     AddNode(TsubasaNode),
     AddNodes(Vec<TsubasaNode>),
     DeleteNode(Uuid),
@@ -231,6 +272,29 @@ pub enum UiCommand {
         enabled: bool,
     },
     DeleteRule(Uuid),
+    AddCustomRuleSet(CustomRuleSetConfig),
+    UpdateCustomRuleSet(CustomRuleSetConfig),
+    DeleteCustomRuleSet(Uuid),
+    SyncCustomRulesets(Option<String>),
+    TryDomainRule {
+        domain: String,
+        ip: String,
+        port: u16,
+        network: String,
+        process: String,
+    },
+    RefreshDnsDecisions {
+        query: Option<String>,
+    },
+    ClearDnsDecisions,
+    ImportBackup {
+        backup: Box<ConfigBackup>,
+        mode: BackupImportMode,
+    },
+    CheckForUpdates {
+        manual: bool,
+    },
+    DownloadUpdate,
     UpdateSettings(Box<dyn FnOnce(&mut AppSettings) + Send>),
     TestAllDelays,
     TestSingleNodeDelay(String),
@@ -1055,6 +1119,22 @@ impl ControllerState {
                     self.cmd_refresh_subscription(sub_id).await;
                 }
             }
+            UiCommand::UpdateSubscription(updated) => {
+                self.mutate_config_and_reload(move |cfg| {
+                    if let Some(slot) = cfg.subscriptions.iter_mut().find(|s| s.id == updated.id) {
+                        let url_changed = slot.url != updated.url;
+                        slot.name = updated.name;
+                        slot.url = updated.url;
+                        slot.cadence = updated.cadence;
+                        slot.enabled = updated.enabled;
+                        if url_changed {
+                            slot.etag = None;
+                            slot.last_error = None;
+                        }
+                    }
+                })
+                .await;
+            }
             UiCommand::DeleteSubscription(sub_id) => {
                 self.mutate_config_and_reload(move |cfg| {
                     cfg.subscriptions.retain(|s| s.id != sub_id);
@@ -1064,6 +1144,22 @@ impl ControllerState {
             }
             UiCommand::RefreshSubscription(id) => self.cmd_refresh_subscription(id).await,
             UiCommand::RefreshAllSubscriptions => self.cmd_refresh_all_subscriptions().await,
+            UiCommand::AddCustomGroup(group) => {
+                self.mutate_config_and_reload(move |cfg| cfg.custom_groups.push(group))
+                    .await;
+            }
+            UiCommand::UpdateCustomGroup(group) => {
+                self.mutate_config_and_reload(move |cfg| {
+                    update_custom_group_in_config(cfg, group);
+                })
+                .await;
+            }
+            UiCommand::DeleteCustomGroup(group_id) => {
+                self.mutate_config_and_reload(move |cfg| {
+                    delete_custom_group_in_config(cfg, group_id);
+                })
+                .await;
+            }
             UiCommand::AddNode(node) => {
                 self.mutate_config_and_reload(move |cfg| cfg.nodes.push(node))
                     .await;
@@ -1079,16 +1175,47 @@ impl ControllerState {
                     .await;
             }
             UiCommand::AddRule(rule) => {
+                let close_req = rule.enabled.then(|| CloseConnectionsByRuleRequest {
+                    kind: rule.kind.label().to_string(),
+                    pattern: rule.pattern.trim().to_string(),
+                });
                 self.mutate_config_and_reload(move |cfg| cfg.user_rules.insert(0, rule))
                     .await;
+                if let Some(req) = close_req {
+                    self.close_matching_connections_after_rule(&req).await;
+                }
             }
             UiCommand::UpdateRule(rule) => {
+                let prev_rule = self
+                    .current_config()
+                    .user_rules
+                    .into_iter()
+                    .find(|r| r.id == rule.id);
+                let new_close_req = rule.enabled.then(|| CloseConnectionsByRuleRequest {
+                    kind: rule.kind.label().to_string(),
+                    pattern: rule.pattern.trim().to_string(),
+                });
+                let old_close_req = prev_rule.and_then(|old| {
+                    let changed_or_disabled = !rule.enabled
+                        || old.kind != rule.kind
+                        || old.pattern.trim() != rule.pattern.trim();
+                    (old.enabled && changed_or_disabled).then(|| CloseConnectionsByRuleRequest {
+                        kind: old.kind.label().to_string(),
+                        pattern: old.pattern.trim().to_string(),
+                    })
+                });
                 self.mutate_config_and_reload(move |cfg| {
                     if let Some(slot) = cfg.user_rules.iter_mut().find(|r| r.id == rule.id) {
                         *slot = rule;
                     }
                 })
                 .await;
+                if let Some(req) = old_close_req {
+                    self.close_matching_connections_after_rule(&req).await;
+                }
+                if let Some(req) = new_close_req {
+                    self.close_matching_connections_after_rule(&req).await;
+                }
             }
             UiCommand::MoveRule { id, offset } => {
                 self.mutate_config_and_reload(move |cfg| {
@@ -1119,6 +1246,64 @@ impl ControllerState {
             UiCommand::DeleteRule(id) => {
                 self.mutate_config_and_reload(move |cfg| cfg.user_rules.retain(|r| r.id != id))
                     .await;
+            }
+            UiCommand::AddCustomRuleSet(rs) => {
+                let tag = rs.tag.clone();
+                self.mutate_config_and_reload(move |cfg| cfg.custom_rule_sets.push(rs))
+                    .await;
+                self.cmd_sync_custom_rulesets(Some(tag)).await;
+            }
+            UiCommand::UpdateCustomRuleSet(rs) => {
+                let tag = rs.tag.clone();
+                self.mutate_config_and_reload(move |cfg| {
+                    if let Some(slot) = cfg.custom_rule_sets.iter_mut().find(|r| r.id == rs.id) {
+                        *slot = rs;
+                    }
+                })
+                .await;
+                self.cmd_sync_custom_rulesets(Some(tag)).await;
+            }
+            UiCommand::DeleteCustomRuleSet(id) => {
+                self.cmd_delete_custom_ruleset(id).await;
+            }
+            UiCommand::SyncCustomRulesets(tag) => {
+                self.cmd_sync_custom_rulesets(tag).await;
+            }
+            UiCommand::TryDomainRule {
+                domain,
+                ip,
+                port,
+                network,
+                process,
+            } => {
+                self.cmd_try_domain_rule(&domain, &ip, port, &network, &process)
+                    .await;
+            }
+            UiCommand::RefreshDnsDecisions { query } => {
+                self.cmd_refresh_dns_decisions(query.as_deref()).await;
+            }
+            UiCommand::ClearDnsDecisions => {
+                self.cmd_clear_dns_decisions().await;
+            }
+            UiCommand::ImportBackup { backup, mode } => {
+                let backup = *backup;
+                self.mutate_config_and_reload(move |cfg| {
+                    apply_backup_to_app_config(cfg, &backup, mode);
+                })
+                .await;
+                self.set_notice(
+                    true,
+                    match mode {
+                        BackupImportMode::Merge => "已合并导入配置备份",
+                        BackupImportMode::Overwrite => "已覆盖导入配置备份",
+                    },
+                );
+            }
+            UiCommand::CheckForUpdates { manual } => {
+                self.cmd_check_for_updates(manual);
+            }
+            UiCommand::DownloadUpdate => {
+                self.cmd_download_update();
             }
             UiCommand::UpdateSettings(f) => {
                 self.mutate_config_and_reload(move |cfg| f(&mut cfg.settings))
@@ -1544,8 +1729,8 @@ impl ControllerState {
         };
         self.set_busy(Some(&format!("正在拉取订阅 {}...", sub.name)));
         match fetch_subscription(&sub.url, sub.etag.as_deref()).await {
-            Ok(SubscriptionFetchOutcome::NotModified) => {
-                self.update_sub_status(sub_id, None, None, None);
+            Ok(SubscriptionFetchOutcome::NotModified { user_info }) => {
+                self.update_sub_status(sub_id, None, None, user_info, None);
                 self.push_log(
                     LogLevel::Info,
                     "sub",
@@ -1553,10 +1738,15 @@ impl ControllerState {
                 );
                 self.set_notice(true, format!("订阅 {} 已是最新", sub.name));
             }
-            Ok(SubscriptionFetchOutcome::Updated { nodes, etag }) => {
+            Ok(SubscriptionFetchOutcome::Updated {
+                nodes,
+                etag,
+                user_info,
+            }) => {
                 let count = nodes.len();
                 self.invalidate_delay_tests();
-                let updated_cfg = self.update_sub_status(sub_id, Some(nodes), etag, None);
+                let updated_cfg =
+                    self.update_sub_status(sub_id, Some(nodes), etag, user_info, None);
                 self.push_log(
                     LogLevel::Info,
                     "sub",
@@ -1569,7 +1759,7 @@ impl ControllerState {
             }
             Err(err) => {
                 let err_msg = crate::diagnostics::redact_text(&err.to_string());
-                self.update_sub_status(sub_id, None, None, Some(err_msg.clone()));
+                self.update_sub_status(sub_id, None, None, None, Some(err_msg.clone()));
                 self.push_log(
                     LogLevel::Error,
                     "sub",
@@ -1586,6 +1776,7 @@ impl ControllerState {
         sub_id: Uuid,
         new_nodes: Option<Vec<TsubasaNode>>,
         new_etag: Option<String>,
+        new_user_info: Option<SubscriptionUserInfo>,
         error: Option<String>,
     ) -> AppConfig {
         let now = OffsetDateTime::now_utc()
@@ -1610,6 +1801,9 @@ impl ControllerState {
         {
             if let Some(tag) = new_etag {
                 sub.etag = Some(tag);
+            }
+            if let Some(info) = new_user_info {
+                sub.user_info = Some(info);
             }
             if error.is_none() {
                 sub.last_updated_rfc3339 = Some(now);
@@ -1946,6 +2140,401 @@ impl ControllerState {
         }
     }
 
+    async fn close_matching_connections_after_rule(&mut self, req: &CloseConnectionsByRuleRequest) {
+        if req.pattern.is_empty() {
+            return;
+        }
+        let Some(client) = self.control_client.clone() else {
+            return;
+        };
+        match client.close_connections_by_rule(req).await {
+            Ok(resp) => {
+                if resp.closed > 0 {
+                    self.push_log(
+                        LogLevel::Info,
+                        "rules",
+                        format!(
+                            "规则生效后已自动断开 {} 条匹配存量连接（{}={}）",
+                            resp.closed, req.kind, req.pattern
+                        ),
+                    );
+                    self.set_notice(
+                        true,
+                        format!("规则已保存，并断开 {} 条匹配存量连接", resp.closed),
+                    );
+                }
+            }
+            Err(err) if err.is_not_found() => {
+                tracing::debug!(
+                    event = "close_by_rule_unsupported",
+                    "running tsubasax-core does not expose /tsubasax/connections/close-by-rule"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    event = "close_by_rule_failed",
+                    error = %err,
+                    "failed to close existing connections matching rule"
+                );
+            }
+        }
+    }
+
+    async fn cmd_try_domain_rule(
+        &mut self,
+        domain: &str,
+        ip: &str,
+        port: u16,
+        network: &str,
+        process: &str,
+    ) {
+        let Some(client) = self.control_client.clone() else {
+            self.update_snapshot(|s| {
+                s.rule_try_result = Some(Err("请先启动代理核心后再执行规则试算".to_string()));
+            });
+            return;
+        };
+        let res = client.try_rule(domain, ip, port, network, process).await;
+        match res {
+            Ok(result) => {
+                self.update_snapshot(|s| {
+                    s.rule_try_result = Some(Ok(result));
+                });
+            }
+            Err(err) => {
+                if err.is_unauthorized() {
+                    self.invalidate_control_client();
+                }
+                let msg = if err.is_not_found() {
+                    "当前运行中的 tsubasax-core 不支持 /tsubasax/rules/try 端点".to_string()
+                } else {
+                    format!("规则试算失败: {err}")
+                };
+                self.update_snapshot(|s| {
+                    s.rule_try_result = Some(Err(msg));
+                });
+            }
+        }
+    }
+
+    async fn cmd_refresh_dns_decisions(&mut self, query: Option<&str>) {
+        let Some(client) = self.control_client.clone() else {
+            return;
+        };
+        match client.get_dns_decisions(Some(256), query).await {
+            Ok(snap) => {
+                self.update_snapshot(|s| {
+                    s.dns_decisions = snap;
+                });
+            }
+            Err(err) if err.is_unauthorized() => {
+                self.invalidate_control_client();
+            }
+            Err(err) if !err.is_not_found() => {
+                self.set_notice(false, format!("读取 DNS 决策记录失败: {err}"));
+            }
+            Err(_) => {}
+        }
+    }
+
+    async fn cmd_clear_dns_decisions(&mut self) {
+        let Some(client) = self.control_client.clone() else {
+            self.update_snapshot(|s| {
+                s.dns_decisions.decisions.clear();
+                s.dns_decisions.count = 0;
+            });
+            return;
+        };
+        match client.clear_dns_decisions().await {
+            Ok(()) => {
+                self.update_snapshot(|s| {
+                    s.dns_decisions.decisions.clear();
+                    s.dns_decisions.count = 0;
+                });
+                self.set_notice(true, "已清空近期 DNS 决策记录");
+            }
+            Err(err) => {
+                self.set_notice(false, format!("清空 DNS 决策失败: {err}"));
+            }
+        }
+    }
+
+    async fn cmd_sync_custom_rulesets(&mut self, tag: Option<String>) {
+        let cfg = self.current_config();
+        let custom_sources: Vec<CustomRulesetSourceInput> = cfg
+            .custom_rule_sets
+            .iter()
+            .map(|r| CustomRulesetSourceInput {
+                tag: r.tag.trim().to_string(),
+                url: r.url.trim().to_string(),
+                format: r.format.as_core_str().to_string(),
+                sha256: String::new(),
+                sha256_url: String::new(),
+            })
+            .collect();
+        let tags: Vec<String> = tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+
+        self.set_busy(Some("正在同步自定义规则集…"));
+        let sync_res = if let Some(client) = self.control_client.clone() {
+            let payload = RulesetSyncPayload {
+                dir: None,
+                include_builtin: tags.is_empty(),
+                custom_sources: custom_sources.clone(),
+                tags: tags.clone(),
+            };
+            match client.sync_rulesets(&payload).await {
+                Ok(resp) => Ok(resp),
+                Err(err) if err.is_not_found() => {
+                    self.sync_rulesets_via_cli(tags.is_empty(), custom_sources, tags)
+                        .await
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        } else {
+            self.sync_rulesets_via_cli(tags.is_empty(), custom_sources, tags)
+                .await
+        };
+
+        match sync_res {
+            Ok(resp) => {
+                let _ = enforce_ruleset_cache_budget(&self.paths);
+                let err_count = resp.errors.len();
+                let updated_count = resp.rulesets.len();
+                self.update_snapshot(|s| {
+                    for rec in resp.rulesets {
+                        s.custom_ruleset_errors.remove(&rec.tag);
+                        if let Some(slot) =
+                            s.rulesets.rulesets.iter_mut().find(|r| r.tag == rec.tag)
+                        {
+                            *slot = rec;
+                        } else {
+                            s.rulesets.rulesets.push(rec);
+                        }
+                    }
+                    for (k, v) in resp.errors {
+                        s.custom_ruleset_errors.insert(k, v);
+                    }
+                });
+                if err_count == 0 {
+                    self.set_notice(true, format!("规则集同步完成（{updated_count} 项）"));
+                } else {
+                    self.set_notice(
+                        false,
+                        format!("规则集同步完成，{err_count} 项失败，请查看状态详情"),
+                    );
+                }
+                let updated_cfg = self.current_config();
+                if let Ok(profile_path) = self.persist_and_render_profile(&updated_cfg) {
+                    self.reload_rendered_profile(profile_path).await;
+                }
+            }
+            Err(err) => {
+                if let Some(ref t) = tag {
+                    self.update_snapshot(|s| {
+                        s.custom_ruleset_errors.insert(t.clone(), err.clone());
+                    });
+                }
+                self.push_log(LogLevel::Error, "ruleset", format!("规则集同步失败: {err}"));
+                self.set_notice(false, format!("规则集同步失败: {err}"));
+            }
+        }
+        self.set_busy(None);
+    }
+
+    async fn sync_rulesets_via_cli(
+        &self,
+        include_builtin: bool,
+        custom_sources: Vec<CustomRulesetSourceInput>,
+        tags: Vec<String>,
+    ) -> Result<crate::control_api::RulesetSyncResponse, String> {
+        let Some(ssot) = CoreSsotClient::discover() else {
+            return Err("未找到 tsubasax-core，无法同步远程规则集".to_string());
+        };
+        let payload = RulesetSyncPayload {
+            dir: Some(self.paths.ruleset_dir.to_string_lossy().into_owned()),
+            include_builtin,
+            custom_sources,
+            tags,
+        };
+        ssot.ruleset_sync_async(&payload)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn cmd_delete_custom_ruleset(&mut self, id: Uuid) {
+        let removed_tag = self
+            .current_config()
+            .custom_rule_sets
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.tag.clone());
+        self.mutate_config_and_reload(move |cfg| {
+            cfg.custom_rule_sets.retain(|r| r.id != id);
+        })
+        .await;
+        if let Some(tag) = removed_tag {
+            let deleted_live = if let Some(client) = self.control_client.clone() {
+                client.delete_custom_ruleset(&tag).await.is_ok()
+            } else {
+                false
+            };
+            if !deleted_live && let Some(ssot) = CoreSsotClient::discover() {
+                let _ = ssot
+                    .ruleset_delete_async(&self.paths.ruleset_dir, &tag)
+                    .await;
+            }
+            self.update_snapshot(|s| {
+                s.rulesets.rulesets.retain(|r| r.tag != tag);
+                s.custom_ruleset_errors.remove(&tag);
+            });
+            self.set_notice(true, format!("已删除自定义规则集 {tag}"));
+        }
+    }
+
+    fn cmd_check_for_updates(&self, manual: bool) {
+        let already_busy = self.snapshot.read().is_ok_and(|s| {
+            matches!(
+                s.update_state,
+                UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+            )
+        });
+        if already_busy {
+            return;
+        }
+        let current_version = crate::setup_engine::APP_VERSION.to_string();
+        let include_prerelease = current_version.contains('-');
+        let snap = Arc::clone(&self.snapshot);
+        self.update_snapshot(|s| {
+            s.update_state = UpdateUiState::Checking;
+        });
+        tokio::spawn(async move {
+            match check_for_updates(&current_version, include_prerelease).await {
+                Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
+                    if let Ok(mut guard) = snap.write() {
+                        guard.update_state = UpdateUiState::UpToDate {
+                            current_version: current_version.clone(),
+                        };
+                        if manual {
+                            guard.last_notice =
+                                Some((true, format!("当前 v{current_version} 已是最新版本")));
+                            guard.notice_seq = guard.notice_seq.wrapping_add(1);
+                        }
+                        guard.revision = guard.revision.wrapping_add(1);
+                    }
+                }
+                Ok(UpdateCheckOutcome::Available(info)) => {
+                    let ver = info.version.clone();
+                    if let Ok(mut guard) = snap.write() {
+                        guard.update_state = UpdateUiState::Available(*info);
+                        guard.last_notice = Some((true, format!("发现新版本 v{ver}")));
+                        guard.notice_seq = guard.notice_seq.wrapping_add(1);
+                        guard.revision = guard.revision.wrapping_add(1);
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if let Ok(mut guard) = snap.write() {
+                        guard.update_state = if manual {
+                            UpdateUiState::Error(msg.clone())
+                        } else {
+                            UpdateUiState::Idle
+                        };
+                        if manual {
+                            guard.last_notice = Some((false, format!("检查更新失败: {msg}")));
+                            guard.notice_seq = guard.notice_seq.wrapping_add(1);
+                        }
+                        guard.revision = guard.revision.wrapping_add(1);
+                    }
+                }
+            }
+        });
+    }
+
+    fn cmd_download_update(&self) {
+        let release = self
+            .snapshot
+            .read()
+            .ok()
+            .and_then(|s| match &s.update_state {
+                UpdateUiState::Available(info) => Some(info.clone()),
+                _ => None,
+            });
+        let Some(release) = release else {
+            return;
+        };
+        if !release.can_auto_apply {
+            self.set_notice(
+                false,
+                "当前版本低于最低增量升级要求，请前往发布页手动下载安装",
+            );
+            return;
+        }
+        let work_dir = crate::setup_engine::update_staging_dir(&release.version);
+        let snap = Arc::clone(&self.snapshot);
+        let release_for_progress = release.clone();
+        let total_size = release.asset_size;
+        self.update_snapshot(|s| {
+            s.update_state = UpdateUiState::Downloading {
+                release: release.clone(),
+                downloaded: 0,
+                total: total_size,
+            };
+        });
+        tokio::spawn(async move {
+            let snap_cb = Arc::clone(&snap);
+            let last_pct = Arc::new(AtomicU64::new(0));
+            let rel_cb = release_for_progress.clone();
+            let res = download_and_extract_update(&release, &work_dir, move |done, total| {
+                let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                let prev = last_pct.load(Ordering::Relaxed);
+                if (pct > prev || done == total)
+                    && last_pct
+                        .compare_exchange(prev, pct, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    && let Ok(mut guard) = snap_cb.write()
+                {
+                    guard.update_state = UpdateUiState::Downloading {
+                        release: rel_cb.clone(),
+                        downloaded: done,
+                        total,
+                    };
+                    guard.revision = guard.revision.wrapping_add(1);
+                }
+            })
+            .await;
+
+            match res {
+                Ok(payload_dir) => {
+                    let ver = release.version.clone();
+                    if let Ok(mut guard) = snap.write() {
+                        guard.update_state = UpdateUiState::ReadyToApply {
+                            release,
+                            payload_dir,
+                        };
+                        guard.last_notice =
+                            Some((true, format!("v{ver} 下载并校验通过，可重启应用更新")));
+                        guard.notice_seq = guard.notice_seq.wrapping_add(1);
+                        guard.revision = guard.revision.wrapping_add(1);
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if let Ok(mut guard) = snap.write() {
+                        guard.update_state = UpdateUiState::Error(msg.clone());
+                        guard.last_notice = Some((false, format!("下载更新失败: {msg}")));
+                        guard.notice_seq = guard.notice_seq.wrapping_add(1);
+                        guard.revision = guard.revision.wrapping_add(1);
+                    }
+                }
+            }
+        });
+    }
+
     async fn cmd_repair_network(&mut self) {
         self.set_busy(Some("正在修复系统网络设置..."));
         let res = match self.ensure_ipc_session().await {
@@ -2182,6 +2771,9 @@ async fn run_controller_loop(
 
     state.refresh_disk_and_service_state().await;
     state.poll_live_state().await;
+    if state.current_config().settings.auto_check_updates {
+        state.cmd_check_for_updates(false);
+    }
 
     loop {
         let poll_delay = if state.ui_visible.load(Ordering::Relaxed) {
@@ -2295,6 +2887,75 @@ pub fn update_node_in_config(cfg: &mut AppConfig, node: TsubasaNode) {
         for rule in &mut cfg.user_rules {
             if !rule.reject && rule.outbound == old {
                 rule.outbound.clone_from(&new);
+            }
+        }
+        for group in &mut cfg.custom_groups {
+            for member in &mut group.outbounds {
+                if *member == old {
+                    member.clone_from(&new);
+                }
+            }
+            if group.default_member.as_deref() == Some(old.as_str()) {
+                group.default_member = Some(new.clone());
+            }
+        }
+    }
+}
+
+pub fn update_custom_group_in_config(cfg: &mut AppConfig, updated: CustomGroupConfig) {
+    let old_tag = cfg
+        .custom_groups
+        .iter()
+        .find(|g| g.id == updated.id)
+        .map(|g| g.tag.clone());
+    let new_tag = updated.tag.clone();
+    if let Some(slot) = cfg.custom_groups.iter_mut().find(|g| g.id == updated.id) {
+        *slot = updated;
+    } else {
+        return;
+    }
+    if let Some(old) = old_tag
+        && old != new_tag
+    {
+        if let Some(sel) = cfg.selected_members.remove(&old) {
+            cfg.selected_members.insert(new_tag.clone(), sel);
+        }
+        for member in cfg.selected_members.values_mut() {
+            if *member == old {
+                member.clone_from(&new_tag);
+            }
+        }
+        for rule in &mut cfg.user_rules {
+            if !rule.reject && rule.outbound == old {
+                rule.outbound.clone_from(&new_tag);
+            }
+        }
+        for group in &mut cfg.custom_groups {
+            for member in &mut group.outbounds {
+                if *member == old {
+                    member.clone_from(&new_tag);
+                }
+            }
+            if group.default_member.as_deref() == Some(old.as_str()) {
+                group.default_member = Some(new_tag.clone());
+            }
+        }
+    }
+}
+
+pub fn delete_custom_group_in_config(cfg: &mut AppConfig, group_id: Uuid) {
+    let removed_tag = cfg
+        .custom_groups
+        .iter()
+        .find(|g| g.id == group_id)
+        .map(|g| g.tag.clone());
+    cfg.custom_groups.retain(|g| g.id != group_id);
+    if let Some(tag) = removed_tag {
+        cfg.selected_members.remove(&tag);
+        for group in &mut cfg.custom_groups {
+            group.outbounds.retain(|m| m != &tag);
+            if group.default_member.as_deref() == Some(tag.as_str()) {
+                group.default_member = group.outbounds.first().cloned();
             }
         }
     }

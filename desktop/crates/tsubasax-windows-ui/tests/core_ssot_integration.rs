@@ -436,12 +436,20 @@ async fn ssot_build_delay_probe_omits_fallback_and_passes_core_check() {
     assert!(
         !outbounds
             .iter()
-            .any(|o| matches!(o["type"].as_str(), Some("urltest" | "fallback")))
+            .any(|o| matches!(o["tag"].as_str(), Some("自动选择" | "故障转移")))
+    );
+    assert!(outbounds.iter().any(|o| o["tag"] == "Edge-Auto::tsubasa"
+        && o["type"] == "tsubasa"
+        && o["transport"] == "udp"));
+    assert!(
+        outbounds
+            .iter()
+            .any(|o| o["tag"] == "Edge-Auto::anytls" && o["type"] == "anytls")
     );
     assert!(
         outbounds
             .iter()
-            .any(|o| o["tag"] == "Edge-Auto" && o["type"] == "tsubasa" && o["transport"] == "udp")
+            .any(|o| o["tag"] == "Edge-Auto" && o["type"] == "fallback")
     );
     assert!(
         outbounds

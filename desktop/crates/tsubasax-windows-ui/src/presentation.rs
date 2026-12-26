@@ -93,10 +93,12 @@ impl LinkHealthEvaluator {
             self.consecutive_idle_polls = self.consecutive_idle_polls.saturating_add(1);
         }
 
-        if matches!(
-            telemetry.active_transport.as_str(),
-            "tcp" | "tcp_tls" | "anytls"
-        ) {
+        if telemetry.fallback_active
+            || matches!(
+                telemetry.active_transport.as_str(),
+                "tcp" | "tcp_tls" | "anytls"
+            )
+        {
             self.clear_degraded();
             self.update_fec_baseline(telemetry);
             return LinkHealthStatus::TcpFallback;
@@ -236,10 +238,12 @@ impl ChannelIndicator {
         if telemetry.active_transport == "faketcp" {
             return Some(Self::FakeTcp);
         }
-        if matches!(
-            telemetry.active_transport.as_str(),
-            "tcp_tls" | "tcp" | "anytls"
-        ) {
+        if telemetry.fallback_active
+            || matches!(
+                telemetry.active_transport.as_str(),
+                "tcp_tls" | "tcp" | "anytls"
+            )
+        {
             return Some(Self::TcpFallback);
         }
         match telemetry.channel_mode.as_str() {
@@ -406,6 +410,9 @@ pub fn display_outbound_tag(tag: &str) -> String {
 /// Synthesizes fallback members for a built-in selector group when live core snapshots are absent.
 #[must_use]
 pub fn default_group_members(group_tag: &str, cfg: &AppConfig) -> Vec<String> {
+    if let Some(custom) = cfg.custom_groups.iter().find(|g| g.tag == group_tag) {
+        return dedup_preserving_order(custom.outbounds.clone());
+    }
     let active_nodes: Vec<String> = cfg
         .active_nodes()
         .into_iter()

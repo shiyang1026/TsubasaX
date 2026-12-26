@@ -198,7 +198,137 @@ pub enum DirectDnsProtocol {
     Local,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProtocolTuning {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<i32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hop: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec_min_redundancy: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec_residual_target: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harq: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_over_stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub max_rate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conn_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http3_downgrade: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rests: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fallback_timeout: String,
+}
+
+impl ProtocolTuning {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_none()
+            && self.hop.trim().is_empty()
+            && self.fec.is_none()
+            && self.fec_min_redundancy.is_none()
+            && self.fec_residual_target.is_none()
+            && self.harq.is_none()
+            && self.udp_over_stream.is_none()
+            && self.max_rate.trim().is_empty()
+            && self.conn_window.is_none()
+            && self.mtu.is_none()
+            && self.http3_downgrade.is_none()
+            && self.rests.is_none()
+            && self.fallback_timeout.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomRuleSetFormat {
+    #[default]
+    Auto,
+    Binary,
+    Source,
+}
+
+impl CustomRuleSetFormat {
+    #[must_use]
+    pub const fn as_core_str(self) -> &'static str {
+        match self {
+            Self::Auto => "",
+            Self::Binary => "binary",
+            Self::Source => "source",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_loose(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "binary" | "srs" => Self::Binary,
+            "source" | "json" => Self::Source,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRuleSetConfig {
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
+    pub tag: String,
+    pub url: String,
+    #[serde(default)]
+    pub format: CustomRuleSetFormat,
+    #[serde(default)]
+    pub outbound: String,
+    #[serde(default)]
+    pub reject: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl CustomRuleSetConfig {
+    #[must_use]
+    pub fn new(
+        tag: String,
+        url: String,
+        format: CustomRuleSetFormat,
+        outbound: String,
+        reject: bool,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            tag,
+            url,
+            format,
+            outbound,
+            reject,
+            enabled: true,
+        }
+    }
+}
+
+#[must_use]
+pub fn is_valid_custom_ruleset_tag(tag: &str) -> bool {
+    let trimmed = tag.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || matches!(trimmed, "geosite-cn" | "geoip-cn" | "geosite-ai")
+    {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TsubasaNode {
     pub id: Uuid,
     pub name: String,
@@ -218,6 +348,10 @@ pub struct TsubasaNode {
     pub look: String,
     #[serde(default)]
     pub via: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
+    #[serde(default, skip_serializing_if = "ProtocolTuning::is_empty")]
+    pub protocol: ProtocolTuning,
     #[serde(default)]
     pub subscription_id: Option<Uuid>,
     #[serde(default)]
@@ -243,10 +377,110 @@ impl TsubasaNode {
             pin: String::new(),
             look: String::new(),
             via: String::new(),
+            also: Vec::new(),
+            protocol: ProtocolTuning::default(),
             subscription_id: None,
             enabled: true,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SubscriptionUserInfo {
+    #[serde(default)]
+    pub upload: u64,
+    #[serde(default)]
+    pub download: u64,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub expire: Option<i64>,
+}
+
+impl SubscriptionUserInfo {
+    #[must_use]
+    pub const fn used(&self) -> u64 {
+        self.upload.saturating_add(self.download)
+    }
+
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn usage_ratio(&self) -> Option<f64> {
+        if self.total == 0 {
+            return None;
+        }
+        Some((self.used() as f64 / self.total as f64).clamp(0.0, 1.0))
+    }
+
+    /// Parses a standard `Subscription-Userinfo` HTTP response header:
+    /// `upload=123; download=456; total=1073741824; expire=1800000000`.
+    /// Keys are ASCII case-insensitive; numeric values tolerate integers and floating/scientific
+    /// notation; `expire=0` or missing is treated as no expiration (`None`).
+    #[must_use]
+    pub fn parse(header: &str) -> Option<Self> {
+        let mut info = Self::default();
+        let mut saw_known = false;
+        for part in header.split(';') {
+            let trimmed = part.trim();
+            let Some((raw_k, raw_v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = raw_k.trim().to_ascii_lowercase();
+            let val = raw_v.trim();
+            match key.as_str() {
+                "upload" => {
+                    if let Some(n) = parse_non_negative_u64(val) {
+                        info.upload = n;
+                        saw_known = true;
+                    }
+                }
+                "download" => {
+                    if let Some(n) = parse_non_negative_u64(val) {
+                        info.download = n;
+                        saw_known = true;
+                    }
+                }
+                "total" => {
+                    if let Some(n) = parse_non_negative_u64(val) {
+                        info.total = n;
+                        saw_known = true;
+                    }
+                }
+                "expire" => {
+                    if let Some(n) = parse_non_negative_i64(val) {
+                        info.expire = (n > 0).then_some(n);
+                        saw_known = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        saw_known.then_some(info)
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn parse_non_negative_u64(raw: &str) -> Option<u64> {
+    if let Ok(n) = raw.parse::<u64>() {
+        return Some(n);
+    }
+    let f = raw.parse::<f64>().ok()?;
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    Some(f.round() as u64)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn parse_non_negative_i64(raw: &str) -> Option<i64> {
+    if let Ok(n) = raw.parse::<i64>() {
+        return (n >= 0).then_some(n);
+    }
+    let f = raw.parse::<f64>().ok()?;
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    Some(f.round() as i64)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +500,8 @@ pub struct SubscriptionSource {
     pub node_count: usize,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub user_info: Option<SubscriptionUserInfo>,
 }
 
 impl SubscriptionSource {
@@ -281,6 +517,7 @@ impl SubscriptionSource {
             last_error: None,
             node_count: 0,
             enabled: true,
+            user_info: None,
         }
     }
 }
@@ -500,7 +737,7 @@ impl Default for TunSettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AppSettings {
     #[serde(default)]
@@ -515,12 +752,16 @@ pub struct AppSettings {
     pub outbound_mode: UiOutboundMode,
     #[serde(default = "default_mixed_port")]
     pub mixed_port: u16,
+    #[serde(default)]
+    pub allow_lan: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default)]
     pub launch_at_startup: bool,
     #[serde(default)]
     pub silent_start: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub ruleset_cadence: RulesetCadence,
     #[serde(default = "default_url_test")]
@@ -537,6 +778,8 @@ pub struct AppSettings {
     pub shell_export_format: ShellExportFormat,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    #[serde(default, skip_serializing_if = "ProtocolTuning::is_empty")]
+    pub protocol_defaults: ProtocolTuning,
 }
 
 const fn default_mixed_port() -> u16 {
@@ -590,9 +833,11 @@ impl Default for AppSettings {
             inbound_mode: UiInboundMode::SystemProxy,
             outbound_mode: UiOutboundMode::Rule,
             mixed_port: DEFAULT_MIXED_PORT,
+            allow_lan: false,
             close_to_tray: true,
             launch_at_startup: false,
             silent_start: false,
+            auto_check_updates: true,
             ruleset_cadence: RulesetCadence::Weekly,
             url_test_url: default_url_test(),
             log_level: default_log_level(),
@@ -601,11 +846,12 @@ impl Default for AppSettings {
             system_proxy_bypass: default_bypass_list(),
             shell_export_format: ShellExportFormat::PowerShell,
             sidebar_collapsed: false,
+            protocol_defaults: ProtocolTuning::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "legacy_schema_version")]
     pub schema_version: u32,
@@ -615,6 +861,8 @@ pub struct AppConfig {
     pub subscriptions: Vec<SubscriptionSource>,
     #[serde(default)]
     pub custom_groups: Vec<CustomGroupConfig>,
+    #[serde(default)]
+    pub custom_rule_sets: Vec<CustomRuleSetConfig>,
     #[serde(default)]
     pub user_rules: Vec<UserRule>,
     #[serde(default)]
@@ -634,6 +882,7 @@ impl Default for AppConfig {
             nodes: Vec::new(),
             subscriptions: Vec::new(),
             custom_groups: Vec::new(),
+            custom_rule_sets: Vec::new(),
             user_rules: Vec::new(),
             selected_members: BTreeMap::new(),
             settings: AppSettings::default(),
@@ -715,15 +964,20 @@ impl AppConfig {
 
     #[must_use]
     pub fn is_valid_rule_outbound(&self, outbound: &str) -> bool {
-        is_reserved_tag(outbound) || self.active_nodes().iter().any(|node| node.name == outbound)
+        is_reserved_tag(outbound)
+            || self.active_nodes().iter().any(|node| node.name == outbound)
+            || self.custom_groups.iter().any(|group| group.tag == outbound)
     }
 
     pub fn disable_orphaned_user_rules(&mut self) -> usize {
-        let active_names: std::collections::BTreeSet<String> = self
+        let mut active_names: std::collections::BTreeSet<String> = self
             .active_nodes()
             .into_iter()
             .map(|n| n.name.clone())
             .collect();
+        for group in &self.custom_groups {
+            active_names.insert(group.tag.clone());
+        }
         let mut disabled = 0usize;
         for rule in &mut self.user_rules {
             if rule.enabled

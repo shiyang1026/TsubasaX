@@ -15,7 +15,7 @@ use tsubasax_ipc::ControlApiCredentials;
 use url::Url;
 
 use crate::core_ssot::CoreSsotClient;
-use crate::model::{TsubasaNode, UiOutboundMode};
+use crate::model::{SubscriptionUserInfo, TsubasaNode, UiOutboundMode};
 use crate::tsubasa_uri::{MAX_SUBSCRIPTION_BODY, TsubasaUriError, parse_subscription_body};
 
 const CONTROL_API_TIMEOUT: Duration = Duration::from_secs(10);
@@ -102,9 +102,28 @@ pub struct PathTelemetry {
     pub loss_rate: f64,
     pub known: bool,
     #[serde(default)]
+    pub loss_in_rate: f64,
+    #[serde(default)]
+    pub in_known: bool,
+    #[serde(default)]
     pub pressed: bool,
     pub sent: u64,
     pub received: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct HopTelemetry {
+    pub hop: i64,
+    #[serde(default)]
+    pub min_rtt_ms: f64,
+    #[serde(default)]
+    pub loss_rate: f64,
+    #[serde(default)]
+    pub btlbw_mbps: f64,
+    #[serde(default)]
+    pub window_lo: i64,
+    #[serde(default)]
+    pub window_hi: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -124,6 +143,10 @@ pub struct OutboundTelemetry {
     #[serde(default)]
     pub open_streams: i64,
     #[serde(default)]
+    pub streams_available: bool,
+    #[serde(default)]
+    pub datagrams_available: bool,
+    #[serde(default)]
     pub rtt_ms: f64,
     #[serde(default)]
     pub min_rtt_ms: f64,
@@ -142,6 +165,12 @@ pub struct OutboundTelemetry {
     #[serde(default)]
     pub fec_repair_rate: f64,
     #[serde(default)]
+    pub max_wire: i64,
+    #[serde(default)]
+    pub window_lo: i64,
+    #[serde(default)]
+    pub window_hi: i64,
+    #[serde(default)]
     pub bytes_up: u64,
     #[serde(default)]
     pub bytes_down: u64,
@@ -150,9 +179,17 @@ pub struct OutboundTelemetry {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub active_server: String,
     #[serde(default)]
+    pub quiesce_count: u64,
+    #[serde(default)]
     pub fallback_count: u64,
+    #[serde(default)]
+    pub fallback_active: bool,
+    #[serde(default)]
+    pub http3_downgrade_count: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub paths: Vec<PathTelemetry>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub hops: Vec<HopTelemetry>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -320,6 +357,132 @@ impl ActiveConnection {
             self.chains.join(" -> ")
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CloseConnectionsByRuleRequest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct CloseConnectionsByRuleResponse {
+    #[serde(default)]
+    pub closed: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub closed_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct RuleTryResult {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub domain: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ip: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub network: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub mode: String,
+    #[serde(default)]
+    pub matched: bool,
+    #[serde(default)]
+    pub rule_index: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub rule: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub action: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub outbound: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub resolved_outbound: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub chain: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub dns_server: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub dns_rule: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub dns_action: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct DnsDecisionRecord {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub timestamp: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub domain: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub query_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub server: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub server_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub rcode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub answers: Vec<String>,
+    #[serde(default)]
+    pub is_fakeip: bool,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub matched_rule: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub action: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub outbound: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub resolved_outbound: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct DnsDecisionsSnapshot {
+    #[serde(default)]
+    pub capacity: usize,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub low_memory: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub decisions: Vec<DnsDecisionRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct CustomRulesetSourceInput {
+    pub tag: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub format: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct RulesetSyncPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub include_builtin: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_sources: Vec<CustomRulesetSourceInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct RulesetSyncResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub rulesets: Vec<RulesetRecord>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub errors: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -629,6 +792,123 @@ impl ControlApiClient {
         check_empty_status(resp).await
     }
 
+    pub async fn close_connections_by_rule(
+        &self,
+        req: &CloseConnectionsByRuleRequest,
+    ) -> Result<CloseConnectionsByRuleResponse, ControlApiError> {
+        let url = format!("{}/tsubasax/connections/close-by-rule", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        decode_json_status(resp).await
+    }
+
+    pub async fn try_rule(
+        &self,
+        domain: &str,
+        ip: &str,
+        port: u16,
+        network: &str,
+        process: &str,
+    ) -> Result<RuleTryResult, ControlApiError> {
+        let mut url = Url::parse(&format!("{}/tsubasax/rules/try", self.base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if !domain.trim().is_empty() {
+                pairs.append_pair("domain", domain.trim());
+            }
+            if !ip.trim().is_empty() {
+                pairs.append_pair("ip", ip.trim());
+            }
+            if port > 0 {
+                pairs.append_pair("port", &port.to_string());
+            }
+            if !network.trim().is_empty() {
+                pairs.append_pair("network", network.trim());
+            }
+            if !process.trim().is_empty() {
+                pairs.append_pair("process", process.trim());
+            }
+        }
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        decode_json_status(resp).await
+    }
+
+    pub async fn get_dns_decisions(
+        &self,
+        limit: Option<usize>,
+        query: Option<&str>,
+    ) -> Result<DnsDecisionsSnapshot, ControlApiError> {
+        let mut url = Url::parse(&format!("{}/tsubasax/dns/decisions", self.base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(lim) = limit {
+                pairs.append_pair("limit", &lim.to_string());
+            }
+            if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("q", q);
+            }
+        }
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        decode_json_status(resp).await
+    }
+
+    pub async fn clear_dns_decisions(&self) -> Result<(), ControlApiError> {
+        let url = format!("{}/tsubasax/dns/decisions", self.base_url);
+        let resp = self
+            .http
+            .delete(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        check_empty_status(resp).await
+    }
+
+    pub async fn sync_rulesets(
+        &self,
+        payload: &RulesetSyncPayload,
+    ) -> Result<RulesetSyncResponse, ControlApiError> {
+        let url = format!("{}/tsubasax/rulesets/sync", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(RULESET_UPDATE_TIMEOUT)
+            .header(AUTHORIZATION, self.auth_header())
+            .json(payload)
+            .send()
+            .await?;
+        decode_json_status(resp).await
+    }
+
+    pub async fn delete_custom_ruleset(&self, tag: &str) -> Result<(), ControlApiError> {
+        let mut url = Url::parse(&format!("{}/tsubasax/rulesets", self.base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        url.query_pairs_mut().append_pair("tag", tag.trim());
+        let resp = self
+            .http
+            .delete(url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        check_empty_status(resp).await
+    }
+
     pub async fn stream_traffic(
         &self,
         tx: mpsc::Sender<TrafficTick>,
@@ -700,12 +980,15 @@ impl ControlApiClient {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SubscriptionFetchOutcome {
-    NotModified,
+    NotModified {
+        user_info: Option<SubscriptionUserInfo>,
+    },
     Updated {
         nodes: Vec<TsubasaNode>,
         etag: Option<String>,
+        user_info: Option<SubscriptionUserInfo>,
     },
 }
 
@@ -765,8 +1048,13 @@ pub async fn fetch_subscription(
 
     let mut resp = req.send().await?;
     let status = resp.status();
+    let user_info = resp
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .and_then(SubscriptionUserInfo::parse);
     if status == reqwest::StatusCode::NOT_MODIFIED {
-        return Ok(SubscriptionFetchOutcome::NotModified);
+        return Ok(SubscriptionFetchOutcome::NotModified { user_info });
     }
     if !status.is_success() {
         return Err(ControlApiError::Status {
@@ -803,6 +1091,7 @@ pub async fn fetch_subscription(
     Ok(SubscriptionFetchOutcome::Updated {
         nodes,
         etag: new_etag,
+        user_info,
     })
 }
 

@@ -590,6 +590,141 @@ fn build_tray_icon(state: TrayVisualState) -> Result<Icon, String> {
     Icon::from_rgba(rgba.to_vec(), 32, 32).map_err(|err| format!("构造托盘图标失败: {err}"))
 }
 
+const MAX_DEEP_LINK_BYTES: usize = 8192;
+const MAX_QUEUED_DEEP_LINKS: usize = 16;
+
+static DEEP_LINK_QUEUE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> =
+    std::sync::OnceLock::new();
+static DEEP_LINK_LISTENER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn deep_link_pipe_name() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
+    let sanitized: String = user
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let suffix = if sanitized.is_empty() {
+        "user"
+    } else {
+        sanitized.as_str()
+    };
+    format!(r"\\.\pipe\tsubasax-ui-deeplink-{suffix}")
+}
+
+/// Attempts to forward an incoming `tsubasa://` or `tsubasax://` URL to an already running
+/// `tsubasax-windows-ui` instance over the per-user deep-link named pipe.
+#[must_use]
+pub fn try_forward_deep_link(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DEEP_LINK_BYTES {
+        return false;
+    }
+    let pipe_name = deep_link_pipe_name();
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let Ok(mut client) = tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_name)
+        else {
+            return false;
+        };
+        let payload = format!("{trimmed}\n");
+        if client.write_all(payload.as_bytes()).await.is_err() {
+            return false;
+        }
+        client.flush().await.is_ok()
+    })
+}
+
+/// Starts the background named-pipe listener accepting deep-link URLs forwarded from newly
+/// launched protocol-handler invocations.
+pub fn start_deep_link_listener() {
+    if DEEP_LINK_LISTENER_STARTED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let pipe_name = deep_link_pipe_name();
+    let _ = std::thread::Builder::new()
+        .name("tsubasax-deeplink-listener".to_string())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                use tokio::io::AsyncReadExt as _;
+                let mut first = true;
+                loop {
+                    let server = if let Ok(s) =
+                        tokio::net::windows::named_pipe::ServerOptions::new()
+                            .first_pipe_instance(first)
+                            .reject_remote_clients(true)
+                            .create(&pipe_name)
+                    {
+                        first = false;
+                        s
+                    } else {
+                        first = false;
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        continue;
+                    };
+                    if server.connect().await.is_err() {
+                        continue;
+                    }
+                    let mut buf = Vec::new();
+                    let read_res = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        server
+                            .take(MAX_DEEP_LINK_BYTES as u64)
+                            .read_to_end(&mut buf),
+                    )
+                    .await;
+                    if read_res.is_err() {
+                        continue;
+                    }
+                    let raw = String::from_utf8_lossy(&buf);
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        let queue = DEEP_LINK_QUEUE.get_or_init(|| {
+                            std::sync::Mutex::new(std::collections::VecDeque::new())
+                        });
+                        if let Ok(mut guard) = queue.lock() {
+                            if guard.len() >= MAX_QUEUED_DEEP_LINKS {
+                                let _ = guard.pop_front();
+                            }
+                            guard.push_back(trimmed.to_string());
+                        }
+                    }
+                }
+            });
+        });
+}
+
+#[must_use]
+pub fn poll_deep_links() -> Vec<String> {
+    let Some(queue) = DEEP_LINK_QUEUE.get() else {
+        return Vec::new();
+    };
+    let Ok(mut guard) = queue.lock() else {
+        return Vec::new();
+    };
+    guard.drain(..).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{build_win32_arg_line, quote_win32_arg};

@@ -25,14 +25,18 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
+use crate::diagnostics::redact_text;
 use crate::i18n::format_bytes;
 use crate::model::{
-    AppConfig, GROUP_AI, GROUP_DEFAULT, GROUP_DIRECT_CN, OUTBOUND_DIRECT, RuleMatcherKind,
-    RulesetCadence, UserRule, is_valid_ip_cidr,
+    AppConfig, CustomRuleSetConfig, CustomRuleSetFormat, GROUP_AI, GROUP_DEFAULT, GROUP_DIRECT_CN,
+    OUTBOUND_DIRECT, RuleMatcherKind, RulesetCadence, UserRule, is_valid_custom_ruleset_tag,
+    is_valid_ip_cidr,
 };
+use crate::presentation::is_valid_http_url;
 use crate::runtime::UiCommand;
 use crate::ui::components::{
-    DialogConfirmFn, build_dialog_footer, empty_state, grouped_card, status_dot,
+    DialogConfirmFn, build_dialog_footer, empty_state, grouped_card, mono_pill, section_label,
+    status_dot, surface_card,
 };
 use crate::ui::theme::{self, TextRole, text_size};
 use crate::ui::{RuleSegment, TsubasaXAppView};
@@ -53,6 +57,7 @@ pub fn render_toolbar(
     let seg_idx = match view.rule_segment {
         RuleSegment::Custom => 0,
         RuleSegment::Rulesets => 1,
+        RuleSegment::DnsDiag => 2,
     };
 
     let trailing = match view.rule_segment {
@@ -139,20 +144,78 @@ pub fn render_toolbar(
                         .child(Tab::new().label("每周")),
                 )
                 .child(
+                    Button::new("rules-add-custom-ruleset")
+                        .outline()
+                        .small()
+                        .icon(LucideIcon::Plus)
+                        .label("添加规则集")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_custom_ruleset_editor_dialog(None, window, cx);
+                        })),
+                )
+                .child(
                     Button::new("rules-update-all")
                         .ghost()
                         .small()
                         .icon(LucideIcon::RefreshCw)
-                        .label("更新全部规则集")
-                        .tooltip("更新全部规则集")
-                        .accessibility_label("更新全部规则集")
-                        .disabled(!snap.proxy_running || snap.busy_message.is_some())
+                        .label("同步全部")
+                        .tooltip("同步全部内置与自定义规则集")
+                        .accessibility_label("同步全部规则集")
+                        .disabled(snap.busy_message.is_some())
                         .on_click(cx.listener(|this, _, _, _| {
-                            this.controller.send(UiCommand::UpdateRulesets(None));
+                            if this.snapshot.config.custom_rule_sets.is_empty()
+                                && this.snapshot.proxy_running
+                            {
+                                this.controller.send(UiCommand::UpdateRulesets(None));
+                            } else {
+                                this.controller.send(UiCommand::SyncCustomRulesets(None));
+                            }
                         })),
                 )
                 .into_any_element()
         }
+        RuleSegment::DnsDiag => h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div().w(px(160.0)).child(
+                    Input::new(&view.dns_decision_search_input)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(LucideIcon::Search).with_size(Size::XSmall)),
+                ),
+            )
+            .child(
+                Button::new("dns-diag-refresh")
+                    .ghost()
+                    .small()
+                    .icon(LucideIcon::RefreshCw)
+                    .label("刷新")
+                    .disabled(!snap.proxy_running)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let q = this
+                            .dns_decision_search_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        this.controller.send(UiCommand::RefreshDnsDecisions {
+                            query: (!q.is_empty()).then_some(q),
+                        });
+                    })),
+            )
+            .child(
+                Button::new("dns-diag-clear")
+                    .ghost()
+                    .small()
+                    .icon(LucideIcon::Trash)
+                    .label("清空")
+                    .disabled(snap.dns_decisions.decisions.is_empty())
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.controller.send(UiCommand::ClearDnsDecisions);
+                    })),
+            )
+            .into_any_element(),
     };
 
     h_flex()
@@ -166,15 +229,21 @@ pub fn render_toolbar(
                 .on_click(cx.listener(|this, idx: &usize, _, cx| {
                     let next = match *idx {
                         1 => RuleSegment::Rulesets,
+                        2 => RuleSegment::DnsDiag,
                         _ => RuleSegment::Custom,
                     };
                     if this.rule_segment != next {
                         this.rule_segment = next;
+                        if next == RuleSegment::DnsDiag && this.snapshot.proxy_running {
+                            this.controller
+                                .send(UiCommand::RefreshDnsDecisions { query: None });
+                        }
                         cx.notify();
                     }
                 }))
                 .child(Tab::new().label("自定义规则"))
-                .child(Tab::new().label("规则集")),
+                .child(Tab::new().label("规则集"))
+                .child(Tab::new().label("试算与 DNS")),
         )
         .child(trailing)
         .into_any_element()
@@ -188,6 +257,7 @@ pub fn render_rules(
     match view.rule_segment {
         RuleSegment::Custom => render_custom_rules_tab(view, cx).into_any_element(),
         RuleSegment::Rulesets => render_rulesets_tab(view, cx).into_any_element(),
+        RuleSegment::DnsDiag => render_dns_diag_tab(view, cx).into_any_element(),
     }
 }
 
@@ -786,10 +856,913 @@ fn render_rulesets_tab(
         card = card.child(row);
     }
 
-    card
+    let custom_sets = &snap.config.custom_rule_sets;
+    let mut custom_card = grouped_card(cx);
+    if custom_sets.is_empty() {
+        custom_card = custom_card.child(
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(18.0))
+                .text_size(text_size(TextRole::Body))
+                .text_color(pal.text_tertiary)
+                .child(
+                    "暂无自定义远程规则集，点击右上角「添加规则集」导入 sing-box .srs 或 JSON source 规则集。",
+                ),
+        );
+    } else {
+        let total_custom = custom_sets.len();
+        for (idx, rs) in custom_sets.iter().enumerate() {
+            let rs_id = rs.id;
+            let rs_tag = rs.tag.clone();
+            let rs_tag_sync = rs.tag.clone();
+            let rs_tag_del = rs.tag.clone();
+            let rs_for_edit = rs.clone();
+            let record = snap.rulesets.rulesets.iter().find(|r| r.tag == rs.tag);
+            let live_err = snap
+                .custom_ruleset_errors
+                .get(&rs.tag)
+                .cloned()
+                .or_else(|| {
+                    record
+                        .filter(|r| !r.last_error.is_empty())
+                        .map(|r| r.last_error.clone())
+                });
+            let is_ready = record.is_some_and(|r| r.size > 0 || !r.sha256.is_empty());
+            let dot_color = if live_err.is_some() {
+                pal.danger
+            } else if !rs.enabled {
+                pal.text_tertiary
+            } else if is_ready {
+                pal.connected
+            } else {
+                pal.warning
+            };
+            let format_label = match rs.format {
+                CustomRuleSetFormat::Auto => "自动",
+                CustomRuleSetFormat::Binary => "SRS",
+                CustomRuleSetFormat::Source => "JSON",
+            };
+            let action_label = if rs.reject {
+                "拦截".to_string()
+            } else if rs.outbound == OUTBOUND_DIRECT {
+                "直连".to_string()
+            } else {
+                rs.outbound.clone()
+            };
+            let status_text = if let Some(err) = live_err.as_ref() {
+                format!("失败：{err}")
+            } else if let Some(rec) = record.filter(|_| is_ready) {
+                let sz = format_bytes(u64::try_from(rec.size).unwrap_or(0));
+                if rec.updated_at.trim().is_empty() {
+                    format!("已缓存 · {sz}")
+                } else {
+                    format!("{sz} · {}", format_ruleset_updated_at(&rec.updated_at))
+                }
+            } else {
+                "尚未同步（点击刷新下载编译）".to_string()
+            };
+
+            let row = h_flex()
+                .id(SharedString::from(format!("custom-ruleset-row-{rs_id}")))
+                .w_full()
+                .px(px(16.0))
+                .py(px(12.0))
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .when(idx + 1 < total_custom, |el| {
+                    el.border_b_1().border_color(pal.separator)
+                })
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_3()
+                        .child(status_dot(dot_color, 7.0, false).flex_shrink_0())
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(2.0))
+                                .when(!rs.enabled, |el| el.opacity(0.6))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .font(theme::mono_font(cx))
+                                                .text_size(text_size(TextRole::CardTitle))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.text_primary)
+                                                .child(rs_tag),
+                                        )
+                                        .child(mono_pill(format_label, cx))
+                                        .child(mono_pill(action_label, cx)),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .font(theme::mono_font(cx))
+                                        .text_size(text_size(TextRole::Caption))
+                                        .text_color(pal.text_tertiary)
+                                        .child(redact_text(&rs.url)),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(text_size(TextRole::Caption))
+                                        .text_color(if live_err.is_some() {
+                                            pal.danger
+                                        } else {
+                                            pal.text_secondary
+                                        })
+                                        .child(status_text),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new(SharedString::from(format!("custom-rs-sync-{rs_id}")))
+                                .outline()
+                                .xsmall()
+                                .icon(LucideIcon::RefreshCw)
+                                .tooltip("立即同步此规则集")
+                                .accessibility_label("同步规则集")
+                                .disabled(snap.busy_message.is_some())
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.controller.send(UiCommand::SyncCustomRulesets(Some(
+                                        rs_tag_sync.clone(),
+                                    )));
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("custom-rs-edit-{rs_id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(LucideIcon::Pencil)
+                                .tooltip("编辑规则集")
+                                .accessibility_label("编辑规则集")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_custom_ruleset_editor_dialog(
+                                        Some(rs_for_edit.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("custom-rs-del-{rs_id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::Trash).text_color(pal.danger))
+                                .tooltip("删除规则集")
+                                .accessibility_label("删除规则集")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let ctrl = this.controller.clone();
+                                    this.confirm_action(
+                                        format!("删除自定义规则集「{rs_tag_del}」？"),
+                                        "将移除该规则集配置及本地缓存的 .srs/.json 文件。",
+                                        "删除规则集",
+                                        true,
+                                        window,
+                                        cx,
+                                        move || {
+                                            ctrl.send(UiCommand::DeleteCustomRuleSet(rs_id));
+                                        },
+                                    );
+                                })),
+                        ),
+                );
+            custom_card = custom_card.child(row);
+        }
+    }
+
+    div()
+        .id("rulesets-tab-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .child(
+            v_flex()
+                .w_full()
+                .gap(px(16.0))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.0))
+                        .child(section_label("内置规则集", cx))
+                        .child(card),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.0))
+                        .child(section_label(
+                            "自定义远程规则集（支持 sing-box .srs / JSON source）",
+                            cx,
+                        ))
+                        .child(custom_card),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_dns_diag_tab(
+    view: &TsubasaXAppView,
+    cx: &mut Context<TsubasaXAppView>,
+) -> impl IntoElement + use<> {
+    let snap = &view.snapshot;
+    let pal = theme::palette(cx);
+    let net_idx = usize::from(view.rule_try_network_udp);
+
+    let try_bar = h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .child(
+            div().flex_1().min_w_0().child(
+                Input::new(&view.rule_try_domain_input)
+                    .small()
+                    .cleanable(true)
+                    .prefix(Icon::new(LucideIcon::Globe).with_size(Size::XSmall)),
+            ),
+        )
+        .child(
+            TabBar::new("rule-try-network")
+                .segmented()
+                .small()
+                .selected_index(net_idx)
+                .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                    this.rule_try_network_udp = *idx == 1;
+                    cx.notify();
+                }))
+                .child(Tab::new().label("TCP"))
+                .child(Tab::new().label("UDP")),
+        )
+        .child(
+            Button::new("rule-try-run")
+                .primary()
+                .small()
+                .label("试算")
+                .disabled(!snap.proxy_running)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_rule_try(cx);
+                })),
+        );
+
+    let try_result_view = match snap.rule_try_result.as_ref() {
+        None => div()
+            .text_size(text_size(TextRole::Caption))
+            .text_color(pal.text_tertiary)
+            .child(if snap.proxy_running {
+                "输入域名或 IP 并点击「试算」，即可在内存中模拟当前路由与 DNS 规则命中结果。"
+            } else {
+                "请先启动代理核心，再进行域名规则试算与 DNS 决策查看。"
+            })
+            .into_any_element(),
+        Some(Err(err)) => div()
+            .text_size(text_size(TextRole::Body))
+            .text_color(pal.danger)
+            .child(err.clone())
+            .into_any_element(),
+        Some(Ok(res)) => {
+            let target_domain = res.domain.clone();
+            let chain_text = if res.chain.is_empty() {
+                if res.action.eq_ignore_ascii_case("reject") {
+                    "REJECT（拦截）".to_string()
+                } else {
+                    "—".to_string()
+                }
+            } else {
+                res.chain.join(" › ")
+            };
+            let rule_badge = if res.matched {
+                format!("命中规则 #{} · {}", res.rule_index, res.rule)
+            } else {
+                format!("兜底规则 · {}", res.rule)
+            };
+            let dns_summary = if res.dns_server.is_empty() {
+                "—".to_string()
+            } else if res.dns_rule.is_empty() {
+                res.dns_server.clone()
+            } else {
+                format!("{}（{}）", res.dns_server, res.dns_rule)
+            };
+            v_flex()
+                .w_full()
+                .p(px(12.0))
+                .gap(px(8.0))
+                .rounded(px(10.0))
+                .bg(pal.inset_fill)
+                .border_1()
+                .border_color(pal.separator)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(mono_pill(res.mode.clone(), cx))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font(theme::mono_font(cx))
+                                        .text_size(text_size(TextRole::Body))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_primary)
+                                        .child(rule_badge),
+                                ),
+                        )
+                        .when(!target_domain.is_empty(), |row| {
+                            row.child(
+                                Button::new("rule-try-create-override")
+                                    .outline()
+                                    .xsmall()
+                                    .icon(LucideIcon::Plus)
+                                    .label("建覆写规则…")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_rule_editor_for_domain(
+                                            target_domain.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Caption))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(pal.text_secondary)
+                                .child(format!("出站链路：{chain_text}")),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(pal.text_tertiary)
+                                .child(format!("DNS：{dns_summary}")),
+                        ),
+                )
+                .into_any_element()
+        }
+    };
+
+    let try_card = surface_card(cx)
+        .gap(px(10.0))
+        .child(section_label("域名规则试算", cx))
+        .child(try_bar)
+        .child(try_result_view);
+
+    let filter = view
+        .dns_decision_search_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_ascii_lowercase();
+    let decisions: Vec<_> = snap
+        .dns_decisions
+        .decisions
+        .iter()
+        .filter(|d| {
+            if filter.is_empty() {
+                return true;
+            }
+            d.domain.to_ascii_lowercase().contains(&filter)
+                || d.server.to_ascii_lowercase().contains(&filter)
+                || d.matched_rule.to_ascii_lowercase().contains(&filter)
+                || d.outbound.to_ascii_lowercase().contains(&filter)
+                || d.resolved_outbound.to_ascii_lowercase().contains(&filter)
+        })
+        .collect();
+
+    let dns_header = h_flex()
+        .w_full()
+        .h(px(30.0))
+        .px(px(14.0))
+        .gap(px(10.0))
+        .items_center()
+        .border_b_1()
+        .border_color(pal.separator)
+        .text_size(text_size(TextRole::Caption))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(pal.text_secondary)
+        .child(div().w(px(62.0)).flex_shrink_0().child("时间"))
+        .child(div().flex_1().min_w_0().child("域名"))
+        .child(div().w(px(44.0)).flex_shrink_0().child("类型"))
+        .child(div().w(px(96.0)).flex_shrink_0().child("解析器"))
+        .child(div().w(px(130.0)).flex_shrink_0().child("结果"))
+        .child(div().w(px(120.0)).flex_shrink_0().child("命中 / 出口"))
+        .child(
+            div()
+                .w(px(68.0))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .child("操作"),
+        );
+
+    let dns_body = if decisions.is_empty() {
+        div()
+            .flex_1()
+            .min_h(px(160.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(empty_state(
+                LucideIcon::Globe,
+                if snap.proxy_running {
+                    "暂无近期 DNS 决策记录"
+                } else {
+                    "代理未运行"
+                },
+                "点击右上角「刷新」拉取核心近期 DNS 解析与分流决策",
+                cx,
+            ))
+            .into_any_element()
+    } else {
+        let mut rows = v_flex().w_full();
+        for (idx, item) in decisions.iter().enumerate() {
+            let domain = item.domain.clone();
+            let time_short = item
+                .timestamp
+                .split_once('T')
+                .map_or(item.timestamp.as_str(), |(_, rest)| {
+                    rest.get(..8).unwrap_or(rest)
+                })
+                .to_string();
+            let answers = if item.answers.is_empty() {
+                item.rcode.clone()
+            } else {
+                item.answers.join(", ")
+            };
+            let outbound_text = if !item.resolved_outbound.is_empty() {
+                item.resolved_outbound.clone()
+            } else if !item.outbound.is_empty() {
+                item.outbound.clone()
+            } else if !item.action.is_empty() {
+                item.action.clone()
+            } else {
+                "—".to_string()
+            };
+            let server_color = if item.is_fakeip {
+                pal.brand
+            } else {
+                pal.text_secondary
+            };
+
+            let row = h_flex()
+                .id(SharedString::from(format!("dns-dec-row-{}", item.id)))
+                .w_full()
+                .h(px(34.0))
+                .px(px(14.0))
+                .gap(px(10.0))
+                .items_center()
+                .when(idx % 2 == 1, |el| el.bg(pal.inset_fill))
+                .border_b_1()
+                .border_color(pal.separator)
+                .child(
+                    div()
+                        .w(px(62.0))
+                        .flex_shrink_0()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_tertiary)
+                        .child(time_short),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Label))
+                        .text_color(pal.text_primary)
+                        .child(item.domain.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(44.0))
+                        .flex_shrink_0()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_tertiary)
+                        .child(item.query_type.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(96.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(server_color)
+                        .child(item.server.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(130.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_secondary)
+                        .child(answers),
+                )
+                .child(
+                    div()
+                        .w(px(120.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_primary)
+                        .child(outbound_text),
+                )
+                .child(
+                    div()
+                        .w(px(68.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            Button::new(SharedString::from(format!("dns-dec-rule-{}", item.id)))
+                                .ghost()
+                                .xsmall()
+                                .label("建规则")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_rule_editor_for_domain(domain.clone(), window, cx);
+                                })),
+                        ),
+                );
+            rows = rows.child(row);
+        }
+        div()
+            .id("dns-decisions-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(rows)
+            .into_any_element()
+    };
+
+    let dns_card = grouped_card(cx)
+        .flex_1()
+        .min_h_0()
+        .child(dns_header)
+        .child(dns_body)
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(30.0))
+                .px(px(14.0))
+                .items_center()
+                .justify_between()
+                .border_t_1()
+                .border_color(pal.separator)
+                .text_size(text_size(TextRole::Caption))
+                .text_color(pal.text_tertiary)
+                .child(format!(
+                    "共 {} / {} 条记录（按时间倒序）",
+                    decisions.len(),
+                    snap.dns_decisions.capacity
+                )),
+        );
+
+    v_flex()
+        .w_full()
+        .h_full()
+        .min_h_0()
+        .gap(px(14.0))
+        .child(try_card)
+        .child(dns_card)
 }
 
 impl TsubasaXAppView {
+    pub fn submit_rule_try(&self, cx: &mut Context<Self>) {
+        let raw = self
+            .rule_try_domain_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let (domain, ip) = if raw.parse::<std::net::IpAddr>().is_ok() {
+            (String::new(), raw)
+        } else {
+            (raw, String::new())
+        };
+        let network = if self.rule_try_network_udp {
+            "udp"
+        } else {
+            "tcp"
+        };
+        self.controller.send(UiCommand::TryDomainRule {
+            domain,
+            ip,
+            port: 443,
+            network: network.to_string(),
+            process: String::new(),
+        });
+    }
+
+    pub fn open_rule_editor_for_domain(
+        &mut self,
+        domain: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_rule_editor_with_prefill(
+            None,
+            Some((
+                RuleMatcherKind::DomainSuffix,
+                domain,
+                "由 DNS/试算创建".to_string(),
+            )),
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn open_custom_ruleset_editor_dialog(
+        &mut self,
+        existing: Option<CustomRuleSetConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_edit = existing.is_some();
+        let initial_tag = existing
+            .as_ref()
+            .map_or_else(String::new, |r| r.tag.clone());
+        let initial_url = existing
+            .as_ref()
+            .map_or_else(String::new, |r| r.url.clone());
+        let initial_format = existing
+            .as_ref()
+            .map_or(CustomRuleSetFormat::Auto, |r| r.format);
+        let initial_reject = existing.as_ref().is_some_and(|r| r.reject);
+        let initial_enabled = existing.as_ref().is_none_or(|r| r.enabled);
+        let initial_outbound = existing
+            .as_ref()
+            .filter(|r| !r.reject && !r.outbound.trim().is_empty())
+            .map_or_else(|| GROUP_DEFAULT.to_string(), |r| r.outbound.clone());
+
+        let tag_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 custom-ads")
+                .default_value(initial_tag)
+        });
+        let url_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://example.com/rules.srs 或 .json")
+                .default_value(initial_url)
+        });
+        let format_state = cx.new(|_| initial_format);
+        let reject_state = cx.new(|_| initial_reject);
+        let enabled_state = cx.new(|_| initial_enabled);
+
+        let outbound_options = collect_outbound_options(&self.snapshot.config, &initial_outbound);
+        let outbound_idx = outbound_options
+            .iter()
+            .position(|tag| tag.as_ref() == initial_outbound)
+            .unwrap_or(0);
+        let outbound_select = cx.new(|cx| {
+            SelectState::new(
+                outbound_options,
+                Some(IndexPath::new(outbound_idx)),
+                window,
+                cx,
+            )
+        });
+
+        let focus_once = Cell::new(true);
+        let ctrl = self.controller.clone();
+        let existing_rc = Rc::new(existing);
+        let title = if is_edit {
+            "编辑自定义规则集"
+        } else {
+            "添加自定义远程规则集"
+        };
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus_once.replace(false) {
+                tag_in.focus_handle(cx).focus(window, cx);
+            }
+            let cur_format = *format_state.read(cx);
+            let format_idx = match cur_format {
+                CustomRuleSetFormat::Auto => 0,
+                CustomRuleSetFormat::Binary => 1,
+                CustomRuleSetFormat::Source => 2,
+            };
+            let reject_checked = *reject_state.read(cx);
+            let enabled_checked = *enabled_state.read(cx);
+
+            let fmt_for_tab = format_state.clone();
+            let rej_for_sw = reject_state.clone();
+            let en_for_sw = enabled_state.clone();
+
+            let tag_ok = tag_in.clone();
+            let url_ok = url_in.clone();
+            let fmt_ok = format_state.clone();
+            let rej_ok = reject_state.clone();
+            let en_ok = enabled_state.clone();
+            let out_ok = outbound_select.clone();
+            let existing_ok = Rc::clone(&existing_rc);
+            let ctrl_ok = ctrl.clone();
+
+            let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
+                let tag = tag_ok.read(cx).value().trim().to_string();
+                if !is_valid_custom_ruleset_tag(&tag) {
+                    window.push_notification(
+                        Notification::error(
+                            "规则集标识仅允许字母、数字、._-，不可与内置规则集重名",
+                        ),
+                        cx,
+                    );
+                    return false;
+                }
+                let url = url_ok.read(cx).value().trim().to_string();
+                if !is_valid_http_url(&url) {
+                    window.push_notification(
+                        Notification::error("请输入有效的 http:// 或 https:// 规则集 URL"),
+                        cx,
+                    );
+                    return false;
+                }
+                let existing_id = existing_ok.as_ref().as_ref().map(|r| r.id);
+                let cfg_snap = ctrl_ok.snapshot().config;
+                if cfg_snap
+                    .custom_rule_sets
+                    .iter()
+                    .any(|r| Some(r.id) != existing_id && r.tag == tag)
+                {
+                    window.push_notification(
+                        Notification::error(format!("规则集标识「{tag}」已存在")),
+                        cx,
+                    );
+                    return false;
+                }
+                let reject = *rej_ok.read(cx);
+                let outbound = if reject {
+                    String::new()
+                } else {
+                    out_ok
+                        .read(cx)
+                        .selected_value()
+                        .map_or_else(|| GROUP_DEFAULT.to_string(), ToString::to_string)
+                };
+                if !reject && !cfg_snap.is_valid_rule_outbound(&outbound) {
+                    window.push_notification(
+                        Notification::error(format!("出站策略「{outbound}」不可用")),
+                        cx,
+                    );
+                    return false;
+                }
+                let format = *fmt_ok.read(cx);
+                let enabled = *en_ok.read(cx);
+
+                if let Some(prev) = existing_ok.as_ref().as_ref() {
+                    let mut updated = prev.clone();
+                    updated.tag = tag;
+                    updated.url = url;
+                    updated.format = format;
+                    updated.outbound = outbound;
+                    updated.reject = reject;
+                    updated.enabled = enabled;
+                    ctrl_ok.send(UiCommand::UpdateCustomRuleSet(updated));
+                } else {
+                    let mut rs = CustomRuleSetConfig::new(tag, url, format, outbound, reject);
+                    rs.enabled = enabled;
+                    ctrl_ok.send(UiCommand::AddCustomRuleSet(rs));
+                }
+                true
+            });
+            let on_key = Rc::clone(&on_confirm);
+
+            let outbound_row = (!reject_checked).then(|| {
+                v_flex()
+                    .gap_1()
+                    .child(Label::new("命中出站策略").text_xs())
+                    .child(Select::new(&outbound_select).small())
+            });
+
+            dialog
+                .w(px(460.0))
+                .title(title)
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("规则集标识（Tag）").text_xs())
+                                .child(Input::new(&tag_in).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("远程地址（.srs 或 sing-box JSON）").text_xs())
+                                .child(Input::new(&url_in).small()),
+                        )
+                        .child(
+                            v_flex().gap_1().child(Label::new("格式").text_xs()).child(
+                                TabBar::new("custom-rs-format")
+                                    .segmented()
+                                    .small()
+                                    .selected_index(format_idx)
+                                    .on_click(move |idx: &usize, window, cx| {
+                                        let next = match *idx {
+                                            1 => CustomRuleSetFormat::Binary,
+                                            2 => CustomRuleSetFormat::Source,
+                                            _ => CustomRuleSetFormat::Auto,
+                                        };
+                                        fmt_for_tab.update(cx, |v, cx| {
+                                            *v = next;
+                                            cx.notify();
+                                        });
+                                        window.refresh();
+                                    })
+                                    .child(Tab::new().label("自动识别"))
+                                    .child(Tab::new().label("二进制 (.srs)"))
+                                    .child(Tab::new().label("JSON 源码")),
+                            ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(Label::new("拒绝拦截（Reject）").text_xs())
+                                .child(
+                                    Switch::new("custom-rs-reject")
+                                        .small()
+                                        .checked(reject_checked)
+                                        .accessibility_label("拒绝拦截")
+                                        .on_change(move |checked: &bool, window, cx| {
+                                            rej_for_sw.update(cx, |v, cx| {
+                                                *v = *checked;
+                                                cx.notify();
+                                            });
+                                            window.refresh();
+                                        }),
+                                ),
+                        )
+                        .children(outbound_row)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(Label::new("启用此规则集").text_xs())
+                                .child(
+                                    Switch::new("custom-rs-enabled")
+                                        .small()
+                                        .checked(enabled_checked)
+                                        .accessibility_label("启用此规则集")
+                                        .on_change(move |checked: &bool, window, cx| {
+                                            en_for_sw.update(cx, |v, cx| {
+                                                *v = *checked;
+                                                cx.notify();
+                                            });
+                                            window.refresh();
+                                        }),
+                                ),
+                        ),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .on_ok(move |_, window, cx| on_key(window, cx)),
+                )
+                .footer(build_dialog_footer("取消", "保存并同步", on_confirm))
+        });
+    }
+
     pub fn prompt_pick_exe_for_rule(&self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -827,7 +1800,6 @@ impl TsubasaXAppView {
         .detach();
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn open_rule_editor_dialog(
         &mut self,
         existing: Option<UserRule>,
@@ -835,25 +1807,39 @@ impl TsubasaXAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prefill = prefill_process
+            .map(|proc_name| (RuleMatcherKind::ProcessName, proc_name, String::new()));
+        self.open_rule_editor_with_prefill(existing, prefill, window, cx);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_rule_editor_with_prefill(
+        &mut self,
+        existing: Option<UserRule>,
+        prefill: Option<(RuleMatcherKind, String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let is_edit = existing.is_some();
-        let initial_kind = existing.as_ref().map_or_else(
-            || {
-                if prefill_process.is_some() {
-                    RuleMatcherKind::ProcessName
-                } else {
-                    RuleMatcherKind::DomainSuffix
-                }
-            },
-            |r| r.kind,
-        );
+        let (prefill_kind, prefill_pattern, prefill_note) = match prefill {
+            Some((k, p, n)) => (Some(k), Some(p), Some(n)),
+            None => (None, None, None),
+        };
+        let initial_kind = existing
+            .as_ref()
+            .map(|r| r.kind)
+            .or(prefill_kind)
+            .unwrap_or(RuleMatcherKind::DomainSuffix);
         let initial_pattern = existing
             .as_ref()
             .map(|r| r.pattern.clone())
-            .or(prefill_process)
+            .or(prefill_pattern)
             .unwrap_or_default();
         let initial_note = existing
             .as_ref()
-            .map_or_else(String::new, |r| r.note.clone());
+            .map(|r| r.note.clone())
+            .or(prefill_note)
+            .unwrap_or_default();
         let initial_reject = existing.as_ref().is_some_and(|r| r.reject);
         let initial_outbound = existing
             .as_ref()
@@ -1126,6 +2112,9 @@ fn collect_outbound_options(config: &AppConfig, current_outbound: &str) -> Vec<S
     push_unique(GROUP_AI);
     push_unique(GROUP_DIRECT_CN);
     push_unique(OUTBOUND_DIRECT);
+    for group in &config.custom_groups {
+        push_unique(&group.tag);
+    }
     for node in config.active_nodes() {
         push_unique(&node.name);
     }

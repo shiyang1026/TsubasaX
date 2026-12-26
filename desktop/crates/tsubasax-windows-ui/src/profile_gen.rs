@@ -108,7 +108,8 @@ pub fn generate_delay_probe_profile_json(
             return Err(ProfileGenError::InvalidNodeTag(format!("重复节点: {tag}")));
         }
         node_tags.push(tag.to_string());
-        let (expanded, extra_tags) = expand_node_outbounds(node, tag, test_url, false)?;
+        let (expanded, extra_tags) =
+            expand_node_outbounds(node, tag, test_url, &cfg.settings.protocol_defaults, false)?;
         for extra in extra_tags {
             if !declared.insert(extra.clone()) {
                 return Err(ProfileGenError::InvalidNodeTag(format!(
@@ -174,7 +175,7 @@ pub fn build_core_profile_value(
     paths: &ProfileRenderPaths,
 ) -> Result<Value, ProfileGenError> {
     let (outbounds, declared_tags) = build_outbounds(cfg)?;
-    let (rule_sets, rule_set_tags) = build_local_rulesets(paths.ruleset_dir.as_deref());
+    let (rule_sets, rule_set_tags) = build_local_rulesets(cfg, paths.ruleset_dir.as_deref());
     let inbounds = build_inbounds(cfg);
     let (dns, local_dns_tag) = build_dns(cfg, &rule_set_tags)?;
     let route = build_route(
@@ -208,10 +209,15 @@ pub fn build_core_profile_value(
 fn build_inbounds(cfg: &AppConfig) -> Vec<Value> {
     let mut inbounds = Vec::with_capacity(2);
     // Keep set_system_proxy=false; tsubasax-helper manages Windows WinINet proxy atomically.
+    let mixed_listen = if cfg.settings.allow_lan {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
     inbounds.push(json!({
         "type": "mixed",
         "tag": "mixed-in",
-        "listen": "127.0.0.1",
+        "listen": mixed_listen,
         "listen_port": cfg.settings.mixed_port,
         "set_system_proxy": false
     }));
@@ -267,7 +273,8 @@ fn build_outbounds(cfg: &AppConfig) -> Result<(Vec<Value>, BTreeSet<String>), Pr
             return Err(ProfileGenError::InvalidNodeTag(format!("重复节点: {tag}")));
         }
         node_tags.push(tag.to_string());
-        let (expanded, extra_tags) = expand_node_outbounds(node, tag, test_url, true)?;
+        let (expanded, extra_tags) =
+            expand_node_outbounds(node, tag, test_url, &cfg.settings.protocol_defaults, true)?;
         for extra in extra_tags {
             if !declared.insert(extra.clone()) {
                 return Err(ProfileGenError::InvalidNodeTag(format!(
@@ -454,6 +461,7 @@ fn expand_node_outbounds(
     node: &TsubasaNode,
     tag: &str,
     test_url: &str,
+    global_proto: &crate::model::ProtocolTuning,
     expand_auto_fallback: bool,
 ) -> Result<(Vec<Value>, Vec<String>), ProfileGenError> {
     let transport = node.transport.trim().to_ascii_lowercase();
@@ -478,14 +486,22 @@ fn expand_node_outbounds(
     if expand_auto_fallback && transport == TRANSPORT_AUTO && !password.is_empty() && !has_via {
         let primary_tag = format!("{tag}::tsubasa");
         let fallback_tag = format!("{tag}::anytls");
-        let primary = build_tsubasa_outbound(node, &primary_tag, Some("udp"), true);
+        let primary = build_tsubasa_outbound(node, &primary_tag, Some("udp"), true, global_proto);
         let anytls = build_anytls_outbound(node, &fallback_tag, password)?;
+        let fallback_timeout = if !node.protocol.fallback_timeout.trim().is_empty() {
+            node.protocol.fallback_timeout.trim()
+        } else if !global_proto.fallback_timeout.trim().is_empty() {
+            global_proto.fallback_timeout.trim()
+        } else {
+            "8s"
+        };
         let fb_group = json!({
             "type": "fallback",
             "tag": tag,
             "outbounds": [&primary_tag, &fallback_tag],
             "url": test_url,
-            "interval": "3m"
+            "interval": "3m",
+            "fallback_timeout": fallback_timeout
         });
         return Ok((
             vec![primary, anytls, fb_group],
@@ -501,6 +517,7 @@ fn expand_node_outbounds(
             tag,
             transport_override,
             strip_tls,
+            global_proto,
         )],
         Vec::new(),
     ))
@@ -511,6 +528,7 @@ fn build_tsubasa_outbound(
     tag: &str,
     transport_override: Option<&str>,
     strip_tls_fallback: bool,
+    global_proto: &crate::model::ProtocolTuning,
 ) -> Value {
     let mut obj = Map::new();
     obj.insert("type".to_string(), json!("tsubasa"));
@@ -537,7 +555,72 @@ fn build_tsubasa_outbound(
     if !node.via.is_empty() {
         obj.insert("via_password".to_string(), json!(node.via));
     }
+    if !node.also.is_empty() {
+        obj.insert("also".to_string(), json!(node.also));
+    }
+    apply_protocol_tuning(&mut obj, global_proto, &node.protocol);
     Value::Object(obj)
+}
+
+fn apply_protocol_tuning(
+    obj: &mut Map<String, Value>,
+    global: &crate::model::ProtocolTuning,
+    node: &crate::model::ProtocolTuning,
+) {
+    if let Some(v) = node.paths.or(global.paths).filter(|v| *v > 0) {
+        obj.insert("paths".to_string(), json!(v));
+    }
+    let hop = if node.hop.trim().is_empty() {
+        global.hop.trim()
+    } else {
+        node.hop.trim()
+    };
+    if !hop.is_empty() {
+        obj.insert("hop".to_string(), json!(hop));
+    }
+    if let Some(v) = node.fec.or(global.fec) {
+        obj.insert("fec".to_string(), json!(v));
+    }
+    if let Some(v) = node
+        .fec_min_redundancy
+        .or(global.fec_min_redundancy)
+        .filter(|v| *v > 0)
+    {
+        obj.insert("fec_min_redundancy".to_string(), json!(v));
+    }
+    if let Some(v) = node
+        .fec_residual_target
+        .or(global.fec_residual_target)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        obj.insert("fec_residual_target".to_string(), json!(v));
+    }
+    if let Some(v) = node.harq.or(global.harq) {
+        obj.insert("harq".to_string(), json!(v));
+    }
+    if let Some(v) = node.udp_over_stream.or(global.udp_over_stream) {
+        obj.insert("udp_over_stream".to_string(), json!(v));
+    }
+    let max_rate = if node.max_rate.trim().is_empty() {
+        global.max_rate.trim()
+    } else {
+        node.max_rate.trim()
+    };
+    if !max_rate.is_empty() {
+        obj.insert("max_rate".to_string(), json!(max_rate));
+    }
+    if let Some(v) = node.conn_window.or(global.conn_window).filter(|v| *v > 0) {
+        obj.insert("conn_window".to_string(), json!(v));
+    }
+    if let Some(v) = node.mtu.or(global.mtu).filter(|v| *v > 0) {
+        obj.insert("mtu".to_string(), json!(v));
+    }
+    if let Some(v) = node.http3_downgrade.or(global.http3_downgrade) {
+        obj.insert("http3_downgrade".to_string(), json!(v));
+    }
+    if let Some(v) = node.rests.or(global.rests) {
+        obj.insert("rests".to_string(), json!(v));
+    }
 }
 
 fn build_anytls_outbound(
@@ -619,7 +702,10 @@ fn split_host_port(raw: &str) -> Result<(String, u16), ProfileGenError> {
     Ok((host.to_string(), port))
 }
 
-fn build_local_rulesets(ruleset_dir: Option<&str>) -> (Vec<Value>, BTreeSet<String>) {
+fn build_local_rulesets(
+    cfg: &AppConfig,
+    ruleset_dir: Option<&str>,
+) -> (Vec<Value>, BTreeSet<String>) {
     let mut sets = Vec::new();
     let mut tags = BTreeSet::new();
     let Some(dir) = ruleset_dir.filter(|s| !s.trim().is_empty()) else {
@@ -638,6 +724,31 @@ fn build_local_rulesets(ruleset_dir: Option<&str>) -> (Vec<Value>, BTreeSet<Stri
                 "tag": tag,
                 "format": "binary",
                 "path": candidate.to_string_lossy()
+            }));
+            tags.insert(tag.to_string());
+        }
+    }
+    for custom in cfg.custom_rule_sets.iter().filter(|r| r.enabled) {
+        let tag = custom.tag.trim();
+        if tag.is_empty() || tags.contains(tag) {
+            continue;
+        }
+        let srs = base.join(format!("{tag}.srs"));
+        let json_src = base.join(format!("{tag}.json"));
+        if srs.is_file() {
+            sets.push(json!({
+                "type": "local",
+                "tag": tag,
+                "format": "binary",
+                "path": srs.to_string_lossy()
+            }));
+            tags.insert(tag.to_string());
+        } else if json_src.is_file() {
+            sets.push(json!({
+                "type": "local",
+                "tag": tag,
+                "format": "source",
+                "path": json_src.to_string_lossy()
             }));
             tags.insert(tag.to_string());
         }
@@ -964,6 +1075,27 @@ fn build_route(
         "domain_suffix": LOCAL_DOMAIN_SUFFIXES,
         "outbound": OUTBOUND_DIRECT
     }));
+
+    for custom in cfg.custom_rule_sets.iter().filter(|r| r.enabled) {
+        let tag = custom.tag.trim();
+        if !rule_set_tags.contains(tag) {
+            continue;
+        }
+        if custom.reject {
+            rules.push(json!({
+                "rule_set": [tag],
+                "action": "reject"
+            }));
+        } else {
+            let target = custom.outbound.trim();
+            if !target.is_empty() && declared_outbounds.contains(target) {
+                rules.push(json!({
+                    "rule_set": [tag],
+                    "outbound": target
+                }));
+            }
+        }
+    }
 
     if rule_set_tags.contains(RULESET_GEOSITE_AI) {
         rules.push(json!({

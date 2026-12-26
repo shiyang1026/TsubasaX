@@ -1,14 +1,17 @@
 use std::cell::Cell;
+use std::net::IpAddr;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::dialog::{DialogButtonProps, DialogFooter};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
@@ -17,24 +20,30 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, img, prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    StatefulInteractiveElement as _, Styled as _, Window, div, img, prelude::FluentBuilder as _,
+    px, relative,
 };
 
+use crate::core_ssot::{
+    BackupExportMode, BackupImportMode, ValidateBackupResponse, export_backup_prefer_ssot,
+    validate_backup_prefer_ssot,
+};
 use crate::i18n::format_bytes;
 use crate::ipc_bridge::UiConnectionState;
 use crate::model::{
     AppSettings, DEFAULT_LOG_RETENTION_BYTES, DEFAULT_RULESET_CACHE_BUDGET_BYTES, DEFAULT_URL_TEST,
-    MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, RemoteDnsProtocol, RulesetCadence, ShellExportFormat,
-    ThemePreference, clamp_ui_font_size,
+    DirectDnsProtocol, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, ProtocolTuning, RemoteDnsProtocol,
+    RulesetCadence, ShellExportFormat, ThemePreference, clamp_ui_font_size,
 };
 use crate::platform_win;
 use crate::presentation::is_valid_http_url;
-use crate::runtime::UiCommand;
+use crate::runtime::{UiCommand, UpdateUiState};
 use crate::ui::components::{
     DialogConfirmFn, build_dialog_footer, grouped_card, mono_pill, section_label, status_dot,
     surface_card,
 };
+use crate::ui::nodes::parse_protocol_tuning_fields;
 use crate::ui::theme::{self, TextRole, layout, text_size};
 use crate::ui::{SettingsSection, TsubasaXAppView};
 
@@ -430,6 +439,47 @@ fn render_general_section(
                     cx,
                 ))),
         )
+        .child(
+            v_flex()
+                .w_full()
+                .gap(px(6.0))
+                .child(section_label("配置备份与迁移", cx))
+                .child(
+                    grouped_card(cx)
+                        .child(setting_row(
+                            "set-row-export-backup",
+                            "导出配置备份",
+                            Some("跨平台通用 JSON（可选脱敏导出或含凭据导出）"),
+                            Button::new("set-export-backup")
+                                .outline()
+                                .with_size(Size::Small)
+                                .icon(LucideIcon::Upload)
+                                .label("导出配置…")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_export_backup_dialog(window, cx);
+                                }))
+                                .into_any_element(),
+                            true,
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "set-row-import-backup",
+                            "导入配置备份",
+                            Some("导入前预览条目并校验格式，支持合并或覆盖"),
+                            Button::new("set-import-backup")
+                                .outline()
+                                .with_size(Size::Small)
+                                .icon(LucideIcon::Download)
+                                .label("导入配置…")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.prompt_import_backup_file(window, cx);
+                                }))
+                                .into_any_element(),
+                            false,
+                            cx,
+                        )),
+                ),
+        )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -462,6 +512,20 @@ fn render_proxy_network_section(
                     this.open_mixed_port_dialog(window, cx);
                 })),
         )
+        .into_any_element();
+
+    let allow_lan_switch = Switch::new("set-allow-lan")
+        .checked(settings.allow_lan)
+        .accessibility_label("允许局域网连接")
+        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+            let val = *checked;
+            this.snapshot.config.settings.allow_lan = val;
+            cx.notify();
+            this.controller
+                .send(UiCommand::UpdateSettings(Box::new(move |s| {
+                    s.allow_lan = val;
+                })));
+        }))
         .into_any_element();
 
     let bypass_trailing = Button::new("set-edit-bypass")
@@ -549,6 +613,14 @@ fn render_proxy_network_section(
                             cx,
                         ))
                         .child(setting_row(
+                            "set-row-allow-lan",
+                            "允许局域网连接（Allow LAN）",
+                            Some("监听 0.0.0.0，允许同一局域网设备通过混合端口接入代理"),
+                            allow_lan_switch,
+                            true,
+                            cx,
+                        ))
+                        .child(setting_row(
                             "set-row-bypass",
                             "系统代理绕过列表",
                             Some(&bypass_subtitle),
@@ -599,6 +671,211 @@ fn render_proxy_network_section(
                         )),
                 ),
         )
+        .child(render_global_advanced_protocol_card(view, cx))
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_global_advanced_protocol_card(
+    view: &TsubasaXAppView,
+    cx: &mut Context<TsubasaXAppView>,
+) -> impl IntoElement + use<> {
+    let pal = theme::palette(cx);
+    let proto = &view.snapshot.config.settings.protocol_defaults;
+    let expanded = view.settings_advanced_proto_open;
+    let configured_summary = summarize_protocol_tuning(proto);
+
+    let header = h_flex()
+        .id("set-adv-proto-header")
+        .w_full()
+        .min_h(px(46.0))
+        .px(px(16.0))
+        .py(px(8.0))
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .when(expanded, |s| s.border_b_1().border_color(pal.separator))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.settings_advanced_proto_open = !this.settings_advanced_proto_open;
+            cx.notify();
+        }))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div().text_color(pal.text_secondary).child(
+                        Icon::new(if expanded {
+                            LucideIcon::ChevronDown
+                        } else {
+                            LucideIcon::ChevronRight
+                        })
+                        .with_size(Size::Small),
+                    ),
+                )
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(text_size(TextRole::CardTitle))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text_primary)
+                                .child("高级协议参数（全局默认）"),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_size(TextRole::Caption))
+                                .text_color(pal.text_tertiary)
+                                .child(configured_summary),
+                        ),
+                ),
+        )
+        .child(
+            Button::new("set-edit-global-proto")
+                .outline()
+                .with_size(Size::Small)
+                .label("编辑…")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_global_protocol_dialog(window, cx);
+                })),
+        );
+
+    let body = expanded.then(|| {
+        let opt_bool = |v: Option<bool>| match v {
+            None => "核心默认",
+            Some(true) => "开启",
+            Some(false) => "关闭",
+        };
+        let opt_str = |s: &str| {
+            if s.trim().is_empty() {
+                "核心默认".to_string()
+            } else {
+                s.trim().to_string()
+            }
+        };
+        v_flex()
+            .w_full()
+            .px(px(16.0))
+            .py(px(10.0))
+            .gap(px(6.0))
+            .child(proto_kv_line(
+                "多路径数 (paths) / 端口轮换 (hop)",
+                format!(
+                    "{} / {}",
+                    proto
+                        .paths
+                        .map_or_else(|| "默认".to_string(), |v| v.to_string()),
+                    opt_str(&proto.hop)
+                ),
+                cx,
+            ))
+            .child(proto_kv_line(
+                "FEC / HARQ / 最小冗余 / 残余目标",
+                format!(
+                    "{} / {} / {} / {}",
+                    opt_bool(proto.fec),
+                    opt_bool(proto.harq),
+                    proto
+                        .fec_min_redundancy
+                        .map_or_else(|| "默认".to_string(), |v| v.to_string()),
+                    proto
+                        .fec_residual_target
+                        .map_or_else(|| "默认".to_string(), |v| format!("{v}"))
+                ),
+                cx,
+            ))
+            .child(proto_kv_line(
+                "UDP over Stream / HTTP/3 降级 / QUIC 静默",
+                format!(
+                    "{} / {} / {}",
+                    opt_bool(proto.udp_over_stream),
+                    opt_bool(proto.http3_downgrade),
+                    opt_bool(proto.rests)
+                ),
+                cx,
+            ))
+            .child(proto_kv_line(
+                "上行限速 / 流控窗口 / MTU / 回退超时",
+                format!(
+                    "{} / {} / {} / {}",
+                    opt_str(&proto.max_rate),
+                    proto
+                        .conn_window
+                        .map_or_else(|| "默认".to_string(), |v| v.to_string()),
+                    proto
+                        .mtu
+                        .map_or_else(|| "默认".to_string(), |v| v.to_string()),
+                    opt_str(&proto.fallback_timeout)
+                ),
+                cx,
+            ))
+    });
+
+    v_flex()
+        .w_full()
+        .gap(px(6.0))
+        .child(section_label("Tsubasa 协议调优", cx))
+        .child(grouped_card(cx).child(header).children(body))
+}
+
+fn proto_kv_line(label: &'static str, value: String, cx: &App) -> impl IntoElement + use<> {
+    let pal = theme::palette(cx);
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .text_size(text_size(TextRole::Caption))
+                .text_color(pal.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .font(theme::mono_font(cx))
+                .text_size(text_size(TextRole::Caption))
+                .text_color(pal.text_primary)
+                .child(value),
+        )
+}
+
+fn summarize_protocol_tuning(proto: &ProtocolTuning) -> String {
+    if proto.is_empty() {
+        return "全部沿用核心默认参数（开箱即用，点击展开或按需调优）".to_string();
+    }
+    let mut parts = Vec::new();
+    if let Some(p) = proto.paths {
+        parts.push(format!("paths={p}"));
+    }
+    if !proto.hop.trim().is_empty() {
+        parts.push(format!("hop={}", proto.hop.trim()));
+    }
+    if let Some(f) = proto.fec {
+        parts.push(format!("fec={f}"));
+    }
+    if let Some(h) = proto.harq {
+        parts.push(format!("harq={h}"));
+    }
+    if let Some(u) = proto.udp_over_stream {
+        parts.push(format!("uos={u}"));
+    }
+    if !proto.max_rate.trim().is_empty() {
+        parts.push(format!("max_rate={}", proto.max_rate.trim()));
+    }
+    if let Some(m) = proto.mtu {
+        parts.push(format!("mtu={m}"));
+    }
+    if let Some(h3) = proto.http3_downgrade {
+        parts.push(format!("h3_downgrade={h3}"));
+    }
+    if parts.is_empty() {
+        "已配置部分高级参数".to_string()
+    } else {
+        format!("已覆写：{}", parts.join(" · "))
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -692,17 +969,73 @@ fn render_dns_rules_section(
 
     let remote_server_sub = format!("当前服务器：{}", settings.dns.remote_server);
 
+    let direct_dns_idx = match settings.dns.direct_protocol {
+        DirectDnsProtocol::Doh => 0,
+        DirectDnsProtocol::Dot => 1,
+        DirectDnsProtocol::Udp => 2,
+        DirectDnsProtocol::Local => 3,
+    };
+    let direct_is_local = settings.dns.direct_protocol == DirectDnsProtocol::Local;
+    let direct_server_sub = if direct_is_local {
+        "使用操作系统默认 DNS 解析直连域名".to_string()
+    } else {
+        format!("当前服务器：{}", settings.dns.direct_server)
+    };
     let direct_dns_trailing = h_flex()
-        .gap_1p5()
+        .gap_2()
         .items_center()
-        .child(mono_pill(settings.dns.direct_server.clone(), cx))
+        .child(
+            TabBar::new("set-direct-dns-proto")
+                .segmented()
+                .small()
+                .selected_index(direct_dns_idx)
+                .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                    let proto = match *idx {
+                        1 => DirectDnsProtocol::Dot,
+                        2 => DirectDnsProtocol::Udp,
+                        3 => DirectDnsProtocol::Local,
+                        _ => DirectDnsProtocol::Doh,
+                    };
+                    this.snapshot.config.settings.dns.direct_protocol = proto;
+                    cx.notify();
+                    this.controller
+                        .send(UiCommand::UpdateSettings(Box::new(move |s| {
+                            s.dns.direct_protocol = proto;
+                        })));
+                }))
+                .child(Tab::new().label("DoH"))
+                .child(Tab::new().label("DoT"))
+                .child(Tab::new().label("UDP"))
+                .child(Tab::new().label("系统")),
+        )
         .child(
             Button::new("set-edit-direct-dns")
                 .outline()
                 .with_size(Size::Small)
-                .label("修改…")
+                .disabled(direct_is_local)
+                .label("服务器…")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_direct_dns_dialog(window, cx);
+                })),
+        )
+        .into_any_element();
+
+    let bootstrap_display = if settings.dns.bootstrap_server.trim().is_empty() {
+        "系统默认".to_string()
+    } else {
+        settings.dns.bootstrap_server.trim().to_string()
+    };
+    let bootstrap_dns_trailing = h_flex()
+        .gap_1p5()
+        .items_center()
+        .child(mono_pill(bootstrap_display, cx))
+        .child(
+            Button::new("set-edit-bootstrap-dns")
+                .outline()
+                .with_size(Size::Small)
+                .label("修改…")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_bootstrap_dns_dialog(window, cx);
                 })),
         )
         .into_any_element();
@@ -810,9 +1143,17 @@ fn render_dns_rules_section(
                         ))
                         .child(setting_row(
                             "set-row-direct-dns",
-                            "直连 DNS 服务器",
-                            Some("用于国内直连域名解析"),
+                            "直连 DNS",
+                            Some(&direct_server_sub),
                             direct_dns_trailing,
+                            true,
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "set-row-bootstrap-dns",
+                            "Bootstrap DNS IP",
+                            Some("用于解析 DoH / DoT / DoQ 服务器域名，留空使用系统 DNS"),
+                            bootstrap_dns_trailing,
                             false,
                             cx,
                         )),
@@ -1230,10 +1571,13 @@ fn render_about_update_section(
     )
     .into_any_element();
 
+    let update_section = render_update_management_section(view, cx);
+
     v_flex()
         .w_full()
         .gap(layout::SECTION_GAP)
         .child(brand_card)
+        .child(update_section)
         .child(
             v_flex()
                 .w_full()
@@ -1719,6 +2063,60 @@ impl TsubasaXAppView {
         });
     }
 
+    pub fn open_bootstrap_dns_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.snapshot.config.settings.dns.bootstrap_server.clone();
+        let ip_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 223.5.5.5（留空使用系统 DNS）")
+                .default_value(current)
+        });
+        let focus_once = Cell::new(true);
+        let ctrl = self.controller.clone();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus_once.replace(false) {
+                ip_input.focus_handle(cx).focus(window, cx);
+            }
+            let input_ok = ip_input.clone();
+            let ctrl_ok = ctrl.clone();
+
+            let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
+                let raw = input_ok.read(cx).value().trim().to_string();
+                if !raw.is_empty() && raw.parse::<IpAddr>().is_err() {
+                    window.push_notification(
+                        Notification::warning("Bootstrap DNS 必须填写有效的 IPv4 或 IPv6 地址"),
+                        cx,
+                    );
+                    return false;
+                }
+                ctrl_ok.send(UiCommand::UpdateSettings(Box::new(move |s| {
+                    s.dns.bootstrap_server = raw;
+                })));
+                window.push_notification(Notification::success("配置已生效"), cx);
+                true
+            });
+            let on_key = Rc::clone(&on_confirm);
+
+            dialog
+                .title("修改 Bootstrap DNS IP")
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            Label::new("引导 DNS IP 地址（IPv4 / IPv6，留空则使用系统默认）")
+                                .text_xs(),
+                        )
+                        .child(Input::new(&ip_input)),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .on_ok(move |_, window, cx| on_key(window, cx)),
+                )
+                .footer(build_dialog_footer("取消", "保存", on_confirm))
+        });
+    }
+
     pub fn open_url_test_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.snapshot.config.settings.url_test_url.clone();
         let url_input = cx.new(|cx| {
@@ -1772,5 +2170,1043 @@ impl TsubasaXAppView {
                 )
                 .footer(build_dialog_footer("取消", "保存", on_confirm))
         });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn open_global_protocol_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self.snapshot.config.settings.protocol_defaults.clone();
+        let paths_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空默认")
+                .default_value(initial.paths.map_or_else(String::new, |v| v.to_string()))
+        });
+        let hop_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 30s")
+                .default_value(initial.hop.clone())
+        });
+        let max_rate_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 30M / 1.5G / 0")
+                .default_value(initial.max_rate.clone())
+        });
+        let conn_window_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("字节数，留空默认")
+                .default_value(
+                    initial
+                        .conn_window
+                        .map_or_else(String::new, |v| v.to_string()),
+                )
+        });
+        let mtu_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空默认")
+                .default_value(initial.mtu.map_or_else(String::new, |v| v.to_string()))
+        });
+        let fec_min_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("正整数")
+                .default_value(
+                    initial
+                        .fec_min_redundancy
+                        .map_or_else(String::new, |v| v.to_string()),
+                )
+        });
+        let fec_target_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 0.01")
+                .default_value(
+                    initial
+                        .fec_residual_target
+                        .map_or_else(String::new, |v| v.to_string()),
+                )
+        });
+        let fb_timeout_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 8s")
+                .default_value(initial.fallback_timeout.clone())
+        });
+        let fec_tri = cx.new(|_| initial.fec);
+        let harq_tri = cx.new(|_| initial.harq);
+        let uos_tri = cx.new(|_| initial.udp_over_stream);
+        let h3_tri = cx.new(|_| initial.http3_downgrade);
+        let rests_tri = cx.new(|_| initial.rests);
+
+        let ctrl = self.controller.clone();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let paths_ok = paths_in.clone();
+            let hop_ok = hop_in.clone();
+            let max_rate_ok = max_rate_in.clone();
+            let conn_window_ok = conn_window_in.clone();
+            let mtu_ok = mtu_in.clone();
+            let fec_min_ok = fec_min_in.clone();
+            let fec_target_ok = fec_target_in.clone();
+            let fb_timeout_ok = fb_timeout_in.clone();
+            let fec_ok = fec_tri.clone();
+            let harq_ok = harq_tri.clone();
+            let uos_ok = uos_tri.clone();
+            let h3_ok = h3_tri.clone();
+            let rests_ok = rests_tri.clone();
+            let ctrl_ok = ctrl.clone();
+
+            let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
+                match parse_protocol_tuning_fields(
+                    &paths_ok.read(cx).value(),
+                    &hop_ok.read(cx).value(),
+                    *fec_ok.read(cx),
+                    &fec_min_ok.read(cx).value(),
+                    &fec_target_ok.read(cx).value(),
+                    *harq_ok.read(cx),
+                    *uos_ok.read(cx),
+                    &max_rate_ok.read(cx).value(),
+                    &conn_window_ok.read(cx).value(),
+                    &mtu_ok.read(cx).value(),
+                    *h3_ok.read(cx),
+                    *rests_ok.read(cx),
+                    &fb_timeout_ok.read(cx).value(),
+                ) {
+                    Ok(tuning) => {
+                        ctrl_ok.send(UiCommand::UpdateSettings(Box::new(move |s| {
+                            s.protocol_defaults = tuning;
+                        })));
+                        window.push_notification(Notification::success("全局协议参数已保存"), cx);
+                        true
+                    }
+                    Err(err_msg) => {
+                        window.push_notification(Notification::error(err_msg), cx);
+                        false
+                    }
+                }
+            });
+            let on_key = Rc::clone(&on_confirm);
+            let on_btn = Rc::clone(&on_confirm);
+            let ctrl_reset = ctrl.clone();
+
+            let footer = DialogFooter::new()
+                .w_full()
+                .child(
+                    Button::new("global-proto-reset")
+                        .ghost()
+                        .label("恢复全部默认")
+                        .on_click(move |_, window, cx| {
+                            ctrl_reset.send(UiCommand::UpdateSettings(Box::new(|s| {
+                                s.protocol_defaults = ProtocolTuning::default();
+                            })));
+                            window.push_notification(
+                                Notification::success("已恢复全部默认协议参数"),
+                                cx,
+                            );
+                            window.close_dialog(cx);
+                        }),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("dialog-cancel")
+                        .label("取消")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                )
+                .child(Button::new("dialog-ok").primary().label("保存").on_click(
+                    move |_, window, cx| {
+                        if on_btn(window, cx) {
+                            window.close_dialog(cx);
+                        }
+                    },
+                ));
+
+            dialog
+                .w(px(500.0))
+                .title("全局高级协议参数")
+                .child(
+                    div()
+                        .id("global-proto-dialog-scroll")
+                        .max_h(px(460.0))
+                        .overflow_y_scrollbar()
+                        .pr_1()
+                        .child(
+                            v_flex()
+                                .gap_2p5()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(Label::new("多路径数（paths）").text_xs())
+                                                .child(Input::new(&paths_in).small()),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(Label::new("端口轮换（hop）").text_xs())
+                                                .child(Input::new(&hop_in).small()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(Label::new("上行限速（max_rate）").text_xs())
+                                                .child(Input::new(&max_rate_in).small()),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(
+                                                    Label::new("流控窗口（conn_window）").text_xs(),
+                                                )
+                                                .child(Input::new(&conn_window_in).small()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(Label::new("MTU").text_xs())
+                                                .child(Input::new(&mtu_in).small()),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(
+                                                    Label::new("回退超时（fallback_timeout）")
+                                                        .text_xs(),
+                                                )
+                                                .child(Input::new(&fb_timeout_in).small()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(Label::new("FEC 最小冗余").text_xs())
+                                                .child(Input::new(&fec_min_in).small()),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(Label::new("FEC 残余目标").text_xs())
+                                                .child(Input::new(&fec_target_in).small()),
+                                        ),
+                                )
+                                .child(settings_tristate_row(
+                                    "set-proto-fec",
+                                    "FEC 前向纠错",
+                                    &fec_tri,
+                                    cx,
+                                ))
+                                .child(settings_tristate_row(
+                                    "set-proto-harq",
+                                    "HARQ 重传",
+                                    &harq_tri,
+                                    cx,
+                                ))
+                                .child(settings_tristate_row(
+                                    "set-proto-uos",
+                                    "UDP over Stream",
+                                    &uos_tri,
+                                    cx,
+                                ))
+                                .child(settings_tristate_row(
+                                    "set-proto-h3",
+                                    "HTTP/3 主动降级",
+                                    &h3_tri,
+                                    cx,
+                                ))
+                                .child(settings_tristate_row(
+                                    "set-proto-rests",
+                                    "QUIC 空闲静默（rests）",
+                                    &rests_tri,
+                                    cx,
+                                )),
+                        ),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .on_ok(move |_, window, cx| on_key(window, cx)),
+                )
+                .footer(footer)
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn open_export_backup_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode_state = cx.new(|_| BackupExportMode::Redacted);
+        let cred_ack_state = cx.new(|_| false);
+        let cfg_snapshot = self.snapshot.config.clone();
+        let data_dir = self.controller.paths().data_dir.clone();
+
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let pal = theme::palette(cx);
+            let mode = *mode_state.read(cx);
+            let cred_ack = *cred_ack_state.read(cx);
+            let mode_idx = usize::from(mode == BackupExportMode::WithCredentials);
+            let mode_tab = mode_state.clone();
+            let ack_cb = cred_ack_state.clone();
+
+            let mode_ok = mode_state.clone();
+            let ack_ok = cred_ack_state.clone();
+            let cfg_ok = cfg_snapshot.clone();
+            let dir_ok = data_dir.clone();
+
+            let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
+                let selected_mode = *mode_ok.read(cx);
+                if selected_mode == BackupExportMode::WithCredentials && !*ack_ok.read(cx) {
+                    window.push_notification(
+                        Notification::warning("含凭据导出前请先勾选安全确认项"),
+                        cx,
+                    );
+                    return false;
+                }
+                let backup = match export_backup_prefer_ssot(&cfg_ok, selected_mode) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        window.push_notification(
+                            Notification::error(format!("生成配置备份失败：{err}")),
+                            cx,
+                        );
+                        return false;
+                    }
+                };
+                let json_bytes = match serde_json::to_vec_pretty(&backup) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        window.push_notification(
+                            Notification::error(format!("序列化配置备份失败：{err}")),
+                            cx,
+                        );
+                        return false;
+                    }
+                };
+                let initial_dir = std::env::var_os("USERPROFILE")
+                    .map(|p| std::path::PathBuf::from(p).join("Desktop"))
+                    .filter(|d| d.is_dir())
+                    .unwrap_or_else(|| dir_ok.clone());
+                let suffix = if selected_mode == BackupExportMode::Redacted {
+                    "redacted"
+                } else {
+                    "full"
+                };
+                let file_name = format!("tsubasax-backup-{suffix}.json");
+                let prompt = cx.prompt_for_new_path(&initial_dir, Some(&file_name));
+                window
+                    .spawn(cx, async move |cx| {
+                        let Ok(Ok(Some(mut path))) = prompt.await else {
+                            return;
+                        };
+                        if path.extension().is_none() {
+                            path.set_extension("json");
+                        }
+                        let write_res = std::fs::write(&path, &json_bytes);
+                        let _ = cx.update(|window, cx| match write_res {
+                            Ok(()) => window.push_notification(
+                                Notification::success(format!("配置已导出至 {}", path.display())),
+                                cx,
+                            ),
+                            Err(err) => window.push_notification(
+                                Notification::error(format!("写入备份文件失败：{err}")),
+                                cx,
+                            ),
+                        });
+                    })
+                    .detach();
+                true
+            });
+            let on_key = Rc::clone(&on_confirm);
+
+            let cred_warning = (mode == BackupExportMode::WithCredentials).then(|| {
+                v_flex()
+                    .gap_2()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(pal.warning.opacity(0.10))
+                    .border_1()
+                    .border_color(pal.warning.opacity(0.35))
+                    .child(
+                        div()
+                            .text_size(text_size(TextRole::Caption))
+                            .text_color(pal.warning)
+                            .child(
+                                "含凭据导出将明文包含手动节点密码与完整订阅令牌，请妥善保管导出文件，勿上传至公开位置。",
+                            ),
+                    )
+                    .child(
+                        Checkbox::new("export-backup-cred-ack")
+                            .small()
+                            .checked(cred_ack)
+                            .label("我已知晓风险，确认导出包含明文凭据")
+                            .on_change(move |checked: &bool, window, cx| {
+                                ack_cb.update(cx, |v, cx| {
+                                    *v = *checked;
+                                    cx.notify();
+                                });
+                                window.refresh();
+                            }),
+                    )
+            });
+
+            dialog
+                .w(px(460.0))
+                .title("导出配置备份")
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(text_size(TextRole::Body))
+                                .text_color(pal.text_secondary)
+                                .child("包含手动节点、订阅列表、自定义规则、策略组、自定义规则集与核心设置。"),
+                        )
+                        .child(
+                            TabBar::new("export-backup-mode")
+                                .segmented()
+                                .small()
+                                .selected_index(mode_idx)
+                                .on_click(move |i: &usize, window, cx| {
+                                    let next = if *i == 1 {
+                                        BackupExportMode::WithCredentials
+                                    } else {
+                                        BackupExportMode::Redacted
+                                    };
+                                    mode_tab.update(cx, |v, cx| {
+                                        *v = next;
+                                        cx.notify();
+                                    });
+                                    window.refresh();
+                                })
+                                .child(Tab::new().label("脱敏导出（推荐）"))
+                                .child(Tab::new().label("含凭据导出")),
+                        )
+                        .children(cred_warning),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .on_ok(move |_, window, cx| on_key(window, cx)),
+                )
+                .footer(build_dialog_footer("取消", "选择保存位置…", on_confirm))
+        });
+    }
+
+    pub fn prompt_import_backup_file(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 TsubasaX 配置备份 JSON 文件".into()),
+        });
+        cx.spawn_in(window, async move |weak_this, cx| {
+            let Ok(result) = prompt.await else {
+                return;
+            };
+            let _ = weak_this.update_in(cx, |this, window, cx| match result {
+                Ok(Some(paths)) => {
+                    let Some(first) = paths.into_iter().next() else {
+                        return;
+                    };
+                    let bytes = match std::fs::read(&first) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            this.push_toast(false, &format!("读取备份文件失败：{err}"), window, cx);
+                            return;
+                        }
+                    };
+                    match validate_backup_prefer_ssot(&bytes) {
+                        Ok(validated) => {
+                            this.open_import_backup_preview_dialog(validated, window, cx);
+                        }
+                        Err(err) => {
+                            this.push_toast(false, &format!("配置备份校验失败：{err}"), window, cx);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    this.push_toast(false, &format!("打开文件选择器失败：{err}"), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_import_backup_preview_dialog(
+        &self,
+        validated: ValidateBackupResponse,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode_state = cx.new(|_| BackupImportMode::Merge);
+        let ctrl = self.controller.clone();
+        let validated_rc = Rc::new(validated);
+
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let pal = theme::palette(cx);
+            let mode = *mode_state.read(cx);
+            let mode_idx = usize::from(mode == BackupImportMode::Overwrite);
+            let mode_tab = mode_state.clone();
+            let v = &validated_rc;
+            let sum = &v.summary;
+
+            let mode_ok = mode_state.clone();
+            let backup_ok = v.backup.clone();
+            let ctrl_ok = ctrl.clone();
+
+            let on_confirm: DialogConfirmFn = Rc::new(move |_window, cx| {
+                let selected_mode = *mode_ok.read(cx);
+                ctrl_ok.send(UiCommand::ImportBackup {
+                    backup: Box::new(backup_ok.clone()),
+                    mode: selected_mode,
+                });
+                true
+            });
+            let on_key = Rc::clone(&on_confirm);
+
+            let warnings_block = (!v.warnings.is_empty()).then(|| {
+                let mut box_v = v_flex()
+                    .gap_1()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(pal.warning.opacity(0.10))
+                    .border_1()
+                    .border_color(pal.warning.opacity(0.35));
+                for w in &v.warnings {
+                    box_v = box_v.child(
+                        div()
+                            .text_size(text_size(TextRole::Caption))
+                            .text_color(pal.warning)
+                            .child(w.clone()),
+                    );
+                }
+                box_v
+            });
+
+            dialog
+                .w(px(480.0))
+                .title("导入配置备份（预览与校验）")
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            grouped_card(cx).child(
+                                v_flex()
+                                    .w_full()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .gap(px(5.0))
+                                    .child(proto_kv_line(
+                                        "来源平台 / Schema 版本",
+                                        format!(
+                                            "{} / v{}{}",
+                                            v.backup.source_platform,
+                                            v.schema_version,
+                                            if v.redacted {
+                                                "（脱敏）"
+                                            } else {
+                                                "（含凭据）"
+                                            }
+                                        ),
+                                        cx,
+                                    ))
+                                    .child(proto_kv_line(
+                                        "手动节点",
+                                        format!(
+                                            "{} 个（缺凭据 {} 个）",
+                                            sum.manual_node_count, sum.nodes_missing_credentials
+                                        ),
+                                        cx,
+                                    ))
+                                    .child(proto_kv_line(
+                                        "订阅源",
+                                        format!(
+                                            "{} 个（已脱敏 {} 个）",
+                                            sum.subscription_count, sum.subscriptions_redacted
+                                        ),
+                                        cx,
+                                    ))
+                                    .child(proto_kv_line(
+                                        "规则 / 策略组 / 自定义规则集",
+                                        format!(
+                                            "{} 条 / {} 组 / {} 项",
+                                            sum.user_rule_count,
+                                            sum.custom_group_count,
+                                            sum.custom_rule_set_count
+                                        ),
+                                        cx,
+                                    )),
+                            ),
+                        )
+                        .children(warnings_block)
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("导入方式").text_xs())
+                                .child(
+                                    TabBar::new("import-backup-mode")
+                                        .segmented()
+                                        .small()
+                                        .selected_index(mode_idx)
+                                        .on_click(move |i: &usize, window, cx| {
+                                            let next = if *i == 1 {
+                                                BackupImportMode::Overwrite
+                                            } else {
+                                                BackupImportMode::Merge
+                                            };
+                                            mode_tab.update(cx, |v, cx| {
+                                                *v = next;
+                                                cx.notify();
+                                            });
+                                            window.refresh();
+                                        })
+                                        .child(Tab::new().label("合并导入（保留现有）"))
+                                        .child(Tab::new().label("覆盖导入（替换全部）")),
+                                ),
+                        ),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .on_ok(move |_, window, cx| on_key(window, cx)),
+                )
+                .footer(build_dialog_footer("取消", "确认导入", on_confirm))
+        });
+    }
+
+    pub fn open_release_notes_dialog(
+        &self,
+        release: crate::updater::UpdateReleaseInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let pal = theme::palette(cx);
+            let notes = if release.release_notes.trim().is_empty() {
+                "该版本未附带更新说明。".to_string()
+            } else {
+                release.release_notes.clone()
+            };
+            dialog
+                .w(px(500.0))
+                .title(format!("更新说明 · v{}", release.version))
+                .child(
+                    v_flex()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .font(theme::mono_font(cx))
+                                .text_size(text_size(TextRole::Caption))
+                                .text_color(pal.text_tertiary)
+                                .child(format!(
+                                    "标签：{} · 发布时间：{} · 体积：{}",
+                                    release.tag_name,
+                                    release.published_at,
+                                    format_bytes(release.asset_size)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("release-notes-scroll")
+                                .max_h(px(320.0))
+                                .overflow_y_scrollbar()
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(pal.inset_fill)
+                                .border_1()
+                                .border_color(pal.separator)
+                                .text_size(text_size(TextRole::Body))
+                                .text_color(pal.text_primary)
+                                .child(notes),
+                        ),
+                )
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("release-notes-close")
+                            .primary()
+                            .label("关闭")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+}
+
+fn settings_tristate_row(
+    id: &'static str,
+    label: &'static str,
+    state: &gpui_kit::Entity<Option<bool>>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let idx = match *state.read(cx) {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    let st = state.clone();
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(Label::new(label).text_xs())
+        .child(
+            TabBar::new(id)
+                .segmented()
+                .xsmall()
+                .selected_index(idx)
+                .on_click(move |i: &usize, window, cx| {
+                    let next = match *i {
+                        1 => Some(true),
+                        2 => Some(false),
+                        _ => None,
+                    };
+                    st.update(cx, |v, cx| {
+                        *v = next;
+                        cx.notify();
+                    });
+                    window.refresh();
+                })
+                .child(Tab::new().label("默认"))
+                .child(Tab::new().label("开启"))
+                .child(Tab::new().label("关闭")),
+        )
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_update_management_section(
+    view: &TsubasaXAppView,
+    cx: &mut Context<TsubasaXAppView>,
+) -> impl IntoElement + use<> {
+    let pal = theme::palette(cx);
+    let settings = &view.snapshot.config.settings;
+    let update_state = &view.snapshot.update_state;
+    let is_checking = matches!(update_state, UpdateUiState::Checking);
+    let is_downloading = matches!(update_state, UpdateUiState::Downloading { .. });
+
+    let auto_check_switch = Switch::new("set-auto-check-updates")
+        .checked(settings.auto_check_updates)
+        .accessibility_label("自动检查更新")
+        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+            let val = *checked;
+            this.snapshot.config.settings.auto_check_updates = val;
+            cx.notify();
+            this.controller
+                .send(UiCommand::UpdateSettings(Box::new(move |s| {
+                    s.auto_check_updates = val;
+                })));
+        }))
+        .into_any_element();
+
+    let (status_title, status_sub, action_area) = match update_state {
+        UpdateUiState::Idle => (
+            format!("当前版本 v{}", crate::setup_engine::APP_VERSION),
+            "点击右侧按钮从 GitHub Releases 检查新版本".to_string(),
+            Button::new("set-check-updates")
+                .outline()
+                .with_size(Size::Small)
+                .icon(LucideIcon::RefreshCw)
+                .label("检查更新")
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.controller
+                        .send(UiCommand::CheckForUpdates { manual: true });
+                }))
+                .into_any_element(),
+        ),
+        UpdateUiState::Checking => (
+            "正在检查更新…".to_string(),
+            "正在查询 GitHub Releases 与更新清单".to_string(),
+            Spinner::new()
+                .with_size(Size::Small)
+                .color(pal.brand)
+                .into_any_element(),
+        ),
+        UpdateUiState::UpToDate { current_version } => (
+            format!("v{current_version} 已是最新版本"),
+            "未发现更高版本发布".to_string(),
+            Button::new("set-check-updates-again")
+                .outline()
+                .with_size(Size::Small)
+                .icon(LucideIcon::RefreshCw)
+                .label("重新检查")
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.controller
+                        .send(UiCommand::CheckForUpdates { manual: true });
+                }))
+                .into_any_element(),
+        ),
+        UpdateUiState::Available(info) => {
+            let notes_info = info.clone();
+            let sub_text = if info.can_auto_apply {
+                format!(
+                    "体积 {} · SHA-256 校验 · 升级保留配置与便携模式",
+                    format_bytes(info.asset_size)
+                )
+            } else {
+                format!(
+                    "要求已安装版本 >= v{}，请手动下载安装",
+                    info.minimum_source_version
+                )
+            };
+            let html_url = info.html_url.clone();
+            let can_apply = info.can_auto_apply;
+            let primary_btn = if can_apply {
+                Button::new("set-download-update")
+                    .primary()
+                    .with_size(Size::Small)
+                    .icon(LucideIcon::Download)
+                    .label("下载更新")
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.controller.send(UiCommand::DownloadUpdate);
+                    }))
+                    .into_any_element()
+            } else {
+                Button::new("set-open-release-url")
+                    .outline()
+                    .with_size(Size::Small)
+                    .icon(LucideIcon::ExternalLink)
+                    .label("打开发布页")
+                    .on_click(move |_, _, cx| {
+                        if !html_url.is_empty() {
+                            cx.open_url(&html_url);
+                        }
+                    })
+                    .into_any_element()
+            };
+            (
+                format!("发现新版本 v{}", info.version),
+                sub_text,
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("set-view-release-notes")
+                            .ghost()
+                            .with_size(Size::Small)
+                            .label("更新说明…")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_release_notes_dialog(notes_info.clone(), window, cx);
+                            })),
+                    )
+                    .child(primary_btn)
+                    .into_any_element(),
+            )
+        }
+        UpdateUiState::Downloading {
+            release,
+            downloaded,
+            total,
+        } => {
+            #[allow(clippy::cast_precision_loss)]
+            let pct = if *total > 0 {
+                (*downloaded as f64 / *total as f64 * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            (
+                format!("正在下载 v{}（{pct:.0}%）", release.version),
+                format!("{} / {}", format_bytes(*downloaded), format_bytes(*total)),
+                Spinner::new()
+                    .with_size(Size::Small)
+                    .color(pal.brand)
+                    .into_any_element(),
+            )
+        }
+        UpdateUiState::ReadyToApply {
+            release,
+            payload_dir,
+        } => {
+            let notes_info = release.clone();
+            let payload_for_apply = payload_dir.clone();
+            let ver = release.version.clone();
+            let ver_for_apply = release.version.clone();
+            (
+                format!("v{ver} 已下载并校验通过"),
+                "点击后将优雅停止代理核心与 Helper，事务替换文件并自动重启".to_string(),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("set-ready-notes")
+                            .ghost()
+                            .with_size(Size::Small)
+                            .label("更新说明…")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_release_notes_dialog(notes_info.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("set-apply-update")
+                            .primary()
+                            .with_size(Size::Small)
+                            .label("重启并应用更新")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                apply_staged_update(
+                                    this,
+                                    &payload_for_apply,
+                                    &ver_for_apply,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        }
+        UpdateUiState::Error(err) => (
+            "更新检查或下载失败".to_string(),
+            err.clone(),
+            Button::new("set-retry-updates")
+                .outline()
+                .with_size(Size::Small)
+                .disabled(is_checking || is_downloading)
+                .icon(LucideIcon::RefreshCw)
+                .label("重试")
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.controller
+                        .send(UiCommand::CheckForUpdates { manual: true });
+                }))
+                .into_any_element(),
+        ),
+    };
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let progress_bar = match update_state {
+        UpdateUiState::Downloading {
+            downloaded, total, ..
+        } if *total > 0 => {
+            let ratio = (*downloaded as f64 / *total as f64).clamp(0.0, 1.0) as f32;
+            Some(
+                div().w_full().px(px(16.0)).pb(px(10.0)).child(
+                    div()
+                        .w_full()
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(pal.subtle_fill)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(ratio))
+                                .rounded_full()
+                                .bg(pal.brand),
+                        ),
+                ),
+            )
+        }
+        _ => None,
+    };
+
+    let status_row = h_flex()
+        .id("set-row-update-status")
+        .w_full()
+        .min_h(px(52.0))
+        .px(px(16.0))
+        .py(px(10.0))
+        .justify_between()
+        .items_center()
+        .gap_4()
+        .border_b_1()
+        .border_color(pal.separator)
+        .child(
+            v_flex()
+                .min_w_0()
+                .flex_1()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::CardTitle))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_primary)
+                        .child(status_title),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_tertiary)
+                        .child(status_sub),
+                ),
+        )
+        .child(div().flex_shrink_0().child(action_area));
+
+    v_flex()
+        .w_full()
+        .gap(px(6.0))
+        .child(section_label("软件更新", cx))
+        .child(
+            grouped_card(cx)
+                .child(status_row)
+                .children(progress_bar)
+                .child(setting_row(
+                    "set-row-auto-check-updates",
+                    "启动时自动检查更新",
+                    Some("在后台检查 GitHub Releases 新版本（不自动覆盖安装）"),
+                    auto_check_switch,
+                    false,
+                    cx,
+                )),
+        )
+}
+
+fn apply_staged_update(
+    view: &TsubasaXAppView,
+    payload_dir: &std::path::Path,
+    new_version: &str,
+    window: &mut Window,
+    cx: &mut Context<TsubasaXAppView>,
+) {
+    let Some(target_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    else {
+        view.push_toast(false, "无法定位当前程序目录", window, cx);
+        return;
+    };
+    #[cfg(target_os = "windows")]
+    {
+        view.controller
+            .shutdown_blocking(std::time::Duration::from_secs(5));
+        match crate::setup_engine::relaunch_updater_from_temp(
+            payload_dir,
+            &target_dir,
+            Some(new_version),
+        ) {
+            Ok(()) => {
+                cx.quit();
+            }
+            Err(err) => {
+                view.push_toast(false, &format!("启动更新程序失败：{err}"), window, cx);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (payload_dir, target_dir, new_version);
+        view.push_toast(false, "仅 Windows 平台支持应用内原地更新", window, cx);
     }
 }

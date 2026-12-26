@@ -4,11 +4,12 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     Anchor, AnyElement, Background, BoxShadow, ClipboardItem, Context, Div, FontWeight, Hsla,
@@ -18,7 +19,7 @@ use gpui_kit::{
 };
 use url::Url;
 
-use crate::control_api::OutboundTelemetry;
+use crate::control_api::{HopTelemetry, OutboundTelemetry, PathTelemetry};
 use crate::core_ssot::parse_subscription_prefer_ssot;
 use crate::i18n::{TextKey, t};
 use crate::ipc_bridge::UiConnectionState;
@@ -34,7 +35,8 @@ use crate::presentation::{
 use crate::runtime::{RuntimeSnapshot, UiCommand};
 use crate::service_probe::{ServiceProbeResult, ServiceProbeStatus};
 use crate::ui::components::{
-    capability_tag, card_header, clickable_latency_badge, metric, status_dot, surface_card,
+    capability_tag, card_header, clickable_latency_badge, grouped_card, metric, mono_pill,
+    section_label, status_dot, surface_card,
 };
 use crate::ui::theme::{self, Palette, TextRole, layout, text_size};
 use crate::ui::{NavPage, TsubasaXAppView};
@@ -664,6 +666,7 @@ fn render_power_button(
     .into_any_element()
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_route_topology_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXAppView>) -> Div {
     let snap = &view.snapshot;
     let pal = theme::palette(cx);
@@ -674,6 +677,43 @@ fn render_route_topology_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXA
     let center_tint = topology_center_tint(running, snap.link_health.is_degraded(), tele, &pal);
 
     let speed_test_btn = render_topology_speed_btn(running, is_testing, &pal, cx);
+    let details_btn = Button::new("dash-topology-telemetry-sheet")
+        .ghost()
+        .small()
+        .disabled(!running && tele.is_none())
+        .tooltip("查看协议深度遥测（多路径、中继、带宽、FEC/HARQ、回退）")
+        .accessibility_label("查看协议深度遥测")
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_telemetry_detail_sheet(window, cx);
+        }))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(2.0))
+                .text_color(if running || tele.is_some() {
+                    pal.brand
+                } else {
+                    pal.text_tertiary
+                })
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Label))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("遥测"),
+                )
+                .child(Icon::new(LucideIcon::ChevronRight).size(px(12.0))),
+        );
+    let header_actions = h_flex()
+        .items_center()
+        .gap_1()
+        .child(speed_test_btn)
+        .child(details_btn)
+        .into_any_element();
+
+    let telemetry_pills = running
+        .then_some(tele)
+        .flatten()
+        .map(|t| render_topology_telemetry_pills(t, &pal, cx));
 
     let left_summary = topology_left_summary(
         running,
@@ -683,7 +723,9 @@ fn render_route_topology_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXA
         tele,
     );
     let right_summary = if running {
-        if snap.link_health.is_degraded() {
+        if tele.is_some_and(|t| t.fallback_active) || snap.is_active_anytls() {
+            "AnyTLS 承载"
+        } else if snap.link_health.is_degraded() {
             "链路波动"
         } else if outbound_mode == UiOutboundMode::Direct {
             "全局直连"
@@ -723,8 +765,8 @@ fn render_route_topology_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXA
     surface_card(cx)
         .h_full()
         .justify_between()
-        .gap(px(12.0))
-        .child(card_header("链路拓扑", Some(speed_test_btn), cx))
+        .gap(px(10.0))
+        .child(card_header("链路拓扑", Some(header_actions), cx))
         .child(
             v_flex()
                 .w_full()
@@ -735,9 +777,76 @@ fn render_route_topology_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXA
                     center_tint,
                     &pal,
                 ))
-                .child(render_topology_labels(snap, center_tint, tele, cx)),
+                .child(render_topology_labels(snap, center_tint, tele, cx))
+                .children(telemetry_pills),
         )
         .child(footer)
+}
+
+fn render_topology_telemetry_pills(
+    tele: &OutboundTelemetry,
+    pal: &Palette,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
+    let mut row = h_flex().w_full().items_center().flex_wrap().gap(px(5.0));
+
+    if !tele.paths.is_empty() {
+        let active_paths = tele.paths.iter().filter(|p| p.active && !p.dead).count();
+        let tint = if active_paths > 0 {
+            pal.connected
+        } else {
+            pal.warning
+        };
+        row = row.child(capability_tag(
+            format!("多路径 {active_paths}/{}", tele.paths.len()),
+            tint,
+            cx,
+        ));
+    }
+
+    let relay_hops = tele.hops.iter().filter(|h| h.hop > 0).count();
+    if relay_hops > 0 {
+        row = row.child(capability_tag(
+            format!("中继 {relay_hops} 跳"),
+            pal.brand,
+            cx,
+        ));
+    }
+
+    if tele.fec_enabled {
+        let label = match (tele.harq_enabled, tele.fec_delivered > 0) {
+            (true, true) => format!("HARQ {:.1}%", tele.fec_repair_rate * 100.0),
+            (true, false) => "HARQ".to_string(),
+            (false, true) => format!("FEC {:.1}%", tele.fec_repair_rate * 100.0),
+            (false, false) => "FEC".to_string(),
+        };
+        row = row.child(capability_tag(label, pal.connected, cx));
+    }
+
+    if tele.fallback_active || tele.fallback_count > 0 {
+        let text = if tele.fallback_active {
+            format!("AnyTLS 回退中 ({})", tele.fallback_count)
+        } else {
+            format!("回退 {} 次", tele.fallback_count)
+        };
+        row = row.child(capability_tag(text, pal.warning, cx));
+    }
+
+    if tele.window_hi > 0 || tele.max_wire > 0 {
+        let win_label = if tele.window_hi > 0 && tele.max_wire > 0 {
+            format!(
+                "窗口 {}-{} / {}B",
+                tele.window_lo, tele.window_hi, tele.max_wire
+            )
+        } else if tele.max_wire > 0 {
+            format!("max_wire {}B", tele.max_wire)
+        } else {
+            format!("窗口 {}-{}", tele.window_lo, tele.window_hi)
+        };
+        row = row.child(capability_tag(win_label, pal.text_secondary, cx));
+    }
+
+    row
 }
 
 fn render_topology_speed_btn(
@@ -1433,8 +1542,10 @@ fn build_group_dropdown(
 fn render_local_access_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXAppView>) -> Div {
     let snap = &view.snapshot;
     let pal = theme::palette(cx);
-    let listen_addr = format!("127.0.0.1:{}", snap.config.settings.mixed_port);
-    let addr_for_copy = listen_addr.clone();
+    let allow_lan = snap.config.settings.allow_lan;
+    let bind_host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let listen_addr = format!("{bind_host}:{}", snap.config.settings.mixed_port);
+    let addr_for_copy = format!("127.0.0.1:{}", snap.config.settings.mixed_port);
     let shell_label = snap.config.settings.shell_export_format.label();
     let mode_label = if snap.helper_service_running {
         "系统特权服务"
@@ -1444,8 +1555,12 @@ fn render_local_access_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXApp
 
     let scope_badge = div()
         .text_size(text_size(TextRole::Caption))
-        .text_color(pal.text_tertiary)
-        .child("仅本机")
+        .text_color(if allow_lan {
+            pal.brand
+        } else {
+            pal.text_tertiary
+        })
+        .child(if allow_lan { "局域网" } else { "仅本机" })
         .into_any_element();
 
     let mixed_port_btn = Button::new("dash-copy-mixed-addr")
@@ -1786,4 +1901,432 @@ fn f64_to_u64_saturating(value: f64) -> u64 {
     } else {
         0
     }
+}
+
+impl TsubasaXAppView {
+    #[allow(clippy::too_many_lines)]
+    pub fn open_telemetry_detail_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity = cx.entity().downgrade();
+        window.open_sheet(cx, move |sheet, _window, cx| {
+            let pal = theme::palette(cx);
+            let tele = entity
+                .upgrade()
+                .and_then(|e| e.read(cx).snapshot.active_telemetry().cloned());
+
+            let content = match tele {
+                None => v_flex()
+                    .w_full()
+                    .py_8()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(text_size(TextRole::CardTitle))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text_secondary)
+                            .child("暂无活跃协议遥测"),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_size(TextRole::Caption))
+                            .text_color(pal.text_tertiary)
+                            .child("启动代理并产生流量后，将在此实时展示多路径、中继与纠错指标。"),
+                    )
+                    .into_any_element(),
+                Some(t) => render_telemetry_sheet_body(&t, &pal, cx).into_any_element(),
+            };
+
+            sheet
+                .size(px(460.0))
+                .overlay_closable(true)
+                .title("Tsubasa 协议遥测详情")
+                .child(
+                    div()
+                        .id("telemetry-sheet-scroll")
+                        .w_full()
+                        .pb_4()
+                        .overflow_y_scrollbar()
+                        .child(content),
+                )
+        });
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_telemetry_sheet_body(tele: &OutboundTelemetry, pal: &Palette, cx: &gpui_kit::App) -> Div {
+    let channel_text = if tele.channel_mode.is_empty() {
+        "-".to_string()
+    } else {
+        tele.channel_mode.clone()
+    };
+    let transport_text = if tele.active_transport.is_empty() {
+        tele.transport.clone()
+    } else {
+        format!("{} (配置: {})", tele.active_transport, tele.transport)
+    };
+    let rtt_text = if tele.rtt_ms > 0.0 || tele.min_rtt_ms > 0.0 {
+        format!("{:.1} ms（最小 {:.1} ms）", tele.rtt_ms, tele.min_rtt_ms)
+    } else {
+        "—".to_string()
+    };
+    let bw_text = if tele.btlbw_mbps > 0.0 {
+        format!("{:.2} Mbps", tele.btlbw_mbps)
+    } else {
+        "—".to_string()
+    };
+    let window_text = if tele.window_lo > 0 || tele.window_hi > 0 {
+        format!("{} – {} B", tele.window_lo, tele.window_hi)
+    } else {
+        "—".to_string()
+    };
+    let max_wire_text = if tele.max_wire > 0 {
+        format!("{} B", tele.max_wire)
+    } else {
+        "—".to_string()
+    };
+
+    let overview_card = grouped_card(cx)
+        .child(telemetry_kv_row(
+            "活跃节点",
+            tele.tag.clone(),
+            pal,
+            true,
+            cx,
+        ))
+        .child(telemetry_kv_row(
+            "传输 / 通道",
+            format!("{transport_text} · {channel_text}"),
+            pal,
+            true,
+            cx,
+        ))
+        .child(telemetry_kv_row("RTT 往返延迟", rtt_text, pal, true, cx))
+        .child(telemetry_kv_row("上行带宽估算", bw_text, pal, true, cx))
+        .child(telemetry_kv_row(
+            "总体丢包率",
+            format!("{:.2}%", tele.loss_rate.max(0.0) * 100.0),
+            pal,
+            true,
+            cx,
+        ))
+        .child(telemetry_kv_row("丢包尺寸窗口", window_text, pal, true, cx))
+        .child(telemetry_kv_row(
+            "最大封装 (max_wire)",
+            max_wire_text,
+            pal,
+            true,
+            cx,
+        ))
+        .child(telemetry_kv_row(
+            "活跃流 / 连接",
+            format!(
+                "{} 流 · {} 连接",
+                tele.open_streams, tele.active_connections
+            ),
+            pal,
+            true,
+            cx,
+        ))
+        .child(telemetry_kv_row(
+            "HTTP/3 降级次数",
+            tele.http3_downgrade_count.to_string(),
+            pal,
+            false,
+            cx,
+        ));
+
+    let fec_mode = if tele.fec_enabled && tele.harq_enabled {
+        "FEC + HARQ 已启用"
+    } else if tele.fec_enabled {
+        "FEC 已启用（HARQ 关闭）"
+    } else {
+        "未启用"
+    };
+    let fallback_status = if tele.fallback_active {
+        "已回退至 AnyTLS 备链"
+    } else {
+        "主通道运行中"
+    };
+    let recovery_card = grouped_card(cx)
+        .child(telemetry_kv_row(
+            "纠错模式",
+            fec_mode.to_string(),
+            pal,
+            true,
+            cx,
+        ))
+        .child(telemetry_kv_row(
+            "FEC / HARQ 恢复率",
+            if tele.fec_delivered > 0 {
+                format!(
+                    "{:.2}%（恢复 {} / 交付 {}）",
+                    tele.fec_repair_rate.max(0.0) * 100.0,
+                    tele.fec_recovered,
+                    tele.fec_delivered
+                )
+            } else if tele.streams_available {
+                "就绪（流层自纠错，包层无样本）".to_string()
+            } else {
+                "就绪（暂无包层样本）".to_string()
+            },
+            pal,
+            true,
+            cx,
+        ))
+        .child(telemetry_kv_row(
+            "AnyTLS 回退状态",
+            fallback_status.to_string(),
+            pal,
+            true,
+            cx,
+        ))
+        .child(telemetry_kv_row(
+            "累计回退次数",
+            format!(
+                "{} 次（静默 {} 次）",
+                tele.fallback_count, tele.quiesce_count
+            ),
+            pal,
+            false,
+            cx,
+        ));
+
+    let mut body = v_flex()
+        .w_full()
+        .gap(px(14.0))
+        .child(
+            v_flex()
+                .w_full()
+                .gap(px(6.0))
+                .child(section_label("链路核心指标", cx))
+                .child(overview_card),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .gap(px(6.0))
+                .child(section_label("纠错与回退", cx))
+                .child(recovery_card),
+        );
+
+    if !tele.paths.is_empty() {
+        let mut paths_card = grouped_card(cx);
+        let total = tele.paths.len();
+        for (idx, path) in tele.paths.iter().enumerate() {
+            paths_card =
+                paths_card.child(render_path_telemetry_row(path, idx + 1 < total, pal, cx));
+        }
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(px(6.0))
+                .child(section_label("多路径逐路状态", cx))
+                .child(paths_card),
+        );
+    }
+
+    if tele.hops.iter().any(|h| h.hop > 0) {
+        let mut hops_card = grouped_card(cx);
+        let total = tele.hops.len();
+        for (idx, hop) in tele.hops.iter().enumerate() {
+            hops_card = hops_card.child(render_hop_telemetry_row(hop, idx + 1 < total, pal, cx));
+        }
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(px(6.0))
+                .child(section_label("中继链逐跳指标", cx))
+                .child(hops_card),
+        );
+    }
+
+    body
+}
+
+fn telemetry_kv_row(
+    label: &'static str,
+    value: String,
+    pal: &Palette,
+    divider: bool,
+    cx: &gpui_kit::App,
+) -> Div {
+    let mut row = h_flex()
+        .w_full()
+        .px(px(14.0))
+        .py(px(8.0))
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .text_size(text_size(TextRole::Body))
+                .text_color(pal.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font(theme::mono_font(cx))
+                .text_size(text_size(TextRole::Label))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text_primary)
+                .child(value),
+        );
+    if divider {
+        row = row.border_b_1().border_color(pal.separator);
+    }
+    row
+}
+
+fn render_path_telemetry_row(
+    path: &PathTelemetry,
+    divider: bool,
+    pal: &Palette,
+    cx: &gpui_kit::App,
+) -> Div {
+    let (state_label, state_color) = if path.dead {
+        ("断连", pal.danger)
+    } else if path.active {
+        ("活跃", pal.connected)
+    } else {
+        ("备选", pal.text_tertiary)
+    };
+    let loss_out = if path.known {
+        format!("{:.1}%", path.loss_rate.max(0.0) * 100.0)
+    } else {
+        "—".to_string()
+    };
+    let loss_in = if path.in_known {
+        format!("{:.1}%", path.loss_in_rate.max(0.0) * 100.0)
+    } else {
+        "—".to_string()
+    };
+    let rtt = if path.rtt_ms > 0.0 {
+        format!("{:.1} ms", path.rtt_ms)
+    } else {
+        "—".to_string()
+    };
+
+    let mut row = v_flex()
+        .w_full()
+        .px(px(14.0))
+        .py(px(9.0))
+        .gap(px(4.0))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(status_dot(state_color, 7.0, false))
+                        .child(
+                            div()
+                                .font(theme::mono_font(cx))
+                                .text_size(text_size(TextRole::CardTitle))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text_primary)
+                                .child(format!("路径 #{}", path.id)),
+                        )
+                        .child(mono_pill(state_label, cx))
+                        .when(path.pressed, |r| {
+                            r.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(px(5.0))
+                                    .bg(pal.warning.opacity(0.14))
+                                    .text_size(text_size(TextRole::Micro))
+                                    .text_color(pal.warning)
+                                    .child("带宽受压"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Label))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .child(rtt),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .font(theme::mono_font(cx))
+                .text_size(text_size(TextRole::Caption))
+                .text_color(pal.text_tertiary)
+                .child(format!("丢包 ↑{loss_out}  ↓{loss_in}"))
+                .child(format!("发 {} / 收 {}", path.sent, path.received)),
+        );
+    if divider {
+        row = row.border_b_1().border_color(pal.separator);
+    }
+    row
+}
+
+fn render_hop_telemetry_row(
+    hop: &HopTelemetry,
+    divider: bool,
+    pal: &Palette,
+    cx: &gpui_kit::App,
+) -> Div {
+    let mut row = v_flex()
+        .w_full()
+        .px(px(14.0))
+        .py(px(9.0))
+        .gap(px(4.0))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::CardTitle))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_primary)
+                        .child(if hop.hop == 0 {
+                            "首跳（本机 → 入口）".to_string()
+                        } else {
+                            format!("中继第 {} 跳", hop.hop)
+                        }),
+                )
+                .child(
+                    div()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Label))
+                        .text_color(pal.text_primary)
+                        .child(format!(
+                            "MinRTT {:.1} ms · {:.2} Mbps",
+                            hop.min_rtt_ms, hop.btlbw_mbps
+                        )),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .font(theme::mono_font(cx))
+                .text_size(text_size(TextRole::Caption))
+                .text_color(pal.text_tertiary)
+                .child(format!("丢包 {:.2}%", hop.loss_rate.max(0.0) * 100.0))
+                .child(format!("窗口 {}–{} B", hop.window_lo, hop.window_hi)),
+        );
+    if divider {
+        row = row.border_b_1().border_color(pal.separator);
+    }
+    row
 }
