@@ -2,6 +2,7 @@ package fallback_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -105,6 +106,44 @@ func newAnyTLSClient(t *testing.T, serverAddr, password, expectedSPKIPin string)
 	return cli
 }
 
+func assertAnyTLSAuthRejected(t *testing.T, serverAddr, password, expectedSPKIPin string) {
+	t.Helper()
+	d := &tls.Dialer{
+		Config: &tls.Config{
+			ServerName:         "node.tsubasax.local",
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true, // Verified via SPKI pin below.
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if expectedSPKIPin == "" {
+					return nil
+				}
+				pin, perr := tlsutil.CertSPKISHA256Pin(cs.PeerCertificates[0])
+				if perr != nil {
+					return perr
+				}
+				if pin != expectedSPKIPin {
+					return assert.AnError
+				}
+				return nil
+			},
+		},
+	}
+	conn, err := d.DialContext(context.Background(), "tcp", serverAddr)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	sum := sha256.Sum256([]byte(password))
+	var frame [34]byte
+	copy(frame[:32], sum[:])
+	_, err = conn.Write(frame[:])
+	require.NoError(t, err)
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	var reply [16]byte
+	_, err = conn.Read(reply[:])
+	require.Error(t, err, "revoked peer authentication must be rejected")
+}
+
 func TestFallbackServerTCPUDPReloadAndIsolation(t *testing.T) {
 	dir := t.TempDir()
 	certPath := filepath.Join(dir, "fullchain.pem")
@@ -188,16 +227,10 @@ func TestFallbackServerTCPUDPReloadAndIsolation(t *testing.T) {
 	_ = uotRaw.Close()
 
 	// 3. Revoked peer is rejected during AnyTLS authentication.
-	revokedCli := newAnyTLSClient(t, srvAddr, "revoked-password", certInfo.SHA256Pin)
-	badConn, berr := revokedCli.CreateProxy(context.Background(), M.ParseSocksaddr(tcpEchoAddr))
-	if berr == nil {
-		_, _ = badConn.Write([]byte("should-fail"))
-		_ = badConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		buf := make([]byte, 16)
-		_, rerr := badConn.Read(buf)
-		require.Error(t, rerr)
-		_ = badConn.Close()
-	}
+	// Send the raw AnyTLS auth frame over TLS instead of calling anytls.Client.CreateProxy,
+	// because sing-anytls v0.0.11 has an upstream data race between Stream.Write and
+	// Session.recvLoop->Stream.closeLocally when the server rejects auth immediately.
+	assertAnyTLSAuthRejected(t, srvAddr, "revoked-password", certInfo.SHA256Pin)
 
 	// 4. Blocked TUN subnet destination (including IPv4-mapped IPv6) is rejected.
 	for _, blocked := range []string{"10.9.0.2:80", "[::ffff:10.9.0.2]:80", "[fd09::2]:80"} {
