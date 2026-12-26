@@ -3,7 +3,7 @@ import TsubasaXCoreBridge
 import TsubasaXShared
 
 extension AppState {
-    static let maxBackupFileBytes = 4 * 1024 * 1024
+    nonisolated static let maxBackupFileBytes = 4 * 1024 * 1024
 
     func exportConfigBackup(mode: CoreSSOTBackupExportMode) async throws -> URL {
         let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"

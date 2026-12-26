@@ -91,15 +91,16 @@ struct OfflineDelayProbeRunnerTests {
             TsubasaNode(name: "N1", server: "198.51.100.1:443", derivedPSK: samplePSK),
             TsubasaNode(name: "N2", server: "198.51.100.2:443", derivedPSK: samplePSK),
         ]
+        let frozenConfig = config
         let runtime = FakeProbeRuntime(singleDelay: 15, probeSleepMillis: 40)
         let runner = OfflineDelayProbeRunner(runtime: runtime, batchSize: 1)
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
-                try await runner.probe(config: config, nodeSecrets: [:], targetTags: ["N1"]) { _ in }
+                try await runner.probe(config: frozenConfig, nodeSecrets: [:], targetTags: ["N1"]) { _ in }
             }
             group.addTask {
-                try await runner.probe(config: config, nodeSecrets: [:], targetTags: ["N2"]) { _ in }
+                try await runner.probe(config: frozenConfig, nodeSecrets: [:], targetTags: ["N2"]) { _ in }
             }
             try await group.waitForAll()
         }

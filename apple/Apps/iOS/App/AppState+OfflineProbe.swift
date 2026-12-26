@@ -64,8 +64,8 @@ extension AppState {
                 await MainActor.run {
                     guard let self else { return }
                     for (tag, ms) in batchDelays {
-                        telemetry.nodeDelays[tag] = ms
-                        telemetry.testingNodeTags.remove(tag)
+                        self.telemetry.nodeDelays[tag] = ms
+                        self.telemetry.testingNodeTags.remove(tag)
                     }
                 }
             }
