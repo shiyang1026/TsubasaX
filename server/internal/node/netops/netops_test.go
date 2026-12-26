@@ -423,3 +423,41 @@ func TestDesiredFirewallRulesForFakeTCPAutoAndCarryListen(t *testing.T) {
 		assert.Contains(t, fwdRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "15300-15305/tcp"})
 	})
 }
+
+func TestRenderNFTablesFakeTCPSYNRateLimit(t *testing.T) {
+	t.Run("single port faketcp", func(t *testing.T) {
+		cfg := config.DefaultNodeConfig()
+		cfg.PublicHost = "203.0.113.10"
+		cfg.UDPPort = 443
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.WireTransport = config.WireTransportFakeTCP
+
+		rules, err := netops.RenderNFTables(cfg)
+		require.NoError(t, err)
+		assert.Contains(t, rules, "set faketcp_syn_limit_v4")
+		assert.Contains(t, rules, "set faketcp_syn_limit_v6")
+		assert.Contains(t, rules, "flags dynamic, timeout")
+		assert.Contains(t, rules, "type filter hook input priority filter; policy accept;")
+		assert.Contains(t, rules, `meta nfproto ipv4 iifname != "lo" iifname != "tsub0" tcp dport 443 tcp flags & (fin|syn|rst|ack) == syn update @faketcp_syn_limit_v4 { ip saddr limit rate over 15/second burst 30 packets } counter drop`)
+		assert.Contains(t, rules, `meta nfproto ipv6 iifname != "lo" iifname != "tsub0" tcp dport 443 tcp flags & (fin|syn|rst|ack) == syn update @faketcp_syn_limit_v6 { ip6 saddr limit rate over 15/second burst 30 packets } counter drop`)
+	})
+
+	t.Run("port range auto with hop_range and external interface", func(t *testing.T) {
+		cfg := config.DefaultNodeConfig()
+		cfg.PublicHost = "203.0.113.10"
+		cfg.UDPPort = 15300
+		cfg.UDPPortEnd = 15305
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.WireTransport = config.WireTransportAuto
+		cfg.HopRange = config.HopRange{Start: 20000, End: 21000}
+		cfg.ExternalInterface = "eth0"
+
+		rules, err := netops.RenderNFTables(cfg)
+		require.NoError(t, err)
+		assert.Contains(t, rules, `iifname "eth0" udp dport 20000-21000 counter redirect to :15300`)
+		assert.Contains(t, rules, `tcp dport 15300-15305 tcp flags & (fin|syn|rst|ack) == syn update @faketcp_syn_limit_v4`)
+		assert.Contains(t, rules, `tcp dport 15300-15305 tcp flags & (fin|syn|rst|ack) == syn update @faketcp_syn_limit_v6`)
+	})
+}

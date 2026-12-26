@@ -10,7 +10,13 @@ import (
 	"github.com/shiyang1026/TsubasaX/server/internal/node/system"
 )
 
-const NFTTableName = "tsubasax_node"
+const (
+	NFTTableName         = "tsubasax_node"
+	FakeTCPSYNRateLimit  = "15/second"
+	FakeTCPSYNRateBurst  = 30
+	FakeTCPSYNSetSize    = 65535
+	FakeTCPSYNSetTimeout = "1m"
+)
 
 // RenderNFTables generates a standalone inet table for tsubasax-node that coexists with
 // Docker, UFW, and firewalld. It uses `table inet tsubasax_node; delete table inet tsubasax_node`
@@ -75,6 +81,35 @@ func RenderNFTables(cfg config.NodeConfig) (string, error) {
 	fmt.Fprintf(&b, "        iifname %q accept\n", cfg.TunName)
 	fmt.Fprintf(&b, "        oifname %q ct state established,related accept\n", cfg.TunName)
 	b.WriteString("    }\n")
+
+	// Bound per-source-IP new TCP SYN rate on FakeTCP ports so unauthenticated scanners
+	// cannot exhaust upstream sitestack's concurrent flow cap; established FakeTCP data
+	// segments (PSH+ACK) are unaffected because only pure SYN packets are matched.
+	if cfg.WireUsesFakeTCP() {
+		portSpec := cfg.UDPPortDisplay()
+		b.WriteString("\n")
+		b.WriteString("    set faketcp_syn_limit_v4 {\n")
+		b.WriteString("        type ipv4_addr\n")
+		fmt.Fprintf(&b, "        size %d\n", FakeTCPSYNSetSize)
+		b.WriteString("        flags dynamic, timeout\n")
+		fmt.Fprintf(&b, "        timeout %s\n", FakeTCPSYNSetTimeout)
+		b.WriteString("    }\n\n")
+
+		b.WriteString("    set faketcp_syn_limit_v6 {\n")
+		b.WriteString("        type ipv6_addr\n")
+		fmt.Fprintf(&b, "        size %d\n", FakeTCPSYNSetSize)
+		b.WriteString("        flags dynamic, timeout\n")
+		fmt.Fprintf(&b, "        timeout %s\n", FakeTCPSYNSetTimeout)
+		b.WriteString("    }\n\n")
+
+		b.WriteString("    chain input {\n")
+		b.WriteString("        type filter hook input priority filter; policy accept;\n")
+		fmt.Fprintf(&b, "        meta nfproto ipv4 iifname != \"lo\" iifname != %q tcp dport %s tcp flags & (fin|syn|rst|ack) == syn update @faketcp_syn_limit_v4 { ip saddr limit rate over %s burst %d packets } counter drop\n",
+			cfg.TunName, portSpec, FakeTCPSYNRateLimit, FakeTCPSYNRateBurst)
+		fmt.Fprintf(&b, "        meta nfproto ipv6 iifname != \"lo\" iifname != %q tcp dport %s tcp flags & (fin|syn|rst|ack) == syn update @faketcp_syn_limit_v6 { ip6 saddr limit rate over %s burst %d packets } counter drop\n",
+			cfg.TunName, portSpec, FakeTCPSYNRateLimit, FakeTCPSYNRateBurst)
+		b.WriteString("    }\n")
+	}
 	b.WriteString("}\n")
 	return b.String(), nil
 }

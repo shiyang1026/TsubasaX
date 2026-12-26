@@ -201,7 +201,8 @@ func cmdInstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.ObfsPrefix, "obfs-prefix", opts.ObfsPrefix, "obfs prefix (tls|none)")
 	fs.StringVar(&opts.Transport, "transport", opts.Transport, "server wire transport (udp|faketcp|auto)")
 	fs.StringVar(&opts.Look, "look", "", "wire handshake look (quic|tls)")
-	fs.StringVar(&opts.LookSite, "look-site", "", "real site host:port for unauthenticated probe forwarding")
+	fs.StringVar(&opts.LookSite, "look-site", "", "real site host:port for unauthenticated probe forwarding (avoid Cloudflare/shared multi-tenant CDN domains)")
+	fs.BoolVar(&opts.AllowSharedCDNLookSite, "allow-shared-cdn-look-site", false, "override safety guard rejecting shared multi-tenant CDN look-site targets")
 	fs.StringVar(&opts.CarryListen, "carry-listen", "", "relay chain last-hop UDP listen address (HOST:PORT or HOST:FIRST-LAST)")
 	fs.StringVar(&opts.CarryPassword, "carry-password", "", "relay chain last-hop password (prefer --carry-password-stdin or TSUBASA_CARRY_PASSWORD)")
 	fs.BoolVar(&carryPasswordStdin, "carry-password-stdin", false, "read carry-password from stdin")
@@ -959,6 +960,13 @@ func installOptsFromEnv() (app.InstallOptions, error) {
 	if err != nil {
 		return app.InstallOptions{}, err
 	}
+	transport := envOr("TSUBASAX_TRANSPORT", config.WireTransportUDP)
+	domain := strings.TrimSpace(os.Getenv("TSUBASAX_DOMAIN"))
+	wireTransport := strings.ToLower(strings.TrimSpace(transport))
+	if strings.TrimSpace(os.Getenv("TSUBASAX_TCP_PORT")) == "" && domain == "" &&
+		(wireTransport == config.WireTransportFakeTCP || wireTransport == config.WireTransportAuto) {
+		tcpPort = 0
+	}
 	tunMTU, err := parseEnvInt("TSUBASAX_TUN_MTU", config.DefaultTunMTU)
 	if err != nil {
 		return app.InstallOptions{}, err
@@ -987,6 +995,10 @@ func installOptsFromEnv() (app.InstallOptions, error) {
 	if err != nil {
 		return app.InstallOptions{}, err
 	}
+	allowSharedCDNLookSite, err := parseEnvBoolDefault("TSUBASAX_ALLOW_SHARED_CDN_LOOK_SITE", false)
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
 	look := strings.TrimSpace(os.Getenv("TSUBASAX_LOOK"))
 	if look != "" && strings.TrimSpace(os.Getenv("TSUBASAX_OBFS")) == "" {
 		obfs = false
@@ -997,41 +1009,42 @@ func installOptsFromEnv() (app.InstallOptions, error) {
 	}
 
 	opts := app.InstallOptions{
-		NodeName:          envOr("TSUBASAX_NODE_NAME", config.DefaultNodeName),
-		DeployMode:        config.DeployModeDocker,
-		PublicHost:        strings.TrimSpace(os.Getenv("TSUBASAX_PUBLIC_HOST")),
-		Domain:            strings.TrimSpace(os.Getenv("TSUBASAX_DOMAIN")),
-		SNI:               strings.TrimSpace(os.Getenv("TSUBASAX_SNI")),
-		UDPPort:           udpPort,
-		UDPPortEnd:        udpPortEnd,
-		TCPPort:           tcpPort,
-		HopRange:          envOr("TSUBASAX_HOP_RANGE", "off"),
-		TunName:           envOr("TSUBASAX_TUN_NAME", config.DefaultTunName),
-		TunCIDR:           envOr("TSUBASAX_TUN_CIDR", config.DefaultTunCIDR),
-		TunCIDR6:          strings.TrimSpace(os.Getenv("TSUBASAX_TUN_CIDR6")),
-		TunMTU:            tunMTU,
-		Obfs:              obfs,
-		ObfsPrefix:        envOr("TSUBASAX_OBFS_PREFIX", config.DefaultObfsPrefix),
-		Transport:         envOr("TSUBASAX_TRANSPORT", config.WireTransportUDP),
-		Look:              look,
-		LookSite:          strings.TrimSpace(os.Getenv("TSUBASAX_LOOK_SITE")),
-		CarryListen:       strings.TrimSpace(os.Getenv("TSUBASAX_CARRY_LISTEN")),
-		CarryPassword:     carryPassword,
-		ClientToClient:    clientToClient,
-		NoTailRepair:      !tailRepair,
-		Also:              splitCSV(os.Getenv("TSUBASAX_ALSO")),
-		FEC:               fec,
-		HARQ:              harq,
-		Streams:           streams,
-		IdleTimeout:       envOr("TSUBASAX_IDLE_TIMEOUT", config.DefaultIdleTimeout),
-		MaxRate:           strings.TrimSpace(os.Getenv("TSUBASAX_MAX_RATE")),
-		ACMEEmail:         strings.TrimSpace(os.Getenv("TSUBASAX_ACME_EMAIL")),
-		ACMEChallenge:     envOr("TSUBASAX_ACME_CHALLENGE", config.ACMEChallengeHTTP01),
-		ACMEDirectory:     strings.TrimSpace(os.Getenv("TSUBASAX_ACME_DIRECTORY")),
-		ExternalInterface: strings.TrimSpace(os.Getenv("TSUBASAX_IFACE")),
-		TsubasaBin:        envOr("TSUBASAX_TSUBASA_BIN", config.DefaultTsubasaBin),
-		InitialPeerName:   envOr("TSUBASAX_INITIAL_PEER", config.DefaultPeerName),
-		InitialPassword:   strings.TrimSpace(os.Getenv("TSUBASAX_INITIAL_PASSWORD")),
+		NodeName:               envOr("TSUBASAX_NODE_NAME", config.DefaultNodeName),
+		DeployMode:             config.DeployModeDocker,
+		PublicHost:             strings.TrimSpace(os.Getenv("TSUBASAX_PUBLIC_HOST")),
+		Domain:                 domain,
+		SNI:                    strings.TrimSpace(os.Getenv("TSUBASAX_SNI")),
+		UDPPort:                udpPort,
+		UDPPortEnd:             udpPortEnd,
+		TCPPort:                tcpPort,
+		HopRange:               envOr("TSUBASAX_HOP_RANGE", "off"),
+		TunName:                envOr("TSUBASAX_TUN_NAME", config.DefaultTunName),
+		TunCIDR:                envOr("TSUBASAX_TUN_CIDR", config.DefaultTunCIDR),
+		TunCIDR6:               strings.TrimSpace(os.Getenv("TSUBASAX_TUN_CIDR6")),
+		TunMTU:                 tunMTU,
+		Obfs:                   obfs,
+		ObfsPrefix:             envOr("TSUBASAX_OBFS_PREFIX", config.DefaultObfsPrefix),
+		Transport:              transport,
+		Look:                   look,
+		LookSite:               strings.TrimSpace(os.Getenv("TSUBASAX_LOOK_SITE")),
+		AllowSharedCDNLookSite: allowSharedCDNLookSite,
+		CarryListen:            strings.TrimSpace(os.Getenv("TSUBASAX_CARRY_LISTEN")),
+		CarryPassword:          carryPassword,
+		ClientToClient:         clientToClient,
+		NoTailRepair:           !tailRepair,
+		Also:                   splitCSV(os.Getenv("TSUBASAX_ALSO")),
+		FEC:                    fec,
+		HARQ:                   harq,
+		Streams:                streams,
+		IdleTimeout:            envOr("TSUBASAX_IDLE_TIMEOUT", config.DefaultIdleTimeout),
+		MaxRate:                strings.TrimSpace(os.Getenv("TSUBASAX_MAX_RATE")),
+		ACMEEmail:              strings.TrimSpace(os.Getenv("TSUBASAX_ACME_EMAIL")),
+		ACMEChallenge:          envOr("TSUBASAX_ACME_CHALLENGE", config.ACMEChallengeHTTP01),
+		ACMEDirectory:          strings.TrimSpace(os.Getenv("TSUBASAX_ACME_DIRECTORY")),
+		ExternalInterface:      strings.TrimSpace(os.Getenv("TSUBASAX_IFACE")),
+		TsubasaBin:             envOr("TSUBASAX_TSUBASA_BIN", config.DefaultTsubasaBin),
+		InitialPeerName:        envOr("TSUBASAX_INITIAL_PEER", config.DefaultPeerName),
+		InitialPassword:        strings.TrimSpace(os.Getenv("TSUBASAX_INITIAL_PASSWORD")),
 	}
 	if opts.PublicHost == "" && opts.Domain == "" {
 		return app.InstallOptions{}, errors.New("TSUBASAX_PUBLIC_HOST or TSUBASAX_DOMAIN must be set for initial Docker node bootstrap")

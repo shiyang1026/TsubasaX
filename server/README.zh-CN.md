@@ -54,6 +54,15 @@ tsubasax-node install --name "US-Edge" --host "<PUBLIC_IP>" --udp-port 8443 --tc
 tsubasax-node install --name "US-Edge" --domain edge.example.com --acme-email ops@example.com
 ```
 
+### `--look-site` 与 FakeTCP 安全说明
+
+默认部署（`--transport udp` 搭配带密码鉴权的 AnyTLS 回落，且未设置 `--look-site`）会直接关闭未认证连接，不转发第三方流量。
+
+手动配置 `--look-site` 时（无论 `faketcp`、`auto` 还是 `udp` 模式），上游 `tsubasa-tun` 会将未认证的 TCP（`sitestack`）或 QUIC/UDP（`ProbeRelay`）探测流量直接转发至 `--look-site` 且不校验 TLS SNI。若将 `--look-site` 指向 Cloudflare 或其他共享多租户 CDN 域名，公网扫描器可通过伪造 SNI 将节点当作开放反代（ProxyIP）转发至该 CDN 上的任意租户服务：
+
+- 推荐使用自有域名的自建静态 HTTPS 站点并开启严格 SNI 拒收（例如 Nginx 默认 `server` 块配置 `ssl_reject_handshake on;`），或使用单租户独立源站。
+- 避免将 `--look-site` 指向 Cloudflare 或其他共享多租户 CDN（如 Fastly、CloudFront）域名。`tsubasax-node install` 内置 Cloudflare 官方公网网段自动拦截（仅在明确接受风险时可通过 `--allow-shared-cdn-look-site` 或环境变量 `TSUBASAX_ALLOW_SHARED_CDN_LOOK_SITE=true` 放行），`tsubasax-node doctor` 通过 `look_site_cdn` 检查项持续报告共享 CDN 风险，`table inet tsubasax_node` 同时对 FakeTCP 监听端口施加按源 IP 的 TCP SYN 速率限制（存量节点执行 `tsubasax-node upgrade` 时自动刷新规则集）。
+
 ### 日常节点运维
 
 所有子命令均支持 `--json`、`--log-level (debug|info|warn|error)` 与 `--log-format (auto|json|pretty)`。

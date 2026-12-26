@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1294,4 +1295,174 @@ func TestUsersUsageAndProbeReadLocalControlSocket(t *testing.T) {
 	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
 	_, err = a.UsersUsage(context.Background())
 	require.Error(t, err)
+}
+
+func TestLookSiteSharedCDNGuardInstallDoctorAndUpgrade(t *testing.T) {
+	runner := &fakeRunner{svcActive: true, nftActive: true}
+	a, tsBin := newTestApp(t, runner)
+	a.CheckLookSite = func(_ context.Context, _ string) error { return nil }
+	a.CheckFakeTCPCap = func(_ int) (bool, bool, error) { return true, true, nil }
+
+	baseOpts := func(transport, lookSite string) app.InstallOptions {
+		look := config.LookTLS
+		if transport != config.WireTransportFakeTCP {
+			look = config.LookQUIC
+		}
+		return app.InstallOptions{
+			NodeName:   "SG-Edge",
+			DeployMode: config.DeployModeSystemd,
+			PublicHost: "203.0.113.20",
+			UDPPort:    443,
+			TCPPort:    0,
+			Obfs:       false,
+			Transport:  transport,
+			Look:       look,
+			LookSite:   lookSite,
+			TsubasaBin: tsBin,
+			DryRun:     true,
+		}
+	}
+
+	// Cloudflare IPv4 under faketcp is rejected by default (including dry-run).
+	a.ResolveLookSiteIPs = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("104.16.132.229")}, nil
+	}
+	_, err := a.Install(context.Background(), baseOpts(config.WireTransportFakeTCP, "cf.example.com:443"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Cloudflare")
+	assert.Contains(t, err.Error(), "ProxyIP")
+	assert.Contains(t, err.Error(), "--allow-shared-cdn-look-site")
+
+	// Cloudflare IPv6 under auto transport is also rejected by default.
+	a.ResolveLookSiteIPs = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("2606:4700::6815:1")}, nil
+	}
+	_, err = a.Install(context.Background(), baseOpts(config.WireTransportAuto, "cf6.example.com:443"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Cloudflare")
+
+	// UDP mode with --look-site also relays unauthenticated QUIC probes without SNI verification,
+	// so Cloudflare look-site is rejected by default too.
+	a.ResolveLookSiteIPs = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("104.16.132.229")}, nil
+	}
+	_, err = a.Install(context.Background(), baseOpts(config.WireTransportUDP, "cf.example.com:443"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Cloudflare")
+
+	// DNS resolution failure or empty result fails closed at install time unless explicitly overridden.
+	a.ResolveLookSiteIPs = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return nil, errors.New("dns lookup failed")
+	}
+	_, err = a.Install(context.Background(), baseOpts(config.WireTransportFakeTCP, "broken.example.com:443"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--allow-shared-cdn-look-site")
+
+	a.ResolveLookSiteIPs = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return nil, nil
+	}
+	_, err = a.Install(context.Background(), baseOpts(config.WireTransportFakeTCP, "empty.example.com:443"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no IP addresses resolved")
+
+	// Non-CDN origin under faketcp succeeds.
+	a.ResolveLookSiteIPs = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.51.100.42")}, nil
+	}
+	_, err = a.Install(context.Background(), baseOpts(config.WireTransportFakeTCP, "origin.example.com:443"))
+	require.NoError(t, err)
+
+	// Explicit override persists AllowSharedCDNLookSite in node.json; Doctor reports a warning
+	// while keeping look_site_cdn OK so control-plane peers.toml sync does not roll back.
+	a.ResolveLookSiteIPs = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("104.16.132.229")}, nil
+	}
+	overrideOpts := baseOpts(config.WireTransportFakeTCP, "cf.example.com:443")
+	overrideOpts.DryRun = false
+	overrideOpts.AllowSharedCDNLookSite = true
+	res, err := a.Install(context.Background(), overrideOpts)
+	require.NoError(t, err)
+	assert.True(t, res.Config.AllowSharedCDNLookSite)
+
+	docAck := a.Doctor(context.Background())
+	ackChecks := make(map[string]app.DoctorCheck, len(docAck.Checks))
+	for _, c := range docAck.Checks {
+		ackChecks[c.Name] = c
+	}
+	assert.True(t, ackChecks["look_site"].OK)
+	assert.True(t, ackChecks["look_site_cdn"].OK)
+	assert.Contains(t, ackChecks["look_site_cdn"].Detail, "explicitly allowed")
+	assert.Contains(t, ackChecks["look_site_cdn"].Detail, "Cloudflare")
+
+	// Legacy/unacknowledged shared-CDN config (AllowSharedCDNLookSite == false) fails Doctor.
+	persisted, err := config.Load(a.Paths.NodeJSONPath())
+	require.NoError(t, err)
+	persisted.AllowSharedCDNLookSite = false
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), persisted))
+
+	docUnack := a.Doctor(context.Background())
+	unackChecks := make(map[string]app.DoctorCheck, len(docUnack.Checks))
+	for _, c := range docUnack.Checks {
+		unackChecks[c.Name] = c
+	}
+	assert.False(t, unackChecks["look_site_cdn"].OK)
+	assert.Contains(t, unackChecks["look_site_cdn"].Detail, "Cloudflare")
+	assert.Contains(t, unackChecks["look_site_cdn"].Detail, "ProxyIP")
+
+	// Transient DNS resolution failure during runtime Doctor degrades to a warning instead of unhealthy.
+	a.ResolveLookSiteIPs = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return nil, errors.New("temporary dns timeout")
+	}
+	docDNS := a.Doctor(context.Background())
+	dnsChecks := make(map[string]app.DoctorCheck, len(docDNS.Checks))
+	for _, c := range docDNS.Checks {
+		dnsChecks[c.Name] = c
+	}
+	assert.True(t, dnsChecks["look_site_cdn"].OK)
+	assert.Contains(t, dnsChecks["look_site_cdn"].Detail, "warning")
+
+	// Non-CDN origin passes Doctor cleanly.
+	a.ResolveLookSiteIPs = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.51.100.42")}, nil
+	}
+	docSafe := a.Doctor(context.Background())
+	safeChecks := make(map[string]app.DoctorCheck, len(docSafe.Checks))
+	for _, c := range docSafe.Checks {
+		safeChecks[c.Name] = c
+	}
+	assert.True(t, safeChecks["look_site_cdn"].OK)
+
+	// Upgrade refreshes stale nftables.nft so existing FakeTCP nodes receive SYN rate-limiting.
+	require.NoError(t, os.WriteFile(a.Paths.NFTablesPath(), []byte("# legacy nftables without faketcp syn limit\n"), 0o644))
+	bundleBytes := buildTestBundleTarGz(t, map[string][]byte{
+		"tsubasax-node": []byte("node-v2"),
+		"tsubasa-tun":   []byte("tsubasa-v2"),
+		"LICENSE":       []byte("PolyForm-Noncommercial-1.0.0"),
+		"NOTICE":        []byte("Required Notice"),
+	})
+	bundleSum := sha256.Sum256(bundleBytes)
+	bundleName := "tsubasax-node-tsubasa-noncommercial-v0.3.0-linux-amd64.tar.gz"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/SHA256SUMS":
+			fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(bundleSum[:]), bundleName)
+		case "/" + bundleName:
+			_, _ = w.Write(bundleBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	a.HTTPClient = srv.Client()
+
+	_, err = a.Upgrade(context.Background(), app.UpgradeOptions{
+		Version:        "v0.3.0",
+		ReleaseBaseURL: srv.URL,
+		Arch:           "amd64",
+	})
+	require.NoError(t, err)
+	refreshedNFT, err := os.ReadFile(a.Paths.NFTablesPath())
+	require.NoError(t, err)
+	assert.Contains(t, string(refreshedNFT), "faketcp_syn_limit_v4")
+	assert.Contains(t, string(refreshedNFT), "faketcp_syn_limit_v6")
 }

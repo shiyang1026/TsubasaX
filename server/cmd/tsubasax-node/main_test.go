@@ -109,3 +109,62 @@ func TestCLIInstallDockerModePeersLinkAndDualModeLogging(t *testing.T) {
 	stderr.Reset()
 	assert.Equal(t, 2, runCLI([]string{"nonexistent"}, &stdout, &stderr))
 }
+
+func TestCLIInstallFakeTCPSharedCDNLookSiteGuard(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "etc")
+	stateDir := filepath.Join(dir, "var")
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"install",
+		"--mode", "docker",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--host", "203.0.113.10",
+		"--transport", "faketcp",
+		"--look", "tls",
+		"--sni", "edge.example.com",
+		"--look-site", "104.16.1.1:443",
+		"--dry-run",
+	}, &stdout, &stderr)
+	require.NotEqual(t, 0, code)
+	assert.Contains(t, stderr.String(), "Cloudflare")
+	assert.Contains(t, stderr.String(), "--allow-shared-cdn-look-site")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"install",
+		"--mode", "docker",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--host", "203.0.113.10",
+		"--transport", "faketcp",
+		"--look", "tls",
+		"--sni", "edge.example.com",
+		"--look-site", "104.16.1.1:443",
+		"--allow-shared-cdn-look-site",
+		"--dry-run",
+	}, &stdout, &stderr)
+	require.Equal(t, 0, code, "stderr: %s", stderr.String())
+}
+
+func TestInstallOptsFromEnvFakeTCPAndSharedCDNOverride(t *testing.T) {
+	t.Setenv("TSUBASAX_PUBLIC_HOST", "203.0.113.10")
+	t.Setenv("TSUBASAX_TRANSPORT", "faketcp")
+	t.Setenv("TSUBASAX_LOOK", "tls")
+	t.Setenv("TSUBASAX_SNI", "edge.example.com")
+	t.Setenv("TSUBASAX_LOOK_SITE", "104.16.1.1:443")
+	t.Setenv("TSUBASAX_ALLOW_SHARED_CDN_LOOK_SITE", "true")
+
+	opts, err := installOptsFromEnv()
+	require.NoError(t, err)
+	assert.Equal(t, uint16(0), opts.TCPPort, "faketcp without explicit TSUBASAX_TCP_PORT or domain should default TCPPort to 0")
+	assert.False(t, opts.Obfs)
+	assert.True(t, opts.AllowSharedCDNLookSite)
+
+	t.Setenv("TSUBASAX_ALLOW_SHARED_CDN_LOOK_SITE", "not-a-bool")
+	_, err = installOptsFromEnv()
+	require.Error(t, err)
+}

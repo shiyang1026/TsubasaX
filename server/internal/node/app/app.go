@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -54,6 +55,7 @@ type App struct {
 	SkipBinaryVerify   bool
 	CheckPortAvailable func(ctx context.Context, proto string, port uint16, allowedPID int) error
 	CheckLookSite      func(ctx context.Context, target string) error
+	ResolveLookSiteIPs func(ctx context.Context, host string) ([]netip.Addr, error)
 	CheckFakeTCPCap    func(pid int) (hasCap bool, supported bool, err error)
 }
 
@@ -85,6 +87,7 @@ func New(paths config.Paths, logger *slog.Logger) *App {
 		return netops.CheckPortAvailable(ctx, a.Runner, proto, port, allowedPID)
 	}
 	a.CheckLookSite = defaultCheckLookSite
+	a.ResolveLookSiteIPs = netops.ResolveHostIPs
 	a.CheckFakeTCPCap = defaultCheckFakeTCPCap
 	return a
 }
@@ -122,46 +125,47 @@ func (a *App) peerStore(cfg config.NodeConfig) *peers.Store {
 }
 
 type InstallOptions struct {
-	NodeName              string
-	DeployMode            string
-	PublicHost            string
-	Domain                string
-	SNI                   string
-	UDPPort               uint16
-	UDPPortEnd            uint16
-	TCPPort               uint16
-	HopRange              string
-	TunName               string
-	TunCIDR               string
-	TunCIDR6              string
-	TunMTU                int
-	Obfs                  bool
-	ObfsPrefix            string
-	Transport             string
-	Look                  string
-	LookSite              string
-	CarryListen           string
-	CarryPassword         string
-	ClientToClient        bool
-	NoTailRepair          bool
-	Also                  []string
-	FEC                   bool
-	HARQ                  bool
-	Streams               bool
-	IdleTimeout           string
-	MaxRate               string
-	ACMEEmail             string
-	ACMEChallenge         string
-	ACMEDirectory         string
-	ExternalInterface     string
-	TsubasaBin            string
-	InitialPeerName       string
-	InitialPassword       string
-	PreserveExistingPeers bool
-	SkipSysctl            bool
-	SkipNFTables          bool
-	SkipFirewall          bool
-	DryRun                bool
+	NodeName               string
+	DeployMode             string
+	PublicHost             string
+	Domain                 string
+	SNI                    string
+	UDPPort                uint16
+	UDPPortEnd             uint16
+	TCPPort                uint16
+	HopRange               string
+	TunName                string
+	TunCIDR                string
+	TunCIDR6               string
+	TunMTU                 int
+	Obfs                   bool
+	ObfsPrefix             string
+	Transport              string
+	Look                   string
+	LookSite               string
+	AllowSharedCDNLookSite bool
+	CarryListen            string
+	CarryPassword          string
+	ClientToClient         bool
+	NoTailRepair           bool
+	Also                   []string
+	FEC                    bool
+	HARQ                   bool
+	Streams                bool
+	IdleTimeout            string
+	MaxRate                string
+	ACMEEmail              string
+	ACMEChallenge          string
+	ACMEDirectory          string
+	ExternalInterface      string
+	TsubasaBin             string
+	InitialPeerName        string
+	InitialPassword        string
+	PreserveExistingPeers  bool
+	SkipSysctl             bool
+	SkipNFTables           bool
+	SkipFirewall           bool
+	DryRun                 bool
 }
 
 type InstallResult struct {
@@ -186,6 +190,35 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 	}
 	if err = peers.ValidateName(peerName); err != nil {
 		return InstallResult{}, err
+	}
+
+	if strings.TrimSpace(cfg.LookSite) != "" {
+		if opts.AllowSharedCDNLookSite {
+			a.logger().Warn("shared-CDN look-site safety guard bypassed by operator flag",
+				logging.KeyEvent, "look_site_shared_cdn_override",
+				"transport", cfg.EffectiveWireTransport(),
+				"look_site", cfg.LookSite,
+			)
+		} else {
+			match, rerr := a.checkLookSiteSharedCDN(ctx, cfg)
+			if rerr != nil {
+				return InstallResult{}, fmt.Errorf("resolve look-site %q for shared-CDN safety check: %w (pass --allow-shared-cdn-look-site to override)", cfg.LookSite, rerr)
+			}
+			if match != nil {
+				a.logger().Warn("blocked look-site pointing to shared multi-tenant CDN",
+					logging.KeyEvent, "look_site_shared_cdn_blocked",
+					"transport", cfg.EffectiveWireTransport(),
+					"look_site", cfg.LookSite,
+					"cdn_provider", match.Provider,
+					"resolved_ip", match.Addr.String(),
+					"matched_prefix", match.Prefix.String(),
+				)
+				return InstallResult{}, fmt.Errorf(
+					"look-site %q resolves to %s shared CDN IP %s (%s); under transport=%s, tsubasa-tun forwards unauthenticated TCP/QUIC probes directly to look-site without SNI verification, exposing this node as an open %s reverse proxy (ProxyIP); use a self-hosted static HTTPS site on your own domain with strict SNI rejection, a single-tenant origin, or pass --allow-shared-cdn-look-site if you explicitly accept this risk",
+					cfg.LookSite, match.Provider, match.Addr, match.Prefix, cfg.EffectiveWireTransport(), match.Provider,
+				)
+			}
+		}
 	}
 
 	if opts.DryRun {
@@ -481,6 +514,7 @@ func (a *App) buildInstallConfig(ctx context.Context, opts InstallOptions) (conf
 	}
 	cfg.Look = strings.ToLower(strings.TrimSpace(opts.Look))
 	cfg.LookSite = strings.TrimSpace(opts.LookSite)
+	cfg.AllowSharedCDNLookSite = opts.AllowSharedCDNLookSite
 	cfg.CarryListen = strings.TrimSpace(opts.CarryListen)
 	cfg.CarryPassword = opts.CarryPassword
 	cfg.ClientToClient = opts.ClientToClient
@@ -1225,6 +1259,30 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 	}
 
 	if cfg.DeployMode == config.DeployModeSystemd {
+		p := a.paths()
+		if a.Runner != nil && fileExists(p.NFTablesPath()) {
+			if renderedNFT, rerr := netops.RenderNFTables(cfg); rerr == nil {
+				existingNFT, readErr := os.ReadFile(p.NFTablesPath())
+				if readErr == nil && string(existingNFT) != renderedNFT {
+					_, nftActive := system.SystemctlIsActive(ctx, a.Runner, system.UnitNFTService)
+					hasNFT, herr := netops.HasNFTablesTable(ctx, a.Runner)
+					shouldApplyNFT := nftActive || (herr == nil && hasNFT)
+					if shouldApplyNFT {
+						tx.AddRollback("restore_previous_nftables", func() error {
+							return netops.ApplyNFTables(context.WithoutCancel(ctx), a.Runner, p.NFTablesPath())
+						})
+					}
+					if werr := a.writeManagedFile(p.NFTablesPath(), []byte(renderedNFT), 0o644, tx); werr != nil {
+						return UpgradeResult{}, werr
+					}
+					if shouldApplyNFT {
+						if aerr := netops.ApplyNFTables(ctx, a.Runner, p.NFTablesPath()); aerr != nil {
+							return UpgradeResult{}, fmt.Errorf("apply updated nftables ruleset during upgrade: %w", aerr)
+						}
+					}
+				}
+			}
+		}
 		restartUnits := []string{system.UnitMainService}
 		if fallbackEnabled(cfg) && fileExists(system.UnitPath(a.SystemdDir, system.UnitFallbackService)) {
 			restartUnits = append(restartUnits, system.UnitFallbackService)
@@ -1585,6 +1643,19 @@ func (a *App) appendOrchestrationDoctorChecks(
 		} else {
 			add("look_site", true, fmt.Sprintf("%s reachable", site))
 		}
+		match, rerr := a.checkLookSiteSharedCDN(ctx, cfg)
+		switch {
+		case rerr != nil:
+			// Transient DNS failures during periodic probe/peers-sync doctor runs emit a warning
+			// instead of marking the node down or rolling back peers.toml; install remains fail-closed.
+			add("look_site_cdn", true, fmt.Sprintf("warning: could not resolve %s for shared-CDN check: %v", site, rerr))
+		case match != nil && cfg.AllowSharedCDNLookSite:
+			add("look_site_cdn", true, fmt.Sprintf("warning: %s resolves to %s shared CDN IP %s (%s) (explicitly allowed via --allow-shared-cdn-look-site; ProxyIP abuse risk remains)", site, match.Provider, match.Addr, match.Prefix))
+		case match != nil:
+			add("look_site_cdn", false, fmt.Sprintf("%s resolves to %s shared CDN IP %s (%s); unauthenticated TCP/QUIC probe forwarding can be abused as an open %s reverse proxy (ProxyIP); switch look-site to a self-hosted SNI-locked site or single-tenant origin", site, match.Provider, match.Addr, match.Prefix, match.Provider))
+		default:
+			add("look_site_cdn", true, fmt.Sprintf("%s does not resolve to known shared multi-tenant CDN ranges (Cloudflare)", site))
+		}
 	}
 
 	if carry := strings.TrimSpace(cfg.CarryListen); carry != "" {
@@ -1677,6 +1748,32 @@ func ownersContainPID(owners []netops.PortOwner, pid int) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) checkLookSiteSharedCDN(ctx context.Context, cfg config.NodeConfig) (*netops.SharedCDNMatch, error) {
+	site := strings.TrimSpace(cfg.LookSite)
+	if site == "" {
+		return nil, nil
+	}
+	host, _, err := net.SplitHostPort(site)
+	if err != nil {
+		return nil, err
+	}
+	resolveFn := a.ResolveLookSiteIPs
+	if resolveFn == nil {
+		resolveFn = netops.ResolveHostIPs
+	}
+	addrs, err := resolveFn(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for look-site host %q", host)
+	}
+	if match, ok := netops.FindSharedCDN(addrs); ok {
+		return &match, nil
+	}
+	return nil, nil
 }
 
 func defaultCheckLookSite(ctx context.Context, target string) error {

@@ -184,7 +184,7 @@ func cmdNodes(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&obfsPrefix, "obfs-prefix", "tls", "obfs prefix (tls|none)")
 	fs.StringVar(&transport, "transport", "", "node transport (udp|tcp|auto|faketcp|faketcp-auto)")
 	fs.StringVar(&look, "look", "", "wire look (quic|tls)")
-	fs.StringVar(&lookSite, "look-site", "", "probe forwarding site host:port")
+	fs.StringVar(&lookSite, "look-site", "", "probe forwarding site host:port (avoid Cloudflare/shared multi-tenant CDN domains)")
 	fs.StringVar(&via, "via", "", "relay chain first-hop password")
 	fs.StringVar(&carryListen, "carry-listen", "", "relay chain last-hop UDP listen address")
 	fs.StringVar(&carryPassword, "carry-password", "", "relay chain last-hop password")

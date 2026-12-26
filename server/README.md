@@ -54,6 +54,15 @@ For automatic Let's Encrypt TLS instead of a self-signed certificate with SHA-25
 tsubasax-node install --name "US-Edge" --domain edge.example.com --acme-email ops@example.com
 ```
 
+### `--look-site` & FakeTCP Security Guidance
+
+Default deployments (`--transport udp` with authenticated AnyTLS fallback and no `--look-site`) close unauthenticated connections and do not relay third-party traffic.
+
+When configuring `--look-site` (under `faketcp`, `auto`, or `udp`), upstream `tsubasa-tun` forwards unauthenticated TCP (`sitestack`) or QUIC/UDP (`ProbeRelay`) probes directly to `--look-site` without checking the TLS SNI. Pointing `--look-site` at Cloudflare or another shared multi-tenant CDN domain turns the node into an open reverse proxy (ProxyIP) usable by public scanners for arbitrary tenants on that CDN:
+
+- Use a self-hosted static HTTPS site on your own domain with strict SNI rejection (for example Nginx `ssl_reject_handshake on;` on the default server block), or a single-tenant origin server.
+- Avoid pointing `--look-site` at Cloudflare or other shared multi-tenant CDN domains (such as Fastly or CloudFront). `tsubasax-node install` automatically blocks resolved Cloudflare public edge IPs by default (override only when accepting the risk via `--allow-shared-cdn-look-site` or `TSUBASAX_ALLOW_SHARED_CDN_LOOK_SITE=true`), `tsubasax-node doctor` reports shared-CDN risk via the `look_site_cdn` check, and `table inet tsubasax_node` applies per-source-IP TCP SYN rate limiting on FakeTCP listening ports (refreshed automatically on `tsubasax-node upgrade`).
+
 ### Day-2 Node Operations
 
 All subcommands support `--json`, `--log-level (debug|info|warn|error)`, and `--log-format (auto|json|pretty)`.

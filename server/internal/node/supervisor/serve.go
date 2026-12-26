@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -293,6 +294,32 @@ func Run(ctx context.Context, opts Options) error {
 		close(bgStopCh)
 		bgWG.Wait()
 	}()
+
+	if site := strings.TrimSpace(cfg.LookSite); site != "" {
+		transport := cfg.EffectiveWireTransport()
+		allowOverride := cfg.AllowSharedCDNLookSite
+		bgWG.Go(func() {
+			host, _, serr := net.SplitHostPort(site)
+			if serr != nil {
+				return
+			}
+			addrs, rerr := netops.ResolveHostIPs(sigCtx, host)
+			if rerr != nil {
+				return
+			}
+			if match, ok := netops.FindSharedCDN(addrs); ok {
+				logger.Warn("configured look_site resolves to shared multi-tenant CDN; unauthenticated probes may be abused as an open reverse proxy (ProxyIP)",
+					logging.KeyEvent, "look_site_shared_cdn_warning",
+					"transport", transport,
+					"look_site", site,
+					"cdn_provider", match.Provider,
+					"resolved_ip", match.Addr.String(),
+					"matched_prefix", match.Prefix.String(),
+					"allow_override", allowOverride,
+				)
+			}
+		})
+	}
 
 	if cfg.TLSMode == config.TLSModeACME {
 		fbPauseCh := pauseReqCh
