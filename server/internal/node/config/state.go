@@ -58,6 +58,13 @@ const (
 	FirewallRuleRouteIn   = "route-in"
 	FirewallRuleRouteOut  = "route-out"
 	FirewallRuleInterface = "interface"
+
+	WireTransportUDP     = "udp"
+	WireTransportFakeTCP = "faketcp"
+	WireTransportAuto    = "auto"
+
+	LookQUIC = "quic"
+	LookTLS  = "tls"
 )
 
 type ManagedFirewallRule struct {
@@ -173,6 +180,14 @@ type NodeConfig struct {
 	TunMTU               int                   `json:"tun_mtu"`
 	Obfs                 bool                  `json:"obfs"`
 	ObfsPrefix           string                `json:"obfs_prefix,omitempty"`
+	WireTransport        string                `json:"transport,omitempty"`
+	Look                 string                `json:"look,omitempty"`
+	LookSite             string                `json:"look_site,omitempty"`
+	CarryListen          string                `json:"carry_listen,omitempty"`
+	CarryPassword        string                `json:"carry_password,omitempty"`
+	ClientToClient       bool                  `json:"client_to_client,omitempty"`
+	NoTailRepair         bool                  `json:"no_tail_repair,omitempty"`
+	Also                 []string              `json:"also,omitempty"`
 	FEC                  bool                  `json:"fec"`
 	HARQ                 bool                  `json:"harq"`
 	Streams              bool                  `json:"streams"`
@@ -242,6 +257,61 @@ func (c NodeConfig) UDPPortDisplay() string {
 		return fmt.Sprintf("%d-%d", c.UDPPort, c.UDPPortEnd)
 	}
 	return strconv.Itoa(int(c.UDPPort))
+}
+
+func (c NodeConfig) EffectiveWireTransport() string {
+	if c.WireTransport == "" {
+		return WireTransportUDP
+	}
+	return c.WireTransport
+}
+
+func (c NodeConfig) WireUsesUDP() bool {
+	t := c.EffectiveWireTransport()
+	return t == WireTransportUDP || t == WireTransportAuto
+}
+
+func (c NodeConfig) WireUsesFakeTCP() bool {
+	t := c.EffectiveWireTransport()
+	return t == WireTransportFakeTCP || t == WireTransportAuto
+}
+
+func (c NodeConfig) udpListenContains(port uint16) bool {
+	return port >= c.UDPPort && port <= c.EffectiveUDPPortEnd()
+}
+
+// CarryPorts returns the UDP port range of carry_listen; ok is false when relay
+// chain ingress is disabled.
+func (c NodeConfig) CarryPorts() (first, last uint16, ok bool) {
+	if strings.TrimSpace(c.CarryListen) == "" {
+		return 0, 0, false
+	}
+	_, first, last, err := ParseListenSpec(c.CarryListen)
+	if err != nil {
+		return 0, 0, false
+	}
+	return first, last, true
+}
+
+// LookServerName resolves the SNI advertised by clients under a look: explicit
+// SNI (excluding the self-signed placeholder) takes precedence, followed by Domain,
+// the DNS host of look_site, and finally a non-IP public_host.
+func (c NodeConfig) LookServerName() string {
+	if sni := strings.TrimSpace(c.SNI); sni != "" && sni != DefaultSelfSignedSNI {
+		return sni
+	}
+	if d := strings.TrimSpace(c.Domain); d != "" {
+		return d
+	}
+	if site := strings.TrimSpace(c.LookSite); site != "" {
+		if host, _, err := net.SplitHostPort(site); err == nil && host != "" && net.ParseIP(host) == nil {
+			return host
+		}
+	}
+	if host := strings.TrimSpace(c.PublicHost); host != "" && net.ParseIP(host) == nil {
+		return host
+	}
+	return ""
 }
 
 func (c NodeConfig) EffectiveGoGC() int {
@@ -319,6 +389,9 @@ func (c NodeConfig) Validate() error {
 	default:
 		return fmt.Errorf("unsupported obfs_prefix %q", c.ObfsPrefix)
 	}
+	if err := c.validateOrchestration(); err != nil {
+		return err
+	}
 	idleDur, err := time.ParseDuration(strings.TrimSpace(c.IdleTimeout))
 	if err != nil || idleDur <= 0 {
 		return fmt.Errorf("invalid idle_timeout %q", c.IdleTimeout)
@@ -346,6 +419,172 @@ func (c NodeConfig) Validate() error {
 		return errors.New("tsubasa_bin must not be empty")
 	}
 	return nil
+}
+
+// validateOrchestration enforces the tsubasa-tun v1.312.25 server flag contract
+// (cmd/tsubasa-tun/main.go, relay/config.go) plus the port ownership rules that
+// follow from fake-TCP holding a listening TCP socket on every wire port.
+func (c NodeConfig) validateOrchestration() error {
+	switch c.WireTransport {
+	case "", WireTransportUDP, WireTransportFakeTCP, WireTransportAuto:
+	default:
+		return fmt.Errorf("unsupported transport %q (want udp, faketcp, or auto)", c.WireTransport)
+	}
+	if c.WireUsesFakeTCP() {
+		if c.TCPPort > 0 && c.udpListenContains(c.TCPPort) {
+			return fmt.Errorf("tcp_port %d must not overlap udp listen port(s) %s when transport=%s holds them for fake-TCP", c.TCPPort, c.UDPPortDisplay(), c.EffectiveWireTransport())
+		}
+		if c.TLSMode == TLSModeACME {
+			challengePort := uint16(80)
+			if c.ACMEChallenge == ACMEChallengeTLSALPN01 {
+				challengePort = 443
+			}
+			if c.udpListenContains(challengePort) {
+				return fmt.Errorf("acme %s challenge port %d must not overlap udp listen port(s) %s when transport=%s", c.ACMEChallenge, challengePort, c.UDPPortDisplay(), c.EffectiveWireTransport())
+			}
+		}
+	}
+	if c.HopRange.Enabled() && !c.WireUsesUDP() {
+		return fmt.Errorf("hop_range %s redirects UDP and requires transport udp or auto", c.HopRange)
+	}
+
+	switch c.Look {
+	case "":
+	case LookQUIC:
+		if c.EffectiveWireTransport() == WireTransportFakeTCP {
+			return errors.New("look=quic requires transport udp or auto; over faketcp the look is tls")
+		}
+	case LookTLS:
+		if c.EffectiveWireTransport() != WireTransportFakeTCP {
+			return errors.New("look=tls is for transport=faketcp; over udp or auto the look is quic")
+		}
+	default:
+		return fmt.Errorf("unsupported look %q (want quic or tls)", c.Look)
+	}
+	if c.Look != "" {
+		if c.Obfs {
+			return fmt.Errorf("look=%s takes the obfuscation's place; disable obfs", c.Look)
+		}
+		if c.LookServerName() == "" {
+			return fmt.Errorf("look=%s requires look_site with a DNS host or an explicit sni", c.Look)
+		}
+	}
+	if site := strings.TrimSpace(c.LookSite); site != "" {
+		if err := validateHostPort(site); err != nil {
+			return fmt.Errorf("invalid look_site %q: %w", c.LookSite, err)
+		}
+	}
+
+	if strings.TrimSpace(c.CarryListen) == "" {
+		if c.CarryPassword != "" {
+			return errors.New("carry_password requires carry_listen")
+		}
+	} else {
+		_, first, last, err := ParseListenSpec(c.CarryListen)
+		if err != nil {
+			return fmt.Errorf("invalid carry_listen: %w", err)
+		}
+		if first <= c.EffectiveUDPPortEnd() && last >= c.UDPPort {
+			return fmt.Errorf("carry_listen %s must not overlap udp listen port(s) %s", c.CarryListen, c.UDPPortDisplay())
+		}
+		if c.HopRange.Enabled() && first <= c.HopRange.End && last >= c.HopRange.Start {
+			return fmt.Errorf("carry_listen %s must not overlap hop_range %s", c.CarryListen, c.HopRange)
+		}
+		if c.CarryPassword == "" {
+			return errors.New("carry_listen requires carry_password")
+		}
+		if strings.ContainsAny(c.CarryPassword, "\r\n\x00") || c.CarryPassword != strings.TrimSpace(c.CarryPassword) {
+			return errors.New("carry_password contains invalid characters")
+		}
+	}
+
+	seen := make(map[netip.AddrPort]struct{}, len(c.Also))
+	for _, raw := range c.Also {
+		way, err := ParseAlsoWay(raw)
+		if err != nil {
+			return err
+		}
+		if _, dup := seen[way]; dup {
+			return fmt.Errorf("duplicate also entry %q", raw)
+		}
+		seen[way] = struct{}{}
+	}
+	return nil
+}
+
+// ParseListenSpec parses a tsubasa listen address: HOST:PORT or HOST:FIRST-LAST
+// (HOST may be empty), with at most MaxUDPListenPorts ports as relay.ListenPorts accepts.
+func ParseListenSpec(raw string) (host string, first, last uint16, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return "", 0, 0, fmt.Errorf("listen address %q contains whitespace or control characters", raw)
+	}
+	h, portPart, splitErr := net.SplitHostPort(trimmed)
+	if splitErr != nil {
+		return "", 0, 0, fmt.Errorf("listen address %q: %w", raw, splitErr)
+	}
+	if h != "" && net.ParseIP(h) == nil {
+		return "", 0, 0, fmt.Errorf("listen address %q: host must be an IP address or empty", raw)
+	}
+	startStr, endStr, ranged := strings.Cut(portPart, "-")
+	start, perr := parsePort(startStr)
+	if perr != nil {
+		return "", 0, 0, fmt.Errorf("listen address %q: %w", raw, perr)
+	}
+	end := start
+	if ranged {
+		if end, perr = parsePort(endStr); perr != nil {
+			return "", 0, 0, fmt.Errorf("listen address %q: %w", raw, perr)
+		}
+		if end < start {
+			return "", 0, 0, fmt.Errorf("listen address %q: last port below first", raw)
+		}
+		if count := int(end) - int(start) + 1; count > MaxUDPListenPorts {
+			return "", 0, 0, fmt.Errorf("listen address %q spans %d ports (max %d)", raw, count, MaxUDPListenPorts)
+		}
+	}
+	return h, start, end, nil
+}
+
+// ParseAlsoWay parses one also= entry of a tsubasa:// link: an IP address (the
+// server's own ports) or IP:PORT of something that forwards to it.
+func ParseAlsoWay(raw string) (netip.AddrPort, error) {
+	s := strings.TrimSpace(raw)
+	if addr, err := netip.ParseAddr(s); err == nil && addr.Zone() == "" {
+		return netip.AddrPortFrom(addr.Unmap(), 0), nil
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil && ap.Port() != 0 && ap.Addr().Zone() == "" {
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
+	}
+	return netip.AddrPort{}, fmt.Errorf("invalid also entry %q: want an IP address or IP:PORT", raw)
+}
+
+func parsePort(raw string) (uint16, error) {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 1 || v > 65535 {
+		return 0, fmt.Errorf("invalid port %q", raw)
+	}
+	return uint16(v), nil
+}
+
+func validateHostPort(raw string) error {
+	if strings.ContainsAny(raw, " \t\r\n\x00/@?#") {
+		return errors.New("contains invalid characters")
+	}
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		return err
+	}
+	if host == "" {
+		return errors.New("host must not be empty")
+	}
+	if net.ParseIP(host) == nil {
+		if derr := ValidateDomain(host); derr != nil {
+			return derr
+		}
+	}
+	_, err = parsePort(port)
+	return err
 }
 
 func (c NodeConfig) validateTLS() error {

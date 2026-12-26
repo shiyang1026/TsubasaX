@@ -37,38 +37,47 @@ type Defaults struct {
 }
 
 type NodeSpec struct {
-	ID         string          `yaml:"id"`
-	Name       string          `yaml:"name,omitempty"`
-	Region     string          `yaml:"region,omitempty"`
-	Tags       []string        `yaml:"tags,omitempty"`
-	Enabled    *bool           `yaml:"enabled,omitempty"`
-	PublicHost string          `yaml:"public_host"`
-	UDPPort    uint16          `yaml:"udp_port,omitempty"`
-	UDPPortEnd uint16          `yaml:"udp_port_end,omitempty"`
-	TCPPort    uint16          `yaml:"tcp_port,omitempty"`
-	HopRange   string          `yaml:"hop_range,omitempty"`
-	SNI        string          `yaml:"sni,omitempty"`
-	TLSMode    string          `yaml:"tls_mode,omitempty"`
-	TLSPin     string          `yaml:"tls_pin,omitempty"`
-	Obfs       *bool           `yaml:"obfs,omitempty"`
-	ObfsPrefix string          `yaml:"obfs_prefix,omitempty"`
-	Transport  string          `yaml:"transport,omitempty"`
-	Look       string          `yaml:"look,omitempty"`
-	Via        string          `yaml:"via,omitempty"`
-	TunCIDR    string          `yaml:"tun_cidr,omitempty"`
-	TunCIDR6   string          `yaml:"tun_cidr6,omitempty"`
-	DeployMode string          `yaml:"deploy_mode,omitempty"`
-	SSH        model.SSHConfig `yaml:"ssh,omitempty"`
+	ID               string          `yaml:"id"`
+	Name             string          `yaml:"name,omitempty"`
+	Region           string          `yaml:"region,omitempty"`
+	Tags             []string        `yaml:"tags,omitempty"`
+	Enabled          *bool           `yaml:"enabled,omitempty"`
+	PublicHost       string          `yaml:"public_host"`
+	UDPPort          uint16          `yaml:"udp_port,omitempty"`
+	UDPPortEnd       uint16          `yaml:"udp_port_end,omitempty"`
+	TCPPort          uint16          `yaml:"tcp_port,omitempty"`
+	HopRange         string          `yaml:"hop_range,omitempty"`
+	SNI              string          `yaml:"sni,omitempty"`
+	TLSMode          string          `yaml:"tls_mode,omitempty"`
+	TLSPin           string          `yaml:"tls_pin,omitempty"`
+	Obfs             *bool           `yaml:"obfs,omitempty"`
+	ObfsPrefix       string          `yaml:"obfs_prefix,omitempty"`
+	Transport        string          `yaml:"transport,omitempty"`
+	Look             string          `yaml:"look,omitempty"`
+	LookSite         string          `yaml:"look_site,omitempty"`
+	Via              string          `yaml:"via,omitempty"`
+	CarryListen      string          `yaml:"carry_listen,omitempty"`
+	CarryPassword    string          `yaml:"carry_password,omitempty"`
+	CarryPasswordEnv string          `yaml:"carry_password_env,omitempty"`
+	ClientToClient   bool            `yaml:"client_to_client,omitempty"`
+	NoTailRepair     bool            `yaml:"no_tail_repair,omitempty"`
+	Also             []string        `yaml:"also,omitempty"`
+	TunCIDR          string          `yaml:"tun_cidr,omitempty"`
+	TunCIDR6         string          `yaml:"tun_cidr6,omitempty"`
+	DeployMode       string          `yaml:"deploy_mode,omitempty"`
+	SSH              model.SSHConfig `yaml:"ssh,omitempty"`
 }
 
 type UserSpec struct {
-	Name         string   `yaml:"name"`
-	Password     string   `yaml:"password,omitempty"`
-	PasswordEnv  string   `yaml:"password_env,omitempty"`
-	IPs          []string `yaml:"ips,omitempty"`
-	Enabled      *bool    `yaml:"enabled,omitempty"`
-	RefuseReason string   `yaml:"refuse_reason,omitempty"`
-	NodeTags     []string `yaml:"node_tags,omitempty"`
+	Name              string    `yaml:"name"`
+	Password          string    `yaml:"password,omitempty"`
+	PasswordEnv       string    `yaml:"password_env,omitempty"`
+	IPs               []string  `yaml:"ips,omitempty"`
+	Enabled           *bool     `yaml:"enabled,omitempty"`
+	RefuseReason      string    `yaml:"refuse_reason,omitempty"`
+	NodeTags          []string  `yaml:"node_tags,omitempty"`
+	TrafficQuotaBytes uint64    `yaml:"traffic_quota_bytes,omitempty"`
+	ExpiresAt         time.Time `yaml:"expires_at,omitempty"`
 }
 
 type File struct {
@@ -134,6 +143,15 @@ func Load(inventoryPath, statePath string) (*Loaded, error) {
 		obfs := true
 		if spec.Obfs != nil {
 			obfs = *spec.Obfs
+		} else if strings.TrimSpace(spec.Look) != "" {
+			obfs = false
+		}
+		carryPW := spec.CarryPassword
+		if carryPW == "" && spec.CarryPasswordEnv != "" {
+			if err := model.ValidateEnvVarName(spec.CarryPasswordEnv); err != nil {
+				return nil, fmt.Errorf("inventory node %q carry_password_env: %w", spec.ID, err)
+			}
+			carryPW = os.Getenv(spec.CarryPasswordEnv)
 		}
 		sshCfg := spec.SSH
 		if sshCfg.Host != "" {
@@ -168,28 +186,34 @@ func Load(inventoryPath, statePath string) (*Loaded, error) {
 			pin = localState.NodeTLSPins[spec.ID]
 		}
 		n := model.Node{
-			ID:         spec.ID,
-			Name:       spec.Name,
-			Region:     spec.Region,
-			Tags:       spec.Tags,
-			Enabled:    enabled,
-			PublicHost: spec.PublicHost,
-			UDPPort:    spec.UDPPort,
-			UDPPortEnd: spec.UDPPortEnd,
-			TCPPort:    spec.TCPPort,
-			HopRange:   spec.HopRange,
-			SNI:        spec.SNI,
-			TLSMode:    spec.TLSMode,
-			TLSPin:     pin,
-			Obfs:       obfs,
-			ObfsPrefix: spec.ObfsPrefix,
-			Transport:  spec.Transport,
-			Look:       spec.Look,
-			Via:        spec.Via,
-			TunCIDR:    spec.TunCIDR,
-			TunCIDR6:   spec.TunCIDR6,
-			DeployMode: spec.DeployMode,
-			SSH:        sshCfg,
+			ID:             spec.ID,
+			Name:           spec.Name,
+			Region:         spec.Region,
+			Tags:           spec.Tags,
+			Enabled:        enabled,
+			PublicHost:     spec.PublicHost,
+			UDPPort:        spec.UDPPort,
+			UDPPortEnd:     spec.UDPPortEnd,
+			TCPPort:        spec.TCPPort,
+			HopRange:       spec.HopRange,
+			SNI:            spec.SNI,
+			TLSMode:        spec.TLSMode,
+			TLSPin:         pin,
+			Obfs:           obfs,
+			ObfsPrefix:     spec.ObfsPrefix,
+			Transport:      spec.Transport,
+			Look:           spec.Look,
+			LookSite:       spec.LookSite,
+			Via:            spec.Via,
+			CarryListen:    spec.CarryListen,
+			CarryPassword:  carryPW,
+			ClientToClient: spec.ClientToClient,
+			NoTailRepair:   spec.NoTailRepair,
+			Also:           spec.Also,
+			TunCIDR:        spec.TunCIDR,
+			TunCIDR6:       spec.TunCIDR6,
+			DeployMode:     spec.DeployMode,
+			SSH:            sshCfg,
 		}
 		if err := n.NormalizeAndValidate(); err != nil {
 			return nil, fmt.Errorf("inventory node %q: %w", spec.ID, err)
@@ -212,12 +236,14 @@ func Load(inventoryPath, statePath string) (*Loaded, error) {
 			stateDirty = true
 		}
 		u := model.User{
-			Name:         spec.Name,
-			Password:     pw,
-			IPs:          spec.IPs,
-			Enabled:      enabled,
-			RefuseReason: spec.RefuseReason,
-			NodeTags:     spec.NodeTags,
+			Name:              spec.Name,
+			Password:          pw,
+			IPs:               spec.IPs,
+			Enabled:           enabled,
+			RefuseReason:      spec.RefuseReason,
+			NodeTags:          spec.NodeTags,
+			TrafficQuotaBytes: spec.TrafficQuotaBytes,
+			ExpiresAt:         spec.ExpiresAt.UTC(),
 		}
 		if err := u.NormalizeAndValidate(); err != nil {
 			return nil, fmt.Errorf("inventory user %q: %w", spec.Name, err)
@@ -375,6 +401,7 @@ func (r *Runner) Apply(ctx context.Context, inv *Loaded, opts ApplyOptions) (mod
 		NoReload:          opts.NoReload,
 		RollbackOnFailure: rollback,
 		EnsureInstalled:   opts.EnsureInstalled,
+		SyncNodeConfig:    true,
 	}, commitFn)
 }
 

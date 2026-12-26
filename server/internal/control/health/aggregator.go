@@ -36,9 +36,10 @@ type SSHNodeProber interface {
 }
 
 type DefaultProber struct {
-	SSH     SSHNodeProber
-	Timeout time.Duration
-	Now     func() time.Time
+	SSH         SSHNodeProber
+	Timeout     time.Duration
+	Now         func() time.Time
+	OnNodeUsage func(nodeID string, samples []model.NodeUserUsageSample)
 }
 
 func (p *DefaultProber) now() time.Time {
@@ -83,6 +84,18 @@ func (p *DefaultProber) probeSSH(ctx context.Context, node model.Node) model.Nod
 		h.Status = model.HealthUnhealthy
 		h.Error = err.Error()
 		return h
+	}
+	if p.OnNodeUsage != nil && len(res.UserUsage) > 0 {
+		samples := make([]model.NodeUserUsageSample, 0, len(res.UserUsage))
+		for _, u := range res.UserUsage {
+			samples = append(samples, model.NodeUserUsageSample{
+				Name:            u.Name,
+				BytesFromClient: u.BytesFromClient,
+				BytesToClient:   u.BytesToClient,
+				Since:           u.Since,
+			})
+		}
+		p.OnNodeUsage(node.ID, samples)
 	}
 
 	h.Status = model.HealthHealthy

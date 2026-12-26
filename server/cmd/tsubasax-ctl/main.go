@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
 	"github.com/shiyang1026/TsubasaX/server/internal/control/client"
@@ -135,28 +136,37 @@ func cmdNodes(args []string, stdout, stderr io.Writer) int {
 	registerAPIFlags(fs, &af)
 
 	var (
-		id         string
-		name       string
-		region     string
-		tags       string
-		publicHost string
-		udpPort    uint
-		udpPortEnd uint
-		tcpPort    uint
-		hopRange   string
-		sni        string
-		tlsMode    string
-		tlsPin     string
-		obfs       bool
-		obfsPrefix string
-		sshHost    string
-		sshPort    uint
-		sshUser    string
-		sshKey     string
-		sshKnown   string
-		sshHostKey string
-		sshSudo    bool
-		deployMode string
+		id             string
+		name           string
+		region         string
+		tags           string
+		publicHost     string
+		udpPort        uint
+		udpPortEnd     uint
+		tcpPort        uint
+		hopRange       string
+		sni            string
+		tlsMode        string
+		tlsPin         string
+		obfs           bool
+		obfsPrefix     string
+		transport      string
+		look           string
+		lookSite       string
+		via            string
+		carryListen    string
+		carryPassword  string
+		clientToClient bool
+		tailRepair     bool
+		also           string
+		sshHost        string
+		sshPort        uint
+		sshUser        string
+		sshKey         string
+		sshKnown       string
+		sshHostKey     string
+		sshSudo        bool
+		deployMode     string
 	)
 	fs.StringVar(&id, "id", "", "node id")
 	fs.StringVar(&name, "name", "", "node display name")
@@ -172,6 +182,15 @@ func cmdNodes(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&tlsPin, "tls-pin", "", "TLS SHA-256 certificate pin")
 	fs.BoolVar(&obfs, "obfs", true, "enable obfs")
 	fs.StringVar(&obfsPrefix, "obfs-prefix", "tls", "obfs prefix (tls|none)")
+	fs.StringVar(&transport, "transport", "", "node transport (udp|tcp|auto|faketcp|faketcp-auto)")
+	fs.StringVar(&look, "look", "", "wire look (quic|tls)")
+	fs.StringVar(&lookSite, "look-site", "", "probe forwarding site host:port")
+	fs.StringVar(&via, "via", "", "relay chain first-hop password")
+	fs.StringVar(&carryListen, "carry-listen", "", "relay chain last-hop UDP listen address")
+	fs.StringVar(&carryPassword, "carry-password", "", "relay chain last-hop password")
+	fs.BoolVar(&clientToClient, "client-to-client", false, "allow tunnel clients to reach each other")
+	fs.BoolVar(&tailRepair, "tail-repair", true, "send proactive FEC tail repairs behind streams")
+	fs.StringVar(&also, "also", "", "comma-separated additional entry IP or IP:PORT addresses")
 	fs.StringVar(&sshHost, "ssh-host", "", "SSH management host")
 	fs.UintVar(&sshPort, "ssh-port", 22, "SSH port")
 	fs.StringVar(&sshUser, "ssh-user", "root", "SSH user")
@@ -183,6 +202,29 @@ func cmdNodes(args []string, stdout, stderr io.Writer) int {
 
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
+	}
+	obfsExplicit := false
+	tcpPortExplicit := false
+	tlsModeExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "obfs":
+			obfsExplicit = true
+		case "tcp-port":
+			tcpPortExplicit = true
+		case "tls-mode":
+			tlsModeExplicit = true
+		}
+	})
+	if strings.TrimSpace(look) != "" && !obfsExplicit {
+		obfs = false
+	}
+	normTransport := strings.ToLower(strings.TrimSpace(transport))
+	if !tcpPortExplicit && (normTransport == "faketcp" || normTransport == "faketcp-auto") {
+		tcpPort = 0
+		if !tlsModeExplicit {
+			tlsMode = "none"
+		}
 	}
 	cli, logger, err := newAPIClient(af, stderr)
 	if err != nil {
@@ -215,22 +257,31 @@ func cmdNodes(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		n := model.Node{
-			ID:         id,
-			Name:       name,
-			Region:     region,
-			Tags:       splitCSV(tags),
-			Enabled:    true,
-			PublicHost: publicHost,
-			UDPPort:    uint16(udpPort),
-			UDPPortEnd: uint16(udpPortEnd),
-			TCPPort:    uint16(tcpPort),
-			HopRange:   hopRange,
-			SNI:        sni,
-			TLSMode:    tlsMode,
-			TLSPin:     tlsPin,
-			Obfs:       obfs,
-			ObfsPrefix: obfsPrefix,
-			DeployMode: deployMode,
+			ID:             id,
+			Name:           name,
+			Region:         region,
+			Tags:           splitCSV(tags),
+			Enabled:        true,
+			PublicHost:     publicHost,
+			UDPPort:        uint16(udpPort),
+			UDPPortEnd:     uint16(udpPortEnd),
+			TCPPort:        uint16(tcpPort),
+			HopRange:       hopRange,
+			SNI:            sni,
+			TLSMode:        tlsMode,
+			TLSPin:         tlsPin,
+			Obfs:           obfs,
+			ObfsPrefix:     obfsPrefix,
+			Transport:      transport,
+			Look:           look,
+			LookSite:       lookSite,
+			Via:            via,
+			CarryListen:    carryListen,
+			CarryPassword:  carryPassword,
+			ClientToClient: clientToClient,
+			NoTailRepair:   !tailRepair,
+			Also:           splitCSV(also),
+			DeployMode:     deployMode,
 			SSH: model.SSHConfig{
 				Host:           sshHost,
 				Port:           uint16(sshPort),
@@ -295,17 +346,21 @@ func cmdUsers(args []string, stdout, stderr io.Writer) int {
 	registerAPIFlags(fs, &af)
 
 	var (
-		nodeTags  string
-		ips       string
-		reason    string
-		noSync    bool
-		transport string
+		nodeTags   string
+		ips        string
+		reason     string
+		noSync     bool
+		transport  string
+		quotaBytes uint64
+		expiresAt  string
 	)
 	fs.StringVar(&nodeTags, "tags", "", "comma-separated authorized node tags")
 	fs.StringVar(&ips, "ips", "", "comma-separated explicit peer IPs")
 	fs.StringVar(&reason, "reason", "disabled", "refuse reason when disabling user")
 	fs.BoolVar(&noSync, "no-sync", false, "rotate password in control plane without syncing nodes")
 	fs.StringVar(&transport, "transport", "", "transport override for links")
+	fs.Uint64Var(&quotaBytes, "quota-bytes", 0, "optional traffic quota in bytes (0 = unlimited)")
+	fs.StringVar(&expiresAt, "expires-at", "", "optional user expiry time in RFC3339 format")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -336,10 +391,21 @@ func cmdUsers(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "Usage: tsubasax-ctl users add [flags] <name>")
 			return 2
 		}
+		var parsedExp time.Time
+		if strings.TrimSpace(expiresAt) != "" {
+			var perr error
+			parsedExp, perr = time.Parse(time.RFC3339, strings.TrimSpace(expiresAt))
+			if perr != nil {
+				fmt.Fprintf(stderr, "invalid --expires-at (expected RFC3339): %v\n", perr)
+				return 2
+			}
+		}
 		created, cerr := cli.CreateUser(ctx, service.CreateUserRequest{
-			Name:     fs.Arg(0),
-			IPs:      splitCSV(ips),
-			NodeTags: splitCSV(nodeTags),
+			Name:              fs.Arg(0),
+			IPs:               splitCSV(ips),
+			NodeTags:          splitCSV(nodeTags),
+			TrafficQuotaBytes: quotaBytes,
+			ExpiresAt:         parsedExp,
 		})
 		if cerr != nil {
 			logger.Error("create user failed", logging.KeyEvent, "user_create_failed", logging.KeyErr, cerr)

@@ -23,13 +23,14 @@ import (
 )
 
 type Options struct {
-	Store          store.Store
-	Syncer         *syncer.Syncer
-	Health         *health.Aggregator
-	Sessions       *auth.SessionManager
-	BootstrapToken string
-	Logger         *slog.Logger
-	Now            func() time.Time
+	Store                       store.Store
+	Syncer                      *syncer.Syncer
+	Health                      *health.Aggregator
+	Sessions                    *auth.SessionManager
+	BootstrapToken              string
+	DisableSubscriptionUserInfo bool
+	Logger                      *slog.Logger
+	Now                         func() time.Time
 }
 
 type subCacheKey struct {
@@ -40,14 +41,15 @@ type subCacheKey struct {
 const maxSubCacheEntries = 1024
 
 type Service struct {
-	store         store.Store
-	viewStore     store.ViewStore
-	syncer        *syncer.Syncer
-	health        *health.Aggregator
-	sessions      *auth.SessionManager
-	bootstrapHash string
-	logger        *slog.Logger
-	now           func() time.Time
+	store              store.Store
+	viewStore          store.ViewStore
+	syncer             *syncer.Syncer
+	health             *health.Aggregator
+	sessions           *auth.SessionManager
+	bootstrapHash      string
+	disableSubUserInfo bool
+	logger             *slog.Logger
+	now                func() time.Time
 
 	syncMu sync.Mutex
 	ready  atomic.Bool
@@ -83,12 +85,13 @@ func New(opts Options) (*Service, error) {
 	}
 
 	svc := &Service{
-		store:    opts.Store,
-		syncer:   syn,
-		health:   agg,
-		sessions: sess,
-		logger:   logger,
-		now:      nowFn,
+		store:              opts.Store,
+		syncer:             syn,
+		health:             agg,
+		sessions:           sess,
+		disableSubUserInfo: opts.DisableSubscriptionUserInfo,
+		logger:             logger,
+		now:                nowFn,
 	}
 	if vs, ok := opts.Store.(store.ViewStore); ok {
 		svc.viewStore = vs
@@ -264,6 +267,9 @@ func (s *Service) UpdateNode(id string, updated model.Node) (model.NodeView, err
 		if updated.Via == "" {
 			updated.Via = prev.Via
 		}
+		if updated.CarryListen != "" && updated.CarryPassword == "" {
+			updated.CarryPassword = prev.CarryPassword
+		}
 		if !updated.SSH.Configured() && prev.SSH.Configured() {
 			updated.SSH = prev.SSH
 		} else if updated.SSH.Configured() && updated.SSH.Host == prev.SSH.Host {
@@ -301,6 +307,7 @@ func (s *Service) DeleteNode(id string) error {
 			return fmt.Errorf("%w: node %q", model.ErrNotFound, id)
 		}
 		st.Nodes = slices.Delete(st.Nodes, idx, idx+1)
+		delete(st.TrafficCursors, id)
 		return nil
 	})
 	if err != nil {
@@ -339,12 +346,14 @@ func (s *Service) GetUser(name string) (model.UserView, error) {
 }
 
 type CreateUserRequest struct {
-	Name         string   `json:"name"`
-	Password     string   `json:"password,omitempty"`
-	IPs          []string `json:"ips,omitempty"`
-	Enabled      *bool    `json:"enabled,omitempty"`
-	RefuseReason string   `json:"refuse_reason,omitempty"`
-	NodeTags     []string `json:"node_tags,omitempty"`
+	Name              string    `json:"name"`
+	Password          string    `json:"password,omitempty"`
+	IPs               []string  `json:"ips,omitempty"`
+	Enabled           *bool     `json:"enabled,omitempty"`
+	RefuseReason      string    `json:"refuse_reason,omitempty"`
+	NodeTags          []string  `json:"node_tags,omitempty"`
+	TrafficQuotaBytes uint64    `json:"traffic_quota_bytes,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at,omitzero"`
 }
 
 func (s *Service) CreateUser(req CreateUserRequest) (model.UserView, error) {
@@ -361,15 +370,21 @@ func (s *Service) CreateUser(req CreateUserRequest) (model.UserView, error) {
 		enabled = *req.Enabled
 	}
 	now := s.now().UTC()
+	var expiresAt time.Time
+	if !req.ExpiresAt.IsZero() {
+		expiresAt = req.ExpiresAt.UTC()
+	}
 	u := model.User{
-		Name:         req.Name,
-		Password:     pw,
-		IPs:          req.IPs,
-		Enabled:      enabled,
-		RefuseReason: req.RefuseReason,
-		NodeTags:     req.NodeTags,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		Name:              req.Name,
+		Password:          pw,
+		IPs:               req.IPs,
+		Enabled:           enabled,
+		RefuseReason:      req.RefuseReason,
+		NodeTags:          req.NodeTags,
+		TrafficQuotaBytes: req.TrafficQuotaBytes,
+		ExpiresAt:         expiresAt,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	if err := u.NormalizeAndValidate(); err != nil {
 		return model.UserView{}, err
@@ -392,12 +407,16 @@ func (s *Service) CreateUser(req CreateUserRequest) (model.UserView, error) {
 }
 
 type UpdateUserRequest struct {
-	IPs          []string `json:"ips,omitempty"`
-	Enabled      *bool    `json:"enabled,omitempty"`
-	RefuseReason *string  `json:"refuse_reason,omitempty"`
-	NodeTags     []string `json:"node_tags,omitempty"`
-	HasIPs       bool     `json:"-"`
-	HasNodeTags  bool     `json:"-"`
+	IPs               []string   `json:"ips,omitempty"`
+	Enabled           *bool      `json:"enabled,omitempty"`
+	RefuseReason      *string    `json:"refuse_reason,omitempty"`
+	NodeTags          []string   `json:"node_tags,omitempty"`
+	TrafficQuotaBytes *uint64    `json:"traffic_quota_bytes,omitempty"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	ClearExpiresAt    bool       `json:"-"`
+	ResetTraffic      bool       `json:"reset_traffic,omitempty"`
+	HasIPs            bool       `json:"-"`
+	HasNodeTags       bool       `json:"-"`
 }
 
 func (s *Service) UpdateUser(name string, req UpdateUserRequest) (model.UserView, error) {
@@ -423,6 +442,22 @@ func (s *Service) UpdateUser(name string, req UpdateUserRequest) (model.UserView
 		}
 		if req.HasNodeTags {
 			u.NodeTags = req.NodeTags
+		}
+		if req.TrafficQuotaBytes != nil {
+			u.TrafficQuotaBytes = *req.TrafficQuotaBytes
+		}
+		if req.ClearExpiresAt {
+			u.ExpiresAt = time.Time{}
+		} else if req.ExpiresAt != nil {
+			if req.ExpiresAt.IsZero() {
+				u.ExpiresAt = time.Time{}
+			} else {
+				u.ExpiresAt = req.ExpiresAt.UTC()
+			}
+		}
+		if req.ResetTraffic {
+			u.TrafficUpload = 0
+			u.TrafficDownload = 0
 		}
 		u.UpdatedAt = now
 		if err := u.NormalizeAndValidate(); err != nil {
@@ -450,6 +485,9 @@ func (s *Service) DeleteUser(name string) error {
 		st.SubTokens = slices.DeleteFunc(st.SubTokens, func(t model.SubToken) bool {
 			return t.UserName == name
 		})
+		for _, perUser := range st.TrafficCursors {
+			delete(perUser, name)
+		}
 		return nil
 	})
 	if err != nil {
@@ -659,6 +697,8 @@ type SyncRequest struct {
 	NodeIDs           []string `json:"node_ids,omitempty"`
 	DryRun            bool     `json:"dry_run,omitempty"`
 	NoReload          bool     `json:"no_reload,omitempty"`
+	EnsureInstalled   bool     `json:"ensure_installed,omitempty"`
+	SyncNodeConfig    *bool    `json:"sync_node_config,omitempty"`
 	RollbackOnFailure *bool    `json:"rollback_on_failure,omitempty"`
 	Concurrency       int      `json:"concurrency,omitempty"`
 }
@@ -672,7 +712,15 @@ func (s *Service) SyncFleet(ctx context.Context, actorTokenID string, req SyncRe
 	if req.RollbackOnFailure != nil {
 		rollback = *req.RollbackOnFailure
 	}
+	syncNodeConfig := true
+	if req.SyncNodeConfig != nil {
+		syncNodeConfig = *req.SyncNodeConfig
+	}
 
+	var (
+		usageMu        sync.Mutex
+		collectedUsage = make(map[string][]model.NodeUserUsageSample)
+	)
 	rec, err := s.syncer.SyncFleet(ctx, snap.Nodes, snap.Users, syncer.SyncOptions{
 		Action:            "sync",
 		ActorTokenID:      actorTokenID,
@@ -681,10 +729,20 @@ func (s *Service) SyncFleet(ctx context.Context, actorTokenID string, req SyncRe
 		DryRun:            req.DryRun,
 		NoReload:          req.NoReload,
 		RollbackOnFailure: rollback,
+		EnsureInstalled:   req.EnsureInstalled,
+		SyncNodeConfig:    syncNodeConfig,
+		OnNodeUsage: func(nodeID string, samples []model.NodeUserUsageSample) {
+			if len(samples) == 0 {
+				return
+			}
+			usageMu.Lock()
+			collectedUsage[nodeID] = slices.Clone(samples)
+			usageMu.Unlock()
+		},
 	})
 	if !req.DryRun {
 		s.health.RecordSyncResult(rec.Status)
-		_ = s.recordSyncMetadata(rec)
+		_ = s.recordSyncMetadataAndUsage(rec, collectedUsage)
 	}
 	s.logger.Info("fleet sync completed",
 		logging.KeyEvent, "fleet_sync_completed",
@@ -696,10 +754,67 @@ func (s *Service) SyncFleet(ctx context.Context, actorTokenID string, req SyncRe
 }
 
 func (s *Service) recordSyncMetadata(rec model.SyncRecord) error {
+	return s.recordSyncMetadataAndUsage(rec, nil)
+}
+
+func (s *Service) recordSyncMetadataAndUsage(rec model.SyncRecord, usageByNode map[string][]model.NodeUserUsageSample) error {
+	now := s.now().UTC()
 	return s.store.Mutate(func(st *model.State) error {
 		applySyncRecordLocked(st, rec)
+		for nodeID, samples := range usageByNode {
+			st.ApplyNodeUsage(nodeID, samples, now)
+		}
 		return nil
 	})
+}
+
+// RecordNodeUsage aggregates incremental byte counters observed from a single node's
+// GET /v1/users endpoint. Persists state only when counters or cursors actually change.
+func (s *Service) RecordNodeUsage(nodeID string, samples []model.NodeUserUsageSample) (bool, error) {
+	if nodeID == "" || len(samples) == 0 {
+		return false, nil
+	}
+	v := s.view()
+	if !hasUsageDelta(v.State, nodeID, samples) {
+		return false, nil
+	}
+	now := s.now().UTC()
+	updated := false
+	err := s.store.Mutate(func(st *model.State) error {
+		if st.ApplyNodeUsage(nodeID, samples, now) {
+			updated = true
+		}
+		return nil
+	})
+	return updated, err
+}
+
+func hasUsageDelta(st model.State, nodeID string, samples []model.NodeUserUsageSample) bool {
+	knownUsers := make(map[string]struct{}, len(st.Users))
+	for _, u := range st.Users {
+		knownUsers[u.Name] = struct{}{}
+	}
+	nodeCursors := st.TrafficCursors[nodeID]
+	for _, sample := range samples {
+		if _, ok := knownUsers[sample.Name]; !ok {
+			continue
+		}
+		prev, existed := nodeCursors[sample.Name]
+		if !existed {
+			return true
+		}
+		sinceUTC := sample.Since.UTC()
+		if sample.Since.IsZero() {
+			sinceUTC = time.Time{}
+		}
+		if !prev.Since.IsZero() && !sinceUTC.IsZero() && !sinceUTC.Equal(prev.Since) {
+			return true
+		}
+		if sample.BytesFromClient != prev.UploadBytes || sample.BytesToClient != prev.DownloadBytes {
+			return true
+		}
+	}
+	return false
 }
 
 func applySyncRecordLocked(st *model.State, rec model.SyncRecord) {
@@ -966,6 +1081,7 @@ func (s *Service) ResolveSubscription(rawToken string, asBase64 bool) (sub.Rende
 		NodeTags:          t.NodeTags,
 		TransportOverride: t.TransportOverride,
 		Base64:            asBase64,
+		DisableUserInfo:   s.disableSubUserInfo,
 	})
 	if err != nil {
 		return sub.RenderedSubscription{}, t.ID, err

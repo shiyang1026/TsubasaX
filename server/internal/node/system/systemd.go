@@ -23,6 +23,7 @@ type MainUnitOptions struct {
 	ServerTOMLPath string
 	GoGC           int
 	GoMemLimit     string
+	EnableFakeTCP  bool
 }
 
 type FallbackUnitOptions struct {
@@ -61,9 +62,13 @@ func RenderMainService(opts MainUnitOptions) string {
 	b.WriteString("RuntimeDirectory=tsubasax-node\n")
 	b.WriteString("RuntimeDirectoryMode=0750\n\n")
 
+	caps := "CAP_NET_ADMIN CAP_NET_BIND_SERVICE"
+	if opts.EnableFakeTCP {
+		caps += " CAP_NET_RAW"
+	}
 	b.WriteString("# Least-privilege sandboxing: tsubasax-node manages sysctl and nftables separately.\n")
-	b.WriteString("AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE\n")
-	b.WriteString("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE\n")
+	fmt.Fprintf(&b, "AmbientCapabilities=%s\n", caps)
+	fmt.Fprintf(&b, "CapabilityBoundingSet=%s\n", caps)
 	b.WriteString("DevicePolicy=closed\n")
 	b.WriteString("DeviceAllow=/dev/net/tun rw\n")
 	b.WriteString("NoNewPrivileges=yes\n")

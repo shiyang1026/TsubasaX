@@ -102,6 +102,96 @@ func TestNodeConfigRejectsInvalidFields(t *testing.T) {
 			name:   "relative control socket rejected",
 			mutate: func(c *config.NodeConfig) { c.ControlSocket = "run/control.sock" },
 		},
+		{
+			name:   "invalid wire transport",
+			mutate: func(c *config.NodeConfig) { c.WireTransport = "quic" },
+		},
+		{
+			name: "faketcp overlaps tcp fallback port",
+			mutate: func(c *config.NodeConfig) {
+				c.WireTransport = config.WireTransportFakeTCP
+				c.UDPPort = 443
+				c.TCPPort = 443
+			},
+		},
+		{
+			name: "faketcp with hop range rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.WireTransport = config.WireTransportFakeTCP
+				c.TCPPort = 0
+				c.TLSMode = config.TLSModeNone
+				c.HopRange = config.HopRange{Start: 20000, End: 21000}
+			},
+		},
+		{
+			name: "look tls on udp transport rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.WireTransport = config.WireTransportUDP
+				c.Obfs = false
+				c.Look = config.LookTLS
+				c.SNI = "www.example.com"
+			},
+		},
+		{
+			name: "look quic on faketcp transport rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.WireTransport = config.WireTransportFakeTCP
+				c.TCPPort = 0
+				c.TLSMode = config.TLSModeNone
+				c.Obfs = false
+				c.Look = config.LookQUIC
+				c.SNI = "www.example.com"
+			},
+		},
+		{
+			name: "look combined with obfs rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.Obfs = true
+				c.Look = config.LookQUIC
+				c.SNI = "www.example.com"
+			},
+		},
+		{
+			name: "look without sni or dns look_site rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.Obfs = false
+				c.Look = config.LookQUIC
+				c.LookSite = "198.51.100.1:443"
+			},
+		},
+		{
+			name: "carry_listen without carry_password rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.CarryListen = ":16000"
+			},
+		},
+		{
+			name: "carry_password without carry_listen rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.CarryPassword = "chain-secret"
+			},
+		},
+		{
+			name: "carry_listen overlapping udp listen range rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.UDPPort = 15300
+				c.UDPPortEnd = 15310
+				c.CarryListen = ":15308-15312"
+				c.CarryPassword = "chain-secret"
+			},
+		},
+		{
+			name: "invalid also domain entry rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.Also = []string{"edge.example.com"}
+			},
+		},
+		{
+			name: "duplicate also entries rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.Also = []string{"2001:db8::1", "2001:0db8::1"}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -130,14 +220,18 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 
 	assert.Contains(t, rendered, `mode = "server"`)
 	assert.Contains(t, rendered, `listen = ":443"`)
+	assert.Contains(t, rendered, `transport = "udp"`)
 	assert.Contains(t, rendered, `tun-addr = "10.9.0.1/24,fd09::1/64"`)
 	assert.Contains(t, rendered, `gateway = false`)
 	assert.Contains(t, rendered, `streams = true`)
+	assert.Contains(t, rendered, `tail-repair = true`)
 	assert.Contains(t, rendered, `fec = true`)
 	assert.Contains(t, rendered, `harq = true`)
 	assert.Contains(t, rendered, `obfs = true`)
 	assert.Contains(t, rendered, `obfs-prefix = "tls"`)
 	assert.Contains(t, rendered, `multi = true`)
+	assert.NotContains(t, rendered, `client-to-client`)
+	assert.NotContains(t, rendered, `carry-listen`)
 	assert.NotContains(t, rendered, `tcp-listen`)
 	assert.NotContains(t, rendered, `tcp-cert`)
 	assert.NotContains(t, rendered, `tcp-key`)
@@ -152,6 +246,33 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 	renderedRange, err := config.RenderServerTOML(cfg, paths)
 	require.NoError(t, err)
 	assert.Contains(t, renderedRange, `listen = ":15300-15315"`)
+
+	// Anti-censorship, relay carry, client-to-client, and tail-repair=false fields.
+	adv := config.DefaultNodeConfig()
+	adv.PublicHost = "203.0.113.10"
+	adv.UDPPort = 443
+	adv.TCPPort = 0
+	adv.TLSMode = config.TLSModeNone
+	adv.WireTransport = config.WireTransportAuto
+	adv.Obfs = false
+	adv.Look = config.LookQUIC
+	adv.LookSite = "www.cloudflare.com:443"
+	adv.CarryListen = ":16000-16003"
+	adv.CarryPassword = `chain"secret\pw`
+	adv.ClientToClient = true
+	adv.NoTailRepair = true
+
+	renderedAdv, err := config.RenderServerTOML(adv, paths)
+	require.NoError(t, err)
+	assert.Contains(t, renderedAdv, `transport = "auto"`)
+	assert.Contains(t, renderedAdv, `look = "quic"`)
+	assert.Contains(t, renderedAdv, `look-site = "www.cloudflare.com:443"`)
+	assert.Contains(t, renderedAdv, `carry-listen = ":16000-16003"`)
+	assert.Contains(t, renderedAdv, `carry-password = "chain\"secret\\pw"`)
+	assert.Contains(t, renderedAdv, `client-to-client = true`)
+	assert.Contains(t, renderedAdv, `tail-repair = false`)
+	assert.Contains(t, renderedAdv, `obfs = false`)
+	assert.NotContains(t, renderedAdv, `obfs-prefix`)
 }
 
 func TestParseHopRange(t *testing.T) {

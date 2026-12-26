@@ -18,6 +18,7 @@ import (
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
 	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
 	"github.com/shiyang1026/TsubasaX/server/internal/control/sshops"
+	nodeapp "github.com/shiyang1026/TsubasaX/server/internal/node/app"
 	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
@@ -38,9 +39,14 @@ type singleSessionOperator interface {
 		ctx context.Context,
 		node model.Node,
 		ensureInstalled bool,
+		syncNodeConfig bool,
 		reload bool,
 		buildFn func(snap sshops.NodeSnapshot) ([]byte, error),
 	) (prevSnapshot []byte, hadPrev bool, err error)
+}
+
+type usageFetcherOperator interface {
+	FetchUserUsage(ctx context.Context, node model.Node) ([]nodeapp.ControlUserUsage, error)
 }
 
 type SyncOptions struct {
@@ -54,6 +60,8 @@ type SyncOptions struct {
 	NoReload          bool
 	RollbackOnFailure bool
 	EnsureInstalled   bool
+	SyncNodeConfig    bool
+	OnNodeUsage       func(nodeID string, samples []model.NodeUserUsageSample)
 }
 
 type Syncer struct {
@@ -109,6 +117,13 @@ func BuildNodePeers(node model.Node, users []model.User, existing []peers.Peer, 
 	}
 	if len(matched) > peers.MaxPeers {
 		return nil, nil, "", fmt.Errorf("%w: node %q has %d matched users (max %d)", model.ErrPeerLimit, node.ID, len(matched), peers.MaxPeers)
+	}
+	if node.CarryPassword != "" {
+		for _, u := range matched {
+			if u.Password == node.CarryPassword {
+				return nil, nil, "", fmt.Errorf("%w: node %q carry_password must not match user %q password", model.ErrConflict, node.ID, u.Name)
+			}
+		}
 	}
 
 	existingByName := make(map[string]peers.Peer, len(existing))
@@ -269,6 +284,22 @@ func (s *Syncer) SyncFleetWithCommit(
 	sem := make(chan struct{}, concurrency)
 
 	singleSessOp, hasSingleSess := s.Operator.(singleSessionOperator)
+	usageOp, hasUsageOp := s.Operator.(usageFetcherOperator)
+	emitUsage := func(nodeID string, raw []nodeapp.ControlUserUsage) {
+		if opts.OnNodeUsage == nil || len(raw) == 0 {
+			return
+		}
+		samples := make([]model.NodeUserUsageSample, 0, len(raw))
+		for _, u := range raw {
+			samples = append(samples, model.NodeUserUsageSample{
+				Name:            u.Name,
+				BytesFromClient: u.BytesFromClient,
+				BytesToClient:   u.BytesToClient,
+				Since:           u.Since,
+			})
+		}
+		opts.OnNodeUsage(nodeID, samples)
+	}
 
 	var wg sync.WaitGroup
 	for i, n := range targets {
@@ -320,8 +351,10 @@ func (s *Syncer) SyncFleetWithCommit(
 					nCtx,
 					n,
 					opts.EnsureInstalled,
+					opts.SyncNodeConfig,
 					!opts.NoReload,
 					func(snap sshops.NodeSnapshot) ([]byte, error) {
+						emitUsage(n.ID, snap.UserUsage)
 						tunCIDR := n.EffectiveTunCIDR()
 						tunCIDR6 := n.TunCIDR6
 						if snap.HasNodeConfig && snap.NodeConfig.TunCIDR != "" {
@@ -357,6 +390,23 @@ func (s *Syncer) SyncFleetWithCommit(
 					res.DurationMS = time.Since(nodeStart).Milliseconds()
 					results[i] = res
 					return
+				}
+				if len(snap.UserUsage) > 0 {
+					emitUsage(n.ID, snap.UserUsage)
+				} else if hasUsageOp && opts.OnNodeUsage != nil {
+					if usage, uerr := usageOp.FetchUserUsage(nCtx, n); uerr == nil && len(usage) > 0 {
+						emitUsage(n.ID, usage)
+					}
+				}
+				if !opts.EnsureInstalled && opts.SyncNodeConfig && snap.HasNodeConfig && !sshops.NodeConfigMatchesDesired(n, snap.NodeConfig) {
+					installedCfg, _, ierr := s.Operator.EnsureNodeInstalled(nCtx, n)
+					if ierr != nil {
+						res.Error = ierr.Error()
+						res.DurationMS = time.Since(nodeStart).Milliseconds()
+						results[i] = res
+						return
+					}
+					snap.NodeConfig = installedCfg
 				}
 				if snap.HasNodeConfig && snap.NodeConfig.TunCIDR != "" {
 					tunCIDR = snap.NodeConfig.TunCIDR

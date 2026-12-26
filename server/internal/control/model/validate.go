@@ -334,6 +334,36 @@ func (n *Node) NormalizeAndValidate() error {
 	if n.Via != "" && (n.Transport == "tcp" || n.Transport == "auto") {
 		return fmt.Errorf("%w: via relay chain is incompatible with transport %q", ErrInvalidInput, n.Transport)
 	}
+	wireTransport := n.EffectiveWireTransport()
+	udpEnd := max(n.UDPPort, n.UDPPortEnd)
+	if wireTransport == nodeconfig.WireTransportFakeTCP || wireTransport == nodeconfig.WireTransportAuto {
+		if n.TCPPort > 0 && n.TCPPort >= n.UDPPort && n.TCPPort <= udpEnd {
+			return fmt.Errorf("%w: tcp_port %d overlaps udp listen port(s) %d-%d when transport=%s", ErrInvalidInput, n.TCPPort, n.UDPPort, udpEnd, n.Transport)
+		}
+	}
+	if n.HopRange != "" && n.HopRange != "off" && wireTransport == nodeconfig.WireTransportFakeTCP {
+		return fmt.Errorf("%w: hop_range %s requires UDP transport", ErrInvalidInput, n.HopRange)
+	}
+
+	n.LookSite = strings.TrimSpace(n.LookSite)
+	if n.LookSite != "" {
+		if strings.ContainsAny(n.LookSite, " \t\r\n\x00/@?#") {
+			return fmt.Errorf("%w: invalid look_site %q", ErrInvalidInput, n.LookSite)
+		}
+		host, portStr, splitErr := net.SplitHostPort(n.LookSite)
+		if splitErr != nil || host == "" || portStr == "" {
+			return fmt.Errorf("%w: invalid look_site %q (expected host:port)", ErrInvalidInput, n.LookSite)
+		}
+		if net.ParseIP(host) == nil {
+			if err := nodeconfig.ValidateDomain(host); err != nil {
+				return fmt.Errorf("%w: look_site host: %w", ErrInvalidInput, err)
+			}
+		}
+		if _, _, _, perr := nodeconfig.ParseListenSpec(":" + portStr); perr != nil {
+			return fmt.Errorf("%w: invalid look_site port %q", ErrInvalidInput, portStr)
+		}
+	}
+
 	n.Look = strings.ToLower(strings.TrimSpace(n.Look))
 	switch n.Look {
 	case "", "quic", "tls":
@@ -342,11 +372,16 @@ func (n *Node) NormalizeAndValidate() error {
 	}
 	if n.Look != "" {
 		effectiveSNI := n.SNI
+		if effectiveSNI == "" && n.LookSite != "" {
+			if host, _, herr := net.SplitHostPort(n.LookSite); herr == nil && host != "" && net.ParseIP(host) == nil {
+				effectiveSNI = host
+			}
+		}
 		if effectiveSNI == "" && net.ParseIP(n.PublicHost) == nil {
 			effectiveSNI = n.PublicHost
 		}
 		if effectiveSNI == "" {
-			return fmt.Errorf("%w: look=%s requires sni", ErrInvalidInput, n.Look)
+			return fmt.Errorf("%w: look=%s requires sni or look_site with a DNS host", ErrInvalidInput, n.Look)
 		}
 		if n.Obfs {
 			return fmt.Errorf("%w: look=%s cannot be combined with obfs", ErrInvalidInput, n.Look)
@@ -365,6 +400,70 @@ func (n *Node) NormalizeAndValidate() error {
 		if err := ValidateLookTransport(n.Look, effTransport); err != nil {
 			return err
 		}
+	}
+
+	n.CarryListen = strings.TrimSpace(n.CarryListen)
+	if n.CarryListen == "" {
+		if n.CarryPassword != "" {
+			return fmt.Errorf("%w: carry_password requires carry_listen", ErrInvalidInput)
+		}
+	} else {
+		_, first, last, cerr := nodeconfig.ParseListenSpec(n.CarryListen)
+		if cerr != nil {
+			return fmt.Errorf("%w: carry_listen: %w", ErrInvalidInput, cerr)
+		}
+		if first <= udpEnd && last >= n.UDPPort {
+			return fmt.Errorf("%w: carry_listen %s overlaps udp listen port(s) %d-%d", ErrInvalidInput, n.CarryListen, n.UDPPort, udpEnd)
+		}
+		if n.HopRange != "" && n.HopRange != "off" {
+			if hr, herr := nodeconfig.ParseHopRange(n.HopRange); herr == nil && hr.Enabled() && first <= hr.End && last >= hr.Start {
+				return fmt.Errorf("%w: carry_listen %s overlaps hop_range %s", ErrInvalidInput, n.CarryListen, hr)
+			}
+		}
+		if n.CarryPassword == "" {
+			return fmt.Errorf("%w: carry_listen requires carry_password", ErrInvalidInput)
+		}
+		if strings.ContainsAny(n.CarryPassword, "\r\n\x00") || n.CarryPassword != strings.TrimSpace(n.CarryPassword) {
+			return fmt.Errorf("%w: carry_password contains invalid characters", ErrInvalidInput)
+		}
+	}
+
+	if len(n.Also) > 0 {
+		if n.Via != "" {
+			return fmt.Errorf("%w: also is incompatible with via relay chain", ErrInvalidInput)
+		}
+		effTransport := n.Transport
+		if effTransport == "" {
+			if n.TCPPort > 0 && n.TCPPort == n.UDPPort {
+				effTransport = "auto"
+			} else {
+				effTransport = "udp"
+			}
+		}
+		if effTransport != "udp" && effTransport != "faketcp-auto" {
+			return fmt.Errorf("%w: also is incompatible with transport %q", ErrInvalidInput, effTransport)
+		}
+		seen := make(map[netip.AddrPort]struct{}, len(n.Also))
+		normalized := make([]string, 0, len(n.Also))
+		for _, raw := range n.Also {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			way, aerr := nodeconfig.ParseAlsoWay(raw)
+			if aerr != nil {
+				return fmt.Errorf("%w: %w", ErrInvalidInput, aerr)
+			}
+			if _, dup := seen[way]; dup {
+				return fmt.Errorf("%w: duplicate also entry %q", ErrInvalidInput, raw)
+			}
+			seen[way] = struct{}{}
+			if way.Port() == 0 {
+				normalized = append(normalized, way.Addr().String())
+			} else {
+				normalized = append(normalized, way.String())
+			}
+		}
+		n.Also = normalized
 	}
 
 	n.TunCIDR = strings.TrimSpace(n.TunCIDR)

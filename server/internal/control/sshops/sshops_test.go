@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
+	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
 
@@ -192,6 +194,10 @@ type fakeSession struct {
 	supportHotReload bool
 	failReloadExit1  bool
 	supportProbe     bool
+	supportUsage     bool
+	usageResponse    []byte
+	installResponse  []byte
+	installStdin     []byte
 	commands         []string
 	stdinWrites      [][]byte
 }
@@ -223,6 +229,14 @@ func (f *fakeSession) Run(_ context.Context, command string, stdin []byte) (Exec
 		f.stdinWrites = append(f.stdinWrites, bytes.Clone(stdin))
 		f.files["/etc/tsubasax-node/peers.toml"] = bytes.Clone(stdin)
 		return ExecResult{}, nil
+	case strings.Contains(command, "'install'"):
+		f.installStdin = bytes.Clone(stdin)
+		return ExecResult{Stdout: bytes.Clone(f.installResponse)}, nil
+	case strings.Contains(command, "'usage'"):
+		if f.supportUsage {
+			return ExecResult{Stdout: bytes.Clone(f.usageResponse)}, nil
+		}
+		return ExecResult{ExitCode: 2, Stderr: []byte(`unknown command "usage"`)}, errors.New("exit 2")
 	case strings.Contains(command, "'reload'"):
 		if f.failReloadExit1 {
 			return ExecResult{ExitCode: 1, Stderr: []byte("reload tsubasax-node.service: failed")}, errors.New("exit 1")
@@ -454,4 +468,156 @@ func TestSyncPeersAtomicSystemdReloadFailureDoesNotDoubleRestartAndDockerHotRelo
 	joined := strings.Join(dockFS.commands, "\n")
 	require.Contains(t, joined, "'docker' 'exec' 'tsubasax-node-jp' '/usr/local/bin/tsubasax-node' 'reload'")
 	require.NotContains(t, joined, "'docker' 'restart'")
+}
+
+func TestEnsureNodeInstalledPushesV312FieldsChecksAntiDowngradeAndReconcilesDrift(t *testing.T) {
+	node := model.Node{
+		ID:             "jp-adv",
+		Name:           "JP-Adv",
+		PublicHost:     "203.0.113.40",
+		UDPPort:        443,
+		TCPPort:        0,
+		TLSMode:        nodeconfig.TLSModeNone,
+		Obfs:           false,
+		Transport:      "faketcp-auto",
+		Look:           "quic",
+		LookSite:       "www.cloudflare.com:443",
+		CarryListen:    ":16000-16002",
+		CarryPassword:  "carry-super-secret",
+		ClientToClient: true,
+		NoTailRepair:   true,
+		Also:           []string{"2001:db8::1"},
+		SSH:            model.SSHConfig{Host: "203.0.113.40"},
+	}
+
+	appliedCfg := nodeconfig.DefaultNodeConfig()
+	appliedCfg.NodeName = node.Name
+	appliedCfg.PublicHost = node.PublicHost
+	appliedCfg.UDPPort = 443
+	appliedCfg.TCPPort = 0
+	appliedCfg.TLSMode = nodeconfig.TLSModeNone
+	appliedCfg.Obfs = false
+	appliedCfg.WireTransport = nodeconfig.WireTransportAuto
+	appliedCfg.Look = nodeconfig.LookQUIC
+	appliedCfg.LookSite = node.LookSite
+	appliedCfg.CarryListen = node.CarryListen
+	appliedCfg.CarryPassword = node.CarryPassword
+	appliedCfg.ClientToClient = true
+	appliedCfg.NoTailRepair = true
+	appliedCfg.Also = []string{"2001:db8::1"}
+
+	installOut, err := json.Marshal(map[string]any{"config": appliedCfg})
+	require.NoError(t, err)
+
+	t.Run("fresh install passes all v312 flags and streams carry_password via stdin only", func(t *testing.T) {
+		fs := &fakeSession{
+			files:           map[string][]byte{},
+			installResponse: installOut,
+		}
+		op := NewOperator(fakeDialer{sess: fs})
+		cfg, installed, err := op.EnsureNodeInstalled(context.Background(), node)
+		require.NoError(t, err)
+		require.True(t, installed)
+		require.Equal(t, nodeconfig.WireTransportAuto, cfg.WireTransport)
+
+		joined := strings.Join(fs.commands, "\n")
+		require.Contains(t, joined, "'--transport' 'auto'")
+		require.Contains(t, joined, "'--look' 'quic'")
+		require.Contains(t, joined, "'--look-site' 'www.cloudflare.com:443'")
+		require.Contains(t, joined, "'--carry-listen' ':16000-16002'")
+		require.Contains(t, joined, "'--carry-password-stdin'")
+		require.Contains(t, joined, "'--client-to-client=true'")
+		require.Contains(t, joined, "'--tail-repair=false'")
+		require.Contains(t, joined, "'--also' '2001:db8::1'")
+		require.NotContains(t, joined, "'--preserve-peers'")
+		require.NotContains(t, joined, "carry-super-secret", "carry_password must never appear in remote command argv")
+		require.Equal(t, "carry-super-secret\n", string(fs.installStdin))
+	})
+
+	t.Run("matching remote node.json is a no-op", func(t *testing.T) {
+		nodeJSON, err := json.Marshal(appliedCfg)
+		require.NoError(t, err)
+		fs := &fakeSession{
+			files: map[string][]byte{"/etc/tsubasax-node/node.json": nodeJSON},
+		}
+		op := NewOperator(fakeDialer{sess: fs})
+		_, installed, err := op.EnsureNodeInstalled(context.Background(), node)
+		require.NoError(t, err)
+		require.False(t, installed)
+		require.NotContains(t, strings.Join(fs.commands, "\n"), "'install'")
+	})
+
+	t.Run("drifted remote node.json triggers reinstall with --preserve-peers", func(t *testing.T) {
+		drifted := appliedCfg
+		drifted.WireTransport = nodeconfig.WireTransportUDP
+		drifted.LookSite = ""
+		nodeJSON, err := json.Marshal(drifted)
+		require.NoError(t, err)
+		fs := &fakeSession{
+			files:           map[string][]byte{"/etc/tsubasax-node/node.json": nodeJSON},
+			installResponse: installOut,
+		}
+		op := NewOperator(fakeDialer{sess: fs})
+		_, installed, err := op.EnsureNodeInstalled(context.Background(), node)
+		require.NoError(t, err)
+		require.True(t, installed)
+		require.Contains(t, strings.Join(fs.commands, "\n"), "'--preserve-peers'")
+	})
+
+	t.Run("anti-downgrade guard fails when remote install drops requested fields", func(t *testing.T) {
+		downgraded := appliedCfg
+		downgraded.WireTransport = nodeconfig.WireTransportUDP
+		downgraded.Look = ""
+		badOut, err := json.Marshal(map[string]any{"config": downgraded})
+		require.NoError(t, err)
+		fs := &fakeSession{
+			files:           map[string][]byte{},
+			installResponse: badOut,
+		}
+		op := NewOperator(fakeDialer{sess: fs})
+		_, _, err = op.EnsureNodeInstalled(context.Background(), node)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "anti-downgrade")
+		require.Contains(t, err.Error(), "transport")
+		require.Contains(t, err.Error(), "look")
+	})
+
+	t.Run("NodeConfigDiff detects cleared sni, tls_mode, tun_cidr, and tun_cidr6 drift", func(t *testing.T) {
+		cleared := appliedCfg
+		cleared.SNI = "stale.example.com"
+		cleared.TLSMode = nodeconfig.TLSModeSelfSigned
+		cleared.TunCIDR = "10.99.0.1/24"
+		cleared.TunCIDR6 = "fd09::1/64"
+
+		diff := NodeConfigDiff(node, cleared)
+		joined := strings.Join(diff, ",")
+		require.Contains(t, joined, "sni(")
+		require.Contains(t, joined, "tls_mode(")
+		require.Contains(t, joined, "tun_cidr(")
+		require.Contains(t, joined, "tun_cidr6(")
+	})
+}
+
+func TestFetchUserUsageOverSSHAndLegacyFallback(t *testing.T) {
+	node := model.Node{
+		ID:         "n-usage",
+		DeployMode: "systemd",
+		SSH:        model.SSHConfig{Host: "203.0.113.55"},
+	}
+
+	fs := &fakeSession{
+		supportUsage:  true,
+		usageResponse: []byte(`[{"name":"alice","sessions":1,"flows":3,"bytes_from_client":2048,"bytes_to_client":8192,"since":"2026-12-26T05:00:00Z"}]`),
+	}
+	op := NewOperator(fakeDialer{sess: fs})
+	got, err := op.FetchUserUsage(context.Background(), node)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "alice", got[0].Name)
+	require.Equal(t, uint64(2048), got[0].BytesFromClient)
+	require.Equal(t, uint64(8192), got[0].BytesToClient)
+
+	legacyOp := NewOperator(fakeDialer{sess: &fakeSession{supportUsage: false}})
+	_, err = legacyOp.FetchUserUsage(context.Background(), node)
+	require.ErrorIs(t, err, ErrUsageUnsupported)
 }

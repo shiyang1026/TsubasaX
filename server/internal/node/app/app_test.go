@@ -1092,3 +1092,206 @@ func TestCertRenewTLSALPN01RetriesFallbackStartInDeferOnStartFailure(t *testing.
 	assert.Equal(t, int32(2), runner.startAttempts.Load(), "defer must retry starting fallback service when initial start fails")
 	assert.Nil(t, runner.secondCtxErr.Load())
 }
+
+func TestInstallAndDoctorV312Orchestration(t *testing.T) {
+	// Start a local TCP listener to act as a reachable look_site.
+	lookLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lookLn.Close() }()
+	go func() {
+		for {
+			c, aerr := lookLn.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	runner := &fakeRunner{ufwActive: true}
+	a, tsBin := newTestApp(t, runner)
+	a.CheckFakeTCPCap = func(_ int) (bool, bool, error) { return true, true, nil }
+
+	res, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:        "JP-Auto",
+		DeployMode:      config.DeployModeSystemd,
+		PublicHost:      "203.0.113.50",
+		UDPPort:         443,
+		TCPPort:         0,
+		Obfs:            false,
+		Transport:       config.WireTransportAuto,
+		Look:            config.LookQUIC,
+		LookSite:        lookLn.Addr().String(),
+		SNI:             "www.example.com",
+		CarryListen:     ":16000-16002",
+		CarryPassword:   "carry-chain-secret",
+		ClientToClient:  true,
+		NoTailRepair:    true,
+		Also:            []string{"2001:db8::1"},
+		FEC:             true,
+		HARQ:            true,
+		Streams:         true,
+		TsubasaBin:      tsBin,
+		InitialPassword: "user-initial-secret",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "faketcp-auto", res.ShareLink.Transport)
+	assert.Contains(t, res.ShareLink.URI, "look=quic")
+	assert.Contains(t, res.ShareLink.URI, "also=2001%3Adb8%3A%3A1")
+
+	serverTOML, err := os.ReadFile(a.Paths.ServerTOMLPath())
+	require.NoError(t, err)
+	assert.Contains(t, string(serverTOML), `transport = "auto"`)
+	assert.Contains(t, string(serverTOML), `look = "quic"`)
+	assert.Contains(t, string(serverTOML), `carry-listen = ":16000-16002"`)
+	assert.Contains(t, string(serverTOML), `carry-password = "carry-chain-secret"`)
+	assert.Contains(t, string(serverTOML), `client-to-client = true`)
+	assert.Contains(t, string(serverTOML), `tail-repair = false`)
+
+	unitBytes, err := os.ReadFile(system.UnitPath(a.SystemdDir, system.UnitMainService))
+	require.NoError(t, err)
+	assert.Contains(t, string(unitBytes), "CAP_NET_RAW")
+
+	// UFW opened both 443/udp and 443/tcp plus 16000:16002/udp.
+	joinedCalls := strings.Join(runner.calls, "\n")
+	assert.Contains(t, joinedCalls, "ufw allow 443/udp comment tsubasax-node")
+	assert.Contains(t, joinedCalls, "ufw allow 443/tcp comment tsubasax-node")
+	assert.Contains(t, joinedCalls, "ufw allow 16000:16002/udp comment tsubasax-node")
+
+	// Doctor checks look_site, carry_listen, and faketcp.
+	// Note fakeRunner returns empty stdout for `ss`, so carry_listen fails unless ss is absent or reports a listener.
+	doc := a.Doctor(context.Background())
+	checks := make(map[string]app.DoctorCheck, len(doc.Checks))
+	for _, c := range doc.Checks {
+		checks[c.Name] = c
+	}
+	assert.True(t, checks["look_site"].OK, "look_site should be reachable: %+v", checks["look_site"])
+	assert.True(t, checks["faketcp"].OK, "faketcp should be ready: %+v", checks["faketcp"])
+	assert.False(t, checks["carry_listen"].OK, "carry_listen should fail when ss shows no listener")
+
+	// Missing CAP_NET_RAW causes faketcp check to fail.
+	a.CheckFakeTCPCap = func(_ int) (bool, bool, error) { return false, true, nil }
+	docNoCap := a.Doctor(context.Background())
+	for _, c := range docNoCap.Checks {
+		if c.Name == "faketcp" {
+			assert.False(t, c.OK)
+			assert.Contains(t, c.Detail, "CAP_NET_RAW")
+		}
+	}
+
+	// Unreachable look_site fails doctor.
+	a.CheckFakeTCPCap = func(_ int) (bool, bool, error) { return true, true, nil }
+	a.CheckLookSite = func(_ context.Context, _ string) error { return errors.New("connection refused") }
+	docBadLook := a.Doctor(context.Background())
+	for _, c := range docBadLook.Checks {
+		if c.Name == "look_site" {
+			assert.False(t, c.OK)
+			assert.Contains(t, c.Detail, "unreachable")
+		}
+	}
+
+	// Reinstall with PreserveExistingPeers must keep existing peers untouched and reject carry_password collision.
+	_, err = a.Install(context.Background(), app.InstallOptions{
+		NodeName:              "JP-Auto",
+		DeployMode:            config.DeployModeSystemd,
+		PublicHost:            "203.0.113.50",
+		UDPPort:               443,
+		TCPPort:               0,
+		Obfs:                  false,
+		Transport:             config.WireTransportAuto,
+		Look:                  config.LookQUIC,
+		LookSite:              lookLn.Addr().String(),
+		SNI:                   "www.example.com",
+		CarryListen:           ":16000-16002",
+		CarryPassword:         "user-initial-secret",
+		TsubasaBin:            tsBin,
+		PreserveExistingPeers: true,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "carry_password must not match peer")
+
+	// Switching from auto+carry_listen back to udp without carry_listen closes obsolete managed firewall rules.
+	runner.ufwAdded = "ufw allow 443/udp comment 'tsubasax-node'\nufw allow 443/tcp comment 'tsubasax-node'\nufw allow 16000:16002/udp comment 'tsubasax-node'\nufw route allow in on tsub0 comment 'tsubasax-node'\nufw route allow out on tsub0 comment 'tsubasax-node'\n"
+	runner.calls = nil
+	_, err = a.Install(context.Background(), app.InstallOptions{
+		NodeName:              "JP-UDP",
+		DeployMode:            config.DeployModeSystemd,
+		PublicHost:            "203.0.113.50",
+		UDPPort:               443,
+		TCPPort:               0,
+		Obfs:                  true,
+		ObfsPrefix:            "tls",
+		Transport:             config.WireTransportUDP,
+		FEC:                   true,
+		HARQ:                  true,
+		Streams:               true,
+		TsubasaBin:            tsBin,
+		PreserveExistingPeers: true,
+	})
+	require.NoError(t, err)
+	reinstallCalls := strings.Join(runner.calls, "\n")
+	assert.Contains(t, reinstallCalls, "ufw --force delete allow 443/tcp")
+	assert.Contains(t, reinstallCalls, "ufw --force delete allow 16000:16002/udp")
+}
+
+func TestUsersUsageAndProbeReadLocalControlSocket(t *testing.T) {
+	runner := &fakeRunner{svcActive: true, nftActive: true}
+	a, tsBin := newTestApp(t, runner)
+
+	sockPath := filepath.Join(t.TempDir(), "control.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Skipf("unix domain sockets unsupported in this environment: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	since := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/users", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"name":              "alice",
+				"sessions":          2,
+				"flows":             5,
+				"bytes_from_client": 123456,
+				"bytes_to_client":   654321,
+				"since":             since.Format(time.RFC3339),
+			},
+		})
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	cfg := config.DefaultNodeConfig()
+	cfg.DeployMode = config.DeployModeSystemd
+	cfg.PublicHost = "203.0.113.10"
+	cfg.TCPPort = 0
+	cfg.TLSMode = config.TLSModeNone
+	cfg.ControlSocket = sockPath
+	cfg.TsubasaBin = tsBin
+	cfg.CreatedAt = since
+	cfg.UpdatedAt = since
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+
+	usage, err := a.UsersUsage(context.Background())
+	require.NoError(t, err)
+	require.Len(t, usage, 1)
+	assert.Equal(t, "alice", usage[0].Name)
+	assert.Equal(t, 2, usage[0].Sessions)
+	assert.Equal(t, 5, usage[0].Flows)
+	assert.Equal(t, uint64(123456), usage[0].BytesFromClient)
+	assert.Equal(t, uint64(654321), usage[0].BytesToClient)
+	assert.True(t, usage[0].Since.Equal(since))
+
+	probe := a.Probe(context.Background())
+	require.Len(t, probe.UserUsage, 1)
+	assert.Equal(t, uint64(654321), probe.UserUsage[0].BytesToClient)
+
+	// Missing control socket returns an error on UsersUsage without failing Probe.
+	cfg.ControlSocket = filepath.Join(t.TempDir(), "missing.sock")
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+	_, err = a.UsersUsage(context.Background())
+	require.Error(t, err)
+}

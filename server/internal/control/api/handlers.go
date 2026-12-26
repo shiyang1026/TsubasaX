@@ -82,6 +82,9 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("ETag", rendered.ETag)
+	if rendered.UserInfoHeader != "" {
+		w.Header().Set("Subscription-Userinfo", rendered.UserInfoHeader)
+	}
 
 	if etagMatches(r.Header.Get("If-None-Match"), rendered.ETag) {
 		s.svc.HealthAggregator().RecordSubscriptionRequest(http.StatusNotModified)
@@ -298,6 +301,32 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			}
 			req.NodeTags = tags
 			req.HasNodeTags = true
+		case "traffic_quota_bytes":
+			var quota uint64
+			if err := json.Unmarshal(v, &quota); err != nil {
+				writeAPIError(w, http.StatusBadRequest, "invalid traffic_quota_bytes field")
+				return
+			}
+			req.TrafficQuotaBytes = &quota
+		case "expires_at":
+			trimmed := strings.TrimSpace(string(v))
+			if trimmed == "null" || trimmed == `""` {
+				req.ClearExpiresAt = true
+			} else {
+				var ts time.Time
+				if err := json.Unmarshal(v, &ts); err != nil {
+					writeAPIError(w, http.StatusBadRequest, "invalid expires_at field")
+					return
+				}
+				req.ExpiresAt = &ts
+			}
+		case "reset_traffic":
+			var reset bool
+			if err := json.Unmarshal(v, &reset); err != nil {
+				writeAPIError(w, http.StatusBadRequest, "invalid reset_traffic field")
+				return
+			}
+			req.ResetTraffic = reset
 		default:
 			writeAPIError(w, http.StatusBadRequest, "unknown field "+k)
 			return

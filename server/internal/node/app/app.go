@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,6 +53,8 @@ type App struct {
 	RestartVerifyDelay time.Duration
 	SkipBinaryVerify   bool
 	CheckPortAvailable func(ctx context.Context, proto string, port uint16, allowedPID int) error
+	CheckLookSite      func(ctx context.Context, target string) error
+	CheckFakeTCPCap    func(pid int) (hasCap bool, supported bool, err error)
 }
 
 func New(paths config.Paths, logger *slog.Logger) *App {
@@ -80,6 +84,8 @@ func New(paths config.Paths, logger *slog.Logger) *App {
 	a.CheckPortAvailable = func(ctx context.Context, proto string, port uint16, allowedPID int) error {
 		return netops.CheckPortAvailable(ctx, a.Runner, proto, port, allowedPID)
 	}
+	a.CheckLookSite = defaultCheckLookSite
+	a.CheckFakeTCPCap = defaultCheckFakeTCPCap
 	return a
 }
 
@@ -116,37 +122,46 @@ func (a *App) peerStore(cfg config.NodeConfig) *peers.Store {
 }
 
 type InstallOptions struct {
-	NodeName          string
-	DeployMode        string
-	PublicHost        string
-	Domain            string
-	SNI               string
-	UDPPort           uint16
-	UDPPortEnd        uint16
-	TCPPort           uint16
-	HopRange          string
-	TunName           string
-	TunCIDR           string
-	TunCIDR6          string
-	TunMTU            int
-	Obfs              bool
-	ObfsPrefix        string
-	FEC               bool
-	HARQ              bool
-	Streams           bool
-	IdleTimeout       string
-	MaxRate           string
-	ACMEEmail         string
-	ACMEChallenge     string
-	ACMEDirectory     string
-	ExternalInterface string
-	TsubasaBin        string
-	InitialPeerName   string
-	InitialPassword   string
-	SkipSysctl        bool
-	SkipNFTables      bool
-	SkipFirewall      bool
-	DryRun            bool
+	NodeName              string
+	DeployMode            string
+	PublicHost            string
+	Domain                string
+	SNI                   string
+	UDPPort               uint16
+	UDPPortEnd            uint16
+	TCPPort               uint16
+	HopRange              string
+	TunName               string
+	TunCIDR               string
+	TunCIDR6              string
+	TunMTU                int
+	Obfs                  bool
+	ObfsPrefix            string
+	Transport             string
+	Look                  string
+	LookSite              string
+	CarryListen           string
+	CarryPassword         string
+	ClientToClient        bool
+	NoTailRepair          bool
+	Also                  []string
+	FEC                   bool
+	HARQ                  bool
+	Streams               bool
+	IdleTimeout           string
+	MaxRate               string
+	ACMEEmail             string
+	ACMEChallenge         string
+	ACMEDirectory         string
+	ExternalInterface     string
+	TsubasaBin            string
+	InitialPeerName       string
+	InitialPassword       string
+	PreserveExistingPeers bool
+	SkipSysctl            bool
+	SkipNFTables          bool
+	SkipFirewall          bool
+	DryRun                bool
 }
 
 type InstallResult struct {
@@ -192,6 +207,9 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 	prevCfg, prevCfgErr := config.Load(p.NodeJSONPath())
 	var inheritedFirewallRules []config.ManagedFirewallRule
 	if prevCfgErr == nil {
+		if !prevCfg.CreatedAt.IsZero() {
+			cfg.CreatedAt = prevCfg.CreatedAt
+		}
 		if opts.SkipFirewall {
 			// Preserve existing firewall ownership records when reinstalling with --skip-firewall.
 			cfg.FirewallBackend = prevCfg.FirewallBackend
@@ -210,8 +228,9 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 	)
 	if cfg.DeployMode == config.DeployModeSystemd {
 		var (
-			udpAllowedPID int
-			tcpAllowedPID int
+			udpAllowedPID       int
+			tcpAllowedPID       int
+			fallbackStoppingPID int
 		)
 		if a.Runner != nil {
 			_, wasActive = system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
@@ -225,12 +244,15 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 			}
 			if fbWasActive {
 				tcpAllowedPID = system.SystemctlMainPID(ctx, a.Runner, system.UnitFallbackService)
+				if !fallbackEnabled(cfg) {
+					fallbackStoppingPID = tcpAllowedPID
+				}
 			} else if wasActive {
 				// Allow upgrading from legacy pre-v312 installs where tsubasa-tun held the TCP port.
 				tcpAllowedPID = udpAllowedPID
 			}
 		}
-		if err = a.preflightInstallPorts(ctx, cfg, udpAllowedPID, tcpAllowedPID); err != nil {
+		if err = a.preflightInstallPorts(ctx, cfg, udpAllowedPID, tcpAllowedPID, fallbackStoppingPID); err != nil {
 			return InstallResult{}, err
 		}
 	}
@@ -306,9 +328,18 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 
 	// Step 3: Initialize or preserve peers.toml and ensure initial peer exists.
 	store := a.peerStore(cfg)
-	initialPeer, err := a.ensureInitialPeer(store, p, peerName, opts.InitialPassword, tx)
+	initialPeer, err := a.ensureInitialPeer(store, p, peerName, opts.InitialPassword, opts.PreserveExistingPeers, tx)
 	if err != nil {
 		return InstallResult{}, err
+	}
+	if cfg.CarryPassword != "" {
+		if list, lerr := store.List(); lerr == nil {
+			for _, peer := range list {
+				if peer.Password == cfg.CarryPassword {
+					return InstallResult{}, fmt.Errorf("carry_password must not match peer %q password", peer.Name)
+				}
+			}
+		}
 	}
 
 	// Step 4: Render and atomically write server.toml, nftables.nft, and node.json.
@@ -408,7 +439,7 @@ func (a *App) buildInstallConfig(ctx context.Context, opts InstallOptions) (conf
 	}
 	if opts.SNI != "" {
 		cfg.SNI = strings.TrimSpace(opts.SNI)
-	} else if cfg.SNI == "" {
+	} else if cfg.SNI == "" && cfg.TLSMode != config.TLSModeNone {
 		cfg.SNI = cfg.EffectiveSNI()
 	}
 	if opts.UDPPort > 0 {
@@ -420,6 +451,9 @@ func (a *App) buildInstallConfig(ctx context.Context, opts InstallOptions) (conf
 	cfg.TCPPort = opts.TCPPort
 	if cfg.TCPPort == 0 && cfg.Domain == "" {
 		cfg.TLSMode = config.TLSModeNone
+		if opts.SNI == "" {
+			cfg.SNI = ""
+		}
 	}
 	if opts.HopRange != "" {
 		hr, err := config.ParseHopRange(opts.HopRange)
@@ -441,6 +475,24 @@ func (a *App) buildInstallConfig(ctx context.Context, opts InstallOptions) (conf
 	cfg.Obfs = opts.Obfs
 	if opts.ObfsPrefix != "" {
 		cfg.ObfsPrefix = strings.TrimSpace(opts.ObfsPrefix)
+	}
+	if t := strings.ToLower(strings.TrimSpace(opts.Transport)); t != "" {
+		cfg.WireTransport = t
+	}
+	cfg.Look = strings.ToLower(strings.TrimSpace(opts.Look))
+	cfg.LookSite = strings.TrimSpace(opts.LookSite)
+	cfg.CarryListen = strings.TrimSpace(opts.CarryListen)
+	cfg.CarryPassword = opts.CarryPassword
+	cfg.ClientToClient = opts.ClientToClient
+	cfg.NoTailRepair = opts.NoTailRepair
+	if len(opts.Also) > 0 {
+		also := make([]string, 0, len(opts.Also))
+		for _, entry := range opts.Also {
+			if trimmed := strings.TrimSpace(entry); trimmed != "" {
+				also = append(also, trimmed)
+			}
+		}
+		cfg.Also = also
 	}
 	cfg.FEC = opts.FEC
 	cfg.HARQ = opts.HARQ
@@ -573,8 +625,18 @@ func (a *App) acmeChallengeEndpoint(cfg config.NodeConfig) (addr string, port ui
 	return ":80", 80
 }
 
-func (a *App) ensureInitialPeer(store *peers.Store, p config.Paths, peerName, password string, tx *system.Transaction) (peers.Peer, error) {
+func (a *App) ensureInitialPeer(store *peers.Store, p config.Paths, peerName, password string, preserveExisting bool, tx *system.Transaction) (peers.Peer, error) {
 	if fileExists(p.PeersTOMLPath()) {
+		if preserveExisting {
+			if existingList, err := store.List(); err == nil && len(existingList) > 0 {
+				for _, peer := range existingList {
+					if !peer.Revoked() {
+						return peer, nil
+					}
+				}
+				return existingList[0], nil
+			}
+		}
 		if existing, err := store.Get(peerName); err == nil {
 			if strings.TrimSpace(password) != "" && existing.Password != strings.TrimSpace(password) {
 				return peers.Peer{}, fmt.Errorf("peer %q already exists with a different password; use `tsubasax-node peers rotate %s` to change it", peerName, peerName)
@@ -615,23 +677,61 @@ func (a *App) ensureInitialPeer(store *peers.Store, p config.Paths, peerName, pa
 	return created, nil
 }
 
-func (a *App) preflightInstallPorts(ctx context.Context, cfg config.NodeConfig, udpAllowedPID, tcpAllowedPID int) error {
+func (a *App) preflightInstallPorts(ctx context.Context, cfg config.NodeConfig, udpAllowedPID, tcpAllowedPID, fallbackStoppingPID int) error {
 	if a.CheckPortAvailable == nil {
 		return nil
 	}
 	udpEnd := cfg.EffectiveUDPPortEnd()
-	for port := cfg.UDPPort; ; port++ {
-		if err := a.CheckPortAvailable(ctx, "udp", port, udpAllowedPID); err != nil {
-			a.logger().Warn("port availability preflight failed",
-				logging.KeyEvent, "preflight_port_conflict",
-				"proto", "udp",
-				"port", port,
-				logging.KeyErr, err,
-			)
-			return err
+	if cfg.WireUsesUDP() {
+		for port := cfg.UDPPort; ; port++ {
+			if err := a.CheckPortAvailable(ctx, "udp", port, udpAllowedPID); err != nil {
+				a.logger().Warn("port availability preflight failed",
+					logging.KeyEvent, "preflight_port_conflict",
+					"proto", "udp",
+					"port", port,
+					logging.KeyErr, err,
+				)
+				return err
+			}
+			if port == udpEnd {
+				break
+			}
 		}
-		if port == udpEnd {
-			break
+	}
+	if cfg.WireUsesFakeTCP() {
+		for port := cfg.UDPPort; ; port++ {
+			err := a.CheckPortAvailable(ctx, "tcp", port, udpAllowedPID)
+			if err != nil && fallbackStoppingPID > 0 && fallbackStoppingPID != udpAllowedPID {
+				err = a.CheckPortAvailable(ctx, "tcp", port, fallbackStoppingPID)
+			}
+			if err != nil {
+				a.logger().Warn("port availability preflight failed",
+					logging.KeyEvent, "preflight_port_conflict",
+					"proto", "tcp",
+					"port", port,
+					logging.KeyErr, err,
+				)
+				return err
+			}
+			if port == udpEnd {
+				break
+			}
+		}
+	}
+	if first, last, ok := cfg.CarryPorts(); ok {
+		for port := first; ; port++ {
+			if err := a.CheckPortAvailable(ctx, "udp", port, udpAllowedPID); err != nil {
+				a.logger().Warn("port availability preflight failed",
+					logging.KeyEvent, "preflight_port_conflict",
+					"proto", "udp",
+					"port", port,
+					logging.KeyErr, err,
+				)
+				return err
+			}
+			if port == last {
+				break
+			}
 		}
 	}
 	if cfg.TCPPort > 0 {
@@ -647,9 +747,11 @@ func (a *App) preflightInstallPorts(ctx context.Context, cfg config.NodeConfig, 
 	}
 	a.logger().Info("port availability preflight passed",
 		logging.KeyEvent, "preflight_ports_passed",
+		"transport", cfg.EffectiveWireTransport(),
 		"udp_port", cfg.UDPPort,
 		"udp_port_end", cfg.EffectiveUDPPortEnd(),
 		"tcp_port", cfg.TCPPort,
+		"carry_listen", cfg.CarryListen,
 		"udp_allowed_pid", udpAllowedPID,
 		"tcp_allowed_pid", tcpAllowedPID,
 	)
@@ -841,6 +943,7 @@ func (a *App) applySystemdHostSetup(
 		ServerTOMLPath: p.ServerTOMLPath(),
 		GoGC:           cfg.GoGC,
 		GoMemLimit:     cfg.GoMemLimit,
+		EnableFakeTCP:  cfg.WireUsesFakeTCP(),
 	})
 	if err := a.writeManagedFile(mainUnitPath, []byte(mainUnitContent), 0o644, tx); err != nil {
 		return err
@@ -1187,6 +1290,12 @@ type StatusReport struct {
 	UDPPort              uint16            `json:"udp_port"`
 	UDPPortEnd           uint16            `json:"udp_port_end,omitempty"`
 	TCPPort              uint16            `json:"tcp_port,omitempty"`
+	WireTransport        string            `json:"transport,omitempty"`
+	Look                 string            `json:"look,omitempty"`
+	LookSite             string            `json:"look_site,omitempty"`
+	CarryListen          string            `json:"carry_listen,omitempty"`
+	ClientToClient       bool              `json:"client_to_client,omitempty"`
+	TailRepair           bool              `json:"tail_repair"`
 	HopRange             string            `json:"hop_range"`
 	TLSMode              string            `json:"tls_mode"`
 	ControlSocket        string            `json:"control_socket,omitempty"`
@@ -1200,9 +1309,32 @@ type ReloadResult struct {
 	ControlSocket string `json:"control_socket,omitempty"`
 }
 
+type ControlUserUsage struct {
+	Name            string    `json:"name"`
+	Sessions        int       `json:"sessions"`
+	Flows           int       `json:"flows"`
+	BytesFromClient uint64    `json:"bytes_from_client"`
+	BytesToClient   uint64    `json:"bytes_to_client"`
+	Since           time.Time `json:"since,omitzero"`
+}
+
 type ProbeReport struct {
-	Status *StatusReport `json:"status,omitempty"`
-	Doctor DoctorReport  `json:"doctor"`
+	Status    *StatusReport      `json:"status,omitempty"`
+	Doctor    DoctorReport       `json:"doctor"`
+	UserUsage []ControlUserUsage `json:"user_usage,omitempty"`
+}
+
+// UsersUsage queries GET /v1/users on tsubasa-tun's local Unix control socket.
+func (a *App) UsersUsage(ctx context.Context) ([]ControlUserUsage, error) {
+	cfg, err := config.Load(a.paths().NodeJSONPath())
+	if err != nil {
+		return nil, err
+	}
+	sock := strings.TrimSpace(cfg.ControlSocket)
+	if sock == "" || !fileExists(sock) {
+		return nil, errors.New("tsubasa control socket is unavailable")
+	}
+	return fetchUsersViaControlSocket(ctx, sock)
 }
 
 func (a *App) Status(ctx context.Context) (StatusReport, error) {
@@ -1216,15 +1348,21 @@ func (a *App) Status(ctx context.Context) (StatusReport, error) {
 
 func (a *App) collectStatus(ctx context.Context, cfg config.NodeConfig, p config.Paths) StatusReport {
 	report := StatusReport{
-		DeployMode:    cfg.DeployMode,
-		ServiceState:  "not-managed",
-		PublicHost:    cfg.PublicHost,
-		UDPPort:       cfg.UDPPort,
-		UDPPortEnd:    cfg.UDPPortEnd,
-		TCPPort:       cfg.TCPPort,
-		HopRange:      cfg.HopRange.String(),
-		TLSMode:       cfg.TLSMode,
-		ControlSocket: cfg.ControlSocket,
+		DeployMode:     cfg.DeployMode,
+		ServiceState:   "not-managed",
+		PublicHost:     cfg.PublicHost,
+		UDPPort:        cfg.UDPPort,
+		UDPPortEnd:     cfg.UDPPortEnd,
+		TCPPort:        cfg.TCPPort,
+		WireTransport:  cfg.EffectiveWireTransport(),
+		Look:           cfg.Look,
+		LookSite:       cfg.LookSite,
+		CarryListen:    cfg.CarryListen,
+		ClientToClient: cfg.ClientToClient,
+		TailRepair:     !cfg.NoTailRepair,
+		HopRange:       cfg.HopRange.String(),
+		TLSMode:        cfg.TLSMode,
+		ControlSocket:  cfg.ControlSocket,
 	}
 
 	if cfg.DeployMode == config.DeployModeSystemd {
@@ -1273,15 +1411,21 @@ func (a *App) Probe(ctx context.Context) ProbeReport {
 	add("node_config", true, p.NodeJSONPath())
 
 	st := StatusReport{
-		DeployMode:    cfg.DeployMode,
-		ServiceState:  "not-managed",
-		PublicHost:    cfg.PublicHost,
-		UDPPort:       cfg.UDPPort,
-		UDPPortEnd:    cfg.UDPPortEnd,
-		TCPPort:       cfg.TCPPort,
-		HopRange:      cfg.HopRange.String(),
-		TLSMode:       cfg.TLSMode,
-		ControlSocket: cfg.ControlSocket,
+		DeployMode:     cfg.DeployMode,
+		ServiceState:   "not-managed",
+		PublicHost:     cfg.PublicHost,
+		UDPPort:        cfg.UDPPort,
+		UDPPortEnd:     cfg.UDPPortEnd,
+		TCPPort:        cfg.TCPPort,
+		WireTransport:  cfg.EffectiveWireTransport(),
+		Look:           cfg.Look,
+		LookSite:       cfg.LookSite,
+		CarryListen:    cfg.CarryListen,
+		ClientToClient: cfg.ClientToClient,
+		TailRepair:     !cfg.NoTailRepair,
+		HopRange:       cfg.HopRange.String(),
+		TLSMode:        cfg.TLSMode,
+		ControlSocket:  cfg.ControlSocket,
 	}
 
 	if info, statErr := os.Stat(cfg.TsubasaBin); statErr != nil || info.IsDir() {
@@ -1296,9 +1440,11 @@ func (a *App) Probe(ctx context.Context) ProbeReport {
 		add("server_toml", false, "missing "+p.ServerTOMLPath())
 	}
 
+	var peerList []peers.Peer
 	if list, perr := a.peerStore(cfg).List(); perr != nil {
 		add("peers_toml", false, perr.Error())
 	} else {
+		peerList = list
 		st.PeerCount = len(list)
 		for _, peer := range list {
 			if peer.Revoked() {
@@ -1351,8 +1497,16 @@ func (a *App) Probe(ctx context.Context) ProbeReport {
 		}
 	}
 
+	var (
+		mainActive bool
+		mainPID    int
+	)
 	if cfg.DeployMode == config.DeployModeSystemd {
 		state, active := system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
+		mainActive = active
+		if active {
+			mainPID = system.SystemctlMainPID(ctx, a.Runner, system.UnitMainService)
+		}
 		st.ServiceState = state
 		st.NFTServiceState, _ = system.SystemctlIsActive(ctx, a.Runner, system.UnitNFTService)
 		add("systemd_service", active, fmt.Sprintf("%s: %s", system.UnitMainService, state))
@@ -1365,14 +1519,25 @@ func (a *App) Probe(ctx context.Context) ProbeReport {
 		if _, ierr := a.Runner.Run(ctx, "ip", "link", "show", cfg.TunName); ierr != nil {
 			add("tun_interface", false, fmt.Sprintf("interface %s not active", cfg.TunName))
 		} else {
+			mainActive = true
 			st.ServiceState = "active"
 			add("tun_interface", true, fmt.Sprintf("interface %s up", cfg.TunName))
 		}
 	}
 
+	a.appendOrchestrationDoctorChecks(ctx, cfg, peerList, mainActive, mainPID, add)
+
+	var userUsage []ControlUserUsage
+	if sock := strings.TrimSpace(cfg.ControlSocket); sock != "" && fileExists(sock) {
+		if usage, uerr := fetchUsersViaControlSocket(ctx, sock); uerr == nil {
+			userUsage = usage
+		}
+	}
+
 	return ProbeReport{
-		Status: &st,
-		Doctor: doc,
+		Status:    &st,
+		Doctor:    doc,
+		UserUsage: userUsage,
 	}
 }
 
@@ -1399,92 +1564,161 @@ type DoctorReport struct {
 }
 
 func (a *App) Doctor(ctx context.Context) DoctorReport {
-	p := a.paths()
-	report := DoctorReport{Healthy: true}
-	add := func(name string, ok bool, detail string) {
-		report.Checks = append(report.Checks, DoctorCheck{Name: name, OK: ok, Detail: detail})
+	return a.Probe(ctx).Doctor
+}
+
+func (a *App) appendOrchestrationDoctorChecks(
+	ctx context.Context,
+	cfg config.NodeConfig,
+	peerList []peers.Peer,
+	mainActive bool,
+	mainPID int,
+	add func(name string, ok bool, detail string),
+) {
+	if site := strings.TrimSpace(cfg.LookSite); site != "" {
+		checkFn := a.CheckLookSite
+		if checkFn == nil {
+			checkFn = defaultCheckLookSite
+		}
+		if err := checkFn(ctx, site); err != nil {
+			add("look_site", false, fmt.Sprintf("%s unreachable: %v", site, err))
+		} else {
+			add("look_site", true, fmt.Sprintf("%s reachable", site))
+		}
+	}
+
+	if carry := strings.TrimSpace(cfg.CarryListen); carry != "" {
+		first, last, ok := cfg.CarryPorts()
 		if !ok {
-			report.Healthy = false
+			add("carry_listen", false, fmt.Sprintf("invalid carry_listen %q", carry))
+		} else if cfg.CarryPassword == "" {
+			add("carry_listen", false, "carry_password is empty")
+		} else {
+			collidingPeer := ""
+			for _, peer := range peerList {
+				if peer.Password == cfg.CarryPassword {
+					collidingPeer = peer.Name
+					break
+				}
+			}
+			if collidingPeer != "" {
+				add("carry_listen", false, fmt.Sprintf("carry_password matches peer %q password", collidingPeer))
+			} else if mainActive && a.Runner != nil {
+				if _, err := a.Runner.LookPath("ss"); err == nil {
+					res, serr := a.Runner.Run(ctx, "ss", "-H", "-ulnp", fmt.Sprintf("sport = :%d", first))
+					if serr != nil {
+						add("carry_listen", false, fmt.Sprintf("inspect carry_listen port %d: %v", first, serr))
+					} else {
+						owners := netops.ParseSSListeningOwners(res.Stdout)
+						if len(owners) == 0 {
+							add("carry_listen", false, fmt.Sprintf("carry_listen %s (udp/%d) is not listening", carry, first))
+						} else if mainPID > 0 && !ownersContainPID(owners, mainPID) {
+							add("carry_listen", false, fmt.Sprintf("carry_listen udp/%d owned by unexpected process (expected pid %d)", first, mainPID))
+						} else if last > first {
+							add("carry_listen", true, fmt.Sprintf("%s listening (udp/%d-%d)", carry, first, last))
+						} else {
+							add("carry_listen", true, fmt.Sprintf("%s listening (udp/%d)", carry, first))
+						}
+					}
+				} else {
+					add("carry_listen", true, fmt.Sprintf("%s configured", carry))
+				}
+			} else {
+				add("carry_listen", true, fmt.Sprintf("%s configured", carry))
+			}
 		}
 	}
 
-	cfg, err := config.Load(p.NodeJSONPath())
+	if cfg.WireUsesFakeTCP() {
+		var issues []string
+		rstTool := ""
+		if a.Runner != nil {
+			if _, err := a.Runner.LookPath("iptables"); err == nil {
+				rstTool = "iptables"
+			} else if _, err := a.Runner.LookPath("nft"); err == nil {
+				rstTool = "nft"
+			} else {
+				issues = append(issues, "neither iptables nor nft found for kernel RST suppression")
+			}
+		}
+		if cfg.DeployMode == config.DeployModeSystemd {
+			unitPath := system.UnitPath(a.SystemdDir, system.UnitMainService)
+			if raw, rerr := os.ReadFile(unitPath); rerr == nil {
+				if !strings.Contains(string(raw), "CAP_NET_RAW") {
+					issues = append(issues, fmt.Sprintf("%s missing CAP_NET_RAW", system.UnitMainService))
+				}
+			}
+		}
+		capFn := a.CheckFakeTCPCap
+		if capFn == nil {
+			capFn = defaultCheckFakeTCPCap
+		}
+		if hasCap, supported, cerr := capFn(mainPID); cerr != nil {
+			issues = append(issues, fmt.Sprintf("check CAP_NET_RAW: %v", cerr))
+		} else if supported && !hasCap {
+			issues = append(issues, "CAP_NET_RAW is not in effective capabilities")
+		}
+		if len(issues) > 0 {
+			add("faketcp", false, strings.Join(issues, "; "))
+		} else {
+			detail := fmt.Sprintf("transport=%s ready", cfg.EffectiveWireTransport())
+			if rstTool != "" {
+				detail += fmt.Sprintf(" (rst-drop=%s)", rstTool)
+			}
+			add("faketcp", true, detail)
+		}
+	}
+}
+
+func ownersContainPID(owners []netops.PortOwner, pid int) bool {
+	for _, o := range owners {
+		if o.PID == pid {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultCheckLookSite(ctx context.Context, target string) error {
+	dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var d net.Dialer
+	conn, err := d.DialContext(dialCtx, "tcp", target)
 	if err != nil {
-		add("node_config", false, err.Error())
-		return report
+		return err
 	}
-	add("node_config", true, p.NodeJSONPath())
+	return conn.Close()
+}
 
-	if info, statErr := os.Stat(cfg.TsubasaBin); statErr != nil || info.IsDir() {
-		add("tsubasa_binary", false, fmt.Sprintf("missing binary %s", cfg.TsubasaBin))
-	} else {
-		add("tsubasa_binary", true, cfg.TsubasaBin)
+// defaultCheckFakeTCPCap checks bit 13 (CAP_NET_RAW) in CapEff from /proc/<pid>/status on Linux.
+func defaultCheckFakeTCPCap(pid int) (hasCap bool, supported bool, err error) {
+	if runtime.GOOS != "linux" {
+		return false, false, nil
 	}
-
-	if fileExists(p.ServerTOMLPath()) {
-		add("server_toml", true, p.ServerTOMLPath())
-	} else {
-		add("server_toml", false, "missing "+p.ServerTOMLPath())
+	statusPath := "/proc/self/status"
+	if pid > 0 {
+		statusPath = fmt.Sprintf("/proc/%d/status", pid)
 	}
-
-	if list, perr := a.peerStore(cfg).List(); perr != nil {
-		add("peers_toml", false, perr.Error())
-	} else {
-		add("peers_toml", true, fmt.Sprintf("%d peer(s) valid", len(list)))
-	}
-
-	if a.TunDevicePath != "" {
-		if _, terr := os.Stat(a.TunDevicePath); terr != nil {
-			add("tun_device", false, fmt.Sprintf("%s unavailable: %v", a.TunDevicePath, terr))
-		} else {
-			add("tun_device", true, a.TunDevicePath)
+	raw, err := os.ReadFile(statusPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, nil
 		}
+		return false, true, err
 	}
-
-	if fwd, ferr := netops.ReadIPForwardEnabled(); ferr == nil {
-		if fwd {
-			add("ip_forward", true, "net.ipv4.ip_forward = 1")
-		} else {
-			add("ip_forward", false, "net.ipv4.ip_forward is 0")
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		val, ok := strings.CutPrefix(line, "CapEff:")
+		if !ok {
+			continue
 		}
-	}
-
-	if active, nerr := netops.HasNFTablesTable(ctx, a.Runner); nerr != nil {
-		add("nftables", false, nerr.Error())
-	} else if !active {
-		add("nftables", false, fmt.Sprintf("table inet %s is not loaded", netops.NFTTableName))
-	} else {
-		add("nftables", true, fmt.Sprintf("table inet %s loaded", netops.NFTTableName))
-	}
-
-	if cfg.TCPPort > 0 && cfg.TLSMode != config.TLSModeNone {
-		info, cerr := tlsutil.InspectCertFile(p.CertPath(), p.KeyPath(), a.now())
-		if cerr != nil {
-			add("tls_certificate", false, cerr.Error())
-		} else if info.DaysRemaining <= 0 {
-			add("tls_certificate", false, "certificate expired")
-		} else if cfg.TLSMode == config.TLSModeACME && info.DaysRemaining < 14 {
-			add("tls_certificate", false, fmt.Sprintf("expires in %.1f days", info.DaysRemaining))
-		} else {
-			add("tls_certificate", true, fmt.Sprintf("%s (%.1f days remaining)", cfg.TLSMode, info.DaysRemaining))
+		mask, perr := strconv.ParseUint(strings.TrimSpace(val), 16, 64)
+		if perr != nil {
+			return false, true, perr
 		}
+		const capNetRawBit = 13
+		return (mask & (1 << capNetRawBit)) != 0, true, nil
 	}
-
-	if cfg.DeployMode == config.DeployModeSystemd {
-		state, active := system.SystemctlIsActive(ctx, a.Runner, system.UnitMainService)
-		add("systemd_service", active, fmt.Sprintf("%s: %s", system.UnitMainService, state))
-		if fallbackEnabled(cfg) {
-			fbState, fbActive := system.SystemctlIsActive(ctx, a.Runner, system.UnitFallbackService)
-			add("fallback_service", fbActive, fmt.Sprintf("%s: %s", system.UnitFallbackService, fbState))
-		}
-	} else if a.Runner != nil {
-		if _, ierr := a.Runner.Run(ctx, "ip", "link", "show", cfg.TunName); ierr != nil {
-			add("tun_interface", false, fmt.Sprintf("interface %s not active", cfg.TunName))
-		} else {
-			add("tun_interface", true, fmt.Sprintf("interface %s up", cfg.TunName))
-		}
-	}
-	return report
+	return false, false, nil
 }
 
 func (a *App) PeersList() ([]peers.Peer, error) {
@@ -1561,6 +1795,10 @@ func (a *App) PeersRotate(ctx context.Context, name, newPassword string, noReloa
 }
 
 func (a *App) Link(peerName string, all bool, transport string) ([]link.ShareLink, error) {
+	return a.LinkWithOptions(peerName, all, link.BuildOptions{Transport: transport})
+}
+
+func (a *App) LinkWithOptions(peerName string, all bool, opts link.BuildOptions) ([]link.ShareLink, error) {
 	cfg, err := config.Load(a.paths().NodeJSONPath())
 	if err != nil {
 		return nil, err
@@ -1576,7 +1814,7 @@ func (a *App) Link(peerName string, all bool, transport string) ([]link.ShareLin
 			if peer.Revoked() {
 				continue
 			}
-			sh, berr := link.Build(cfg, peer, transport)
+			sh, berr := link.BuildWithOptions(cfg, peer, opts)
 			if berr != nil {
 				return nil, berr
 			}
@@ -1594,7 +1832,7 @@ func (a *App) Link(peerName string, all bool, transport string) ([]link.ShareLin
 	if peer.Revoked() {
 		return nil, fmt.Errorf("peer %q is revoked (%s)", peer.Name, peer.Refuse)
 	}
-	sh, err := link.Build(cfg, peer, transport)
+	sh, err := link.BuildWithOptions(cfg, peer, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1907,6 +2145,73 @@ func reloadViaControlSocket(ctx context.Context, socketPath string) error {
 		}
 	}
 	return nil
+}
+
+func fetchUsersViaControlSocket(ctx context.Context, socketPath string) ([]ControlUserUsage, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "unix", socketPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://unix/v1/users", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	const maxControlUsersBody = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxControlUsersBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxControlUsersBody {
+		return nil, errors.New("control /v1/users response exceeds 1 MiB")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &controlReloadHTTPError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(body)),
+		}
+	}
+	var raw []struct {
+		Name            string `json:"name"`
+		Sessions        int    `json:"sessions"`
+		Flows           int    `json:"flows"`
+		BytesFromClient uint64 `json:"bytes_from_client"`
+		BytesToClient   uint64 `json:"bytes_to_client"`
+		Since           string `json:"since"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("decode control /v1/users: %w", err)
+	}
+	out := make([]ControlUserUsage, 0, len(raw))
+	for _, entry := range raw {
+		var since time.Time
+		if ts := strings.TrimSpace(entry.Since); ts != "" {
+			if parsed, perr := time.Parse(time.RFC3339, ts); perr == nil {
+				since = parsed.UTC()
+			}
+		}
+		out = append(out, ControlUserUsage{
+			Name:            entry.Name,
+			Sessions:        entry.Sessions,
+			Flows:           entry.Flows,
+			BytesFromClient: entry.BytesFromClient,
+			BytesToClient:   entry.BytesToClient,
+			Since:           since,
+		})
+	}
+	return out, nil
 }
 
 func (a *App) writeManagedFile(path string, data []byte, perm os.FileMode, tx *system.Transaction) error {

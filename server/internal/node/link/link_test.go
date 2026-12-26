@@ -77,3 +77,109 @@ func TestBuildShareLinkSelfSignedAndACME(t *testing.T) {
 		assert.Empty(t, u.Query().Get("pin"))
 	})
 }
+
+func TestBuildShareLinkV312OrchestrationParameters(t *testing.T) {
+	peer := peers.Peer{Name: config.DefaultPeerName, Password: "user-secret", IPs: []string{"10.9.0.2"}}
+
+	t.Run("server transport=auto emits faketcp-auto with look=quic, sni from look-site, and canonical also", func(t *testing.T) {
+		cfg := config.DefaultNodeConfig()
+		cfg.NodeName = "JP-Auto"
+		cfg.PublicHost = "203.0.113.20"
+		cfg.UDPPort = 443
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.WireTransport = config.WireTransportAuto
+		cfg.Obfs = false
+		cfg.Look = config.LookQUIC
+		cfg.LookSite = "www.cloudflare.com:443"
+		cfg.Also = []string{"2001:0db8::1", "198.51.100.9:8443"}
+
+		got, err := link.Build(cfg, peer, "")
+		require.NoError(t, err)
+		assert.Equal(t, "faketcp-auto", got.Transport)
+		assert.Equal(t, "quic", got.Look)
+		assert.Equal(t, "www.cloudflare.com", got.SNI)
+		assert.Equal(t, []string{"2001:db8::1", "198.51.100.9:8443"}, got.Also)
+
+		u, err := url.Parse(got.URI)
+		require.NoError(t, err)
+		assert.Equal(t, "faketcp-auto", u.Query().Get("transport"))
+		assert.Equal(t, "quic", u.Query().Get("look"))
+		assert.Equal(t, "www.cloudflare.com", u.Query().Get("sni"))
+		assert.Equal(t, "2001:db8::1,198.51.100.9:8443", u.Query().Get("also"))
+		assert.Empty(t, u.Query().Get("obfs"))
+		assert.Empty(t, u.Query().Get("pin"))
+
+		// Explicit SNI takes precedence over look_site DNS host.
+		cfg.SNI = "explicit.sni.example"
+		gotExplicit, err := link.Build(cfg, peer, "")
+		require.NoError(t, err)
+		assert.Equal(t, "explicit.sni.example", gotExplicit.SNI)
+		uExplicit, err := url.Parse(gotExplicit.URI)
+		require.NoError(t, err)
+		assert.Equal(t, "explicit.sni.example", uExplicit.Query().Get("sni"))
+	})
+
+	t.Run("server transport=faketcp emits faketcp with look=tls", func(t *testing.T) {
+		cfg := config.DefaultNodeConfig()
+		cfg.NodeName = "US-FakeTCP"
+		cfg.PublicHost = "203.0.113.30"
+		cfg.UDPPort = 443
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.WireTransport = config.WireTransportFakeTCP
+		cfg.Obfs = false
+		cfg.Look = config.LookTLS
+		cfg.SNI = "cdn.example.com"
+
+		got, err := link.Build(cfg, peer, "")
+		require.NoError(t, err)
+		assert.Equal(t, "faketcp", got.Transport)
+
+		u, err := url.Parse(got.URI)
+		require.NoError(t, err)
+		assert.Equal(t, "faketcp", u.Query().Get("transport"))
+		assert.Equal(t, "tls", u.Query().Get("look"))
+		assert.Equal(t, "cdn.example.com", u.Query().Get("sni"))
+		assert.Empty(t, u.Query().Get("obfs"))
+
+		// UDP link override must be rejected on a faketcp-only server.
+		_, err = link.Build(cfg, peer, "udp")
+		require.Error(t, err)
+	})
+
+	t.Run("via relay chain and incompatibility guards", func(t *testing.T) {
+		cfg := config.DefaultNodeConfig()
+		cfg.NodeName = "Relay-1"
+		cfg.PublicHost = "198.51.100.5"
+		cfg.UDPPort = 15300
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+
+		got, err := link.BuildWithOptions(cfg, peer, link.BuildOptions{
+			Transport: "faketcp-auto",
+			Via:       "relay-hop-pw",
+		})
+		require.NoError(t, err)
+		u, err := url.Parse(got.URI)
+		require.NoError(t, err)
+		assert.Equal(t, "faketcp-auto", u.Query().Get("transport"))
+		assert.Equal(t, "relay-hop-pw", u.Query().Get("via"))
+
+		// also + via is rejected.
+		_, err = link.BuildWithOptions(cfg, peer, link.BuildOptions{
+			Transport: "udp",
+			Via:       "relay-hop-pw",
+			Also:      []string{"2001:db8::2"},
+		})
+		require.Error(t, err)
+
+		// also + faketcp is rejected.
+		cfg.WireTransport = config.WireTransportFakeTCP
+		_, err = link.BuildWithOptions(cfg, peer, link.BuildOptions{
+			Transport: "faketcp",
+			Also:      []string{"2001:db8::2"},
+		})
+		require.Error(t, err)
+	})
+}

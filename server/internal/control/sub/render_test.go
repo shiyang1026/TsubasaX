@@ -109,3 +109,61 @@ func TestRenderPlainBase64FilterAndETag(t *testing.T) {
 	_, err = Render(nodes, user, RenderOptions{})
 	require.ErrorIs(t, err, model.ErrForbidden)
 }
+
+func TestBuildNodeURIV312FakeTCPLookViaAndAlso(t *testing.T) {
+	user := model.User{Name: "alice", Password: "user-pw", Enabled: true}
+
+	t.Run("faketcp-auto with look=quic, look_site sni, and also", func(t *testing.T) {
+		n := model.Node{
+			ID:         "jp-1",
+			Name:       "JP-1",
+			Enabled:    true,
+			PublicHost: "203.0.113.10",
+			UDPPort:    443,
+			TCPPort:    0,
+			TLSMode:    nodeconfig.TLSModeNone,
+			Transport:  "faketcp-auto",
+			Look:       "quic",
+			LookSite:   "www.cloudflare.com:443",
+			Also:       []string{"2001:db8::1", "198.51.100.2:8443"},
+		}
+		rl, err := BuildNodeURI(n, user, "")
+		require.NoError(t, err)
+		require.Equal(t, "faketcp-auto", rl.Transport)
+
+		u, err := url.Parse(rl.URI)
+		require.NoError(t, err)
+		require.Equal(t, "203.0.113.10:443", u.Host)
+		require.Equal(t, "faketcp-auto", u.Query().Get("transport"))
+		require.Equal(t, "quic", u.Query().Get("look"))
+		require.Equal(t, "www.cloudflare.com", u.Query().Get("sni"))
+		require.Equal(t, "2001:db8::1,198.51.100.2:8443", u.Query().Get("also"))
+		require.Empty(t, u.Query().Get("pin"))
+	})
+
+	t.Run("faketcp with look=tls and via relay chain", func(t *testing.T) {
+		n := model.Node{
+			ID:         "relay-1",
+			Name:       "Relay-1",
+			Enabled:    true,
+			PublicHost: "203.0.113.20",
+			UDPPort:    443,
+			TCPPort:    0,
+			TLSMode:    nodeconfig.TLSModeNone,
+			Transport:  "faketcp",
+			Look:       "tls",
+			SNI:        "cdn.example.com",
+			Via:        "hop1-secret",
+		}
+		rl, err := BuildNodeURI(n, user, "")
+		require.NoError(t, err)
+		require.Equal(t, "faketcp", rl.Transport)
+
+		u, err := url.Parse(rl.URI)
+		require.NoError(t, err)
+		require.Equal(t, "faketcp", u.Query().Get("transport"))
+		require.Equal(t, "tls", u.Query().Get("look"))
+		require.Equal(t, "cdn.example.com", u.Query().Get("sni"))
+		require.Equal(t, "hop1-secret", u.Query().Get("via"))
+	})
+}

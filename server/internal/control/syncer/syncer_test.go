@@ -201,3 +201,19 @@ func TestSyncFleetWithCommitRollsBackAllNodesWhenCommitFails(t *testing.T) {
 	require.Equal(t, origPeers, op.nodePeers["node-a"])
 	require.Equal(t, origPeers, op.nodePeers["node-b"])
 }
+
+func TestBuildNodePeersRejectsCarryPasswordCollision(t *testing.T) {
+	node := model.Node{
+		ID:            "n1",
+		Name:          "Node-1",
+		Enabled:       true,
+		TunCIDR:       "10.9.0.1/24",
+		CarryListen:   ":16000",
+		CarryPassword: "shared-secret",
+	}
+	users := []model.User{
+		{Name: "alice", Password: "shared-secret", Enabled: true},
+	}
+	_, _, _, err := BuildNodePeers(node, users, nil, "10.9.0.1/24", "")
+	require.ErrorIs(t, err, model.ErrConflict)
+}

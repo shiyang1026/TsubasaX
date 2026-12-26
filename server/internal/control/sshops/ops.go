@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +23,10 @@ const (
 	remoteNotFoundExitCode   = 44
 )
 
-var ErrNoPeersForNode = errors.New("no authorized users match node")
+var (
+	ErrNoPeersForNode   = errors.New("no authorized users match node")
+	ErrUsageUnsupported = errors.New("remote tsubasax-node does not support usage subcommand")
+)
 
 type NodeSnapshot struct {
 	HasNodeConfig bool
@@ -29,12 +34,14 @@ type NodeSnapshot struct {
 	HasPeers      bool
 	PeersRaw      []byte
 	Peers         []peers.Peer
+	UserUsage     []nodeapp.ControlUserUsage
 }
 
 type ProbeResult struct {
-	Status  *nodeapp.StatusReport
-	Doctor  *nodeapp.DoctorReport
-	Latency time.Duration
+	Status    *nodeapp.StatusReport
+	Doctor    *nodeapp.DoctorReport
+	UserUsage []nodeapp.ControlUserUsage
+	Latency   time.Duration
 }
 
 type Operator struct {
@@ -142,12 +149,14 @@ func (o *Operator) SyncPeersAtomic(ctx context.Context, node model.Node, desired
 	return o.syncWithSession(ctx, sess, node, snap, desiredPeers, reload)
 }
 
-// SyncPeersWithBuilder performs snapshot fetch, peers rendering, atomic write, reload,
-// and verification inside a single SSH session so remote state cannot drift between steps.
+// SyncPeersWithBuilder performs snapshot fetch, optional node config reconciliation,
+// peers rendering, atomic write, reload, and verification inside a single SSH session
+// so remote state cannot drift between steps.
 func (o *Operator) SyncPeersWithBuilder(
 	ctx context.Context,
 	node model.Node,
 	ensureInstalled bool,
+	syncNodeConfig bool,
 	reload bool,
 	buildFn func(snap NodeSnapshot) (desiredPeers []byte, err error),
 ) (prevSnapshot []byte, hadPrev bool, err error) {
@@ -162,14 +171,23 @@ func (o *Operator) SyncPeersWithBuilder(
 		return nil, false, fmt.Errorf("capture remote snapshot on %s: %w", node.ID, err)
 	}
 
-	if ensureInstalled && !snap.HasNodeConfig {
-		cfg, ierr := o.installWithSession(ctx, sess, node)
+	// Best-effort capture of GET /v1/users counters before any install/restart can reset them.
+	if snap.HasNodeConfig {
+		if usage, uerr := o.fetchUserUsageWithSession(ctx, sess, node); uerr == nil && len(usage) > 0 {
+			snap.UserUsage = usage
+		}
+	}
+
+	needsInstall := ensureInstalled && !snap.HasNodeConfig
+	needsReconcile := (ensureInstalled || syncNodeConfig) && snap.HasNodeConfig && !NodeConfigMatchesDesired(node, snap.NodeConfig)
+	if needsInstall || needsReconcile {
+		cfg, ierr := o.installWithSession(ctx, sess, node, snap.HasNodeConfig)
 		if ierr != nil {
 			return nil, false, ierr
 		}
 		snap.HasNodeConfig = true
 		snap.NodeConfig = cfg
-		// Re-read peers.toml created by initial install for accurate rollback snapshot.
+		// Re-read peers.toml created or preserved by install for accurate rollback snapshot.
 		peersPath := path.Join(node.SSH.EffectiveConfigDir(), "peers.toml")
 		if raw, exists, rerr := readRemoteFile(ctx, sess, node.SSH.Sudo, peersPath); rerr == nil && exists {
 			snap.HasPeers = true
@@ -434,9 +452,10 @@ func (o *Operator) ProbeNode(ctx context.Context, node model.Node) (ProbeResult,
 		if jerr := json.Unmarshal(probeRes.Stdout, &combined); jerr == nil && (combined.Status != nil || len(combined.Doctor.Checks) > 0) {
 			doc := combined.Doctor
 			return ProbeResult{
-				Status:  combined.Status,
-				Doctor:  &doc,
-				Latency: time.Since(start),
+				Status:    combined.Status,
+				Doctor:    &doc,
+				UserUsage: combined.UserUsage,
+				Latency:   time.Since(start),
 			}, nil
 		}
 	}
@@ -475,7 +494,46 @@ func (o *Operator) ProbeNode(ctx context.Context, node model.Node) (ProbeResult,
 	return out, nil
 }
 
-// EnsureNodeInstalled checks if node.json exists remotely; if missing, runs `tsubasax-node install --json`.
+// FetchUserUsage queries per-user byte counters from the node's local tsubasa-tun
+// control socket via `tsubasax-node usage --json` over SSH.
+func (o *Operator) FetchUserUsage(ctx context.Context, node model.Node) ([]nodeapp.ControlUserUsage, error) {
+	sess, err := o.Dialer.Dial(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = sess.Close() }()
+	return o.fetchUserUsageWithSession(ctx, sess, node)
+}
+
+func (o *Operator) fetchUserUsageWithSession(ctx context.Context, sess RemoteSession, node model.Node) ([]nodeapp.ControlUserUsage, error) {
+	cmd := o.buildNodeCommand(node,
+		"usage",
+		"--config-dir", node.SSH.EffectiveConfigDir(),
+		"--state-dir", node.SSH.EffectiveStateDir(),
+		"--json",
+	)
+	res, err := sess.Run(ctx, cmd, nil)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		if isUnsupportedSubcommand(res) {
+			return nil, ErrUsageUnsupported
+		}
+		return nil, fmt.Errorf("fetch usage from node %s: %w (%s)", node.ID, err, summarizeStderr(res.Stderr))
+	}
+	if len(res.Stdout) == 0 {
+		return nil, nil
+	}
+	var usage []nodeapp.ControlUserUsage
+	if jerr := json.Unmarshal(res.Stdout, &usage); jerr != nil {
+		return nil, fmt.Errorf("decode usage from node %s: %w", node.ID, jerr)
+	}
+	return usage, nil
+}
+
+// EnsureNodeInstalled installs tsubasax-node when node.json is missing, or reconciles
+// remote server.toml/node.json/systemd/firewall when managed orchestration fields drifted.
 func (o *Operator) EnsureNodeInstalled(ctx context.Context, node model.Node) (nodeconfig.NodeConfig, bool, error) {
 	sess, err := o.Dialer.Dial(ctx, node)
 	if err != nil {
@@ -487,14 +545,125 @@ func (o *Operator) EnsureNodeInstalled(ctx context.Context, node model.Node) (no
 	if err != nil {
 		return nodeconfig.NodeConfig{}, false, err
 	}
-	if snap.HasNodeConfig {
+	if snap.HasNodeConfig && NodeConfigMatchesDesired(node, snap.NodeConfig) {
 		return snap.NodeConfig, false, nil
 	}
-	cfg, err := o.installWithSession(ctx, sess, node)
+	cfg, err := o.installWithSession(ctx, sess, node, snap.HasNodeConfig)
 	return cfg, err == nil, err
 }
 
-func (o *Operator) installWithSession(ctx context.Context, sess RemoteSession, node model.Node) (nodeconfig.NodeConfig, error) {
+// NodeConfigMatchesDesired reports whether remote node.json matches all control-plane
+// managed wire, anti-censorship, relay-carry, and port settings on node.
+func NodeConfigMatchesDesired(node model.Node, remote nodeconfig.NodeConfig) bool {
+	return len(NodeConfigDiff(node, remote)) == 0
+}
+
+// NodeConfigDiff lists control-plane fields that differ from remote node.json.
+func NodeConfigDiff(node model.Node, remote nodeconfig.NodeConfig) []string {
+	var diff []string
+	if remote.EffectiveWireTransport() != node.EffectiveWireTransport() {
+		diff = append(diff, fmt.Sprintf("transport(want=%s,got=%s)", node.EffectiveWireTransport(), remote.EffectiveWireTransport()))
+	}
+	if remote.Look != node.Look {
+		diff = append(diff, fmt.Sprintf("look(want=%q,got=%q)", node.Look, remote.Look))
+	}
+	if strings.TrimSpace(remote.LookSite) != strings.TrimSpace(node.LookSite) {
+		diff = append(diff, fmt.Sprintf("look_site(want=%q,got=%q)", node.LookSite, remote.LookSite))
+	}
+	if strings.TrimSpace(remote.CarryListen) != strings.TrimSpace(node.CarryListen) {
+		diff = append(diff, fmt.Sprintf("carry_listen(want=%q,got=%q)", node.CarryListen, remote.CarryListen))
+	}
+	if remote.CarryPassword != node.CarryPassword {
+		diff = append(diff, "carry_password")
+	}
+	if remote.ClientToClient != node.ClientToClient {
+		diff = append(diff, fmt.Sprintf("client_to_client(want=%v,got=%v)", node.ClientToClient, remote.ClientToClient))
+	}
+	if remote.NoTailRepair != node.NoTailRepair {
+		diff = append(diff, fmt.Sprintf("no_tail_repair(want=%v,got=%v)", node.NoTailRepair, remote.NoTailRepair))
+	}
+	if !slices.Equal(remote.Also, node.Also) {
+		diff = append(diff, "also")
+	}
+	if remote.Obfs != node.Obfs {
+		diff = append(diff, fmt.Sprintf("obfs(want=%v,got=%v)", node.Obfs, remote.Obfs))
+	}
+	if node.Obfs {
+		wantPrefix := node.ObfsPrefix
+		if wantPrefix == "" {
+			wantPrefix = nodeconfig.DefaultObfsPrefix
+		}
+		gotPrefix := remote.ObfsPrefix
+		if gotPrefix == "" {
+			gotPrefix = nodeconfig.DefaultObfsPrefix
+		}
+		if gotPrefix != wantPrefix {
+			diff = append(diff, fmt.Sprintf("obfs_prefix(want=%q,got=%q)", wantPrefix, gotPrefix))
+		}
+	}
+	if node.UDPPort > 0 && remote.UDPPort != node.UDPPort {
+		diff = append(diff, fmt.Sprintf("udp_port(want=%d,got=%d)", node.UDPPort, remote.UDPPort))
+	}
+	if remote.UDPPortEnd != node.UDPPortEnd {
+		diff = append(diff, fmt.Sprintf("udp_port_end(want=%d,got=%d)", node.UDPPortEnd, remote.UDPPortEnd))
+	}
+	if remote.TCPPort != node.TCPPort {
+		diff = append(diff, fmt.Sprintf("tcp_port(want=%d,got=%d)", node.TCPPort, remote.TCPPort))
+	}
+	wantHop := "off"
+	if strings.TrimSpace(node.HopRange) != "" {
+		if hr, err := nodeconfig.ParseHopRange(node.HopRange); err == nil {
+			wantHop = hr.String()
+		}
+	}
+	if remote.HopRange.String() != wantHop {
+		diff = append(diff, fmt.Sprintf("hop_range(want=%s,got=%s)", wantHop, remote.HopRange.String()))
+	}
+	wantTLSMode := effectiveNodeTLSMode(node)
+	if remote.TLSMode != wantTLSMode {
+		diff = append(diff, fmt.Sprintf("tls_mode(want=%q,got=%q)", wantTLSMode, remote.TLSMode))
+	}
+	wantSNI := desiredNodeSNI(node, wantTLSMode)
+	if strings.TrimSpace(remote.SNI) != wantSNI {
+		diff = append(diff, fmt.Sprintf("sni(want=%q,got=%q)", wantSNI, remote.SNI))
+	}
+	if strings.TrimSpace(remote.TunCIDR) != node.EffectiveTunCIDR() {
+		diff = append(diff, fmt.Sprintf("tun_cidr(want=%q,got=%q)", node.EffectiveTunCIDR(), remote.TunCIDR))
+	}
+	if strings.TrimSpace(remote.TunCIDR6) != strings.TrimSpace(node.TunCIDR6) {
+		diff = append(diff, fmt.Sprintf("tun_cidr6(want=%q,got=%q)", strings.TrimSpace(node.TunCIDR6), strings.TrimSpace(remote.TunCIDR6)))
+	}
+	return diff
+}
+
+func effectiveNodeTLSMode(node model.Node) string {
+	if mode := strings.ToLower(strings.TrimSpace(node.TLSMode)); mode != "" {
+		return mode
+	}
+	if node.TCPPort == 0 {
+		return nodeconfig.TLSModeNone
+	}
+	return nodeconfig.TLSModeSelfSigned
+}
+
+func desiredNodeSNI(node model.Node, tlsMode string) string {
+	if sni := strings.TrimSpace(node.SNI); sni != "" {
+		return sni
+	}
+	if tlsMode == nodeconfig.TLSModeNone {
+		return ""
+	}
+	if host := strings.TrimSpace(node.PublicHost); host != "" && net.ParseIP(host) == nil {
+		return host
+	}
+	return nodeconfig.DefaultSelfSignedSNI
+}
+
+func (o *Operator) installWithSession(ctx context.Context, sess RemoteSession, node model.Node, preservePeers bool) (nodeconfig.NodeConfig, error) {
+	udpPort := node.UDPPort
+	if udpPort == 0 {
+		udpPort = nodeconfig.DefaultUDPPort
+	}
 	args := []string{
 		node.SSH.EffectiveNodeBin(),
 		"install",
@@ -503,13 +672,18 @@ func (o *Operator) installWithSession(ctx context.Context, sess RemoteSession, n
 		"--name", node.Name,
 		"--mode", node.EffectiveDeployMode(),
 		"--host", node.PublicHost,
-		"--udp-port", strconv.Itoa(int(node.UDPPort)),
+		"--udp-port", strconv.Itoa(int(udpPort)),
 		"--tcp-port", strconv.Itoa(int(node.TCPPort)),
 		"--tun-cidr", node.EffectiveTunCIDR(),
 		"--obfs=" + strconv.FormatBool(node.Obfs),
+		"--transport", node.EffectiveWireTransport(),
+		"--tail-repair=" + strconv.FormatBool(!node.NoTailRepair),
 		"--json",
 	}
-	if node.UDPPortEnd > node.UDPPort {
+	if preservePeers {
+		args = append(args, "--preserve-peers")
+	}
+	if node.UDPPortEnd > udpPort {
 		args = append(args, "--udp-port-end", strconv.Itoa(int(node.UDPPortEnd)))
 	}
 	if node.HopRange != "" {
@@ -530,17 +704,39 @@ func (o *Operator) installWithSession(ctx context.Context, sess RemoteSession, n
 	if node.ObfsPrefix != "" {
 		args = append(args, "--obfs-prefix", node.ObfsPrefix)
 	}
+	if node.Look != "" {
+		args = append(args, "--look", node.Look)
+	}
+	if node.LookSite != "" {
+		args = append(args, "--look-site", node.LookSite)
+	}
+	if node.ClientToClient {
+		args = append(args, "--client-to-client=true")
+	}
+	if len(node.Also) > 0 {
+		args = append(args, "--also", strings.Join(node.Also, ","))
+	}
+	var stdin []byte
+	if node.CarryListen != "" {
+		args = append(args, "--carry-listen", node.CarryListen, "--carry-password-stdin")
+		stdin = []byte(node.CarryPassword + "\n")
+	}
 	if node.TunCIDR6 != "" {
 		args = append(args, "--tun-cidr6", node.TunCIDR6)
 	}
 
-	res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, args...), nil)
+	res, err := sess.Run(ctx, BuildCommand(node.SSH.Sudo, args...), stdin)
 	if err != nil {
 		return nodeconfig.NodeConfig{}, fmt.Errorf("remote tsubasax-node install on %s failed: %w (%s)", node.ID, err, summarizeStderr(res.Stderr))
 	}
 	var inst nodeapp.InstallResult
 	if err := json.Unmarshal(res.Stdout, &inst); err != nil {
 		return nodeconfig.NodeConfig{}, fmt.Errorf("parse remote install output on %s: %w", node.ID, err)
+	}
+	// Anti-downgrade guard: reject outdated remote tsubasax-node binaries that silently
+	// drop or alter orchestration settings.
+	if diff := NodeConfigDiff(node, inst.Config); len(diff) > 0 {
+		return nodeconfig.NodeConfig{}, fmt.Errorf("remote tsubasax-node install on %s did not apply desired config (anti-downgrade check failed): %s", node.ID, strings.Join(diff, ", "))
 	}
 	return inst.Config, nil
 }

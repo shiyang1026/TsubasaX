@@ -115,6 +115,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		adminToken     string
 		probeInterval  time.Duration
 		metricsPublic  bool
+		subUserInfo    bool
 		trustedOrigins string
 		tlsCert        string
 		tlsKey         string
@@ -125,6 +126,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&adminToken, "admin-token", os.Getenv("TSUBASAX_CONTROL_ADMIN_TOKEN"), "bootstrap admin bearer token (prefer TSUBASAX_CONTROL_ADMIN_TOKEN env)")
 	fs.DurationVar(&probeInterval, "probe-interval", health.DefaultProbeInterval, "background node health probe interval")
 	fs.BoolVar(&metricsPublic, "metrics-public", envBool("TSUBASAX_CONTROL_METRICS_PUBLIC"), "allow unauthenticated access to /metrics")
+	fs.BoolVar(&subUserInfo, "subscription-userinfo", envBoolDefault("TSUBASAX_CONTROL_SUBSCRIPTION_USERINFO", true), "emit Subscription-Userinfo response header on /sub/{token}")
 	fs.StringVar(&trustedOrigins, "trusted-origins", os.Getenv("TSUBASAX_CONTROL_TRUSTED_ORIGINS"), "comma-separated additional trusted browser origins")
 	fs.StringVar(&tlsCert, "tls-cert", os.Getenv("TSUBASAX_CONTROL_TLS_CERT"), "optional TLS certificate PEM path")
 	fs.StringVar(&tlsKey, "tls-key", os.Getenv("TSUBASAX_CONTROL_TLS_KEY"), "optional TLS private key PEM path")
@@ -164,15 +166,25 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	agg := health.NewAggregator(st.Snapshot, prober, probeInterval, logger)
 
 	svc, err := service.New(service.Options{
-		Store:          st,
-		Syncer:         syn,
-		Health:         agg,
-		BootstrapToken: adminToken,
-		Logger:         logger,
+		Store:                       st,
+		Syncer:                      syn,
+		Health:                      agg,
+		BootstrapToken:              adminToken,
+		DisableSubscriptionUserInfo: !subUserInfo,
+		Logger:                      logger,
 	})
 	if err != nil {
 		logger.Error("initialize control service failed", logging.KeyEvent, "service_init_failed", logging.KeyErr, err)
 		return 1
+	}
+	prober.OnNodeUsage = func(nodeID string, samples []model.NodeUserUsageSample) {
+		if _, uerr := svc.RecordNodeUsage(nodeID, samples); uerr != nil {
+			logger.Warn("failed to record periodic node user traffic",
+				logging.KeyEvent, "traffic_record_failed",
+				logging.KeyNodeID, nodeID,
+				logging.KeyErr, uerr,
+			)
+		}
 	}
 
 	if strings.TrimSpace(adminToken) == "" && !hasActiveAdminToken(st.Snapshot()) {
@@ -436,6 +448,13 @@ func envOr(key, fallback string) string {
 }
 
 func envBool(key string) bool {
+	return envBoolDefault(key, false)
+}
+
+func envBoolDefault(key string, fallback bool) bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if v == "" {
+		return fallback
+	}
 	return v == "1" || v == "true" || v == "yes"
 }

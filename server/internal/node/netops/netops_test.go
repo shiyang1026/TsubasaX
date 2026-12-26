@@ -382,3 +382,44 @@ func TestFirewalldACMERuntimeCheckAndStagedRollbackWithoutReload(t *testing.T) {
 	assert.Contains(t, failRunner.calls, "firewall-cmd --permanent --remove-port=8443/udp")
 	assert.NotContains(t, failRunner.calls, "firewall-cmd --reload")
 }
+
+func TestDesiredFirewallRulesForFakeTCPAutoAndCarryListen(t *testing.T) {
+	t.Run("faketcp opens tcp only plus carry_listen udp", func(t *testing.T) {
+		cfg := config.DefaultNodeConfig()
+		cfg.PublicHost = "203.0.113.10"
+		cfg.UDPPort = 443
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.WireTransport = config.WireTransportFakeTCP
+		cfg.CarryListen = ":16000-16003"
+		cfg.CarryPassword = "chain-password"
+
+		ufwRules := netops.DesiredFirewallRules(config.FirewallUFW, cfg)
+		assert.Contains(t, ufwRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "443/tcp"})
+		assert.NotContains(t, ufwRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "443/udp"})
+		assert.Contains(t, ufwRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "16000:16003/udp"})
+
+		fwdRules := netops.DesiredFirewallRules(config.FirewallFirewalld, cfg)
+		assert.Contains(t, fwdRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "443/tcp"})
+		assert.NotContains(t, fwdRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "443/udp"})
+		assert.Contains(t, fwdRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "16000-16003/udp"})
+	})
+
+	t.Run("auto opens both udp and tcp ranges", func(t *testing.T) {
+		cfg := config.DefaultNodeConfig()
+		cfg.PublicHost = "203.0.113.10"
+		cfg.UDPPort = 15300
+		cfg.UDPPortEnd = 15305
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.WireTransport = config.WireTransportAuto
+
+		ufwRules := netops.DesiredFirewallRules(config.FirewallUFW, cfg)
+		assert.Contains(t, ufwRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "15300:15305/udp"})
+		assert.Contains(t, ufwRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "15300:15305/tcp"})
+
+		fwdRules := netops.DesiredFirewallRules(config.FirewallFirewalld, cfg)
+		assert.Contains(t, fwdRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "15300-15305/udp"})
+		assert.Contains(t, fwdRules, config.ManagedFirewallRule{Kind: config.FirewallRulePort, Spec: "15300-15305/tcp"})
+	})
+}

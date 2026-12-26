@@ -24,6 +24,7 @@ import (
 	"github.com/shiyang1026/TsubasaX/server/internal/control/sshops"
 	"github.com/shiyang1026/TsubasaX/server/internal/control/store"
 	"github.com/shiyang1026/TsubasaX/server/internal/control/syncer"
+	nodeapp "github.com/shiyang1026/TsubasaX/server/internal/node/app"
 	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
@@ -31,6 +32,7 @@ import (
 type stubSyncOperator struct {
 	mu           sync.Mutex
 	nodePeers    map[string][]byte
+	nodeUsage    map[string][]nodeapp.ControlUserUsage
 	failNodeID   string
 	rollbackHits map[string]int
 }
@@ -38,8 +40,18 @@ type stubSyncOperator struct {
 func newStubSyncOperator() *stubSyncOperator {
 	return &stubSyncOperator{
 		nodePeers:    make(map[string][]byte),
+		nodeUsage:    make(map[string][]nodeapp.ControlUserUsage),
 		rollbackHits: make(map[string]int),
 	}
+}
+
+func (o *stubSyncOperator) FetchUserUsage(_ context.Context, node model.Node) ([]nodeapp.ControlUserUsage, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	usage := o.nodeUsage[node.ID]
+	out := make([]nodeapp.ControlUserUsage, len(usage))
+	copy(out, usage)
+	return out, nil
 }
 
 func (o *stubSyncOperator) FetchSnapshot(_ context.Context, node model.Node) (sshops.NodeSnapshot, error) {
@@ -510,4 +522,118 @@ func TestValidationAlignmentSessionExpiryClampingAndHopRangeRender(t *testing.T)
 	}
 	require.NotNil(t, cookie)
 	require.False(t, cookie.Expires.After(shortExp.Add(time.Second)))
+}
+
+func TestSubscriptionUserInfoAggregationRestartAndConfigurability(t *testing.T) {
+	env := newTestEnv(t)
+
+	for _, n := range []model.Node{
+		{ID: "n1", Name: "N1", Enabled: true, PublicHost: "203.0.113.10", UDPPort: 443, TCPPort: 443, TLSMode: nodeconfig.TLSModeSelfSigned, SSH: model.SSHConfig{Host: "203.0.113.10"}},
+		{ID: "n2", Name: "N2", Enabled: true, PublicHost: "203.0.113.20", UDPPort: 443, TCPPort: 443, TLSMode: nodeconfig.TLSModeSelfSigned, SSH: model.SSHConfig{Host: "203.0.113.20"}},
+	} {
+		resp, _ := doReq(t, http.MethodPost, env.srv.URL+"/api/v1/nodes", env.bootstrapToken, n, nil)
+		require.Equal(t, http.StatusCreated, resp.StatusCode)
+	}
+
+	// Create user with quota (5000 bytes) and past expiry (display-only: must NOT block subscription!).
+	exp := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	resp, _ := doReq(t, http.MethodPost, env.srv.URL+"/api/v1/users", env.bootstrapToken, service.CreateUserRequest{
+		Name:              "alice",
+		Password:          "alice-sub-secret",
+		TrafficQuotaBytes: 5000,
+		ExpiresAt:         exp,
+	}, nil)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+
+	resp, body := doReq(t, http.MethodPost, env.srv.URL+"/api/v1/tokens/sub", env.bootstrapToken, service.CreateSubTokenRequest{
+		Name:     "alice-sub",
+		UserName: "alice",
+	}, nil)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	var subTok service.CreatedSubToken
+	require.NoError(t, json.Unmarshal(body, &subTok))
+
+	// First sync aggregates usage from both nodes.
+	since1 := time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC)
+	env.op.mu.Lock()
+	env.op.nodeUsage["n1"] = []nodeapp.ControlUserUsage{
+		{Name: "alice", BytesFromClient: 1000, BytesToClient: 3000, Since: since1},
+	}
+	env.op.nodeUsage["n2"] = []nodeapp.ControlUserUsage{
+		{Name: "alice", BytesFromClient: 500, BytesToClient: 1500, Since: since1},
+	}
+	env.op.mu.Unlock()
+
+	resp, _ = doReq(t, http.MethodPost, env.srv.URL+"/api/v1/sync", env.bootstrapToken, service.SyncRequest{}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	// Second sync simulates n1 restart (counters reset to 200/800) + n2 growth (700/2000).
+	// Total upload = (1000 + 200) + 700 = 1900, download = (3000 + 800) + 2000 = 5800 (> 5000 quota).
+	env.op.mu.Lock()
+	env.op.nodeUsage["n1"] = []nodeapp.ControlUserUsage{
+		{Name: "alice", BytesFromClient: 200, BytesToClient: 800, Since: since1.Add(time.Hour)},
+	}
+	env.op.nodeUsage["n2"] = []nodeapp.ControlUserUsage{
+		{Name: "alice", BytesFromClient: 700, BytesToClient: 2000, Since: since1},
+	}
+	env.op.mu.Unlock()
+
+	resp, _ = doReq(t, http.MethodPost, env.srv.URL+"/api/v1/sync", env.bootstrapToken, service.SyncRequest{}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	// Over-quota and expired user still receives 200 OK with exact Subscription-Userinfo header.
+	resp, _ = doReq(t, http.MethodGet, env.srv.URL+subTok.Path, "", nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	expectedHeader := "upload=1900; download=5800; total=5000; expire=1735689600"
+	require.Equal(t, expectedHeader, resp.Header.Get("Subscription-Userinfo"))
+	etag := resp.Header.Get("ETag")
+	require.NotEmpty(t, etag)
+
+	// 304 Not Modified and HEAD also carry Subscription-Userinfo.
+	resp, _ = doReq(t, http.MethodGet, env.srv.URL+subTok.Path, "", nil, map[string]string{"If-None-Match": etag})
+	require.Equal(t, http.StatusNotModified, resp.StatusCode)
+	require.Equal(t, expectedHeader, resp.Header.Get("Subscription-Userinfo"))
+
+	resp, _ = doReq(t, http.MethodHead, env.srv.URL+subTok.Path, "", nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, expectedHeader, resp.Header.Get("Subscription-Userinfo"))
+
+	// PUT user updates quota, clears expires_at, and resets traffic counters.
+	resp, uBody := doReq(t, http.MethodPut, env.srv.URL+"/api/v1/users/alice", env.bootstrapToken, map[string]any{
+		"traffic_quota_bytes": 10000,
+		"expires_at":          nil,
+		"reset_traffic":       true,
+	}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var uView model.UserView
+	require.NoError(t, json.Unmarshal(uBody, &uView))
+	require.Equal(t, uint64(10000), uView.TrafficQuotaBytes)
+	require.Zero(t, uView.TrafficUpload)
+	require.Zero(t, uView.TrafficDownload)
+	require.True(t, uView.ExpiresAt.IsZero())
+
+	resp, _ = doReq(t, http.MethodGet, env.srv.URL+subTok.Path, "", nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "upload=0; download=0; total=10000; expire=0", resp.Header.Get("Subscription-Userinfo"))
+
+	// Disabling Subscription-Userinfo omits the response header even when quota/expiry are configured.
+	st, err := store.OpenJSON(filepath.Join(t.TempDir(), "state-no-ui.json"), nil)
+	require.NoError(t, err)
+	svcOff, err := service.New(service.Options{
+		Store:                       st,
+		DisableSubscriptionUserInfo: true,
+	})
+	require.NoError(t, err)
+	_, err = svcOff.CreateUser(service.CreateUserRequest{Name: "bob", Password: "bob-password", TrafficQuotaBytes: 9999})
+	require.NoError(t, err)
+	tokOff, err := svcOff.CreateSubToken(service.CreateSubTokenRequest{Name: "bob-sub", UserName: "bob"})
+	require.NoError(t, err)
+	srvOff, err := NewServer(ServerOptions{Service: svcOff})
+	require.NoError(t, err)
+	tsOff := httptest.NewServer(srvOff)
+	defer tsOff.Close()
+
+	resp, _ = doReq(t, http.MethodGet, tsOff.URL+tokOff.Path, "", nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Empty(t, resp.Header.Get("Subscription-Userinfo"))
 }

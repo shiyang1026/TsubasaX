@@ -18,6 +18,7 @@ import (
 	"github.com/shiyang1026/TsubasaX/server/internal/node/app"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/fallback"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/link"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/supervisor"
 )
@@ -32,6 +33,10 @@ func main() {
 }
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
+	return runCLIWithStdin(args, os.Stdin, stdout, stderr)
+}
+
+func runCLIWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stderr)
 		return 2
@@ -39,7 +44,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 
 	switch args[0] {
 	case "install":
-		return cmdInstall(args[1:], stdout, stderr)
+		return cmdInstall(args[1:], stdin, stdout, stderr)
 	case "upgrade":
 		return cmdUpgrade(args[1:], stdout, stderr)
 	case "status":
@@ -48,6 +53,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdDoctor(args[1:], stdout, stderr)
 	case "probe":
 		return cmdProbe(args[1:], stdout, stderr)
+	case "usage":
+		return cmdUsage(args[1:], stdout, stderr)
 	case "reload":
 		return cmdReload(args[1:], stdout, stderr)
 	case "peers":
@@ -75,7 +82,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: tsubasax-node <install|upgrade|status|doctor|probe|reload|peers|link|cert|serve|fallback|uninstall|version> [flags]")
+	fmt.Fprintln(w, "Usage: tsubasax-node <install|upgrade|status|doctor|probe|usage|reload|peers|link|cert|serve|fallback|uninstall|version> [flags]")
 }
 
 type commonFlags struct {
@@ -143,7 +150,7 @@ func rejectExtraArgs(fs *flag.FlagSet, stderr io.Writer, maxAllowed int) bool {
 	return false
 }
 
-func cmdInstall(args []string, stdout, stderr io.Writer) int {
+func cmdInstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -161,6 +168,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		TunMTU:          config.DefaultTunMTU,
 		Obfs:            true,
 		ObfsPrefix:      config.DefaultObfsPrefix,
+		Transport:       config.WireTransportUDP,
 		FEC:             true,
 		HARQ:            true,
 		Streams:         true,
@@ -170,7 +178,12 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		InitialPeerName: config.DefaultPeerName,
 	}
 
-	var udpPort, udpPortEnd, tcpPort uint
+	var (
+		udpPort, udpPortEnd, tcpPort uint
+		carryPasswordStdin           bool
+		tailRepair                   bool
+		alsoFlag                     string
+	)
 	fs.StringVar(&opts.NodeName, "name", opts.NodeName, "node display name for share links")
 	fs.StringVar(&opts.DeployMode, "mode", opts.DeployMode, "deployment mode (systemd|docker)")
 	fs.StringVar(&opts.PublicHost, "host", "", "public IP or hostname clients connect to")
@@ -186,6 +199,15 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&opts.TunMTU, "tun-mtu", opts.TunMTU, "TUN interface MTU")
 	fs.BoolVar(&opts.Obfs, "obfs", true, "enable wire obfuscation")
 	fs.StringVar(&opts.ObfsPrefix, "obfs-prefix", opts.ObfsPrefix, "obfs prefix (tls|none)")
+	fs.StringVar(&opts.Transport, "transport", opts.Transport, "server wire transport (udp|faketcp|auto)")
+	fs.StringVar(&opts.Look, "look", "", "wire handshake look (quic|tls)")
+	fs.StringVar(&opts.LookSite, "look-site", "", "real site host:port for unauthenticated probe forwarding")
+	fs.StringVar(&opts.CarryListen, "carry-listen", "", "relay chain last-hop UDP listen address (HOST:PORT or HOST:FIRST-LAST)")
+	fs.StringVar(&opts.CarryPassword, "carry-password", "", "relay chain last-hop password (prefer --carry-password-stdin or TSUBASA_CARRY_PASSWORD)")
+	fs.BoolVar(&carryPasswordStdin, "carry-password-stdin", false, "read carry-password from stdin")
+	fs.BoolVar(&opts.ClientToClient, "client-to-client", false, "allow tunnel clients to reach each other through the server")
+	fs.BoolVar(&tailRepair, "tail-repair", true, "send proactive FEC tail repairs behind streams")
+	fs.StringVar(&alsoFlag, "also", "", "comma-separated additional entry IP or IP:PORT addresses for share links")
 	fs.BoolVar(&opts.FEC, "fec", true, "enable forward error correction")
 	fs.BoolVar(&opts.HARQ, "harq", true, "enable HARQ repairs")
 	fs.BoolVar(&opts.Streams, "streams", true, "enable TCP streams mode")
@@ -198,6 +220,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.TsubasaBin, "tsubasa-bin", opts.TsubasaBin, "path to precompiled tsubasa-tun binary")
 	fs.StringVar(&opts.InitialPeerName, "peer", opts.InitialPeerName, "initial peer name")
 	fs.StringVar(&opts.InitialPassword, "password", "", "optional initial peer password (random if empty)")
+	fs.BoolVar(&opts.PreserveExistingPeers, "preserve-peers", false, "keep existing peers.toml untouched during reinstall")
 	fs.BoolVar(&opts.SkipSysctl, "skip-sysctl", false, "skip applying sysctl tuning")
 	fs.BoolVar(&opts.SkipNFTables, "skip-nftables", false, "skip applying nftables rules")
 	fs.BoolVar(&opts.SkipFirewall, "skip-firewall", false, "skip configuring host firewall")
@@ -213,6 +236,43 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "invalid port: must be within 0..65535 (udp-port >= 1)")
 		return 2
 	}
+	obfsExplicit := false
+	tcpPortExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "obfs":
+			obfsExplicit = true
+		case "tcp-port":
+			tcpPortExplicit = true
+		}
+	})
+	if strings.TrimSpace(opts.Look) != "" && !obfsExplicit {
+		opts.Obfs = false
+	}
+	wireTransport := strings.ToLower(strings.TrimSpace(opts.Transport))
+	if !tcpPortExplicit && (wireTransport == config.WireTransportFakeTCP || wireTransport == config.WireTransportAuto) && strings.TrimSpace(opts.Domain) == "" {
+		tcpPort = 0
+	}
+	if carryPasswordStdin {
+		if opts.CarryPassword != "" {
+			fmt.Fprintln(stderr, "cannot combine --carry-password with --carry-password-stdin")
+			return 2
+		}
+		if stdin == nil {
+			fmt.Fprintln(stderr, "stdin is unavailable for --carry-password-stdin")
+			return 2
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(stdin, 4096))
+		if rerr != nil {
+			fmt.Fprintf(stderr, "read carry-password from stdin: %v\n", rerr)
+			return 1
+		}
+		opts.CarryPassword = strings.TrimRight(string(raw), "\r\n")
+	} else if opts.CarryPassword == "" && strings.TrimSpace(opts.CarryListen) != "" {
+		opts.CarryPassword = os.Getenv("TSUBASA_CARRY_PASSWORD")
+	}
+	opts.NoTailRepair = !tailRepair
+	opts.Also = splitCSV(alsoFlag)
 	opts.UDPPort = uint16(udpPort)
 	opts.UDPPortEnd = uint16(udpPortEnd)
 	opts.TCPPort = uint16(tcpPort)
@@ -389,6 +449,38 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 	}
 	if !rep.Doctor.Healthy {
 		return 1
+	}
+	return 0
+}
+
+func cmdUsage(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("usage", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+	usage, err := a.UsersUsage(context.Background())
+	if err != nil {
+		logger.Error("query control socket usage failed", logging.KeyEvent, "usage_failed", logging.KeyErr, err)
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, usage)
+	}
+	for _, u := range usage {
+		fmt.Fprintf(stdout, "%-16s up=%d down=%d sessions=%d flows=%d\n",
+			u.Name, u.BytesFromClient, u.BytesToClient, u.Sessions, u.Flows)
 	}
 	return 0
 }
@@ -596,9 +688,13 @@ func cmdLink(args []string, stdout, stderr io.Writer) int {
 	var (
 		all       bool
 		transport string
+		via       string
+		alsoFlag  string
 	)
 	fs.BoolVar(&all, "all", false, "output share links for all active peers")
-	fs.StringVar(&transport, "transport", "", "transport override (auto|udp|tcp)")
+	fs.StringVar(&transport, "transport", "", "transport override (auto|udp|tcp|faketcp|faketcp-auto)")
+	fs.StringVar(&via, "via", "", "relay chain first-hop password")
+	fs.StringVar(&alsoFlag, "also", "", "comma-separated additional entry IP or IP:PORT overrides")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -621,7 +717,11 @@ func cmdLink(args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() > 0 {
 		peerName = fs.Arg(0)
 	}
-	links, err := a.Link(peerName, all, transport)
+	links, err := a.LinkWithOptions(peerName, all, link.BuildOptions{
+		Transport: transport,
+		Via:       via,
+		Also:      splitCSV(alsoFlag),
+	})
 	if err != nil {
 		logger.Error("generate share link failed", logging.KeyEvent, "link_failed", logging.KeyErr, err)
 		return 1
@@ -879,6 +979,22 @@ func installOptsFromEnv() (app.InstallOptions, error) {
 	if err != nil {
 		return app.InstallOptions{}, err
 	}
+	clientToClient, err := parseEnvBoolDefault("TSUBASAX_CLIENT_TO_CLIENT", false)
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	tailRepair, err := parseEnvBoolDefault("TSUBASAX_TAIL_REPAIR", true)
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	look := strings.TrimSpace(os.Getenv("TSUBASAX_LOOK"))
+	if look != "" && strings.TrimSpace(os.Getenv("TSUBASAX_OBFS")) == "" {
+		obfs = false
+	}
+	carryPassword := os.Getenv("TSUBASAX_CARRY_PASSWORD")
+	if carryPassword == "" {
+		carryPassword = os.Getenv("TSUBASA_CARRY_PASSWORD")
+	}
 
 	opts := app.InstallOptions{
 		NodeName:          envOr("TSUBASAX_NODE_NAME", config.DefaultNodeName),
@@ -896,6 +1012,14 @@ func installOptsFromEnv() (app.InstallOptions, error) {
 		TunMTU:            tunMTU,
 		Obfs:              obfs,
 		ObfsPrefix:        envOr("TSUBASAX_OBFS_PREFIX", config.DefaultObfsPrefix),
+		Transport:         envOr("TSUBASAX_TRANSPORT", config.WireTransportUDP),
+		Look:              look,
+		LookSite:          strings.TrimSpace(os.Getenv("TSUBASAX_LOOK_SITE")),
+		CarryListen:       strings.TrimSpace(os.Getenv("TSUBASAX_CARRY_LISTEN")),
+		CarryPassword:     carryPassword,
+		ClientToClient:    clientToClient,
+		NoTailRepair:      !tailRepair,
+		Also:              splitCSV(os.Getenv("TSUBASAX_ALSO")),
 		FEC:               fec,
 		HARQ:              harq,
 		Streams:           streams,
@@ -947,15 +1071,32 @@ func parseEnvInt(key string, fallback int) (int, error) {
 }
 
 func parseEnvBoolDefaultTrue(key string) (bool, error) {
+	return parseEnvBoolDefault(key, true)
+}
+
+func parseEnvBoolDefault(key string, fallback bool) (bool, error) {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
-		return true, nil
+		return fallback, nil
 	}
 	v, err := strconv.ParseBool(raw)
 	if err != nil {
 		return false, fmt.Errorf("invalid %s=%q", key, raw)
 	}
 	return v, nil
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for part := range strings.SplitSeq(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func cmdUninstall(args []string, stdout, stderr io.Writer) int {

@@ -1,6 +1,9 @@
 package model
 
 import (
+	"fmt"
+	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -38,15 +41,30 @@ const (
 	SyncFailed     SyncStatus = "failed"
 )
 
+type NodeUserTrafficCursor struct {
+	UploadBytes   uint64    `json:"upload_bytes"`
+	DownloadBytes uint64    `json:"download_bytes"`
+	Since         time.Time `json:"since,omitzero"`
+	UpdatedAt     time.Time `json:"updated_at,omitzero"`
+}
+
+type NodeUserUsageSample struct {
+	Name            string
+	BytesFromClient uint64
+	BytesToClient   uint64
+	Since           time.Time
+}
+
 type State struct {
-	Version     int          `json:"version"`
-	Revision    uint64       `json:"revision"`
-	Nodes       []Node       `json:"nodes"`
-	Users       []User       `json:"users"`
-	APITokens   []APIToken   `json:"api_tokens"`
-	SubTokens   []SubToken   `json:"sub_tokens"`
-	SyncHistory []SyncRecord `json:"sync_history,omitempty"`
-	UpdatedAt   time.Time    `json:"updated_at"`
+	Version        int                                         `json:"version"`
+	Revision       uint64                                      `json:"revision"`
+	Nodes          []Node                                      `json:"nodes"`
+	Users          []User                                      `json:"users"`
+	APITokens      []APIToken                                  `json:"api_tokens"`
+	SubTokens      []SubToken                                  `json:"sub_tokens"`
+	SyncHistory    []SyncRecord                                `json:"sync_history,omitempty"`
+	TrafficCursors map[string]map[string]NodeUserTrafficCursor `json:"traffic_cursors,omitempty"`
+	UpdatedAt      time.Time                                   `json:"updated_at"`
 }
 
 func NewState(now time.Time) State {
@@ -87,7 +105,95 @@ func (s State) Clone() State {
 	for i, rec := range s.SyncHistory {
 		out.SyncHistory[i] = rec.Clone()
 	}
+	if len(s.TrafficCursors) > 0 {
+		out.TrafficCursors = make(map[string]map[string]NodeUserTrafficCursor, len(s.TrafficCursors))
+		for nodeID, perUser := range s.TrafficCursors {
+			out.TrafficCursors[nodeID] = maps.Clone(perUser)
+		}
+	}
 	return out
+}
+
+// ApplyNodeUsage merges raw per-user byte counters from a node's GET /v1/users
+// endpoint into cumulative user totals using per-node high-water marks. A drop in
+// counter value or a changed process `since` timestamp is treated as a node restart
+// reset so post-restart traffic is added rather than lost.
+func (s *State) ApplyNodeUsage(nodeID string, samples []NodeUserUsageSample, observedAt time.Time) bool {
+	if nodeID == "" || len(samples) == 0 {
+		return false
+	}
+	userIdxByName := make(map[string]int, len(s.Users))
+	for i := range s.Users {
+		userIdxByName[s.Users[i].Name] = i
+	}
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	} else {
+		observedAt = observedAt.UTC()
+	}
+
+	changed := false
+	for _, sample := range samples {
+		idx, ok := userIdxByName[sample.Name]
+		if !ok {
+			continue
+		}
+		var (
+			prev    NodeUserTrafficCursor
+			existed bool
+		)
+		if nodeMap := s.TrafficCursors[nodeID]; nodeMap != nil {
+			prev, existed = nodeMap[sample.Name]
+		}
+		sinceUTC := sample.Since.UTC()
+		if sample.Since.IsZero() {
+			sinceUTC = time.Time{}
+		}
+		epochReset := existed && !prev.Since.IsZero() && !sinceUTC.IsZero() && !sinceUTC.Equal(prev.Since)
+
+		var deltaUp, deltaDown uint64
+		if !existed || epochReset || sample.BytesFromClient < prev.UploadBytes {
+			deltaUp = sample.BytesFromClient
+		} else {
+			deltaUp = sample.BytesFromClient - prev.UploadBytes
+		}
+		if !existed || epochReset || sample.BytesToClient < prev.DownloadBytes {
+			deltaDown = sample.BytesToClient
+		} else {
+			deltaDown = sample.BytesToClient - prev.DownloadBytes
+		}
+
+		cursorChanged := !existed || epochReset ||
+			sample.BytesFromClient != prev.UploadBytes ||
+			sample.BytesToClient != prev.DownloadBytes
+		if deltaUp == 0 && deltaDown == 0 && !cursorChanged {
+			continue
+		}
+
+		s.Users[idx].TrafficUpload = saturatingAddUint64(s.Users[idx].TrafficUpload, deltaUp)
+		s.Users[idx].TrafficDownload = saturatingAddUint64(s.Users[idx].TrafficDownload, deltaDown)
+		if s.TrafficCursors == nil {
+			s.TrafficCursors = make(map[string]map[string]NodeUserTrafficCursor)
+		}
+		if s.TrafficCursors[nodeID] == nil {
+			s.TrafficCursors[nodeID] = make(map[string]NodeUserTrafficCursor)
+		}
+		s.TrafficCursors[nodeID][sample.Name] = NodeUserTrafficCursor{
+			UploadBytes:   sample.BytesFromClient,
+			DownloadBytes: sample.BytesToClient,
+			Since:         sinceUTC,
+			UpdatedAt:     observedAt,
+		}
+		changed = true
+	}
+	return changed
+}
+
+func saturatingAddUint64(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
 }
 
 type SSHConfig struct {
@@ -145,38 +251,58 @@ func (c SSHConfig) EffectiveNodeBin() string {
 }
 
 type Node struct {
-	ID            string    `json:"id" yaml:"id"`
-	Name          string    `json:"name" yaml:"name"`
-	Region        string    `json:"region,omitempty" yaml:"region,omitempty"`
-	Tags          []string  `json:"tags,omitempty" yaml:"tags,omitempty"`
-	Enabled       bool      `json:"enabled" yaml:"enabled"`
-	PublicHost    string    `json:"public_host" yaml:"public_host"`
-	UDPPort       uint16    `json:"udp_port" yaml:"udp_port"`
-	UDPPortEnd    uint16    `json:"udp_port_end,omitempty" yaml:"udp_port_end,omitempty"`
-	TCPPort       uint16    `json:"tcp_port,omitempty" yaml:"tcp_port,omitempty"`
-	HopRange      string    `json:"hop_range,omitempty" yaml:"hop_range,omitempty"`
-	SNI           string    `json:"sni,omitempty" yaml:"sni,omitempty"`
-	TLSMode       string    `json:"tls_mode" yaml:"tls_mode"`
-	TLSPin        string    `json:"tls_pin,omitempty" yaml:"tls_pin,omitempty"`
-	Obfs          bool      `json:"obfs" yaml:"obfs"`
-	ObfsPrefix    string    `json:"obfs_prefix,omitempty" yaml:"obfs_prefix,omitempty"`
-	Transport     string    `json:"transport,omitempty" yaml:"transport,omitempty"`
-	Look          string    `json:"look,omitempty" yaml:"look,omitempty"`
-	Via           string    `json:"via,omitempty" yaml:"via,omitempty"`
-	TunCIDR       string    `json:"tun_cidr,omitempty" yaml:"tun_cidr,omitempty"`
-	TunCIDR6      string    `json:"tun_cidr6,omitempty" yaml:"tun_cidr6,omitempty"`
-	DeployMode    string    `json:"deploy_mode,omitempty" yaml:"deploy_mode,omitempty"`
-	SSH           SSHConfig `json:"ssh,omitzero" yaml:"ssh,omitempty"`
-	LastSyncedAt  time.Time `json:"last_synced_at,omitzero" yaml:"-"`
-	LastSyncHash  string    `json:"last_sync_hash,omitempty" yaml:"-"`
-	LastSyncError string    `json:"last_sync_error,omitempty" yaml:"-"`
-	CreatedAt     time.Time `json:"created_at" yaml:"-"`
-	UpdatedAt     time.Time `json:"updated_at" yaml:"-"`
+	ID             string    `json:"id" yaml:"id"`
+	Name           string    `json:"name" yaml:"name"`
+	Region         string    `json:"region,omitempty" yaml:"region,omitempty"`
+	Tags           []string  `json:"tags,omitempty" yaml:"tags,omitempty"`
+	Enabled        bool      `json:"enabled" yaml:"enabled"`
+	PublicHost     string    `json:"public_host" yaml:"public_host"`
+	UDPPort        uint16    `json:"udp_port" yaml:"udp_port"`
+	UDPPortEnd     uint16    `json:"udp_port_end,omitempty" yaml:"udp_port_end,omitempty"`
+	TCPPort        uint16    `json:"tcp_port,omitempty" yaml:"tcp_port,omitempty"`
+	HopRange       string    `json:"hop_range,omitempty" yaml:"hop_range,omitempty"`
+	SNI            string    `json:"sni,omitempty" yaml:"sni,omitempty"`
+	TLSMode        string    `json:"tls_mode" yaml:"tls_mode"`
+	TLSPin         string    `json:"tls_pin,omitempty" yaml:"tls_pin,omitempty"`
+	Obfs           bool      `json:"obfs" yaml:"obfs"`
+	ObfsPrefix     string    `json:"obfs_prefix,omitempty" yaml:"obfs_prefix,omitempty"`
+	Transport      string    `json:"transport,omitempty" yaml:"transport,omitempty"`
+	Look           string    `json:"look,omitempty" yaml:"look,omitempty"`
+	LookSite       string    `json:"look_site,omitempty" yaml:"look_site,omitempty"`
+	Via            string    `json:"via,omitempty" yaml:"via,omitempty"`
+	CarryListen    string    `json:"carry_listen,omitempty" yaml:"carry_listen,omitempty"`
+	CarryPassword  string    `json:"carry_password,omitempty" yaml:"carry_password,omitempty"`
+	ClientToClient bool      `json:"client_to_client,omitempty" yaml:"client_to_client,omitempty"`
+	NoTailRepair   bool      `json:"no_tail_repair,omitempty" yaml:"no_tail_repair,omitempty"`
+	Also           []string  `json:"also,omitempty" yaml:"also,omitempty"`
+	TunCIDR        string    `json:"tun_cidr,omitempty" yaml:"tun_cidr,omitempty"`
+	TunCIDR6       string    `json:"tun_cidr6,omitempty" yaml:"tun_cidr6,omitempty"`
+	DeployMode     string    `json:"deploy_mode,omitempty" yaml:"deploy_mode,omitempty"`
+	SSH            SSHConfig `json:"ssh,omitzero" yaml:"ssh,omitempty"`
+	LastSyncedAt   time.Time `json:"last_synced_at,omitzero" yaml:"-"`
+	LastSyncHash   string    `json:"last_sync_hash,omitempty" yaml:"-"`
+	LastSyncError  string    `json:"last_sync_error,omitempty" yaml:"-"`
+	CreatedAt      time.Time `json:"created_at" yaml:"-"`
+	UpdatedAt      time.Time `json:"updated_at" yaml:"-"`
 }
 
 func (n Node) Clone() Node {
 	n.Tags = slices.Clone(n.Tags)
+	n.Also = slices.Clone(n.Also)
 	return n
+}
+
+// EffectiveWireTransport maps the control-plane client transport onto the
+// tsubasa-tun server -transport flag (udp | faketcp | auto).
+func (n Node) EffectiveWireTransport() string {
+	switch n.Transport {
+	case "faketcp":
+		return nodeconfig.WireTransportFakeTCP
+	case "faketcp-auto":
+		return nodeconfig.WireTransportAuto
+	default:
+		return nodeconfig.WireTransportUDP
+	}
 }
 
 func (n Node) EffectiveTunCIDR() string {
@@ -211,6 +337,12 @@ type NodeView struct {
 	ObfsPrefix         string    `json:"obfs_prefix,omitempty"`
 	Transport          string    `json:"transport,omitempty"`
 	Look               string    `json:"look,omitempty"`
+	LookSite           string    `json:"look_site,omitempty"`
+	CarryListen        string    `json:"carry_listen,omitempty"`
+	CarryPasswordSet   bool      `json:"carry_password_set,omitempty"`
+	ClientToClient     bool      `json:"client_to_client,omitempty"`
+	NoTailRepair       bool      `json:"no_tail_repair,omitempty"`
+	Also               []string  `json:"also,omitempty"`
 	TunCIDR            string    `json:"tun_cidr,omitempty"`
 	TunCIDR6           string    `json:"tun_cidr6,omitempty"`
 	DeployMode         string    `json:"deploy_mode,omitempty"`
@@ -232,32 +364,38 @@ type NodeView struct {
 
 func (n Node) View() NodeView {
 	v := NodeView{
-		ID:            n.ID,
-		Name:          n.Name,
-		Region:        n.Region,
-		Tags:          slices.Clone(n.Tags),
-		Enabled:       n.Enabled,
-		PublicHost:    n.PublicHost,
-		UDPPort:       n.UDPPort,
-		UDPPortEnd:    n.UDPPortEnd,
-		TCPPort:       n.TCPPort,
-		HopRange:      n.HopRange,
-		SNI:           n.SNI,
-		TLSMode:       n.TLSMode,
-		TLSPin:        n.TLSPin,
-		Obfs:          n.Obfs,
-		ObfsPrefix:    n.ObfsPrefix,
-		Transport:     n.Transport,
-		Look:          n.Look,
-		TunCIDR:       n.EffectiveTunCIDR(),
-		TunCIDR6:      n.TunCIDR6,
-		DeployMode:    n.EffectiveDeployMode(),
-		SSHConfigured: n.SSH.Configured(),
-		LastSyncedAt:  n.LastSyncedAt,
-		LastSyncHash:  n.LastSyncHash,
-		LastSyncError: n.LastSyncError,
-		CreatedAt:     n.CreatedAt,
-		UpdatedAt:     n.UpdatedAt,
+		ID:               n.ID,
+		Name:             n.Name,
+		Region:           n.Region,
+		Tags:             slices.Clone(n.Tags),
+		Enabled:          n.Enabled,
+		PublicHost:       n.PublicHost,
+		UDPPort:          n.UDPPort,
+		UDPPortEnd:       n.UDPPortEnd,
+		TCPPort:          n.TCPPort,
+		HopRange:         n.HopRange,
+		SNI:              n.SNI,
+		TLSMode:          n.TLSMode,
+		TLSPin:           n.TLSPin,
+		Obfs:             n.Obfs,
+		ObfsPrefix:       n.ObfsPrefix,
+		Transport:        n.Transport,
+		Look:             n.Look,
+		LookSite:         n.LookSite,
+		CarryListen:      n.CarryListen,
+		CarryPasswordSet: n.CarryPassword != "",
+		ClientToClient:   n.ClientToClient,
+		NoTailRepair:     n.NoTailRepair,
+		Also:             slices.Clone(n.Also),
+		TunCIDR:          n.EffectiveTunCIDR(),
+		TunCIDR6:         n.TunCIDR6,
+		DeployMode:       n.EffectiveDeployMode(),
+		SSHConfigured:    n.SSH.Configured(),
+		LastSyncedAt:     n.LastSyncedAt,
+		LastSyncHash:     n.LastSyncHash,
+		LastSyncError:    n.LastSyncError,
+		CreatedAt:        n.CreatedAt,
+		UpdatedAt:        n.UpdatedAt,
 	}
 	if n.SSH.Configured() {
 		v.SSHHost = n.SSH.Host
@@ -273,21 +411,41 @@ func (n Node) View() NodeView {
 }
 
 type User struct {
-	Name         string    `json:"name" yaml:"name"`
-	Password     string    `json:"password" yaml:"password,omitempty"`
-	IPs          []string  `json:"ips,omitempty" yaml:"ips,omitempty"`
-	Enabled      bool      `json:"enabled" yaml:"enabled"`
-	RefuseReason string    `json:"refuse_reason,omitempty" yaml:"refuse_reason,omitempty"`
-	NodeTags     []string  `json:"node_tags,omitempty" yaml:"node_tags,omitempty"`
-	CreatedAt    time.Time `json:"created_at" yaml:"-"`
-	UpdatedAt    time.Time `json:"updated_at" yaml:"-"`
-	RotatedAt    time.Time `json:"rotated_at,omitzero" yaml:"-"`
+	Name              string    `json:"name" yaml:"name"`
+	Password          string    `json:"password" yaml:"password,omitempty"`
+	IPs               []string  `json:"ips,omitempty" yaml:"ips,omitempty"`
+	Enabled           bool      `json:"enabled" yaml:"enabled"`
+	RefuseReason      string    `json:"refuse_reason,omitempty" yaml:"refuse_reason,omitempty"`
+	NodeTags          []string  `json:"node_tags,omitempty" yaml:"node_tags,omitempty"`
+	TrafficQuotaBytes uint64    `json:"traffic_quota_bytes,omitempty" yaml:"traffic_quota_bytes,omitempty"`
+	TrafficUpload     uint64    `json:"traffic_upload_bytes,omitempty" yaml:"-"`
+	TrafficDownload   uint64    `json:"traffic_download_bytes,omitempty" yaml:"-"`
+	ExpiresAt         time.Time `json:"expires_at,omitzero" yaml:"expires_at,omitempty"`
+	CreatedAt         time.Time `json:"created_at" yaml:"-"`
+	UpdatedAt         time.Time `json:"updated_at" yaml:"-"`
+	RotatedAt         time.Time `json:"rotated_at,omitzero" yaml:"-"`
 }
 
 func (u User) Clone() User {
 	u.IPs = slices.Clone(u.IPs)
 	u.NodeTags = slices.Clone(u.NodeTags)
 	return u
+}
+
+// SubscriptionUserInfoHeader renders the standard Subscription-Userinfo header value.
+// Returns empty when neither traffic quota, recorded usage, nor expiry is set.
+func (u User) SubscriptionUserInfoHeader() string {
+	if u.TrafficQuotaBytes == 0 && u.TrafficUpload == 0 && u.TrafficDownload == 0 && u.ExpiresAt.IsZero() {
+		return ""
+	}
+	var expire int64
+	if !u.ExpiresAt.IsZero() {
+		if ts := u.ExpiresAt.UTC().Unix(); ts > 0 {
+			expire = ts
+		}
+	}
+	return fmt.Sprintf("upload=%d; download=%d; total=%d; expire=%d",
+		u.TrafficUpload, u.TrafficDownload, u.TrafficQuotaBytes, expire)
 }
 
 func (u User) MatchesNode(n Node) bool {
@@ -303,26 +461,34 @@ func (u User) MatchesNode(n Node) bool {
 }
 
 type UserView struct {
-	Name         string    `json:"name"`
-	IPs          []string  `json:"ips,omitempty"`
-	Enabled      bool      `json:"enabled"`
-	RefuseReason string    `json:"refuse_reason,omitempty"`
-	NodeTags     []string  `json:"node_tags,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
-	RotatedAt    time.Time `json:"rotated_at,omitzero"`
+	Name              string    `json:"name"`
+	IPs               []string  `json:"ips,omitempty"`
+	Enabled           bool      `json:"enabled"`
+	RefuseReason      string    `json:"refuse_reason,omitempty"`
+	NodeTags          []string  `json:"node_tags,omitempty"`
+	TrafficQuotaBytes uint64    `json:"traffic_quota_bytes,omitempty"`
+	TrafficUpload     uint64    `json:"traffic_upload_bytes,omitempty"`
+	TrafficDownload   uint64    `json:"traffic_download_bytes,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at,omitzero"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+	RotatedAt         time.Time `json:"rotated_at,omitzero"`
 }
 
 func (u User) View() UserView {
 	return UserView{
-		Name:         u.Name,
-		IPs:          slices.Clone(u.IPs),
-		Enabled:      u.Enabled,
-		RefuseReason: u.RefuseReason,
-		NodeTags:     slices.Clone(u.NodeTags),
-		CreatedAt:    u.CreatedAt,
-		UpdatedAt:    u.UpdatedAt,
-		RotatedAt:    u.RotatedAt,
+		Name:              u.Name,
+		IPs:               slices.Clone(u.IPs),
+		Enabled:           u.Enabled,
+		RefuseReason:      u.RefuseReason,
+		NodeTags:          slices.Clone(u.NodeTags),
+		TrafficQuotaBytes: u.TrafficQuotaBytes,
+		TrafficUpload:     u.TrafficUpload,
+		TrafficDownload:   u.TrafficDownload,
+		ExpiresAt:         u.ExpiresAt,
+		CreatedAt:         u.CreatedAt,
+		UpdatedAt:         u.UpdatedAt,
+		RotatedAt:         u.RotatedAt,
 	}
 }
 

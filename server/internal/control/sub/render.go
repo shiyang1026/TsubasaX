@@ -5,10 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"net"
-	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
@@ -21,6 +18,7 @@ type RenderOptions struct {
 	NodeTags          []string
 	TransportOverride string
 	Base64            bool
+	DisableUserInfo   bool
 }
 
 type RenderedLink struct {
@@ -32,14 +30,17 @@ type RenderedLink struct {
 }
 
 type RenderedSubscription struct {
-	UserName    string         `json:"user_name"`
-	Links       []RenderedLink `json:"links"`
-	Body        []byte         `json:"-"`
-	ContentType string         `json:"-"`
-	ETag        string         `json:"etag"`
+	UserName       string         `json:"user_name"`
+	Links          []RenderedLink `json:"links"`
+	Body           []byte         `json:"-"`
+	ContentType    string         `json:"-"`
+	ETag           string         `json:"etag"`
+	UserInfoHeader string         `json:"userinfo_header,omitempty"`
 }
 
-// BuildNodeURI builds a standard tsubasa:// share URI compatible with core/outbound/tsubasa.ParseURI.
+// BuildNodeURI builds a standard tsubasa:// share URI compatible with core/outbound/tsubasa.ParseURI
+// by delegating to server/internal/node/link.BuildWithOptions so tsubasax-node, tsubasax-control,
+// and tsubasax-ctl share a single URI renderer.
 func BuildNodeURI(n model.Node, user model.User, transportOverride string) (RenderedLink, error) {
 	if strings.TrimSpace(user.Password) == "" {
 		return RenderedLink{}, fmt.Errorf("%w: user %q has empty password", model.ErrInvalidInput, user.Name)
@@ -48,25 +49,29 @@ func BuildNodeURI(n model.Node, user model.User, transportOverride string) (Rend
 	if effectiveTransport == "" {
 		effectiveTransport = strings.ToLower(strings.TrimSpace(n.Transport))
 	}
-
-	// Reuse server/internal/node/link.Build for standard udp/tcp/auto nodes without look/via overrides
-	// so tsubasax-node, tsubasax-control, and tsubasax-ctl produce identical URIs.
-	if n.Look == "" && n.Via == "" && (effectiveTransport == "" || effectiveTransport == "udp" || effectiveTransport == "tcp" || effectiveTransport == "auto") {
-		cfg := toNodeConfig(n)
-		sh, err := link.Build(cfg, peers.Peer{Name: nodeconfig.DefaultPeerName, Password: user.Password}, effectiveTransport)
-		if err != nil {
-			return RenderedLink{}, fmt.Errorf("build link for node %q: %w", n.ID, err)
-		}
-		return RenderedLink{
-			NodeID:    n.ID,
-			NodeName:  n.Name,
-			Region:    n.Region,
-			Transport: sh.Transport,
-			URI:       sh.URI,
-		}, nil
+	if err := model.ValidateTransport(effectiveTransport, true); err != nil {
+		return RenderedLink{}, err
 	}
 
-	return buildExtendedURI(n, user, effectiveTransport)
+	cfg := toNodeConfig(n)
+	sh, err := link.BuildWithOptions(cfg, peers.Peer{
+		Name:     nodeconfig.DefaultPeerName,
+		Password: user.Password,
+	}, link.BuildOptions{
+		Transport: effectiveTransport,
+		Via:       n.Via,
+		Also:      n.Also,
+	})
+	if err != nil {
+		return RenderedLink{}, fmt.Errorf("%w: build link for node %q: %w", model.ErrInvalidInput, n.ID, err)
+	}
+	return RenderedLink{
+		NodeID:    n.ID,
+		NodeName:  n.Name,
+		Region:    n.Region,
+		Transport: sh.Transport,
+		URI:       sh.URI,
+	}, nil
 }
 
 func toNodeConfig(n model.Node) nodeconfig.NodeConfig {
@@ -88,6 +93,14 @@ func toNodeConfig(n model.Node) nodeconfig.NodeConfig {
 	cfg.TunCIDR6 = n.TunCIDR6
 	cfg.Obfs = n.Obfs
 	cfg.ObfsPrefix = n.ObfsPrefix
+	cfg.WireTransport = n.EffectiveWireTransport()
+	cfg.Look = n.Look
+	cfg.LookSite = n.LookSite
+	cfg.CarryListen = n.CarryListen
+	cfg.CarryPassword = n.CarryPassword
+	cfg.ClientToClient = n.ClientToClient
+	cfg.NoTailRepair = n.NoTailRepair
+	cfg.Also = slices.Clone(n.Also)
 	cfg.TLSMode = n.TLSMode
 	cfg.TLSPin = n.TLSPin
 	cfg.DeployMode = n.EffectiveDeployMode()
@@ -99,93 +112,6 @@ func toNodeConfig(n model.Node) nodeconfig.NodeConfig {
 		}
 	}
 	return cfg
-}
-
-func buildExtendedURI(n model.Node, user model.User, transport string) (RenderedLink, error) {
-	if transport == "" {
-		if n.Via == "" && n.TCPPort > 0 && n.TCPPort == n.UDPPort {
-			transport = "auto"
-		} else {
-			transport = "udp"
-		}
-	}
-	if err := model.ValidateTransport(transport, false); err != nil {
-		return RenderedLink{}, err
-	}
-	if n.Via != "" && (transport == "tcp" || transport == "auto") {
-		return RenderedLink{}, fmt.Errorf("%w: via relay chain is incompatible with transport %q", model.ErrInvalidInput, transport)
-	}
-	if err := model.ValidateLookTransport(n.Look, transport); err != nil {
-		return RenderedLink{}, err
-	}
-
-	var port uint16
-	switch transport {
-	case "udp", "faketcp":
-		port = n.UDPPort
-	case "tcp":
-		if n.TCPPort == 0 {
-			return RenderedLink{}, fmt.Errorf("%w: node %q tcp_port is disabled", model.ErrInvalidInput, n.ID)
-		}
-		port = n.TCPPort
-	case "auto", "faketcp-auto":
-		if n.TCPPort == 0 {
-			return RenderedLink{}, fmt.Errorf("%w: node %q tcp_port is disabled", model.ErrInvalidInput, n.ID)
-		}
-		if n.TCPPort != n.UDPPort {
-			return RenderedLink{}, fmt.Errorf("%w: node %q transport %q requires matching udp_port and tcp_port", model.ErrInvalidInput, n.ID, transport)
-		}
-		port = n.UDPPort
-	}
-
-	q := url.Values{}
-	if transport != "udp" {
-		q.Set("transport", transport)
-	}
-	if n.Obfs {
-		if n.ObfsPrefix == "none" {
-			q.Set("obfs", "random")
-		} else {
-			q.Set("obfs", "tls")
-		}
-	}
-	usesTLS := (transport == "auto" || transport == "tcp" || transport == "faketcp-auto") && n.TCPPort > 0 && n.TLSMode != nodeconfig.TLSModeNone
-	if usesTLS || n.Look != "" {
-		sni := n.SNI
-		if sni == "" && net.ParseIP(n.PublicHost) == nil {
-			sni = n.PublicHost
-		}
-		if sni == "" && usesTLS {
-			sni = nodeconfig.DefaultSelfSignedSNI
-		}
-		if sni != "" {
-			q.Set("sni", sni)
-		}
-		if usesTLS && n.TLSMode == nodeconfig.TLSModeSelfSigned && n.TLSPin != "" && n.Look == "" {
-			q.Set("pin", n.TLSPin)
-		}
-	}
-	if n.Look != "" {
-		q.Set("look", n.Look)
-	}
-	if n.Via != "" {
-		q.Set("via", n.Via)
-	}
-
-	u := url.URL{
-		Scheme:   "tsubasa",
-		User:     url.User(user.Password),
-		Host:     net.JoinHostPort(n.PublicHost, strconv.Itoa(int(port))),
-		RawQuery: q.Encode(),
-		Fragment: n.Name,
-	}
-	return RenderedLink{
-		NodeID:    n.ID,
-		NodeName:  n.Name,
-		Region:    n.Region,
-		Transport: transport,
-		URI:       u.String(),
-	}, nil
 }
 
 func Render(nodes []model.Node, user model.User, opts RenderOptions) (RenderedSubscription, error) {
@@ -238,12 +164,18 @@ func Render(nodes []model.Node, user model.User, opts RenderOptions) (RenderedSu
 	sum := sha256.Sum256(body)
 	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
 
+	var userInfo string
+	if !opts.DisableUserInfo {
+		userInfo = user.SubscriptionUserInfoHeader()
+	}
+
 	return RenderedSubscription{
-		UserName:    user.Name,
-		Links:       links,
-		Body:        body,
-		ContentType: contentType,
-		ETag:        etag,
+		UserName:       user.Name,
+		Links:          links,
+		Body:           body,
+		ContentType:    contentType,
+		ETag:           etag,
+		UserInfoHeader: userInfo,
 	}, nil
 }
 

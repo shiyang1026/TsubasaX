@@ -35,64 +35,67 @@ func DetectFirewall(ctx context.Context, runner system.Runner) string {
 	return config.FirewallNone
 }
 
+func formatFirewallPortSpec(backend string, first, last uint16, proto string) string {
+	if last <= first {
+		return fmt.Sprintf("%d/%s", first, proto)
+	}
+	if backend == config.FirewallUFW {
+		return fmt.Sprintf("%d:%d/%s", first, last, proto)
+	}
+	return fmt.Sprintf("%d-%d/%s", first, last, proto)
+}
+
 func DesiredFirewallRules(backend string, cfg config.NodeConfig) []config.ManagedFirewallRule {
+	if backend != config.FirewallUFW && backend != config.FirewallFirewalld {
+		return nil
+	}
+
+	var rules []config.ManagedFirewallRule
+	if cfg.WireUsesUDP() {
+		rules = append(rules, config.ManagedFirewallRule{
+			Kind: config.FirewallRulePort,
+			Spec: formatFirewallPortSpec(backend, cfg.UDPPort, cfg.EffectiveUDPPortEnd(), "udp"),
+		})
+	}
+	if cfg.WireUsesFakeTCP() {
+		rules = append(rules, config.ManagedFirewallRule{
+			Kind: config.FirewallRulePort,
+			Spec: formatFirewallPortSpec(backend, cfg.UDPPort, cfg.EffectiveUDPPortEnd(), "tcp"),
+		})
+	}
+	if cfg.TCPPort > 0 {
+		rules = append(rules, config.ManagedFirewallRule{
+			Kind: config.FirewallRulePort,
+			Spec: formatFirewallPortSpec(backend, cfg.TCPPort, cfg.TCPPort, "tcp"),
+		})
+	}
+	if first, last, ok := cfg.CarryPorts(); ok {
+		rules = append(rules, config.ManagedFirewallRule{
+			Kind: config.FirewallRulePort,
+			Spec: formatFirewallPortSpec(backend, first, last, "udp"),
+		})
+	}
+	if cfg.HopRange.Enabled() {
+		rules = append(rules, config.ManagedFirewallRule{
+			Kind: config.FirewallRulePort,
+			Spec: formatFirewallPortSpec(backend, cfg.HopRange.Start, cfg.HopRange.End, "udp"),
+		})
+	}
+
 	switch backend {
 	case config.FirewallUFW:
-		udpSpec := fmt.Sprintf("%d/udp", cfg.UDPPort)
-		if cfg.UDPPortRangeEnabled() {
-			udpSpec = fmt.Sprintf("%d:%d/udp", cfg.UDPPort, cfg.UDPPortEnd)
-		}
-		rules := []config.ManagedFirewallRule{
-			{Kind: config.FirewallRulePort, Spec: udpSpec},
-		}
-		if cfg.TCPPort > 0 {
-			rules = append(rules, config.ManagedFirewallRule{
-				Kind: config.FirewallRulePort,
-				Spec: fmt.Sprintf("%d/tcp", cfg.TCPPort),
-			})
-		}
-		if cfg.HopRange.Enabled() {
-			rules = append(rules, config.ManagedFirewallRule{
-				Kind: config.FirewallRulePort,
-				Spec: fmt.Sprintf("%d:%d/udp", cfg.HopRange.Start, cfg.HopRange.End),
-			})
-		}
 		// UFW defaults DEFAULT_FORWARD_POLICY to DROP; explicitly allow TUN routed traffic.
 		rules = append(rules,
 			config.ManagedFirewallRule{Kind: config.FirewallRuleRouteIn, Spec: cfg.TunName},
 			config.ManagedFirewallRule{Kind: config.FirewallRuleRouteOut, Spec: cfg.TunName},
 		)
-		return rules
-
 	case config.FirewallFirewalld:
-		udpSpec := strconv.Itoa(int(cfg.UDPPort)) + "/udp"
-		if cfg.UDPPortRangeEnabled() {
-			udpSpec = fmt.Sprintf("%d-%d/udp", cfg.UDPPort, cfg.UDPPortEnd)
-		}
-		rules := []config.ManagedFirewallRule{
-			{Kind: config.FirewallRulePort, Spec: udpSpec},
-		}
-		if cfg.TCPPort > 0 {
-			rules = append(rules, config.ManagedFirewallRule{
-				Kind: config.FirewallRulePort,
-				Spec: strconv.Itoa(int(cfg.TCPPort)) + "/tcp",
-			})
-		}
-		if cfg.HopRange.Enabled() {
-			rules = append(rules, config.ManagedFirewallRule{
-				Kind: config.FirewallRulePort,
-				Spec: fmt.Sprintf("%d-%d/udp", cfg.HopRange.Start, cfg.HopRange.End),
-			})
-		}
 		rules = append(rules, config.ManagedFirewallRule{
 			Kind: config.FirewallRuleInterface,
 			Spec: cfg.TunName,
 		})
-		return rules
-
-	default:
-		return nil
 	}
+	return rules
 }
 
 func FirewallOpenCommand(backend string, rule config.ManagedFirewallRule) []string {
