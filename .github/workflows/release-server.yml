@@ -14,6 +14,34 @@ on:
         description: 'Push multi-arch Docker images (tsubasax-node-noncommercial, tsubasax-control) to GHCR'
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.1.0)'
+        required: true
+        type: string
+      called_by_workflow:
+        description: 'Internal marker set when invoked via workflow_call'
+        required: false
+        type: boolean
+        default: true
+      push_image:
+        description: 'Push multi-arch Docker images to GHCR'
+        required: false
+        type: boolean
+        default: true
+      publish_release:
+        description: 'Publish standalone GitHub Release directly from this workflow'
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      artifact_name:
+        description: 'Uploaded Server release workflow artifact name'
+        value: ${{ jobs.build-binaries.outputs.artifact_name }}
+      tag_name:
+        description: 'Resolved server artifact version tag'
+        value: ${{ jobs.build-binaries.outputs.tag_name }}
 
 permissions: {}
 
@@ -34,6 +62,9 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       tsubasa_version: ${{ steps.meta.outputs.tsubasa_version }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      should_push_image: ${{ steps.meta.outputs.should_push_image }}
+      should_publish_release: ${{ steps.meta.outputs.should_publish_release }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,9 +77,21 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CALLED_BY_WORKFLOW: ${{ inputs.called_by_workflow }}
+          INPUT_PUSH_IMAGE: ${{ inputs.push_image }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "push" ]; then
+          is_workflow_call="false"
+          if [ "$INPUT_CALLED_BY_WORKFLOW" = "true" ]; then
+            is_workflow_call="true"
+          fi
+          is_standalone_tag="false"
+          if [ "$is_workflow_call" != "true" ] && [ "$EVENT_NAME" = "push" ] && [[ "$REF_NAME" == server-v* ]]; then
+            is_standalone_tag="true"
+          fi
+
+          if [ "$is_standalone_tag" = "true" ]; then
             tag_name="$REF_NAME"
           else
             tag_name="${INPUT_VERSION:-dev}"
@@ -68,6 +111,16 @@ jobs:
             is_prerelease="false"
           fi
 
+          should_push_image="false"
+          if [ "$is_standalone_tag" = "true" ] || [ "$INPUT_PUSH_IMAGE" = "true" ]; then
+            should_push_image="true"
+          fi
+
+          should_publish_release="false"
+          if [ "$is_standalone_tag" = "true" ] || { [ "$is_workflow_call" = "true" ] && [ "$INPUT_PUBLISH_RELEASE" = "true" ]; }; then
+            should_publish_release="true"
+          fi
+
           ts_ver="$(awk '$1 == "github.com/AFK-in-RL/tsubasa" { print $2; exit }' core/go.mod)"
           test -n "$ts_ver"
 
@@ -77,6 +130,9 @@ jobs:
             printf 'is_prerelease=%s\n' "$is_prerelease"
             printf 'tsubasa_version=%s\n' "$ts_ver"
             printf 'short_sha=%s\n' "${GITHUB_SHA:0:7}"
+            printf 'artifact_name=tsubasax-node-server-artifacts\n'
+            printf 'should_push_image=%s\n' "$should_push_image"
+            printf 'should_publish_release=%s\n' "$should_publish_release"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v7
@@ -150,7 +206,7 @@ jobs:
           TAG_NAME: ${{ needs.build-binaries.outputs.tag_name }}
           SEMVER: ${{ needs.build-binaries.outputs.semver }}
           IS_PRERELEASE: ${{ needs.build-binaries.outputs.is_prerelease }}
-          EVENT_NAME: ${{ github.event_name }}
+          SHOULD_PUSH: ${{ needs.build-binaries.outputs.should_push_image }}
         run: |
           set -euo pipefail
           owner_lc="${REPO_OWNER,,}"
@@ -162,7 +218,7 @@ jobs:
             node_tags="${node_tags}"$'\n'"${node_image}:${SEMVER}"
             control_tags="${control_tags}"$'\n'"${control_image}:${SEMVER}"
           fi
-          if [ "$IS_PRERELEASE" != "true" ] && [ "$EVENT_NAME" = "push" ]; then
+          if [ "$IS_PRERELEASE" != "true" ] && [ "$SHOULD_PUSH" = "true" ]; then
             node_tags="${node_tags}"$'\n'"${node_image}:latest"
             control_tags="${control_tags}"$'\n'"${control_image}:latest"
           fi
@@ -179,7 +235,7 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
-        if: github.event_name == 'push' || inputs.push_image == true
+        if: needs.build-binaries.outputs.should_push_image == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -192,7 +248,7 @@ jobs:
           context: .
           file: deploy/docker/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' || inputs.push_image == true }}
+          push: ${{ needs.build-binaries.outputs.should_push_image == 'true' }}
           tags: ${{ steps.tags.outputs.node_tags }}
           build-args: |
             TSUBASA_VERSION=${{ needs.build-binaries.outputs.tsubasa_version }}
@@ -205,7 +261,7 @@ jobs:
           context: .
           file: deploy/docker/Dockerfile.control
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' || inputs.push_image == true }}
+          push: ${{ needs.build-binaries.outputs.should_push_image == 'true' }}
           tags: ${{ steps.tags.outputs.control_tags }}
           build-args: |
             BUILD_VERSION=${{ needs.build-binaries.outputs.tag_name }}
@@ -214,7 +270,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release for server-v* tags
     needs: [build-binaries, build-docker]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/server-v')
+    if: needs.build-binaries.outputs.should_publish_release == 'true'
     permissions:
       contents: write
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}

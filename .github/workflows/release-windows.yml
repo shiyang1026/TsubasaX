@@ -14,6 +14,33 @@ on:
         description: 'Build commercial-clean bundle without tsubasa'
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      version:
+        description: 'Release version or tag (e.g. v0.1.0)'
+        required: true
+        type: string
+      tag_name:
+        description: 'GitHub Release tag hosting downloadable assets'
+        required: true
+        type: string
+      without_tsubasa:
+        description: 'Build commercial-clean bundle without tsubasa'
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Publish standalone GitHub Release directly from this workflow'
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      artifact_name:
+        description: 'Uploaded Windows release workflow artifact name'
+        value: ${{ jobs.build-and-release.outputs.artifact_name }}
+      artifact_prefix:
+        description: 'Windows release artifact filename prefix'
+        value: ${{ jobs.build-and-release.outputs.artifact_prefix }}
 
 permissions:
   contents: read
@@ -29,6 +56,9 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: write
+    outputs:
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      artifact_prefix: ${{ steps.meta.outputs.artifact_prefix }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: '0'
@@ -221,6 +251,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
           WITHOUT_TSUBASA: ${{ inputs.without_tsubasa }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -243,7 +275,13 @@ jobs:
             return $true
           }
 
-          $rawTag = if ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:INPUT_VERSION) {
+          # workflow_call passes dedicated tag_name input; github.event_name reflects caller event.
+          $isWorkflowCall = -not [string]::IsNullOrWhiteSpace($env:INPUT_TAG_NAME)
+          $isTagRelease = if ((-not $isWorkflowCall) -and $env:EVENT_NAME -eq 'push' -and $env:REF_NAME.StartsWith('windows-v', [System.StringComparison]::Ordinal)) { 'true' } else { 'false' }
+
+          $rawTag = if ($isWorkflowCall) {
+            $env:INPUT_TAG_NAME.Trim()
+          } elseif ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:INPUT_VERSION) {
             $env:INPUT_VERSION.Trim()
           } else {
             $env:REF_NAME.Trim()
@@ -252,7 +290,11 @@ jobs:
             throw "Invalid release tag or version input: '$rawTag'"
           }
 
-          $semVer = $rawTag
+          $semVer = if ($isWorkflowCall -and $env:INPUT_VERSION) {
+            $env:INPUT_VERSION.Trim()
+          } else {
+            $rawTag
+          }
           if ($semVer.StartsWith('windows-v', [System.StringComparison]::Ordinal)) {
             $semVer = $semVer.Substring('windows-v'.Length)
           } elseif ($semVer.StartsWith('v', [System.StringComparison]::Ordinal)) {
@@ -268,14 +310,19 @@ jobs:
             "tsubasax-tsubasa-noncommercial-$semVer-windows-amd64"
           }
 
-          $isTagRelease = if ($env:EVENT_NAME -eq 'push' -and $env:REF_NAME.StartsWith('windows-v', [System.StringComparison]::Ordinal)) { 'true' } else { 'false' }
+          $publishRelease = if ($isTagRelease -eq 'true' -or ($isWorkflowCall -and $env:INPUT_PUBLISH_RELEASE -eq 'true')) { 'true' } else { 'false' }
+          $uploadArtifact = if ($isWorkflowCall -or $env:EVENT_NAME -eq 'workflow_dispatch') { 'true' } else { 'false' }
+          $artifactName = if ($isWorkflowCall) { 'tsubasax-windows-release' } else { "tsubasax-windows-release-$semVer" }
 
           "tag_name=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "semver=$semVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "is_prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "is_tag_release=$isTagRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "publish_release=$publishRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "upload_artifact=$uploadArtifact" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "artifact_prefix=$bundlePrefix" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "tag=$rawTag semver=$semVer prerelease=$isPre tag_release=$isTagRelease prefix=$bundlePrefix"
+          "artifact_name=$artifactName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "tag=$rawTag semver=$semVer prerelease=$isPre tag_release=$isTagRelease publish=$publishRelease upload=$uploadArtifact prefix=$bundlePrefix"
 
       - name: Build Windows installer, portable archive, and checksums
         shell: pwsh
@@ -414,11 +461,11 @@ jobs:
           Get-Content $sumsFile
           Get-Content $updateManifest
 
-      - name: Upload workflow artifact for manual dispatch runs
-        if: github.event_name == 'workflow_dispatch'
+      - name: Upload workflow artifact for manual dispatch or reusable calls
+        if: steps.meta.outputs.upload_artifact == 'true'
         uses: actions/upload-artifact@v5
         with:
-          name: tsubasax-windows-release-${{ steps.meta.outputs.semver }}
+          name: ${{ steps.meta.outputs.artifact_name }}
           path: |
             dist/windows-release/*.exe
             dist/windows-release/*.zip
@@ -429,7 +476,7 @@ jobs:
           if-no-files-found: error
 
       - name: Prepare GitHub Release notes for windows-v* tags
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/windows-v')
+        if: steps.meta.outputs.publish_release == 'true'
         shell: pwsh
         env:
           SEMVER_VERSION: ${{ steps.meta.outputs.semver }}
@@ -457,7 +504,7 @@ jobs:
           Set-Content -Path $notesFile -Value $notes -Encoding UTF8
 
       - name: Publish GitHub Release for windows-v* tags
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/windows-v')
+        if: steps.meta.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag_name }}

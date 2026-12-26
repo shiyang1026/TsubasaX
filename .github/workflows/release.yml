@@ -1,0 +1,271 @@
+name: Unified Cross-Platform Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag/version (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+      without_tsubasa:
+        description: 'Build commercial-clean client artifacts without PolyForm-Noncommercial tsubasa'
+        type: boolean
+        default: false
+      push_docker:
+        description: 'Push multi-arch Server Docker images to GHCR'
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Create/update the GitHub Release (automatic on v* tag push)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve unified release metadata
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
+    timeout-minutes: 5
+    outputs:
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+      semver: ${{ steps.resolve.outputs.semver }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      without_tsubasa: ${{ steps.resolve.outputs.without_tsubasa }}
+      push_docker: ${{ steps.resolve.outputs.push_docker }}
+      publish_release: ${{ steps.resolve.outputs.publish_release }}
+      publish_macos_appcast: ${{ steps.resolve.outputs.publish_macos_appcast }}
+    steps:
+      - name: Parse tag and release flags
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_WITHOUT_TSUBASA: ${{ inputs.without_tsubasa }}
+          INPUT_PUSH_DOCKER: ${{ inputs.push_docker }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"].strip()
+          input_ver = os.environ.get("INPUT_VERSION", "").strip()
+
+          tag_name = ref_name if event_name == "push" else (input_ver or "v0.1.0")
+          if not tag_name.startswith("v"):
+              tag_name = f"v{tag_name}"
+
+          semver = tag_name[1:]
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?", semver):
+              raise SystemExit(f"ERROR: invalid unified release tag {tag_name!r} (expected vMAJOR.MINOR.PATCH[-prerelease])")
+
+          is_prerelease = "-" in semver
+          without_tsubasa = os.environ.get("INPUT_WITHOUT_TSUBASA", "false").lower() == "true"
+          is_tag_push = event_name == "push" and ref_name.startswith("v")
+          push_docker = is_tag_push or os.environ.get("INPUT_PUSH_DOCKER", "false").lower() == "true"
+          publish_release = is_tag_push or os.environ.get("INPUT_PUBLISH_RELEASE", "false").lower() == "true"
+          publish_macos_appcast = publish_release and (not is_prerelease)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag_name={tag_name}\n")
+              fh.write(f"semver={semver}\n")
+              fh.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+              fh.write(f"without_tsubasa={'true' if without_tsubasa else 'false'}\n")
+              fh.write(f"push_docker={'true' if push_docker else 'false'}\n")
+              fh.write(f"publish_release={'true' if publish_release else 'false'}\n")
+              fh.write(f"publish_macos_appcast={'true' if publish_macos_appcast else 'false'}\n")
+          PY
+
+  android:
+    name: Android Release APKs
+    needs: meta
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-android.yml
+    with:
+      version: ${{ needs.meta.outputs.semver }}
+      tag_name: ${{ needs.meta.outputs.tag_name }}
+      without_tsubasa: ${{ needs.meta.outputs.without_tsubasa == 'true' }}
+      publish_release: false
+    secrets: inherit
+
+  windows:
+    name: Windows Client Release
+    needs: meta
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-windows.yml
+    with:
+      version: ${{ needs.meta.outputs.semver }}
+      tag_name: ${{ needs.meta.outputs.tag_name }}
+      without_tsubasa: ${{ needs.meta.outputs.without_tsubasa == 'true' }}
+      publish_release: false
+    secrets: inherit
+
+  macos:
+    name: macOS Client Release
+    needs: meta
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-macos.yml
+    with:
+      version: ${{ needs.meta.outputs.semver }}
+      tag_name: ${{ needs.meta.outputs.tag_name }}
+      without_tsubasa: ${{ needs.meta.outputs.without_tsubasa == 'true' }}
+      publish_appcast: ${{ needs.meta.outputs.publish_macos_appcast == 'true' }}
+      publish_release: false
+    secrets: inherit
+
+  server:
+    name: Server Artifacts & Docker Images
+    needs: meta
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/release-server.yml
+    with:
+      version: ${{ needs.meta.outputs.tag_name }}
+      called_by_workflow: true
+      push_image: ${{ needs.meta.outputs.push_docker == 'true' }}
+      publish_release: false
+    secrets: inherit
+
+  publish-release:
+    name: Aggregate checksums and publish unified GitHub Release
+    needs: [meta, android, windows, macos, server]
+    if: needs.meta.outputs.publish_release == 'true'
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Clean temporary release staging directories
+        shell: bash
+        run: rm -rf "${RUNNER_TEMP}/unified" "${RUNNER_TEMP}/publish"
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v5
+        with:
+          name: ${{ needs.android.outputs.artifact_name }}
+          path: ${{ runner.temp }}/unified/android
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v5
+        with:
+          name: ${{ needs.windows.outputs.artifact_name }}
+          path: ${{ runner.temp }}/unified/windows
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v5
+        with:
+          name: ${{ needs.macos.outputs.artifact_name }}
+          path: ${{ runner.temp }}/unified/macos
+
+      - name: Download Server artifacts
+        uses: actions/download-artifact@v5
+        with:
+          name: ${{ needs.server.outputs.artifact_name }}
+          path: ${{ runner.temp }}/unified/server
+
+      - name: Assemble unified release directory, SHA256SUMS, and release notes
+        shell: bash
+        env:
+          TAG_NAME: ${{ needs.meta.outputs.tag_name }}
+          PUSH_DOCKER: ${{ needs.meta.outputs.push_docker }}
+          ANDROID_PREFIX: ${{ needs.android.outputs.apk_prefix }}
+          ANDROID_CERT_SHA256: ${{ needs.android.outputs.cert_sha256 }}
+          WIN_PREFIX: ${{ needs.windows.outputs.artifact_prefix }}
+          MAC_DMG: ${{ needs.macos.outputs.dmg_name }}
+          SERVER_TAG: ${{ needs.server.outputs.tag_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          stage_root="${RUNNER_TEMP}/unified"
+          out_dir="${RUNNER_TEMP}/publish"
+          mkdir -p "$out_dir"
+
+          for sub in android windows macos server; do
+            while IFS= read -r -d '' file; do
+              base="$(basename "$file")"
+              if [ "$base" = "SHA256SUMS" ]; then
+                continue
+              fi
+              cp -f "$file" "${out_dir}/${base}"
+            done < <(find "${stage_root}/${sub}" -type f -print0)
+          done
+
+          (
+            cd "$out_dir"
+            mapfile -d '' -t release_files < <(find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%P\0' | LC_ALL=C sort -z)
+            test "${#release_files[@]}" -gt 0
+            sha256sum "${release_files[@]}" > SHA256SUMS
+          )
+
+          owner_lc="${REPO_OWNER,,}"
+          docker_line=""
+          if [ "$PUSH_DOCKER" = "true" ]; then
+            docker_line="- **GHCR Container Images**: \`ghcr.io/${owner_lc}/tsubasax-node-noncommercial:${SERVER_TAG}\`, \`ghcr.io/${owner_lc}/tsubasax-control:${SERVER_TAG}\`"
+          fi
+
+          cat > "${RUNNER_TEMP}/unified-release-notes.md" <<EOF
+          ## TsubasaX ${TAG_NAME}
+
+          ### Android (8.0+ / API 26+, 16 KB Page-Aligned)
+          - **Recommended (64-bit ARM devices)**: \`${ANDROID_PREFIX}-arm64-v8a.apk\`
+          - **32-bit ARM devices**: \`${ANDROID_PREFIX}-armeabi-v7a.apk\`
+          - **x86_64 Emulators / ChromeOS**: \`${ANDROID_PREFIX}-x86_64.apk\`
+          - **Update Metadata**: \`tsubasax-android-update.json\`
+          - **APK Signing Certificate SHA-256**: \`${ANDROID_CERT_SHA256}\`
+
+          ### Windows (x64)
+          - **Installer**: \`${WIN_PREFIX}-setup.exe\`
+          - **Portable**: \`${WIN_PREFIX}-portable.zip\`
+          - **Update & Winget Manifests**: \`tsubasax-windows-update.json\`, \`shiyang1026.TsubasaX*.yaml\`
+
+          ### macOS (Apple Silicon arm64)
+          - **Installer DMG**: \`${MAC_DMG}\`
+          - **Homebrew Cask**: \`tsubasax.rb\`
+          - For ad-hoc / unsigned open-source DMG builds, remove quarantine once after copying to \`/Applications\`:
+            \`\`\`bash
+            xattr -dr com.apple.quarantine /Applications/TsubasaX.app
+            \`\`\`
+
+          ### Server (Linux amd64 / arm64)
+          - **Installer**: \`install.sh\`
+          - **Noncommercial Node Bundle**: \`tsubasax-node-tsubasa-noncommercial-${SERVER_TAG}-linux-{amd64,arm64}.tar.gz\`
+          - **Standalone Archives**: \`tsubasax-node-${SERVER_TAG}-linux-{amd64,arm64}.tar.gz\`, \`tsubasax-control-${SERVER_TAG}-linux-{amd64,arm64}.tar.gz\`, \`tsubasax-ctl-${SERVER_TAG}-linux-{amd64,arm64}.tar.gz\`
+          ${docker_line}
+
+          ### Integrity Verification
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          \`\`\`
+
+          > Noncommercial bundle notice: default builds include \`github.com/AFK-in-RL/tsubasa\` under \`PolyForm-Noncommercial-1.0.0\`.
+          EOF
+          ls -lh "$out_dir"
+
+      - name: Publish unified GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag_name }}
+          name: TsubasaX ${{ needs.meta.outputs.tag_name }}
+          body_path: ${{ runner.temp }}/unified-release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ needs.meta.outputs.is_prerelease == 'true' }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: ${{ runner.temp }}/publish/*

@@ -1,0 +1,492 @@
+name: Release Android Client
+
+on:
+  push:
+    tags:
+      - 'android-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. android-v0.1.0 or v0.1.0)'
+        required: true
+        default: '0.1.0'
+      without_tsubasa:
+        description: 'Build commercial-clean APKs without PolyForm-Noncommercial tsubasa'
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      version:
+        description: 'Release version or tag (e.g. v0.1.0)'
+        required: true
+        type: string
+      tag_name:
+        description: 'GitHub Release tag hosting downloadable assets'
+        required: true
+        type: string
+      without_tsubasa:
+        description: 'Build commercial-clean APKs without PolyForm-Noncommercial tsubasa'
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Publish standalone GitHub Release directly from this workflow'
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      artifact_name:
+        description: 'Uploaded Android release workflow artifact name'
+        value: ${{ jobs.build-and-release.outputs.artifact_name }}
+      apk_prefix:
+        description: 'Android release APK filename prefix'
+        value: ${{ jobs.build-and-release.outputs.apk_prefix }}
+      cert_sha256:
+        description: 'Signing certificate SHA-256 fingerprint'
+        value: ${{ jobs.build-and-release.outputs.cert_sha256 }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build signed Android APKs
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    outputs:
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      apk_prefix: ${{ steps.meta.outputs.apk_prefix }}
+      cert_sha256: ${{ steps.verify.outputs.cert_sha256 }}
+    env:
+      GO_VERSION: '1.27.5'
+      JAVA_VERSION: '21'
+      ANDROID_API_LEVEL: '36'
+      ANDROID_BUILD_TOOLS_VERSION: '36.0.0'
+      ANDROID_NDK_VERSION: r28
+      GOMOBILE_VERSION: v0.1.13
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve Android release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_WITHOUT_TSUBASA: ${{ inputs.without_tsubasa }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"].strip()
+          input_ver = os.environ.get("INPUT_VERSION", "").strip()
+          input_tag = os.environ.get("INPUT_TAG_NAME", "").strip()
+          without_tsubasa = os.environ.get("INPUT_WITHOUT_TSUBASA", "false").lower() == "true"
+
+          # workflow_call passes dedicated tag_name input; github.event_name reflects caller event.
+          is_workflow_call = bool(input_tag)
+          is_standalone_tag_release = (
+              not is_workflow_call
+              and event_name == "push"
+              and ref_name.startswith("android-v")
+          )
+
+          if is_workflow_call:
+              tag_name = input_tag
+              raw_ver = input_ver or input_tag
+          elif is_standalone_tag_release:
+              tag_name = ref_name
+              raw_ver = ref_name
+          else:
+              tag_name = input_ver or "android-v0.1.0"
+              raw_ver = tag_name
+
+          for label, val in (("tag_name", tag_name), ("version", raw_ver)):
+              if not val or ".." in val or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", val):
+                  raise SystemExit(f"ERROR: invalid {label}: {val!r}")
+
+          semver = raw_ver
+          for prefix in ("android-v", "v"):
+              if semver.startswith(prefix):
+                  semver = semver[len(prefix):]
+                  break
+
+          parts = semver.split("-", 1)
+          core_ver = parts[0]
+          pre_tag = parts[1] if len(parts) > 1 else ""
+          m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", core_ver)
+          if not m:
+              raise SystemExit(f"ERROR: semver {semver!r} must begin with MAJOR.MINOR.PATCH")
+          major, minor, patch = (int(x) for x in m.groups())
+
+          # Deterministic monotonic slot: alpha=1..30, beta=31..60, rc=61..98, stable=99.
+          if not pre_tag:
+              pre_slot = 99
+          else:
+              pre_lc = pre_tag.lower()
+              num_m = re.search(r"(\d+)", pre_lc)
+              raw_seq = int(num_m.group(1)) if num_m else 1
+              if pre_lc.startswith("alpha"):
+                  pre_slot = max(1, min(raw_seq, 30))
+              elif pre_lc.startswith("beta"):
+                  pre_slot = 30 + max(1, min(raw_seq, 30))
+              elif pre_lc.startswith("rc"):
+                  pre_slot = 60 + max(1, min(raw_seq, 38))
+              else:
+                  pre_slot = 1
+
+          version_code_base = major * 1_000_000 + minor * 10_000 + patch * 100 + pre_slot
+          is_prerelease = bool(pre_tag)
+
+          variant_suffix = "-commercial" if without_tsubasa else ""
+          apk_prefix = f"TsubasaX-{semver}{variant_suffix}-android"
+          publish_release = is_standalone_tag_release or (
+              is_workflow_call
+              and os.environ.get("INPUT_PUBLISH_RELEASE", "false").lower() == "true"
+          )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag_name={tag_name}\n")
+              fh.write(f"semver={semver}\n")
+              fh.write(f"version_code_base={version_code_base}\n")
+              fh.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+              fh.write(f"without_tsubasa={'true' if without_tsubasa else 'false'}\n")
+              fh.write(f"apk_prefix={apk_prefix}\n")
+              fh.write("artifact_name=tsubasax-android-release\n")
+              fh.write(f"publish_release={'true' if publish_release else 'false'}\n")
+          PY
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: |
+            pkg/logging/go.sum
+            core/go.sum
+
+      - name: Setup OpenJDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: |
+            platforms;android-${{ env.ANDROID_API_LEVEL }}
+            build-tools;${{ env.ANDROID_BUILD_TOOLS_VERSION }}
+
+      - name: Setup Android NDK
+        id: setup_ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.ANDROID_NDK_VERSION }}
+          link-to-sdk: false
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-cleanup: on-success
+
+      - name: Configure isolated Go caches and gomobile on Linux
+        shell: bash
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+          SETUP_NDK: ${{ steps.setup_ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/tsubasax/${RUNNER_NAME}"
+          gm_bin="$cache_root/tools/gomobile-${GOMOBILE_VERSION}/bin"
+          mkdir -p "$gm_bin"
+          if [ "$RUNNER_ENV" = "self-hosted" ]; then
+            mkdir -p "$cache_root/go-build" "$cache_root/go-mod"
+            export GOCACHE="$cache_root/go-build"
+            export GOMODCACHE="$cache_root/go-mod"
+            {
+              printf 'GOCACHE=%s\n' "$GOCACHE"
+              printf 'GOMODCACHE=%s\n' "$GOMODCACHE"
+            } >> "$GITHUB_ENV"
+          fi
+          if [ -n "$SETUP_NDK" ]; then
+            printf 'ANDROID_NDK_HOME=%s\n' "$SETUP_NDK" >> "$GITHUB_ENV"
+          fi
+          if [ ! -x "$gm_bin/gomobile" ] || [ ! -x "$gm_bin/gobind" ]; then
+            tmp_bin="$(mktemp -d "${cache_root}/tools/.gm.XXXXXX")"
+            trap 'rm -rf "${tmp_bin:-}"' EXIT
+            GOBIN="$tmp_bin" GOWORK=off go install "github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}"
+            GOBIN="$tmp_bin" GOWORK=off go install "github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}"
+            mv -f "$tmp_bin/gomobile" "$gm_bin/gomobile"
+            mv -f "$tmp_bin/gobind" "$gm_bin/gobind"
+            rm -rf "$tmp_bin"
+            trap - EXIT
+          fi
+          printf '%s\n' "$gm_bin" >> "$GITHUB_PATH"
+
+      - name: Build libtsubasax.aar
+        shell: bash
+        env:
+          SEMVER: ${{ steps.meta.outputs.semver }}
+          WITHOUT_TSUBASA: ${{ steps.meta.outputs.without_tsubasa }}
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          ts_flag="-tsubasa=true"
+          if [ "$WITHOUT_TSUBASA" = "true" ]; then
+            ts_flag="-tsubasa=false"
+          fi
+          (cd core && go run ./cmd/build-libtsubasax -target android -platform android "$ts_flag" -version "${SEMVER}+${short_sha:-dev}")
+          test -s core/dist/libtsubasax.aar
+
+      - name: Decode Android release keystore
+        id: keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is required for release builds." >&2
+            exit 1
+          fi
+          ks_path="${RUNNER_TEMP}/tsubasax-android-release.p12"
+          printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$ks_path"
+          chmod 600 "$ks_path"
+          printf 'path=%s\n' "$ks_path" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed Release APKs with ABI splits
+        working-directory: android
+        shell: bash
+        env:
+          TSUBASAX_VERSION_NAME: ${{ steps.meta.outputs.semver }}
+          TSUBASAX_VERSION_CODE: ${{ steps.meta.outputs.version_code_base }}
+          TSUBASAX_ENABLE_ABI_SPLITS: 'true'
+          TSUBASAX_REQUIRE_RELEASE_SIGNING: 'true'
+          TSUBASAX_WITHOUT_TSUBASA: ${{ steps.meta.outputs.without_tsubasa }}
+          TSUBASAX_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          TSUBASAX_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          TSUBASAX_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          TSUBASAX_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --parallel --build-cache --no-daemon --console=plain
+
+      - name: Stage APKs from AGP metadata, verify signing & 16 KB alignment, and render manifest
+        id: verify
+        shell: bash
+        env:
+          SEMVER: ${{ steps.meta.outputs.semver }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          VERSION_CODE_BASE: ${{ steps.meta.outputs.version_code_base }}
+          APK_PREFIX: ${{ steps.meta.outputs.apk_prefix }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          apk_dir = Path("android/app/build/outputs/apk/release")
+          metadata = json.loads((apk_dir / "output-metadata.json").read_text(encoding="utf-8"))
+          elements = metadata.get("elements") or []
+          if not elements:
+              raise SystemExit("ERROR: AGP output-metadata.json contains no APK elements")
+
+          sdk_root = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "")
+          bt_root = sdk_root / "build-tools"
+          if not bt_root.is_dir():
+              raise SystemExit(f"ERROR: build-tools directory missing under {sdk_root}")
+
+          def parse_bt_version(name: str):
+              m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-(.+))?", name)
+              if not m:
+                  return None
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1)
+
+          bt_candidates = []
+          for entry in bt_root.iterdir():
+              if not entry.is_dir():
+                  continue
+              parsed = parse_bt_version(entry.name)
+              if parsed and (entry / "zipalign").is_file() and (entry / "apksigner").is_file():
+                  bt_candidates.append((parsed, entry))
+          if not bt_candidates:
+              raise SystemExit(f"ERROR: no valid Android build-tools found under {bt_root}")
+          bt_candidates.sort(key=lambda item: item[0])
+          bt_dir = bt_candidates[-1][1]
+          zipalign = str(bt_dir / "zipalign")
+          apksigner = str(bt_dir / "apksigner")
+
+          out_dir = Path("dist/android-release")
+          if out_dir.exists():
+              shutil.rmtree(out_dir)
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          semver = os.environ["SEMVER"]
+          tag_name = os.environ["TAG_NAME"]
+          code_base = int(os.environ["VERSION_CODE_BASE"])
+          prefix = os.environ["APK_PREFIX"]
+          repo = os.environ["REPO_SLUG"]
+
+          cert_sha256 = ""
+          apks_meta = {}
+          sum_lines = []
+
+          for elem in sorted(elements, key=lambda e: e.get("outputFile", "")):
+              abi = next(
+                  (f.get("value") for f in elem.get("filters", []) if f.get("filterType") == "ABI"),
+                  "universal",
+              )
+              src = apk_dir / elem["outputFile"]
+              if not src.is_file() or src.stat().st_size == 0:
+                  raise SystemExit(f"ERROR: missing APK {src}")
+
+              dst_name = f"{prefix}-{abi}.apk"
+              dst = out_dir / dst_name
+              shutil.copy2(src, dst)
+
+              subprocess.run([zipalign, "-c", "-P", "16", "4", str(dst)], check=True)
+              verify_proc = subprocess.run(
+                  [apksigner, "verify", "--print-certs", str(dst)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              current_sha256 = ""
+              for line in verify_proc.stdout.splitlines():
+                  if "Signer #1 certificate SHA-256 digest:" in line:
+                      current_sha256 = line.split("SHA-256 digest:", 1)[1].strip().upper()
+                      break
+              if not current_sha256:
+                  raise SystemExit(f"ERROR: missing certificate SHA-256 digest for {dst_name}")
+              if not cert_sha256:
+                  cert_sha256 = current_sha256
+              elif cert_sha256 != current_sha256:
+                  raise SystemExit(f"ERROR: mismatched signing certificate across APKs ({dst_name})")
+
+              digest = hashlib.sha256()
+              with dst.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              sha256_hex = digest.hexdigest()
+              sum_lines.append(f"{sha256_hex}  {dst_name}")
+
+              apks_meta[abi] = {
+                  "filename": dst_name,
+                  "url": f"https://github.com/{repo}/releases/download/{tag_name}/{dst_name}",
+                  "sha256": sha256_hex,
+                  "size_bytes": dst.stat().st_size,
+                  "version_code": int(elem["versionCode"]),
+              }
+
+          (out_dir / "SHA256SUMS").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+          manifest = {
+              "schema_version": 1,
+              "version": semver,
+              "tag": tag_name,
+              "version_code_base": code_base,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "cert_sha256": cert_sha256,
+              "recommended_abi": "arm64-v8a" if "arm64-v8a" in apks_meta else next(iter(apks_meta)),
+              "apks": apks_meta,
+          }
+          (out_dir / "tsubasax-android-update.json").write_text(
+              json.dumps(manifest, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"cert_sha256={cert_sha256}\n")
+          PY
+          ls -lh dist/android-release
+
+      - name: Clean up temporary release keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/tsubasax-android-release.p12"
+
+      - name: Upload Android release workflow artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: |
+            dist/android-release/*.apk
+            dist/android-release/SHA256SUMS
+            dist/android-release/tsubasax-android-update.json
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload R8 ProGuard mapping for crash deobfuscation
+        uses: actions/upload-artifact@v5
+        with:
+          name: tsubasax-android-mapping-${{ steps.meta.outputs.semver }}
+          path: android/app/build/outputs/mapping/release/mapping.txt
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Prepare standalone GitHub Release notes
+        if: steps.meta.outputs.publish_release == 'true'
+        shell: bash
+        env:
+          SEMVER: ${{ steps.meta.outputs.semver }}
+          APK_PREFIX: ${{ steps.meta.outputs.apk_prefix }}
+          CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/android-release-notes.md" <<EOF
+          ## TsubasaX Android Client (${SEMVER})
+
+          ### Downloads
+          - **Recommended (Modern 64-bit Android devices)**: \`${APK_PREFIX}-arm64-v8a.apk\`
+          - **32-bit ARM devices**: \`${APK_PREFIX}-armeabi-v7a.apk\`
+          - **x86_64 Emulators / ChromeOS**: \`${APK_PREFIX}-x86_64.apk\`
+          - **Checksums & Metadata**: \`SHA256SUMS\`, \`tsubasax-android-update.json\`
+
+          ### APK Signing Certificate Fingerprint (SHA-256)
+          \`\`\`text
+          ${CERT_SHA256}
+          \`\`\`
+
+          ### Integrity Verification
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          \`\`\`
+
+          > Noncommercial bundle notice: default open-source builds include \`github.com/AFK-in-RL/tsubasa\` under \`PolyForm-Noncommercial-1.0.0\`.
+          EOF
+
+      - name: Publish standalone GitHub Release for android-v* tags
+        if: steps.meta.outputs.publish_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: TsubasaX Android ${{ steps.meta.outputs.semver }}
+          body_path: ${{ runner.temp }}/android-release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/android-release/*.apk
+            dist/android-release/SHA256SUMS
+            dist/android-release/tsubasax-android-update.json

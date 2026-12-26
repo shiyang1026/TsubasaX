@@ -40,6 +40,38 @@ on:
         required: false
         default: false
         type: boolean
+  workflow_call:
+    inputs:
+      version:
+        description: 'Release version or tag (e.g. v0.1.0)'
+        required: true
+        type: string
+      tag_name:
+        description: 'GitHub Release tag hosting downloadable assets'
+        required: true
+        type: string
+      without_tsubasa:
+        description: 'Build commercial-clean tsubasax-core without PolyForm-Noncommercial tsubasa'
+        required: false
+        type: boolean
+        default: false
+      publish_appcast:
+        description: 'Generate Sparkle appcast and publish DMG to appcast release tag'
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Publish standalone GitHub Release directly from this workflow'
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      artifact_name:
+        description: 'Uploaded macOS release workflow artifact name'
+        value: ${{ jobs.build-macos.outputs.artifact_name }}
+      dmg_name:
+        description: 'Generated macOS DMG filename'
+        value: ${{ jobs.build-macos.outputs.dmg_name }}
 
 permissions:
   contents: write
@@ -53,6 +85,9 @@ jobs:
     name: Build macOS arm64 App & Retina DMG
     runs-on: ${{ vars.CI_MACOS_RUNNER || 'tsubasax-macos-arm64' }}
     timeout-minutes: 45
+    outputs:
+      artifact_name: ${{ steps.cfg.outputs.artifact_name }}
+      dmg_name: ${{ steps.cfg.outputs.dmg_name }}
     env:
       XCODEGEN_VERSION: 2.49.1
       CARGO_TERM_COLOR: always
@@ -98,13 +133,16 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
-          INPUT_DIST: ${{ github.event.inputs.distribution }}
-          INPUT_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
-          INPUT_APPCAST_TAG: ${{ github.event.inputs.appcast_tag }}
-          INPUT_VERSION: ${{ github.event.inputs.marketing_version }}
-          INPUT_BUILD_NUM: ${{ github.event.inputs.build_number }}
-          INPUT_WITHOUT_TSUBASA: ${{ github.event.inputs.without_tsubasa }}
-          INPUT_PUBLISH_APPCAST: ${{ github.event.inputs.publish_appcast }}
+          INPUT_DIST: ${{ inputs.distribution }}
+          INPUT_BUNDLE_ID: ${{ inputs.bundle_id }}
+          INPUT_APPCAST_TAG: ${{ inputs.appcast_tag }}
+          INPUT_VERSION: ${{ inputs.marketing_version }}
+          INPUT_CALL_VERSION: ${{ inputs.version }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_BUILD_NUM: ${{ inputs.build_number }}
+          INPUT_WITHOUT_TSUBASA: ${{ inputs.without_tsubasa }}
+          INPUT_PUBLISH_APPCAST: ${{ inputs.publish_appcast }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           HAS_DEVID_CERT: ${{ secrets.MACOS_DEVID_CERT_P12 != '' && secrets.MACOS_DEVID_CERT_PASSWORD != '' }}
           HAS_ASC_KEY: ${{ secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_API_KEY_P8 != '' }}
@@ -119,10 +157,13 @@ jobs:
 
           event_name = os.environ["EVENT_NAME"]
           ref_name = os.environ["REF_NAME"]
-          is_tag_release = event_name == "push" and ref_name.startswith("macos-v")
+          input_tag_name = os.environ.get("INPUT_TAG_NAME", "").strip()
+          # workflow_call passes dedicated tag_name input; github.event_name reflects caller event.
+          is_workflow_call = bool(input_tag_name)
+          is_tag_release = (not is_workflow_call) and event_name == "push" and ref_name.startswith("macos-v")
 
           has_devid = os.environ.get("HAS_DEVID_CERT", "").lower() == "true"
-          default_dist = "developer-id" if (is_tag_release and has_devid) else "unsigned"
+          default_dist = "developer-id" if ((is_tag_release or is_workflow_call) and has_devid) else "unsigned"
           dist = (os.environ.get("INPUT_DIST") or default_dist).strip()
           bundle_id = (os.environ.get("INPUT_BUNDLE_ID") or "io.github.shiyang1026.tsubasax.macos").strip()
           appcast_tag = (os.environ.get("INPUT_APPCAST_TAG") or "macos-appcast").strip()
@@ -130,6 +171,16 @@ jobs:
           is_prerelease = False
           if is_tag_release:
               raw_ver = ref_name[len("macos-v"):]
+              is_prerelease = "-" in raw_ver
+              tag_ver = raw_ver.split("-", 1)[0]
+              if tag_ver:
+                  marketing = tag_ver
+          elif is_workflow_call:
+              raw_ver = (os.environ.get("INPUT_CALL_VERSION") or input_tag_name or "0.1.0").strip()
+              for prefix in ("macos-v", "v"):
+                  if raw_ver.startswith(prefix):
+                      raw_ver = raw_ver[len(prefix):]
+                      break
               is_prerelease = "-" in raw_ver
               tag_ver = raw_ver.split("-", 1)[0]
               if tag_ver:
@@ -158,13 +209,24 @@ jobs:
 
           variant_suffix = "-commercial" if without_tsubasa else ""
           dmg_name = f"TsubasaX-{marketing}-b{build_num}-macos-arm64{variant_suffix}.dmg"
-          release_tag = ref_name if is_tag_release else f"macos-v{marketing}"
+          if is_tag_release:
+              release_tag = ref_name
+          elif is_workflow_call:
+              release_tag = input_tag_name
+          else:
+              release_tag = f"macos-v{marketing}"
+
+          publish_release = is_tag_release or (
+              is_workflow_call and os.environ.get("INPUT_PUBLISH_RELEASE", "false").lower() == "true"
+          )
+          artifact_name = "tsubasax-macos-release" if is_workflow_call else f"TsubasaX-macOS-{dist}-b{build_num}"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"dist={dist}\n")
               out.write(f"signed={'true' if signed else 'false'}\n")
               out.write(f"notarize={'true' if notarize else 'false'}\n")
               out.write(f"is_tag_release={'true' if is_tag_release else 'false'}\n")
+              out.write(f"publish_release={'true' if publish_release else 'false'}\n")
               out.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
               out.write(f"bundle_id={bundle_id}\n")
               out.write(f"appcast_tag={appcast_tag}\n")
@@ -177,6 +239,7 @@ jobs:
               out.write(f"publish_appcast={'true' if publish_appcast else 'false'}\n")
               out.write(f"dmg_name={dmg_name}\n")
               out.write(f"release_tag={release_tag}\n")
+              out.write(f"artifact_name={artifact_name}\n")
           PY
 
       - name: Run SwiftPM unit tests
@@ -512,7 +575,7 @@ jobs:
       - name: Upload macOS DMG workflow artifact
         uses: actions/upload-artifact@v5
         with:
-          name: TsubasaX-macOS-${{ steps.cfg.outputs.dist }}-b${{ steps.cfg.outputs.build_number }}
+          name: ${{ steps.cfg.outputs.artifact_name }}
           path: |
             apple/dist/macos-arm64/*.dmg
             apple/dist/macos-arm64/SHA256SUMS
@@ -595,10 +658,10 @@ jobs:
             ${{ runner.temp }}/sparkle-stage/${{ steps.cfg.outputs.appcast_name }}
 
       - name: Publish GitHub Release for macos-v* tags
-        if: steps.cfg.outputs.is_tag_release == 'true'
+        if: steps.cfg.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ steps.cfg.outputs.release_tag }}
           name: TsubasaX macOS ${{ steps.cfg.outputs.marketing_version }}
           generate_release_notes: true
           prerelease: ${{ steps.cfg.outputs.is_prerelease == 'true' }}
