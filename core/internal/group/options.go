@@ -32,11 +32,16 @@ type DelayTestable interface {
 	PerformUpdateCheck()
 }
 
+type FallbackStats interface {
+	FallbackCount() uint64
+}
+
 type FallbackOutboundOptions struct {
 	Outbounds                 []string           `json:"outbounds" reference:"outbound"`
 	URL                       string             `json:"url,omitempty"`
 	Interval                  badoption.Duration `json:"interval,omitempty"`
 	IdleTimeout               badoption.Duration `json:"idle_timeout,omitempty"`
+	FallbackTimeout           badoption.Duration `json:"fallback_timeout,omitempty"`
 	InterruptExistConnections bool               `json:"interrupt_exist_connections,omitempty"`
 }
 

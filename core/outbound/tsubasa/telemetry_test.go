@@ -36,10 +36,11 @@ func (s *telemetryStubOutbound) ListenPacket(context.Context, M.Socksaddr) (net.
 }
 
 type telemetryStubFallback struct {
-	obType   string
-	tag      string
-	all      []string
-	selected adapter.Outbound
+	obType        string
+	tag           string
+	all           []string
+	selected      adapter.Outbound
+	fallbackCount uint64
 }
 
 func (f *telemetryStubFallback) Type() string           { return f.obType }
@@ -55,6 +56,7 @@ func (f *telemetryStubFallback) ListenPacket(context.Context, M.Socksaddr) (net.
 func (f *telemetryStubFallback) All() []string                     { return f.all }
 func (f *telemetryStubFallback) Selected(string) adapter.Outbound  { return f.selected }
 func (f *telemetryStubFallback) AttachConnection(io.Closer) func() { return func() {} }
+func (f *telemetryStubFallback) FallbackCount() uint64             { return f.fallbackCount }
 
 type telemetryStubManager struct {
 	adapter.OutboundManager
@@ -121,6 +123,8 @@ func TestTelemetryHandlerAutoFallbackAndStandaloneAnyTLS(t *testing.T) {
 
 	assert.Equal(t, TransportAuto, byTag["edge-auto"].Transport)
 	assert.True(t, byTag["edge-auto"].Quiesced)
+	assert.False(t, byTag["edge-auto"].FallbackActive)
+	assert.Equal(t, uint64(0), byTag["edge-auto"].FallbackCount)
 
 	assert.Equal(t, C.TypeAnyTLS, byTag["edge-tcp"].ChannelMode)
 	assert.Equal(t, C.TypeAnyTLS, byTag["edge-tcp"].ActiveTransport)
@@ -130,8 +134,10 @@ func TestTelemetryHandlerAutoFallbackAndStandaloneAnyTLS(t *testing.T) {
 
 	assert.Equal(t, TransportUDP, byTag["edge-udp"].Transport)
 
-	// 2. Fallback switched to edge-auto::anytls: ?tag=edge-auto reports active_transport="anytls".
+	// 2. Fallback switched to edge-auto::anytls: ?tag=edge-auto reports active_transport="anytls" with real fallback count and http3 downgrade count.
 	autoFallback.selected = autoAnyTLS
+	autoFallback.fallbackCount = 3
+	autoPrimary.http3DowngradeCount.Store(7)
 
 	recFallback := httptest.NewRecorder()
 	handler.ServeHTTP(recFallback, httptest.NewRequest(http.MethodGet, TelemetryPath+"?tag=edge-auto", nil))
@@ -146,7 +152,21 @@ func TestTelemetryHandlerAutoFallbackAndStandaloneAnyTLS(t *testing.T) {
 	assert.Equal(t, TransportAuto, fbResp.Outbounds[0].Transport)
 	assert.False(t, fbResp.Outbounds[0].Quiesced)
 	assert.True(t, fbResp.Outbounds[0].Secured)
-	assert.Equal(t, uint64(1), fbResp.Outbounds[0].FallbackCount)
+	assert.True(t, fbResp.Outbounds[0].FallbackActive)
+	assert.Equal(t, uint64(3), fbResp.Outbounds[0].FallbackCount)
+	assert.Equal(t, uint64(7), fbResp.Outbounds[0].HTTP3DowngradeCount)
+
+	// 2b. Recovering back to primary preserves historical fallback_count while clearing fallback_active.
+	autoFallback.selected = autoPrimary
+	recRecovered := httptest.NewRecorder()
+	handler.ServeHTTP(recRecovered, httptest.NewRequest(http.MethodGet, TelemetryPath+"?tag=edge-auto", nil))
+	require.Equal(t, http.StatusOK, recRecovered.Code)
+	var recResp TelemetryResponse
+	require.NoError(t, json.Unmarshal(recRecovered.Body.Bytes(), &recResp))
+	require.Len(t, recResp.Outbounds, 1)
+	assert.False(t, recResp.Outbounds[0].FallbackActive)
+	assert.Equal(t, uint64(3), recResp.Outbounds[0].FallbackCount)
+	assert.Equal(t, uint64(7), recResp.Outbounds[0].HTTP3DowngradeCount)
 
 	// 3. Query standalone AnyTLS by logical tag and reject unknown tag with 404.
 	recTCP := httptest.NewRecorder()

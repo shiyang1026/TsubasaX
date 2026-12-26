@@ -38,6 +38,21 @@ func ValidateNode(node Node) (Node, error) {
 		return Node{}, fmt.Errorf("via relay chain is incompatible with transport %q", transport)
 	}
 
+	var normalizedAlso string
+	if rawAlso := strings.TrimSpace(node.Also); rawAlso != "" {
+		_, _, canonicalAlso, alsoErr := parseAlsoString(rawAlso)
+		if alsoErr != nil {
+			return Node{}, fmt.Errorf("also=%q: %w", rawAlso, alsoErr)
+		}
+		if transport != TransportUDP && transport != TransportFakeTCPAuto {
+			return Node{}, fmt.Errorf("also is only supported with transport udp or faketcp-auto, not %q", transport)
+		}
+		if node.Via != "" {
+			return Node{}, errors.New("also cannot be combined with via relay chain")
+		}
+		normalizedAlso = canonicalAlso
+	}
+
 	obfs := node.Obfs
 	obfsPrefix := strings.ToLower(strings.TrimSpace(node.ObfsPrefix))
 	if obfs {
@@ -102,6 +117,7 @@ func ValidateNode(node Node) (Node, error) {
 		SNI:        sni,
 		Pin:        normalizedPin,
 		Look:       look,
+		Also:       normalizedAlso,
 		Via:        node.Via,
 	}, nil
 }

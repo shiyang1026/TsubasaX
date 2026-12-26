@@ -15,6 +15,7 @@ import (
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
 
 	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 	"github.com/shiyang1026/TsubasaX/core/ruleset"
@@ -638,6 +639,55 @@ func stripTsubasaFallbackFields(m map[string]any, platform Platform) {
 	stripTsubasaPlaintextPasswords(m, platform)
 }
 
+const defaultNodeFallbackTimeout = "8s"
+
+func hasNonEmptyAlso(obj map[string]any) bool {
+	raw, ok := obj["also"]
+	if !ok || raw == nil {
+		return false
+	}
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []string:
+		return len(v) > 0
+	case []any:
+		return len(v) > 0
+	default:
+		return true
+	}
+}
+
+func parseFallbackTimeoutField(obj map[string]any) (string, bool, error) {
+	rawVal, exists := obj["fallback_timeout"]
+	if !exists || rawVal == nil {
+		return defaultNodeFallbackTimeout, true, nil
+	}
+	rawStr, ok := rawVal.(string)
+	if !ok {
+		return "", false, errors.New("fallback_timeout must be a duration string")
+	}
+	trimmed := strings.TrimSpace(rawStr)
+	if trimmed == "" {
+		return defaultNodeFallbackTimeout, true, nil
+	}
+	encoded, err := json.Marshal(trimmed)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid fallback_timeout %q: %w", trimmed, err)
+	}
+	var dur badoption.Duration
+	if err := dur.UnmarshalJSON(encoded); err != nil {
+		return "", false, fmt.Errorf("invalid fallback_timeout %q: %w", trimmed, err)
+	}
+	if dur < 0 {
+		return "", false, fmt.Errorf("fallback_timeout %q must not be negative", trimmed)
+	}
+	if dur == 0 {
+		return "", false, nil
+	}
+	return trimmed, true, nil
+}
+
 // expandTsubasaFallbackNode maps tsubasa v312+ TCP/Auto transport nodes onto sing-box's
 // native AnyTLS outbound (avoiding TCP-over-TCP meltdown) and fallback group while keeping
 // the public node tag unchanged for selectors, URLTest, and routing rules.
@@ -651,6 +701,9 @@ func expandTsubasaFallbackNode(tag string, obj map[string]any, platform Platform
 		cleaned := maps.Clone(obj)
 		stripTsubasaPlaintextPasswords(cleaned, platform)
 		return []map[string]any{cleaned}, nil
+	}
+	if hasNonEmptyAlso(obj) {
+		return nil, fmt.Errorf("tsubasa also multi-entry is incompatible with transport %q", transport)
 	}
 	if strings.TrimSpace(stringField(obj, "via_password")) != "" || strings.TrimSpace(stringField(obj, "via_psk")) != "" {
 		if transport == "tcp" {
@@ -684,6 +737,11 @@ func expandTsubasaFallbackNode(tag string, obj map[string]any, platform Platform
 		return []map[string]any{anytlsOutbound}, nil
 	}
 
+	fbTimeout, hasFBTimeout, err := parseFallbackTimeoutField(obj)
+	if err != nil {
+		return nil, err
+	}
+
 	primaryTag := tag + "::tsubasa"
 	fallbackTag := tag + "::anytls"
 
@@ -700,6 +758,9 @@ func expandTsubasaFallbackNode(tag string, obj map[string]any, platform Platform
 		"outbounds": []string{primaryTag, fallbackTag},
 		"url":       testURL,
 		"interval":  probeInterval,
+	}
+	if hasFBTimeout {
+		fbGroup["fallback_timeout"] = fbTimeout
 	}
 	return []map[string]any{primary, anytlsOutbound, fbGroup}, nil
 }

@@ -1113,6 +1113,7 @@ func TestInteropPortRangeHopAndAutoFallbackToTCPTLS(t *testing.T) {
 		assert.Equal(t, "auto", tele.Outbounds[0].Transport)
 		assert.False(t, tele.Outbounds[0].Quiesced)
 		assert.True(t, tele.Outbounds[0].Secured)
+		assert.True(t, tele.Outbounds[0].FallbackActive)
 		assert.Equal(t, uint64(1), tele.Outbounds[0].FallbackCount)
 
 		// Verify /tsubasax/groups filters out the internal single-node fallback wrapper group.
@@ -1163,7 +1164,6 @@ func TestInteropFailoverIdleQuiesceAndWake(t *testing.T) {
 				"server": %q,
 				"servers": [%q],
 				"psk": %q,
-				"failover": "1s",
 				"calibrate": false,
 				"window": "none"
 			}],
@@ -1623,5 +1623,242 @@ func TestInteropAnyTLSSPKIPinVerification(t *testing.T) {
 		defer cancel()
 		_, err = ob.DialContext(ctx, "tcp", M.ParseSocksaddr("echo.pin.test:80"))
 		require.Error(t, err)
+	})
+}
+
+func TestInteropImmediateAnyTLSFallbackOnFirstDial(t *testing.T) {
+	echoAddr := startTCPEchoServer(t)
+
+	blackholeUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	var bhWG sync.WaitGroup
+	t.Cleanup(func() {
+		_ = blackholeUDP.Close()
+		bhWG.Wait()
+	})
+	bhWG.Go(func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, _, rerr := blackholeUDP.ReadFromUDP(buf); rerr != nil {
+				return
+			}
+		}
+	})
+
+	const password = "immediate-fallback-secret"
+	_, pskHex := testPSK(0x61)
+	anytlsAddr, pinHex, _ := startTestAnyTLSServerWithRouter(t, "fast.tsubasa.test", password, func(M.Socksaddr) string {
+		return echoAddr
+	})
+
+	nodeJSON, err := json.Marshal(map[string]any{
+		"type":             "tsubasa",
+		"tag":              "edge-fast",
+		"server":           blackholeUDP.LocalAddr().String(),
+		"tcp_server":       anytlsAddr,
+		"transport":        "auto",
+		"password":         password,
+		"psk":              pskHex,
+		"sni":              "fast.tsubasa.test",
+		"tls_pin":          pinHex,
+		"fallback_timeout": "500ms",
+		"calibrate":        false,
+		"window":           "none",
+	})
+	require.NoError(t, err)
+
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	mixedPort := uint16(probeLn.Addr().(*net.TCPAddr).Port)
+	require.NoError(t, probeLn.Close())
+
+	profileJSON, err := profile.Build(profile.Config{
+		Platform:     profile.PlatformDesktop,
+		InboundMode:  profile.InboundSystemProxy,
+		OutboundMode: profile.ModeRule,
+		Nodes:        []profile.NodeOutbound{{Tag: "edge-fast", Raw: nodeJSON}},
+		Mixed:        profile.MixedConfig{Listen: "127.0.0.1", ListenPort: mixedPort},
+		LogDisabled:  true,
+	})
+	require.NoError(t, err)
+
+	inst, err := engine.New(context.Background(), engine.Options{
+		ConfigJSON:           profileJSON,
+		WorkingDir:           t.TempDir(),
+		TempDir:              t.TempDir(),
+		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+	})
+	require.NoError(t, err)
+	require.NoError(t, inst.Start())
+	defer func() { assert.NoError(t, inst.Close()) }()
+
+	ob, ok := inst.Box().Outbound().Outbound("edge-fast")
+	require.True(t, ok)
+
+	// Dial immediately without waiting for PostStart URLTest: fallback_timeout=500ms must fail over in-call.
+	start := time.Now()
+	conn, err := ob.DialContext(context.Background(), "tcp", M.ParseSocksaddr("echo.fast.test:80"))
+	require.NoError(t, err)
+	defer conn.Close()
+	assert.Less(t, time.Since(start), 5*time.Second)
+
+	want := []byte("first-packet-survived")
+	_, err = conn.Write(want)
+	require.NoError(t, err)
+	got := make([]byte, len(want))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.ReadFull(conn, got)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	rawTele, err := inst.QueryControlRoute(tsubasa.TelemetryPath + "?tag=edge-fast")
+	require.NoError(t, err)
+	var tele tsubasa.TelemetryResponse
+	require.NoError(t, json.Unmarshal(rawTele, &tele))
+	require.Len(t, tele.Outbounds, 1)
+	assert.Equal(t, "anytls", tele.Outbounds[0].ActiveTransport)
+	assert.True(t, tele.Outbounds[0].FallbackActive)
+	assert.GreaterOrEqual(t, tele.Outbounds[0].FallbackCount, uint64(1))
+}
+
+func TestInteropHTTP3DowngradePacketConn(t *testing.T) {
+	psk, pskHex := testPSK(0x66)
+	echoAddr := startTCPEchoServer(t)
+	exitUDP := startGVisorExitBridge(t, "198.51.100.66", 9006)
+
+	quicInitial := make([]byte, 1200)
+	quicInitial[0] = 0xc0
+	quicInitial[4] = 1 // QUIC v1
+	quicInitial[5] = 8
+	copy(quicInitial[6:14], []byte{1, 2, 3, 4, 5, 6, 7, 8})
+	quicInitial[14] = 4
+	copy(quicInitial[15:19], []byte{0xa1, 0xa2, 0xa3, 0xa4})
+
+	startRelay := func(streams bool) string {
+		srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		require.NoError(t, err)
+		srv := relay.NewServer(srvConn, exitUDP, relay.Config{
+			PSK:     psk,
+			MaxWire: 1452,
+			Policy:  sizing.Auto,
+			Streams: streams,
+			Dial: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(dialCtx, network, echoAddr)
+			},
+		})
+		runRelayServer(t, srv, srvConn)
+		return srvConn.LocalAddr().String()
+	}
+
+	t.Run("synthesizes Version Negotiation when streams are available", func(t *testing.T) {
+		srvAddr := startRelay(true)
+		coreCfg := fmt.Sprintf(`{
+			"log": {"disabled": true},
+			"outbounds": [{
+				"type": "tsubasa",
+				"tag": "ts-h3-on",
+				"server": %q,
+				"psk": %q,
+				"calibrate": false,
+				"window": "none"
+			}],
+			"route": {"final": "ts-h3-on"}
+		}`, srvAddr, pskHex)
+
+		inst, err := engine.New(context.Background(), engine.Options{
+			ConfigJSON:           []byte(coreCfg),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		})
+		require.NoError(t, err)
+		require.NoError(t, inst.Start())
+		defer func() { assert.NoError(t, inst.Close()) }()
+
+		ob, ok := inst.Box().Outbound().Outbound("ts-h3-on")
+		require.True(t, ok)
+
+		pc, err := ob.ListenPacket(context.Background(), M.ParseSocksaddr("198.51.100.66:443"))
+		require.NoError(t, err)
+		defer pc.Close()
+
+		_, err = pc.WriteTo(quicInitial, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 66), Port: 443})
+		require.NoError(t, err)
+
+		buf := make([]byte, 256)
+		require.NoError(t, pc.SetReadDeadline(time.Now().Add(2*time.Second)))
+		n, from, err := pc.ReadFrom(buf)
+		require.NoError(t, err)
+		assert.Equal(t, "198.51.100.66:443", from.String())
+		require.Equal(t, 23, n)
+		assert.Equal(t, []byte{0, 0, 0, 0}, buf[1:5])
+
+		rawTele, err := inst.QueryControlRoute(tsubasa.TelemetryPath + "?tag=ts-h3-on")
+		require.NoError(t, err)
+		var tele tsubasa.TelemetryResponse
+		require.NoError(t, json.Unmarshal(rawTele, &tele))
+		require.Len(t, tele.Outbounds, 1)
+		assert.Equal(t, uint64(1), tele.Outbounds[0].HTTP3DowngradeCount)
+	})
+
+	t.Run("does not downgrade when switch disabled or streams unavailable", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			srvStreams  bool
+			switchValue bool
+		}{
+			{name: "switch disabled", srvStreams: true, switchValue: false},
+			{name: "streams unavailable", srvStreams: false, switchValue: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srvAddr := startRelay(tc.srvStreams)
+				coreCfg := fmt.Sprintf(`{
+					"log": {"disabled": true},
+					"outbounds": [{
+						"type": "tsubasa",
+						"tag": "ts-h3-off",
+						"server": %q,
+						"psk": %q,
+						"http3_downgrade": %t,
+						"calibrate": false,
+						"window": "none"
+					}],
+					"route": {"final": "ts-h3-off"}
+				}`, srvAddr, pskHex, tc.switchValue)
+
+				inst, err := engine.New(context.Background(), engine.Options{
+					ConfigJSON:           []byte(coreCfg),
+					WorkingDir:           t.TempDir(),
+					TempDir:              t.TempDir(),
+					ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+				})
+				require.NoError(t, err)
+				require.NoError(t, inst.Start())
+				defer func() { assert.NoError(t, inst.Close()) }()
+
+				ob, ok := inst.Box().Outbound().Outbound("ts-h3-off")
+				require.True(t, ok)
+
+				pc, err := ob.ListenPacket(context.Background(), M.ParseSocksaddr("198.51.100.66:443"))
+				require.NoError(t, err)
+				defer pc.Close()
+
+				_, err = pc.WriteTo(quicInitial, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 66), Port: 443})
+				require.NoError(t, err)
+
+				buf := make([]byte, 256)
+				require.NoError(t, pc.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
+				_, _, rerr := pc.ReadFrom(buf)
+				require.Error(t, rerr)
+
+				rawTele, err := inst.QueryControlRoute(tsubasa.TelemetryPath + "?tag=ts-h3-off")
+				require.NoError(t, err)
+				var tele tsubasa.TelemetryResponse
+				require.NoError(t, json.Unmarshal(rawTele, &tele))
+				require.Len(t, tele.Outbounds, 1)
+				assert.Equal(t, uint64(0), tele.Outbounds[0].HTTP3DowngradeCount)
+			})
+		}
 	})
 }

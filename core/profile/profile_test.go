@@ -612,6 +612,7 @@ func TestProfileTsubasaAutoAndTCPExpandToAnyTLS(t *testing.T) {
 	require.NotNil(t, fbGroup)
 	assert.Equal(t, "fallback", fbGroup["type"])
 	assert.Equal(t, []any{"edge-auto::tsubasa", "edge-auto::anytls"}, fbGroup["outbounds"])
+	assert.Equal(t, "8s", fbGroup["fallback_timeout"])
 
 	// TCP node maps directly to AnyTLS outbound keeping original tag.
 	directAnyTLS := byTag["edge-tcp"]
@@ -764,6 +765,10 @@ func TestProfileAutoStripsPasswordOnPSKAndIOSAndCleansDegradedFields(t *testing.
 	tlsObj := fbAnyTLS["tls"].(map[string]any)
 	assert.Equal(t, []any{wantPinB64}, tlsObj["certificate_public_key_sha256"])
 
+	fbGroup := byTag["ios-auto"]
+	require.NotNil(t, fbGroup)
+	assert.Equal(t, "5s", fbGroup["fallback_timeout"], "custom fallback_timeout must be forwarded to fallback group")
+
 	for _, degradedTag := range []string{"ios-via", "ios-nopw"} {
 		ob := byTag[degradedTag]
 		require.NotNil(t, ob, degradedTag)
@@ -841,6 +846,73 @@ func TestProfileRejectsSyntheticAutoTagCollisions(t *testing.T) {
 				Platform:    profile.PlatformDesktop,
 				InboundMode: profile.InboundSystemProxy,
 				Nodes:       tc.nodes,
+				LogDisabled: true,
+			})
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestProfileFallbackTimeoutAndAlsoValidation(t *testing.T) {
+	t.Run("explicit zero fallback_timeout omits group timeout", func(t *testing.T) {
+		raw, err := profile.Build(profile.Config{
+			Platform:    profile.PlatformDesktop,
+			InboundMode: profile.InboundSystemProxy,
+			Nodes: []profile.NodeOutbound{{
+				Tag: "edge-zero",
+				Raw: json.RawMessage(`{
+					"type": "tsubasa",
+					"server": "198.51.100.10:443",
+					"transport": "auto",
+					"password": "secret",
+					"fallback_timeout": "0s"
+				}`),
+			}},
+			LogDisabled: true,
+		})
+		require.NoError(t, err)
+		var doc struct {
+			Outbounds []map[string]any `json:"outbounds"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &doc))
+		for _, ob := range doc.Outbounds {
+			if ob["tag"] == "edge-zero" {
+				assert.Nil(t, ob["fallback_timeout"])
+			}
+		}
+	})
+
+	invalidNodes := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "negative fallback_timeout",
+			raw:  `{"type":"tsubasa","server":"198.51.100.10:443","transport":"auto","password":"secret","fallback_timeout":"-2s"}`,
+		},
+		{
+			name: "malformed fallback_timeout",
+			raw:  `{"type":"tsubasa","server":"198.51.100.10:443","transport":"auto","password":"secret","fallback_timeout":"not-a-duration"}`,
+		},
+		{
+			name: "also rejected on auto transport",
+			raw:  `{"type":"tsubasa","server":"198.51.100.10:443","transport":"auto","password":"secret","also":["198.51.100.11"]}`,
+		},
+		{
+			name: "also rejected on tcp transport",
+			raw:  `{"type":"tsubasa","server":"198.51.100.10:443","transport":"tcp","password":"secret","also":["198.51.100.11"]}`,
+		},
+	}
+
+	for _, tc := range invalidNodes {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := profile.Build(profile.Config{
+				Platform:    profile.PlatformDesktop,
+				InboundMode: profile.InboundSystemProxy,
+				Nodes: []profile.NodeOutbound{{
+					Tag: "bad-node",
+					Raw: json.RawMessage(tc.raw),
+				}},
 				LogDisabled: true,
 			})
 			require.Error(t, err)

@@ -12,6 +12,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
+	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
 type PathTelemetry struct {
@@ -38,35 +39,37 @@ type HopTelemetry struct {
 }
 
 type OutboundTelemetry struct {
-	Tag                string          `json:"tag"`
-	ChannelMode        string          `json:"channel_mode"`
-	Transport          string          `json:"transport"`
-	ActiveTransport    string          `json:"active_transport"`
-	Quiesced           bool            `json:"quiesced"`
-	ActiveConnections  int64           `json:"active_connections"`
-	OpenStreams        int             `json:"open_streams"`
-	StreamsAvailable   bool            `json:"streams_available"`
-	DatagramsAvailable bool            `json:"datagrams_available"`
-	RTTms              float64         `json:"rtt_ms"`
-	MinRTTms           float64         `json:"min_rtt_ms"`
-	BtlBwMbps          float64         `json:"btlbw_mbps"`
-	LossRate           float64         `json:"loss_rate"`
-	FECEnabled         bool            `json:"fec_enabled"`
-	HARQEnabled        bool            `json:"harq_enabled"`
-	FECDelivered       uint64          `json:"fec_delivered"`
-	FECRecovered       uint64          `json:"fec_recovered"`
-	FECRepairRate      float64         `json:"fec_repair_rate"`
-	MaxWire            int             `json:"max_wire"`
-	WindowLo           int             `json:"window_lo"`
-	WindowHi           int             `json:"window_hi"`
-	BytesUp            uint64          `json:"bytes_up"`
-	BytesDown          uint64          `json:"bytes_down"`
-	Secured            bool            `json:"secured"`
-	ActiveServer       string          `json:"active_server"`
-	QuiesceCount       uint64          `json:"quiesce_count"`
-	FallbackCount      uint64          `json:"fallback_count"`
-	Paths              []PathTelemetry `json:"paths,omitempty"`
-	Hops               []HopTelemetry  `json:"hops,omitempty"`
+	Tag                 string          `json:"tag"`
+	ChannelMode         string          `json:"channel_mode"`
+	Transport           string          `json:"transport"`
+	ActiveTransport     string          `json:"active_transport"`
+	Quiesced            bool            `json:"quiesced"`
+	ActiveConnections   int64           `json:"active_connections"`
+	OpenStreams         int             `json:"open_streams"`
+	StreamsAvailable    bool            `json:"streams_available"`
+	DatagramsAvailable  bool            `json:"datagrams_available"`
+	RTTms               float64         `json:"rtt_ms"`
+	MinRTTms            float64         `json:"min_rtt_ms"`
+	BtlBwMbps           float64         `json:"btlbw_mbps"`
+	LossRate            float64         `json:"loss_rate"`
+	FECEnabled          bool            `json:"fec_enabled"`
+	HARQEnabled         bool            `json:"harq_enabled"`
+	FECDelivered        uint64          `json:"fec_delivered"`
+	FECRecovered        uint64          `json:"fec_recovered"`
+	FECRepairRate       float64         `json:"fec_repair_rate"`
+	MaxWire             int             `json:"max_wire"`
+	WindowLo            int             `json:"window_lo"`
+	WindowHi            int             `json:"window_hi"`
+	BytesUp             uint64          `json:"bytes_up"`
+	BytesDown           uint64          `json:"bytes_down"`
+	Secured             bool            `json:"secured"`
+	ActiveServer        string          `json:"active_server"`
+	QuiesceCount        uint64          `json:"quiesce_count"`
+	FallbackCount       uint64          `json:"fallback_count"`
+	FallbackActive      bool            `json:"fallback_active"`
+	HTTP3DowngradeCount uint64          `json:"http3_downgrade_count"`
+	Paths               []PathTelemetry `json:"paths,omitempty"`
+	Hops                []HopTelemetry  `json:"hops,omitempty"`
 }
 
 type TelemetryResponse struct {
@@ -79,17 +82,17 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 	o.mu.Unlock()
 
 	snap := OutboundTelemetry{
-		Tag:               o.Tag(),
-		ChannelMode:       "idle",
-		Transport:         o.cfg.transport,
-		ActiveTransport:   "idle",
-		Quiesced:          sess == nil,
-		ActiveConnections: o.activeConns.Load(),
-		FECEnabled:        o.cfg.fec.Enabled,
-		HARQEnabled:       o.cfg.fec.Enabled && o.cfg.fec.HARQ,
-		ActiveServer:      o.activeServerAddr(sess),
-		QuiesceCount:      o.quiesceCount.Load(),
-		FallbackCount:     o.fallbackCount.Load(),
+		Tag:                 o.Tag(),
+		ChannelMode:         "idle",
+		Transport:           o.cfg.transport,
+		ActiveTransport:     "idle",
+		Quiesced:            sess == nil,
+		ActiveConnections:   o.activeConns.Load(),
+		FECEnabled:          o.cfg.fec.Enabled,
+		HARQEnabled:         o.cfg.fec.Enabled && o.cfg.fec.HARQ,
+		ActiveServer:        o.activeServerAddr(sess),
+		QuiesceCount:        o.quiesceCount.Load(),
+		HTTP3DowngradeCount: o.http3DowngradeCount.Load(),
 	}
 
 	if sess == nil {
@@ -148,8 +151,8 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 		snap.BtlBwMbps = st.BtlBw * 8 / 1e6
 		snap.LossRate = st.Loss
 		if snap.LossRate == 0 {
-			if p, ok := primaryActivePath(rawPaths); ok && p.Known {
-				snap.LossRate = p.Loss
+			if loss, ok := aggregateActivePathLoss(rawPaths); ok {
+				snap.LossRate = loss
 			}
 		}
 		snap.FECDelivered = st.Delivered
@@ -224,22 +227,31 @@ func buildTelemetryEntry(ob adapter.Outbound, outbounds adapter.OutboundManager)
 	if tsOb, ok := ob.(*Outbound); ok {
 		if logical, isPrimary := strings.CutSuffix(tsOb.Tag(), "::tsubasa"); isPrimary && logical != "" {
 			if parent, loaded := outbounds.Outbound(logical); loaded && controlapi.IsInternalNodeFallbackGroup(parent) {
+				var fbCount uint64
+				if fbStats, ok := parent.(tsubasaxgroup.FallbackStats); ok {
+					fbCount = fbStats.FallbackCount()
+				}
+				snap := tsOb.Telemetry()
 				if grp, isGrp := parent.(adapter.OutboundGroup); isGrp {
 					if selected := grp.Selected(N.NetworkTCP); selected != nil && selected.Tag() == logical+"::anytls" {
 						return OutboundTelemetry{
-							Tag:             logical,
-							ChannelMode:     C.TypeAnyTLS,
-							Transport:       TransportAuto,
-							ActiveTransport: C.TypeAnyTLS,
-							Quiesced:        false,
-							Secured:         true,
-							FallbackCount:   1,
+							Tag:                 logical,
+							ChannelMode:         C.TypeAnyTLS,
+							Transport:           TransportAuto,
+							ActiveTransport:     C.TypeAnyTLS,
+							Quiesced:            false,
+							Secured:             true,
+							QuiesceCount:        snap.QuiesceCount,
+							FallbackCount:       fbCount,
+							FallbackActive:      true,
+							HTTP3DowngradeCount: snap.HTTP3DowngradeCount,
 						}, true
 					}
 				}
-				snap := tsOb.Telemetry()
 				snap.Tag = logical
 				snap.Transport = TransportAuto
+				snap.FallbackCount = fbCount
+				snap.FallbackActive = false
 				return snap, true
 			}
 		}
@@ -268,14 +280,41 @@ func writeJSONError(w http.ResponseWriter, code int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"message": message})
 }
 
+// aggregateActivePathLoss computes a sent-packet weighted average loss across live active paths
+// so a single low-traffic probe path does not trigger false global instability alerts.
+func aggregateActivePathLoss(paths []link.PathStat) (float64, bool) {
+	var weightedSum float64
+	var totalSent uint64
+	var unweightedSum float64
+	var count int
+	for _, p := range paths {
+		if !p.Active || p.Dead || !p.Known {
+			continue
+		}
+		unweightedSum += p.Loss
+		count++
+		if p.Sent > 0 {
+			weightedSum += p.Loss * float64(p.Sent)
+			totalSent += p.Sent
+		}
+	}
+	if count == 0 {
+		return 0, false
+	}
+	if totalSent > 0 {
+		return weightedSum / float64(totalSent), true
+	}
+	return unweightedSum / float64(count), true
+}
+
 func primaryActivePath(paths []link.PathStat) (link.PathStat, bool) {
 	var best link.PathStat
 	found := false
 	for _, p := range paths {
-		if !p.Active {
+		if !p.Active || p.Dead {
 			continue
 		}
-		if !found || (p.Known && (!best.Known || p.Loss > best.Loss)) {
+		if !found || p.Sent > best.Sent {
 			best = p
 			found = true
 		}

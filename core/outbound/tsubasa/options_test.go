@@ -136,18 +136,52 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 			}`,
 		},
 		{
-			name:              "legacy cc_compete and failover fields remain accepted",
-			plaintextPassword: true,
+			name: "also multi-entry with udp and max_rate and http3_downgrade",
 			config: `{
 				"outbounds": [{
 					"type": "tsubasa",
-					"tag": "ts-legacy",
+					"tag": "ts-also",
 					"server": "198.51.100.10:15300",
-					"password": "test-password",
-					"cc_compete": true,
-					"failover": "3s"
+					"psk": "` + pskHex + `",
+					"also": ["2001:db8::10", "198.51.100.11:15320", "[2001:db8::12]:443"],
+					"max_rate": "30M",
+					"http3_downgrade": false
 				}],
-				"route": {"final": "ts-legacy"}
+				"route": {"final": "ts-also"}
+			}`,
+		},
+		{
+			name: "also with faketcp-auto and look quic with explicit rests false",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-also-ftcp",
+					"server": "198.51.100.10:15300",
+					"psk": "` + pskHex + `",
+					"transport": "faketcp-auto",
+					"also": ["198.51.100.12"],
+					"look": "quic",
+					"sni": "www.example.com",
+					"rests": false,
+					"max_rate": "1.5G"
+				}],
+				"route": {"final": "ts-also-ftcp"}
+			}`,
+		},
+		{
+			name: "look quic with explicit rests true",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-rests",
+					"server": "198.51.100.10:443",
+					"psk": "` + pskHex + `",
+					"look": "quic",
+					"sni": "www.example.com",
+					"rests": true,
+					"max_rate": "none"
+				}],
+				"route": {"final": "ts-rests"}
 			}`,
 		},
 	}
@@ -255,6 +289,46 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 		{
 			name:   "tls_pin combined with look",
 			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","psk":"` + pskHex + `","transport":"faketcp","look":"tls","sni":"a.com","tls_pin":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "removed cc_compete field rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","psk":"` + pskHex + `","cc_compete":true}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "removed failover field rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","psk":"` + pskHex + `","failover":"3s"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "also with hostname rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","psk":"` + pskHex + `","also":["alt.example.com"]}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "also with port zero rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","psk":"` + pskHex + `","also":["198.51.100.11:0"]}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "also with faketcp transport rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","psk":"` + pskHex + `","transport":"faketcp","also":["198.51.100.11"]}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "also with auto transport rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","psk":"` + pskHex + `","transport":"auto","also":["198.51.100.11"]}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "also combined with via_psk rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","psk":"` + pskHex + `","via_psk":"` + pskHex + `","also":["198.51.100.11"]}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "invalid max_rate syntax rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","psk":"` + pskHex + `","max_rate":"100"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "rests true without look quic rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","psk":"` + pskHex + `","rests":true}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "rests true with via_psk rejected",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","psk":"` + pskHex + `","via_psk":"` + pskHex + `","look":"quic","sni":"www.example.com","rests":true}],"route":{"final":"bad"}}`,
 		},
 	}
 

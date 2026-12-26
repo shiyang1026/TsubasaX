@@ -32,40 +32,53 @@ var (
 	_ adapter.URLTestGroup            = (*Fallback)(nil)
 	_ adapter.InterfaceUpdateListener = (*Fallback)(nil)
 	_ adapter.Referrer                = (*Fallback)(nil)
+	_ FallbackStats                   = (*Fallback)(nil)
 )
 
 type Fallback struct {
 	outbound.Adapter
-	ctx          context.Context
-	outbound     adapter.OutboundManager
-	logger       log.ContextLogger
-	tags         []string
-	link         string
-	interval     time.Duration
-	idleTimeout  time.Duration
-	interruptExt bool
+	ctx             context.Context
+	outbound        adapter.OutboundManager
+	logger          log.ContextLogger
+	tags            []string
+	tagPriority     map[string]int
+	link            string
+	interval        time.Duration
+	idleTimeout     time.Duration
+	fallbackTimeout time.Duration
+	interruptExt    bool
 
-	probe        atomic.Pointer[probeScheduler]
-	selectedTCP  common.TypedValue[adapter.Outbound]
-	selectedUDP  common.TypedValue[adapter.Outbound]
-	updateAccess sync.Mutex
-	checkAccess  sync.Mutex
+	probe         atomic.Pointer[probeScheduler]
+	selectedTCP   common.TypedValue[adapter.Outbound]
+	selectedUDP   common.TypedValue[adapter.Outbound]
+	fallbackCount atomic.Uint64
+	updateAccess  sync.Mutex
+	checkAccess   sync.Mutex
 }
 
 func NewFallback(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options FallbackOutboundOptions) (adapter.Outbound, error) {
 	if err := validateGroupTags(options.Outbounds); err != nil {
 		return nil, err
 	}
+	if options.FallbackTimeout < 0 {
+		return nil, errors.New("fallback_timeout must not be negative")
+	}
+	tagPriority := make(map[string]int, len(options.Outbounds))
+	for i, memberTag := range options.Outbounds {
+		tagPriority[memberTag] = i
+	}
 	return &Fallback{
-		Adapter:      outbound.NewAdapter(TypeFallback, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
-		ctx:          ctx,
-		outbound:     service.FromContext[adapter.OutboundManager](ctx),
-		logger:       logger,
-		tags:         slices.Clone(options.Outbounds),
-		link:         options.URL,
-		interval:     time.Duration(options.Interval),
-		idleTimeout:  time.Duration(options.IdleTimeout),
-		interruptExt: options.InterruptExistConnections,
+		Adapter:         outbound.NewAdapter(TypeFallback, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
+		ctx:             ctx,
+		outbound:        service.FromContext[adapter.OutboundManager](ctx),
+		logger:          logger,
+		tags:            slices.Clone(options.Outbounds),
+		tagPriority:     tagPriority,
+		link:            options.URL,
+		interval:        time.Duration(options.Interval),
+		idleTimeout:     time.Duration(options.IdleTimeout),
+		fallbackTimeout: time.Duration(options.FallbackTimeout),
+		interruptExt:    options.InterruptExistConnections,
 	}, nil
 }
 
@@ -108,6 +121,17 @@ func (f *Fallback) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 func (f *Fallback) All() []string {
 	return slices.Clone(f.tags)
+}
+
+func (f *Fallback) FallbackCount() uint64 {
+	return f.fallbackCount.Load()
+}
+
+func (f *Fallback) memberPriority(tag string) int {
+	if idx, ok := f.tagPriority[tag]; ok {
+		return idx
+	}
+	return len(f.tags)
 }
 
 func (f *Fallback) isSelectedTag(tag string) bool {
@@ -198,6 +222,131 @@ func (f *Fallback) InterfaceUpdated(ctx context.Context) {
 	}()
 }
 
+func (f *Fallback) dialCandidates(probe *probeScheduler, network string) []adapter.Outbound {
+	selected := f.Selected(network)
+	if selected == nil {
+		return nil
+	}
+	selectedIdx := f.memberPriority(selected.Tag())
+	candidates := make([]adapter.Outbound, 0, len(probe.outbounds))
+	candidates = append(candidates, selected)
+
+	var (
+		afterUnprobed  []adapter.Outbound
+		beforeHealthy  []adapter.Outbound
+		beforeUnprobed []adapter.Outbound
+	)
+	for i, detour := range probe.outbounds {
+		if i == selectedIdx || detour == selected {
+			continue
+		}
+		if !slices.Contains(detour.Network(), network) {
+			continue
+		}
+		healthy := probe.history.LoadURLTestHistory(sgroup.RealTag(detour, network)) != nil
+		if i > selectedIdx {
+			if healthy {
+				candidates = append(candidates, detour)
+			} else {
+				afterUnprobed = append(afterUnprobed, detour)
+			}
+			continue
+		}
+		if healthy {
+			beforeHealthy = append(beforeHealthy, detour)
+		} else {
+			beforeUnprobed = append(beforeUnprobed, detour)
+		}
+	}
+	candidates = append(candidates, afterUnprobed...)
+	candidates = append(candidates, beforeHealthy...)
+	return append(candidates, beforeUnprobed...)
+}
+
+func (f *Fallback) dialAttempt(ctx context.Context, detour adapter.Outbound, network string, destination M.Socksaddr, useTimeout bool) (net.Conn, bool, error) {
+	attemptCtx := ctx
+	var cancel context.CancelFunc
+	if useTimeout && f.fallbackTimeout > 0 {
+		attemptCtx, cancel = context.WithTimeout(ctx, f.fallbackTimeout)
+		defer cancel()
+	}
+	conn, err := detour.DialContext(attemptCtx, network, destination)
+	attemptTimedOut := err != nil && ctx.Err() == nil && attemptCtx.Err() != nil
+	return conn, attemptTimedOut, err
+}
+
+func (f *Fallback) listenPacketAttempt(ctx context.Context, detour adapter.Outbound, destination M.Socksaddr, useTimeout bool) (net.PacketConn, bool, error) {
+	attemptCtx := ctx
+	var cancel context.CancelFunc
+	if useTimeout && f.fallbackTimeout > 0 {
+		attemptCtx, cancel = context.WithTimeout(ctx, f.fallbackTimeout)
+		defer cancel()
+	}
+	conn, err := detour.ListenPacket(attemptCtx, destination)
+	attemptTimedOut := err != nil && ctx.Err() == nil && attemptCtx.Err() != nil
+	return conn, attemptTimedOut, err
+}
+
+func (f *Fallback) promoteAfterDialFallback(probe *probeScheduler, network string, failed []adapter.Outbound, succeeded adapter.Outbound) {
+	failedSet := make(map[string]struct{}, len(failed))
+	for _, detour := range failed {
+		failedSet[detour.Tag()] = struct{}{}
+	}
+	for _, detour := range failed {
+		probe.history.DeleteURLTestHistory(sgroup.RealTag(detour, network))
+	}
+
+	f.updateAccess.Lock()
+	var (
+		switched bool
+		fellBack bool
+		changed  bool
+	)
+	updateSlot := func(slot *common.TypedValue[adapter.Outbound], slotNet string) {
+		if !slices.Contains(succeeded.Network(), slotNet) {
+			return
+		}
+		prev := slot.Load()
+		if prev == succeeded {
+			return
+		}
+		if slotNet != network {
+			if prev == nil {
+				return
+			}
+			if _, prevFailed := failedSet[prev.Tag()]; !prevFailed {
+				return
+			}
+		}
+		if prev != nil {
+			switched = true
+			if f.memberPriority(succeeded.Tag()) > f.memberPriority(prev.Tag()) {
+				fellBack = true
+			}
+		}
+		slot.Store(succeeded)
+		changed = true
+	}
+	if network == N.NetworkUDP {
+		updateSlot(&f.selectedUDP, N.NetworkUDP)
+		updateSlot(&f.selectedTCP, N.NetworkTCP)
+	} else {
+		updateSlot(&f.selectedTCP, N.NetworkTCP)
+		updateSlot(&f.selectedUDP, N.NetworkUDP)
+	}
+	if fellBack {
+		f.fallbackCount.Add(1)
+	}
+	if switched {
+		probe.interruptGroup.Interrupt(probe.interruptExt)
+	}
+	f.updateAccess.Unlock()
+
+	if changed {
+		probe.history.NotifyUpdated()
+	}
+}
+
 func (f *Fallback) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	probe := f.probe.Load()
 	if probe == nil {
@@ -208,20 +357,41 @@ func (f *Fallback) DialContext(ctx context.Context, network string, destination 
 	if netName != N.NetworkTCP && netName != N.NetworkUDP {
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
-	detour := f.Selected(netName)
-	if detour == nil {
+	candidates := f.dialCandidates(probe, netName)
+	if len(candidates) == 0 {
 		return nil, errors.New("missing supported outbound")
 	}
-	conn, err := detour.DialContext(ctx, network, destination)
-	if err == nil {
-		return probe.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+
+	var (
+		failed  []adapter.Outbound
+		lastErr error
+	)
+	for i, detour := range candidates {
+		isLast := i == len(candidates)-1
+		conn, attemptTimedOut, err := f.dialAttempt(ctx, detour, network, destination, !isLast)
+		if err == nil {
+			if len(failed) > 0 {
+				f.promoteAfterDialFallback(probe, netName, failed, detour)
+			}
+			return probe.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+		}
+		lastErr = err
+		f.logger.ErrorContext(ctx, err)
+		if ctx.Err() != nil {
+			break
+		}
+		if !E.IsClosedOrCanceled(err) || attemptTimedOut {
+			failed = append(failed, detour)
+		}
 	}
-	f.logger.ErrorContext(ctx, err)
-	if !E.IsClosedOrCanceled(err) {
-		probe.history.DeleteURLTestHistory(sgroup.RealTag(detour, netName))
+
+	if len(failed) > 0 {
+		for _, detour := range failed {
+			probe.history.DeleteURLTestHistory(sgroup.RealTag(detour, netName))
+		}
 		f.PerformUpdateCheck()
 	}
-	return nil, err
+	return nil, lastErr
 }
 
 func (f *Fallback) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -230,36 +400,65 @@ func (f *Fallback) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		return nil, errors.New("fallback group not started")
 	}
 	probe.Touch()
-	detour := f.Selected(N.NetworkUDP)
-	if detour == nil {
+	candidates := f.dialCandidates(probe, N.NetworkUDP)
+	if len(candidates) == 0 {
 		return nil, errors.New("missing supported outbound")
 	}
-	conn, err := detour.ListenPacket(ctx, destination)
-	if err == nil {
-		return probe.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+
+	var (
+		failed  []adapter.Outbound
+		lastErr error
+	)
+	for i, detour := range candidates {
+		isLast := i == len(candidates)-1
+		conn, attemptTimedOut, err := f.listenPacketAttempt(ctx, detour, destination, !isLast)
+		if err == nil {
+			if len(failed) > 0 {
+				f.promoteAfterDialFallback(probe, N.NetworkUDP, failed, detour)
+			}
+			return probe.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+		}
+		lastErr = err
+		f.logger.ErrorContext(ctx, err)
+		if ctx.Err() != nil {
+			break
+		}
+		if !E.IsClosedOrCanceled(err) || attemptTimedOut {
+			failed = append(failed, detour)
+		}
 	}
-	f.logger.ErrorContext(ctx, err)
-	if !E.IsClosedOrCanceled(err) {
-		probe.history.DeleteURLTestHistory(sgroup.RealTag(detour, N.NetworkUDP))
+
+	if len(failed) > 0 {
+		for _, detour := range failed {
+			probe.history.DeleteURLTestHistory(sgroup.RealTag(detour, N.NetworkUDP))
+		}
 		f.PerformUpdateCheck()
 	}
-	return nil, err
+	return nil, lastErr
 }
 
-func (f *Fallback) selectByPriority(probe *probeScheduler, network string) adapter.Outbound {
-	var firstCompatible adapter.Outbound
+func (f *Fallback) selectHealthyByPriority(probe *probeScheduler, network string) adapter.Outbound {
 	for _, detour := range probe.outbounds {
 		if !slices.Contains(detour.Network(), network) {
 			continue
-		}
-		if firstCompatible == nil {
-			firstCompatible = detour
 		}
 		if probe.history.LoadURLTestHistory(sgroup.RealTag(detour, network)) != nil {
 			return detour
 		}
 	}
-	return firstCompatible
+	return nil
+}
+
+func (f *Fallback) selectByPriority(probe *probeScheduler, network string) adapter.Outbound {
+	if healthy := f.selectHealthyByPriority(probe, network); healthy != nil {
+		return healthy
+	}
+	for _, detour := range probe.outbounds {
+		if slices.Contains(detour.Network(), network) {
+			return detour
+		}
+	}
+	return nil
 }
 
 func (f *Fallback) performUpdateCheck() bool {
@@ -272,23 +471,37 @@ func (f *Fallback) performUpdateCheck() bool {
 
 	var (
 		switched bool
+		fellBack bool
 		changed  bool
 	)
-	prevTCP := f.selectedTCP.Load()
-	if nextTCP := f.selectByPriority(probe, N.NetworkTCP); nextTCP != nil && nextTCP != prevTCP {
-		if prevTCP != nil {
-			switched = true
+	updateSlot := func(slot *common.TypedValue[adapter.Outbound], network string) {
+		prev := slot.Load()
+		next := f.selectHealthyByPriority(probe, network)
+		if next == nil {
+			if prev != nil {
+				// Keep the current selection until health probes populate history so a
+				// runtime dial fallback does not immediately snap back to a dead primary.
+				return
+			}
+			next = f.selectByPriority(probe, network)
 		}
-		f.selectedTCP.Store(nextTCP)
+		if next == nil || next == prev {
+			return
+		}
+		if prev != nil {
+			switched = true
+			if f.memberPriority(next.Tag()) > f.memberPriority(prev.Tag()) {
+				fellBack = true
+			}
+		}
+		slot.Store(next)
 		changed = true
 	}
-	prevUDP := f.selectedUDP.Load()
-	if nextUDP := f.selectByPriority(probe, N.NetworkUDP); nextUDP != nil && nextUDP != prevUDP {
-		if prevUDP != nil {
-			switched = true
-		}
-		f.selectedUDP.Store(nextUDP)
-		changed = true
+
+	updateSlot(&f.selectedTCP, N.NetworkTCP)
+	updateSlot(&f.selectedUDP, N.NetworkUDP)
+	if fellBack {
+		f.fallbackCount.Add(1)
 	}
 	if switched {
 		probe.interruptGroup.Interrupt(probe.interruptExt)

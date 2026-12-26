@@ -111,9 +111,9 @@ type Outbound struct {
 	archivedBytesUp uint64
 	archivedBytesDn uint64
 
-	quiesceCount  atomic.Uint64
-	fallbackCount atomic.Uint64
-	pacer         *uploadPacer
+	quiesceCount        atomic.Uint64
+	http3DowngradeCount atomic.Uint64
+	pacer               *uploadPacer
 }
 
 func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLogger, tag string, opts Options) (adapter.Outbound, error) {
@@ -359,6 +359,7 @@ func (o *Outbound) teardownSession(sess *activeSession, reason string) {
 		logging.KeyEvent, "session_stopped",
 		"reason", reason,
 		"channel_mode", sess.activeMode,
+		"http3_downgrade_count", o.http3DowngradeCount.Load(),
 	}
 	if sess.transport != nil {
 		st := sess.transport.Stats()
@@ -373,10 +374,13 @@ func (o *Outbound) teardownSession(sess *activeSession, reason string) {
 		lossRate := st.Loss
 		var pathAttrs []any
 		if sess.udpClient != nil {
-			if activePath, ok := primaryActivePath(sess.udpClient.Paths()); ok {
-				if lossRate == 0 && activePath.Known {
-					lossRate = activePath.Loss
+			paths := sess.udpClient.Paths()
+			if lossRate == 0 {
+				if aggLoss, ok := aggregateActivePathLoss(paths); ok {
+					lossRate = aggLoss
 				}
+			}
+			if activePath, ok := primaryActivePath(paths); ok {
 				pathAttrs = append(pathAttrs,
 					"path_sent", activePath.Sent,
 					"path_recv", activePath.Recv,
@@ -698,6 +702,7 @@ func (o *Outbound) buildUDPClient(ctx context.Context, orig *packetOriginator, p
 		}
 		hopCfg := relayCfg
 		hopCfg.PSK = viaPSK
+		hopCfg.Rests = false
 		innerCfg := relayCfg
 		innerCfg.MaxWire, _ = relay.CarriedSizes(relayCfg.MaxWire)
 		return relay.NewCarriedClientVia(orig, servers, hopCfg, innerCfg, o.cfg.keepalive), nil
@@ -748,6 +753,10 @@ func (o *Outbound) logSessionStarted(sess *activeSession) {
 		"fec", o.cfg.fec.Enabled,
 		"harq", o.cfg.fec.HARQ,
 		"paths", o.cfg.paths,
+		"also_count", len(o.cfg.also),
+		"max_rate", o.cfg.maxRate,
+		"rests", o.cfg.rests,
+		"http3_downgrade", o.cfg.http3Downgrade,
 	)
 }
 
@@ -821,6 +830,26 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 	}
 }
 
+func (o *Outbound) isHTTP3DowngradeActive(sess *activeSession) bool {
+	return o.cfg.http3Downgrade && o.cfg.streamsTCP && sess != nil && sess.udpClient != nil && sess.udpClient.StreamsAvailable()
+}
+
+func (o *Outbound) maybeWrapHTTP3Downgrade(sess *activeSession, pc net.PacketConn) net.PacketConn {
+	if !o.isHTTP3DowngradeActive(sess) {
+		return pc
+	}
+	queueSize := defaultHTTP3SynthQueue
+	if o.cfg.lowMemory {
+		queueSize = lowMemHTTP3SynthQueue
+	}
+	return newHTTP3DowngradePacketConn(
+		pc,
+		queueSize,
+		func() bool { return o.isHTTP3DowngradeActive(sess) },
+		func() { o.http3DowngradeCount.Add(1) },
+	)
+}
+
 func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	sess, releaseDial, err := o.acquireSession(ctx)
 	if err != nil {
@@ -839,14 +868,15 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		if o.cfg.lowMemory {
 			recvQueue = lowMemDatagramRecvQueue
 		}
-		return o.wrapPacketConn(newDatagramPacketConn(sess.udpClient, recvQueue)), nil
+		pc := o.maybeWrapHTTP3Downgrade(sess, newDatagramPacketConn(sess.udpClient, recvQueue))
+		return o.wrapPacketConn(pc), nil
 	}
 
 	pc, err := sess.originator.ListenPacket(destination)
 	if err != nil {
 		return nil, err
 	}
-	return o.wrapPacketConn(pc), nil
+	return o.wrapPacketConn(o.maybeWrapHTTP3Downgrade(sess, pc)), nil
 }
 
 func (o *Outbound) spawnBackground(fn func()) {

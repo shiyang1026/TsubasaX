@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -30,7 +31,16 @@ type Node struct {
 	SNI        string `json:"sni,omitempty"`
 	Pin        string `json:"pin,omitempty"`
 	Look       string `json:"look,omitempty"`
+	Also       string `json:"also,omitempty"`
 	Via        string `json:"via,omitempty"`
+}
+
+func (n Node) Ways() []netip.AddrPort {
+	ways, _, _, err := parseAlsoString(n.Also)
+	if err != nil {
+		return nil
+	}
+	return ways
 }
 
 func ParseURI(raw string) (Node, error) {
@@ -66,6 +76,7 @@ func ParseURI(raw string) (Node, error) {
 		Transport: strings.ToLower(strings.TrimSpace(q.Get("transport"))),
 		SNI:       strings.TrimSpace(q.Get("sni")),
 		Look:      strings.ToLower(strings.TrimSpace(q.Get("look"))),
+		Also:      strings.TrimSpace(q.Get("also")),
 		Via:       q.Get("via"),
 	}
 	if u.User != nil {
@@ -88,6 +99,19 @@ func ParseURI(raw string) (Node, error) {
 	}
 	if node.Via != "" && (node.Transport == TransportTCP || node.Transport == TransportAuto) {
 		return Node{}, fmt.Errorf("via relay chain is incompatible with transport %q", node.Transport)
+	}
+	if node.Also != "" {
+		_, _, canonicalAlso, alsoErr := parseAlsoString(node.Also)
+		if alsoErr != nil {
+			return Node{}, fmt.Errorf("also=%q: %w", node.Also, alsoErr)
+		}
+		if node.Transport != TransportUDP && node.Transport != TransportFakeTCPAuto {
+			return Node{}, fmt.Errorf("also is only supported with transport udp or faketcp-auto, not %q", node.Transport)
+		}
+		if node.Via != "" {
+			return Node{}, errors.New("also cannot be combined with via relay chain")
+		}
+		node.Also = canonicalAlso
 	}
 
 	switch rawObfs {
@@ -173,6 +197,9 @@ func (n Node) URI() string {
 	if n.Look != "" {
 		q.Set("look", n.Look)
 	}
+	if n.Also != "" {
+		q.Set("also", n.Also)
+	}
 	if n.Via != "" {
 		q.Set("via", n.Via)
 	}
@@ -182,8 +209,18 @@ func (n Node) URI() string {
 
 func (n Node) ToOutboundOptions() Options {
 	obfs := n.Obfs
+	var also []string
+	if n.Also != "" {
+		_, list, _, err := parseAlsoString(n.Also)
+		if err == nil {
+			also = list
+		} else {
+			also = strings.Split(n.Also, ",")
+		}
+	}
 	return Options{
 		Server:      n.Server,
+		Also:        also,
 		Password:    n.Password,
 		ViaPassword: n.Via,
 		Transport:   n.Transport,

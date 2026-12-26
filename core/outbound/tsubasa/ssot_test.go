@@ -67,4 +67,27 @@ func TestSSOTURISubscriptionValidateAndFormatJSON(t *testing.T) {
 	// Reject malformed JSON.
 	_, err = tsubasa.FormatURIJSON([]byte(`{not-json`))
 	require.Error(t, err)
+
+	// ValidateNodeJSON normalizes and preserves also entries for udp/faketcp-auto and rejects invalid combos.
+	alsoJSON, err := tsubasa.ValidateNodeJSON([]byte(`{
+		"name": "multi-entry",
+		"server": "198.51.100.1:15300",
+		"password": "secret",
+		"transport": "udp",
+		"also": " 2001:0db8::1 , 198.51.100.2:443 "
+	}`))
+	require.NoError(t, err)
+	var alsoNode tsubasa.Node
+	require.NoError(t, json.Unmarshal(alsoJSON, &alsoNode))
+	assert.Equal(t, "2001:db8::1,198.51.100.2:443", alsoNode.Also)
+
+	_, err = tsubasa.ValidateNodeJSON([]byte(`{
+		"name": "bad-also-via",
+		"server": "198.51.100.1:15300",
+		"password": "secret",
+		"transport": "udp",
+		"via": "hop",
+		"also": "198.51.100.2"
+	}`))
+	require.Error(t, err)
 }

@@ -152,6 +152,30 @@ func TestParseURIValidCasesAndRoundTrip(t *testing.T) {
 				Pin:        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			},
 		},
+		{
+			name: "also multi-entry over udp",
+			raw:  "tsubasa://secret@198.51.100.50:15300?also=2001:db8::7,198.51.100.4:15320,[2001:db8::9]:443#Multi-Way",
+			want: tsubasa.Node{
+				Name:      "Multi-Way",
+				Server:    "198.51.100.50:15300",
+				Password:  "secret",
+				Transport: "udp",
+				Also:      "2001:db8::7,198.51.100.4:15320,[2001:db8::9]:443",
+			},
+		},
+		{
+			name: "also multi-entry over faketcp-auto with quic look",
+			raw:  "tsubasa://secret@198.51.100.51:443?transport=faketcp-auto&look=quic&sni=www.example.com&also=198.51.100.52#Multi-FTCP",
+			want: tsubasa.Node{
+				Name:      "Multi-FTCP",
+				Server:    "198.51.100.51:443",
+				Password:  "secret",
+				Transport: "faketcp-auto",
+				Look:      "quic",
+				SNI:       "www.example.com",
+				Also:      "198.51.100.52",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -168,6 +192,13 @@ func TestParseURIValidCasesAndRoundTrip(t *testing.T) {
 			assert.Equal(t, tc.want.Server, opts.Server)
 			assert.Equal(t, tc.want.Transport, opts.Transport)
 			assert.Equal(t, tc.want.Pin, opts.TLSPin)
+			if tc.want.Also != "" {
+				assert.Equal(t, strings.Split(tc.want.Also, ","), opts.Also)
+				assert.Len(t, got.Ways(), len(opts.Also))
+			} else {
+				assert.Empty(t, opts.Also)
+				assert.Empty(t, got.Ways())
+			}
 		})
 	}
 }
@@ -197,6 +228,13 @@ func TestParseURIRejectsMalformedInputs(t *testing.T) {
 		{name: "look tls with tcp", raw: "tsubasa://pass@198.51.100.1:443?transport=tcp&look=tls&sni=a.com"},
 		{name: "invalid pin length", raw: "tsubasa://pass@198.51.100.1:443?transport=auto&pin=deadbeef"},
 		{name: "pin with look tls", raw: "tsubasa://pass@198.51.100.1:443?transport=faketcp&look=tls&sni=a.com&pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+		{name: "also with hostname", raw: "tsubasa://pass@198.51.100.1:15300?also=other.example"},
+		{name: "also with empty entry", raw: "tsubasa://pass@198.51.100.1:15300?also=198.51.100.2,"},
+		{name: "also with port zero", raw: "tsubasa://pass@198.51.100.1:15300?also=198.51.100.2:0"},
+		{name: "also with faketcp", raw: "tsubasa://pass@198.51.100.1:15300?transport=faketcp&also=198.51.100.2"},
+		{name: "also with auto", raw: "tsubasa://pass@198.51.100.1:15300?transport=auto&also=198.51.100.2"},
+		{name: "also with tcp", raw: "tsubasa://pass@198.51.100.1:443?transport=tcp&also=198.51.100.2"},
+		{name: "also with via", raw: "tsubasa://pass@198.51.100.1:15300?via=relay&also=198.51.100.2"},
 	}
 
 	for _, tc := range cases {
@@ -318,6 +356,7 @@ func FuzzParseURI(f *testing.F) {
 	f.Add("tsubasa://secret@198.51.100.1:15300#Tokyo")
 	f.Add("tsubasa://p:w@[2001:db8::1]:443?transport=tcp&obfs=tls&sni=example.com#v6")
 	f.Add("tsubasa://secret@198.51.100.1:15300?look=quic&sni=example.com")
+	f.Add("tsubasa://secret@198.51.100.1:15300?also=2001:db8::1,198.51.100.2:443")
 	f.Add("tsubasa://")
 	f.Add("http://127.0.0.1:8080")
 	f.Fuzz(func(t *testing.T, input string) {

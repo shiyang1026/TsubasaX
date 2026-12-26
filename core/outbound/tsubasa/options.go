@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,6 +58,7 @@ const (
 	lowMemDefaultStreamSendBuffer int           = 64 << 10
 	lowMemMaxStreamSendBuffer     int           = 128 << 10
 	lowMemMaxPaths                int           = 4
+	lowMemMaxAlso                 int           = lowMemMaxPaths - 1
 	lowMemDefaultFECMaxGen        int           = 8
 	lowMemMaxFECMaxGen            int           = 16
 	lowMemReorderDepth            int           = 64
@@ -108,6 +110,7 @@ type Options struct {
 	Server            string             `json:"server,omitempty"`
 	ServerPort        uint16             `json:"server_port,omitempty"`
 	Servers           []string           `json:"servers,omitempty"`
+	Also              []string           `json:"also,omitempty"`
 	Password          string             `json:"password,omitempty"`
 	PSK               string             `json:"psk,omitempty"`
 	ViaPassword       string             `json:"via_password,omitempty"`
@@ -136,15 +139,16 @@ type Options struct {
 	MTU               int                `json:"mtu,omitempty"`
 	Paths             int                `json:"paths,omitempty"`
 	Hop               badoption.Duration `json:"hop,omitempty"`
+	Rests             *bool              `json:"rests,omitempty"`
 	Reorder           *bool              `json:"reorder,omitempty"`
 	ReorderHold       badoption.Duration `json:"reorder_hold,omitempty"`
 	CC                bool               `json:"cc,omitempty"`
-	CCCompete         bool               `json:"cc_compete,omitempty"`
 	Measure           *bool              `json:"measure,omitempty"`
 	Keepalive         badoption.Duration `json:"keepalive,omitempty"`
-	Failover          badoption.Duration `json:"failover,omitempty"`
+	MaxRate           string             `json:"max_rate,omitempty"`
 	StreamsTCP        *bool              `json:"streams_tcp,omitempty"`
 	UDPOverStream     *bool              `json:"udp_over_stream,omitempty"`
+	HTTP3Downgrade    *bool              `json:"http3_downgrade,omitempty"`
 	TunAddr           string             `json:"tun_addr,omitempty"`
 	TunAddr6          string             `json:"tun_addr6,omitempty"`
 	TunMTU            int                `json:"tun_mtu,omitempty"`
@@ -159,6 +163,7 @@ type Options struct {
 
 type resolvedConfig struct {
 	servers            []string
+	also               []netip.AddrPort
 	tcpServer          string
 	transport          string
 	password           string
@@ -180,14 +185,17 @@ type resolvedConfig struct {
 	mtu                int
 	paths              int
 	hop                time.Duration
+	rests              bool
 	reorder            bool
 	reorderDepth       int
 	reorderHold        time.Duration
 	cc                 bool
 	measure            bool
 	keepalive          time.Duration
+	maxRate            int64
 	streamsTCP         bool
 	udpOverStream      bool
+	http3Downgrade     bool
 	tunAddr            netip.Addr
 	tunAddr6           netip.Addr
 	tunMTU             int
@@ -229,6 +237,47 @@ func parseHostPortStrict(raw string) (string, error) {
 		return "", fmt.Errorf("invalid server port %q in %q", portStr, raw)
 	}
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+func parseAlsoEntry(raw string) (netip.AddrPort, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return netip.AddrPort{}, "", errors.New("also entry must not be empty")
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		if addr.Zone() != "" {
+			return netip.AddrPort{}, "", fmt.Errorf("invalid also address %q: IPv6 zone is not allowed", raw)
+		}
+		addr = addr.Unmap()
+		return netip.AddrPortFrom(addr, 0), addr.String(), nil
+	}
+	if ap, err := netip.ParseAddrPort(trimmed); err == nil && ap.Port() != 0 {
+		if ap.Addr().Zone() != "" {
+			return netip.AddrPort{}, "", fmt.Errorf("invalid also address %q: IPv6 zone is not allowed", raw)
+		}
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		return ap, ap.String(), nil
+	}
+	return netip.AddrPort{}, "", fmt.Errorf("invalid also entry %q: want IP or IP:port", raw)
+}
+
+func parseAlsoString(raw string) ([]netip.AddrPort, []string, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil, "", nil
+	}
+	parts := strings.Split(trimmed, ",")
+	ways := make([]netip.AddrPort, 0, len(parts))
+	canonical := make([]string, 0, len(parts))
+	for _, part := range parts {
+		ap, text, err := parseAlsoEntry(part)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		ways = append(ways, ap)
+		canonical = append(canonical, text)
+	}
+	return ways, canonical, strings.Join(canonical, ","), nil
 }
 
 func ParseTLSPin(raw string) ([]byte, string, error) {
@@ -360,6 +409,43 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 		return rc, nil, fmt.Errorf("via relay chain requires datagram transport, not %q", rc.transport)
 	}
 
+	if len(opts.Also) > 0 {
+		if rc.transport != TransportUDP && rc.transport != TransportFakeTCPAuto {
+			return rc, nil, fmt.Errorf("also requires transport udp or faketcp-auto, not %q", rc.transport)
+		}
+		if rc.hasVia() {
+			return rc, nil, errors.New("also cannot be combined with via relay chain")
+		}
+		rc.also = make([]netip.AddrPort, 0, len(opts.Also))
+		seenAlso := make(map[netip.AddrPort]struct{}, len(opts.Also))
+		for _, rawEntry := range opts.Also {
+			ap, _, parseErr := parseAlsoEntry(rawEntry)
+			if parseErr != nil {
+				return rc, nil, parseErr
+			}
+			if _, dup := seenAlso[ap]; dup {
+				continue
+			}
+			seenAlso[ap] = struct{}{}
+			rc.also = append(rc.also, ap)
+		}
+		if lowMem && len(rc.also) > lowMemMaxAlso {
+			warnings = append(warnings, clampWarning{
+				Field:     "also",
+				Requested: len(rc.also),
+				Applied:   lowMemMaxAlso,
+				Reason:    "bound per-address held UDP sockets in low-memory mode",
+			})
+			rc.also = rc.also[:lowMemMaxAlso]
+		}
+	}
+
+	maxRate, err := relay.ParseRate(opts.MaxRate)
+	if err != nil {
+		return rc, nil, fmt.Errorf("max_rate: %w", err)
+	}
+	rc.maxRate = maxRate
+
 	rc.obfsPrefix = strings.ToLower(strings.TrimSpace(opts.ObfsPrefix))
 	switch rc.obfsPrefix {
 	case "", "none", "tls":
@@ -463,7 +549,7 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 		rc.paths = lowMemMaxPaths
 	}
 
-	if opts.Hop < 0 || opts.FallbackTimeout < 0 || opts.Keepalive < 0 || opts.Failover < 0 ||
+	if opts.Hop < 0 || opts.FallbackTimeout < 0 || opts.Keepalive < 0 ||
 		opts.ReorderHold < 0 || opts.IdleTimeout < 0 || opts.FECFlushInterval < 0 || opts.FECAdaptInterval < 0 {
 		return rc, nil, errors.New("durations must not be negative")
 	}
@@ -503,6 +589,20 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 		rc.udpOverStream = *opts.UDPOverStream
 	} else {
 		rc.udpOverStream = lowMem
+	}
+	rc.http3Downgrade = boolOrTrue(opts.HTTP3Downgrade)
+	if opts.Rests != nil {
+		if *opts.Rests {
+			if rc.look != "quic" {
+				return rc, nil, errors.New("rests requires look=quic")
+			}
+			if rc.hasVia() {
+				return rc, nil, errors.New("rests cannot be combined with via relay chain")
+			}
+		}
+		rc.rests = *opts.Rests
+	} else {
+		rc.rests = rc.streamsTCP && rc.look == "quic" && !rc.hasVia()
 	}
 
 	if opts.FECMaxGen < 0 || opts.FECMinRedundancy < 0 || opts.FECMaxRedundancy < 0 {
@@ -758,6 +858,7 @@ func (rc resolvedConfig) buildRelayConfig(psk []byte, transport string, control 
 		ObfsPrefix:       rc.obfsPrefix,
 		Look:             rc.look,
 		LookName:         "",
+		Also:             slices.Clone(rc.also),
 		Transport:        transport,
 		Control:          control,
 		Reorder:          rc.reorder,
@@ -765,6 +866,8 @@ func (rc resolvedConfig) buildRelayConfig(psk []byte, transport string, control 
 		ReorderHold:      rc.reorderHold,
 		Paths:            rc.paths,
 		Hop:              rc.hop,
+		Rests:            rc.rests,
+		MaxRate:          rc.maxRate,
 		StreamWindow:     rc.streamWindow,
 		ConnWindow:       rc.connWindow,
 		StreamSendBuffer: rc.streamSendBuffer,
