@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tsubasa_tile_label">TsubasaX</string>
+    <string name="tsubasa_tile_state_connected">已连接</string>
+    <string name="tsubasa_tile_state_connecting">连接中</string>
+    <string name="tsubasa_tile_state_disconnected">未连接</string>
+    <string name="tsubasa_vpn_channel_name">TsubasaX 隧道状态</string>
+    <string name="tsubasa_vpn_channel_description">显示当前 VPN 隧道连接状态与实时速率</string>
+    <string name="tsubasa_vpn_notification_connecting">正在连接隧道</string>
+    <string name="tsubasa_vpn_notification_connected">已连接</string>
+    <string name="tsubasa_vpn_notification_disconnecting">正在断开隧道</string>
+    <string name="tsubasa_vpn_notification_error">隧道连接异常</string>
+    <string name="tsubasa_vpn_notification_action_disconnect">断开连接</string>
+</resources>

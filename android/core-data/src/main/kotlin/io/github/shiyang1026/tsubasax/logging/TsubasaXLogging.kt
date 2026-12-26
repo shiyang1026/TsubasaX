@@ -22,28 +22,69 @@ object TsubasaXLogging {
         const val ERR = "err"
     }
 
-    private val sensitiveKeyTokens = setOf(
-        "password", "passwd", "pwd", "psk", "token", "secret",
-        "authorization", "credential", "credentials", "apikey",
-        "privatekey", "passphrase", "cookie", "via",
-    )
+    private val sensitiveKeyTokens =
+        setOf(
+            "password",
+            "passwd",
+            "pwd",
+            "psk",
+            "token",
+            "secret",
+            "authorization",
+            "credential",
+            "credentials",
+            "apikey",
+            "privatekey",
+            "passphrase",
+            "cookie",
+            "via",
+        )
 
-    private val utcFormat = object : ThreadLocal<SimpleDateFormat>() {
-        override fun initialValue(): SimpleDateFormat =
-            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }
-    }
+    private val uriSensitiveQueryKeyTokens =
+        setOf(
+            "key",
+            "auth",
+            "pass",
+            "sig",
+            "signature",
+        )
 
-    fun init(isDebug: Boolean, ringBuffer: TsubasaXLogRingBuffer) {
+    private val subscriptionPathMarkers =
+        setOf(
+            "sub",
+            "subscribe",
+            "subscription",
+        )
+
+    private val utcFormat =
+        object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat =
+                SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }
+        }
+
+    fun init(
+        isDebug: Boolean,
+        ringBuffer: TsubasaXLogRingBuffer,
+        rollingFileStore: RollingFileLogStore? = null,
+    ) {
         Timber.uprootAll()
         if (isDebug) {
             Timber.plant(RedactingDebugTree())
         }
-        Timber.plant(RingBufferTree(ringBuffer))
+        Timber.plant(RingBufferTree(ringBuffer, rollingFileStore))
     }
 
-    fun isSensitiveKey(key: String): Boolean {
+    fun isSensitiveKey(key: String): Boolean = matchesKeyTokens(key, sensitiveKeyTokens)
+
+    private fun isSensitiveUriQueryKey(key: String): Boolean =
+        matchesKeyTokens(key, sensitiveKeyTokens) || matchesKeyTokens(key, uriSensitiveQueryKeyTokens)
+
+    private fun matchesKeyTokens(
+        key: String,
+        tokenSet: Set<String>,
+    ): Boolean {
         val trimmed = key.trim()
         if (trimmed.isEmpty()) return false
         val tokens = splitIdentifierTokens(trimmed)
@@ -52,11 +93,11 @@ object TsubasaXLogging {
         val joined = StringBuilder()
         for (i in tokens.indices) {
             val tok = tokens[i]
-            if (tok in sensitiveKeyTokens) return true
-            if (i > 0 && (tokens[i - 1] + tok) in sensitiveKeyTokens) return true
+            if (tok in tokenSet) return true
+            if (i > 0 && (tokens[i - 1] + tok) in tokenSet) return true
             joined.append(tok)
         }
-        return joined.toString() in sensitiveKeyTokens
+        return joined.toString() in tokenSet
     }
 
     private fun splitIdentifierTokens(raw: String): List<String> {
@@ -95,36 +136,30 @@ object TsubasaXLogging {
         var changed = false
         var cursor = 0
 
-        while (cursor < raw.length) {
-            val sepPos = raw.indexOf("://", cursor)
-            if (sepPos < 0) break
-
+        var sepPos = raw.indexOf("://", cursor)
+        while (sepPos >= 0) {
             val schemeStart = findSchemeStart(raw, sepPos)
             if (schemeStart < cursor || schemeStart == sepPos) {
                 cursor = sepPos + 3
-                continue
-            }
-
-            val uriEnd = findUriEnd(raw, sepPos + 3)
-            val candidate = raw.substring(schemeStart, uriEnd)
-            val redacted = redactSingleUri(candidate)
-            if (redacted != null) {
-                if (changed) {
-                    out.append(raw, cursor, schemeStart)
-                } else {
-                    out.ensureCapacity(raw.length + 16)
-                    out.append(raw, 0, schemeStart)
-                    changed = true
+            } else {
+                val uriEnd = findUriEnd(raw, sepPos + 3)
+                val candidate = raw.substring(schemeStart, uriEnd)
+                val redacted = redactSingleUri(candidate)
+                if (redacted != null) {
+                    if (changed) {
+                        out.append(raw, cursor, schemeStart)
+                    } else {
+                        out.ensureCapacity(raw.length + 16)
+                        out.append(raw, 0, schemeStart)
+                        changed = true
+                    }
+                    out.append(redacted)
+                } else if (changed) {
+                    out.append(raw, cursor, uriEnd)
                 }
-                out.append(redacted)
                 cursor = uriEnd
-                continue
             }
-
-            if (changed) {
-                out.append(raw, cursor, uriEnd)
-            }
-            cursor = uriEnd
+            sepPos = raw.indexOf("://", cursor)
         }
 
         if (!changed) return raw
@@ -132,7 +167,10 @@ object TsubasaXLogging {
         return out.toString()
     }
 
-    private fun findSchemeStart(raw: String, sepPos: Int): Int {
+    private fun findSchemeStart(
+        raw: String,
+        sepPos: Int,
+    ): Int {
         var start = sepPos
         while (start > 0 && isSchemeChar(raw[start - 1])) {
             start--
@@ -143,11 +181,14 @@ object TsubasaXLogging {
         return start
     }
 
-    private fun findUriEnd(raw: String, afterSep: Int): Int {
+    private fun findUriEnd(
+        raw: String,
+        afterSep: Int,
+    ): Int {
         var end = afterSep
         while (end < raw.length) {
             val c = raw[end]
-            if (c.code <= 0x20 || c.code == 0x7F || c == '"' || c == '\'' || c == '<' || c == '>' || c == '`') {
+            if (isUriTerminator(c)) {
                 break
             }
             end++
@@ -161,10 +202,12 @@ object TsubasaXLogging {
         return end
     }
 
+    private fun isUriTerminator(c: Char): Boolean =
+        c.code <= 0x20 || c.code == 0x7F || c == '"' || c == '\'' || c == '<' || c == '>' || c == '`'
+
     private fun isAsciiAlpha(c: Char): Boolean = c in 'a'..'z' || c in 'A'..'Z'
 
-    private fun isSchemeChar(c: Char): Boolean =
-        isAsciiAlpha(c) || c in '0'..'9' || c == '+' || c == '-' || c == '.'
+    private fun isSchemeChar(c: Char): Boolean = isAsciiAlpha(c) || c in '0'..'9' || c == '+' || c == '-' || c == '.'
 
     private fun redactSingleUri(uri: String): String? {
         val sepIdx = uri.indexOf("://")
@@ -187,38 +230,45 @@ object TsubasaXLogging {
 
         var changed = false
         val atIdx = authority.lastIndexOf('@')
-        val newAuthority = if (atIdx >= 0) {
-            changed = true
-            "$REDACTED_PLACEHOLDER@${authority.substring(atIdx + 1)}"
-        } else {
-            authority
-        }
-
-        val newPath = if (path.contains("://")) {
-            val scrubbed = redactUri(path)
-            if (scrubbed != path) changed = true
-            scrubbed
-        } else {
-            path
-        }
-
-        val newQuery = query?.let { q ->
-            val scrubbed = redactQueryString(q)
-            if (scrubbed != null) {
+        val newAuthority =
+            if (atIdx >= 0) {
                 changed = true
+                "$REDACTED_PLACEHOLDER@${authority.substring(atIdx + 1)}"
+            } else {
+                authority
+            }
+
+        val pathAfterNested =
+            if (path.contains("://")) {
+                val scrubbed = redactUri(path)
+                if (scrubbed != path) changed = true
                 scrubbed
             } else {
-                q
+                path
             }
-        }
+        val newPath =
+            redactSubscriptionPathSegments(pathAfterNested)?.also { changed = true }
+                ?: pathAfterNested
 
-        val newFrag = if (frag.contains("://")) {
-            val scrubbed = redactUri(frag)
-            if (scrubbed != frag) changed = true
-            scrubbed
-        } else {
-            frag
-        }
+        val newQuery =
+            query?.let { q ->
+                val scrubbed = redactQueryString(q)
+                if (scrubbed != null) {
+                    changed = true
+                    scrubbed
+                } else {
+                    q
+                }
+            }
+
+        val newFrag =
+            if (frag.contains("://")) {
+                val scrubbed = redactUri(frag)
+                if (scrubbed != frag) changed = true
+                scrubbed
+            } else {
+                frag
+            }
 
         if (!changed) return null
         return buildString(uri.length + 16) {
@@ -244,44 +294,14 @@ object TsubasaXLogging {
                 end++
             }
             val pair = query.substring(start, end)
-            val eqIdx = pair.indexOf('=')
-            if (eqIdx >= 0) {
-                val key = pair.substring(0, eqIdx)
-                val value = pair.substring(eqIdx + 1)
-                if (isSensitiveKey(key)) {
-                    if (!changed) {
-                        out.ensureCapacity(query.length + 16)
-                        out.append(query, 0, start)
-                        changed = true
-                    }
-                    out.append(key).append('=').append(REDACTED_PLACEHOLDER)
-                } else if (value.contains("://")) {
-                    val scrubbedVal = redactUri(value)
-                    if (scrubbedVal != value) {
-                        if (!changed) {
-                            out.ensureCapacity(query.length + 16)
-                            out.append(query, 0, start)
-                            changed = true
-                        }
-                        out.append(key).append('=').append(scrubbedVal)
-                    } else if (changed) {
-                        out.append(pair)
-                    }
-                } else if (changed) {
-                    out.append(pair)
+            val scrubbed = redactQueryPair(pair)
+            if (scrubbed != null) {
+                if (!changed) {
+                    out.ensureCapacity(query.length + 16)
+                    out.append(query, 0, start)
+                    changed = true
                 }
-            } else if (pair.contains("://")) {
-                val scrubbedPair = redactUri(pair)
-                if (scrubbedPair != pair) {
-                    if (!changed) {
-                        out.ensureCapacity(query.length + 16)
-                        out.append(query, 0, start)
-                        changed = true
-                    }
-                    out.append(scrubbedPair)
-                } else if (changed) {
-                    out.append(pair)
-                }
+                out.append(scrubbed)
             } else if (changed) {
                 out.append(pair)
             }
@@ -291,6 +311,43 @@ object TsubasaXLogging {
             start = end + 1
         }
         return if (changed) out.toString() else null
+    }
+
+    private fun redactQueryPair(pair: String): String? {
+        val eqIdx = pair.indexOf('=')
+        if (eqIdx < 0) {
+            if (!pair.contains("://")) return null
+            val scrubbedPair = redactUri(pair)
+            return scrubbedPair.takeIf { it != pair }
+        }
+
+        val key = pair.substring(0, eqIdx)
+        val value = pair.substring(eqIdx + 1)
+        if (isSensitiveUriQueryKey(key)) {
+            return "$key=$REDACTED_PLACEHOLDER"
+        }
+        if (value.contains("://")) {
+            val scrubbedVal = redactUri(value)
+            if (scrubbedVal != value) {
+                return "$key=$scrubbedVal"
+            }
+        }
+        return null
+    }
+
+    private fun redactSubscriptionPathSegments(path: String): String? {
+        if (path.isEmpty()) return null
+        val segments = path.split('/').toMutableList()
+        var pathChanged = false
+        for (i in 0 until segments.lastIndex) {
+            val marker = segments[i].lowercase(Locale.US)
+            val nextSeg = segments[i + 1]
+            if (marker in subscriptionPathMarkers && nextSeg.isNotEmpty() && nextSeg != REDACTED_PLACEHOLDER) {
+                segments[i + 1] = REDACTED_PLACEHOLDER
+                pathChanged = true
+            }
+        }
+        return if (pathChanged) segments.joinToString("/") else null
     }
 
     internal fun formatUtcTimestamp(epochMillis: Long): String =
@@ -304,7 +361,9 @@ data class TsubasaXLogEntry(
     val message: String,
 )
 
-class TsubasaXLogRingBuffer(capacity: Int) {
+class TsubasaXLogRingBuffer(
+    capacity: Int,
+) {
     private val maxEntries = capacity.coerceAtLeast(1)
     private val entries = ArrayDeque<TsubasaXLogEntry>(maxEntries)
 
@@ -322,29 +381,42 @@ class TsubasaXLogRingBuffer(capacity: Int) {
 
 // Timber.Tree.prepareLog already appends throwable stack traces into message; pass null throwable to avoid raw leaks.
 private class RedactingDebugTree : Timber.DebugTree() {
-    override fun log(priority: Int, tag: String?, message: String, t: Throwable?) {
+    override fun log(
+        priority: Int,
+        tag: String?,
+        message: String,
+        t: Throwable?,
+    ) {
         super.log(priority, tag, TsubasaXLogging.redactUri(message), null)
     }
 }
 
 private class RingBufferTree(
     private val buffer: TsubasaXLogRingBuffer,
+    private val rollingFileStore: RollingFileLogStore?,
 ) : Timber.DebugTree() {
-    override fun log(priority: Int, tag: String?, message: String, t: Throwable?) {
-        val level = when (priority) {
-            Log.VERBOSE, Log.DEBUG -> "DEBUG"
-            Log.INFO -> "INFO"
-            Log.WARN -> "WARN"
-            Log.ERROR, Log.ASSERT -> "ERROR"
-            else -> "INFO"
-        }
-        buffer.append(
+    override fun log(
+        priority: Int,
+        tag: String?,
+        message: String,
+        t: Throwable?,
+    ) {
+        val level =
+            when (priority) {
+                Log.VERBOSE, Log.DEBUG -> "DEBUG"
+                Log.INFO -> "INFO"
+                Log.WARN -> "WARN"
+                Log.ERROR, Log.ASSERT -> "ERROR"
+                else -> "INFO"
+            }
+        val entry =
             TsubasaXLogEntry(
                 timestamp = TsubasaXLogging.formatUtcTimestamp(System.currentTimeMillis()),
                 level = level,
                 tag = tag ?: "tsubasax-android",
                 message = TsubasaXLogging.redactUri(message),
             )
-        )
+        buffer.append(entry)
+        rollingFileStore?.append(entry)
     }
 }
