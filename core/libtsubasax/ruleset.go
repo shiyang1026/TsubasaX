@@ -14,6 +14,12 @@ func ValidateSRS(data []byte) error {
 	return err
 }
 
+func ValidateAndCompileRuleSet(data []byte, format string) ([]byte, error) {
+	compiled, err := ruleset.ValidateAndCompileRuleSet(context.Background(), data, format)
+	debug.FreeOSMemory()
+	return compiled, err
+}
+
 func EnsureBaselineRulesets(dir string) (string, error) {
 	mgr, err := ruleset.NewManager(ruleset.Config{
 		Dir:     dir,
@@ -32,4 +38,17 @@ func EnsureBaselineRulesets(dir string) (string, error) {
 	}
 	debug.FreeOSMemory()
 	return string(raw), nil
+}
+
+func SyncRulesetsJSON(requestJSON string) (string, error) {
+	out, err := ruleset.SyncJSON(context.Background(), []byte(requestJSON))
+	debug.FreeOSMemory()
+	if err != nil {
+		return string(out), err
+	}
+	return string(out), nil
+}
+
+func DeleteCustomRuleset(dir, tag string) error {
+	return ruleset.DeleteCustomFile(dir, tag)
 }

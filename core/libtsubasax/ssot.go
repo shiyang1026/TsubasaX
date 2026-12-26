@@ -17,3 +17,19 @@ func BuildDelayProbeProfileJSON(requestJSON string) (string, error) {
 	}
 	return string(out), nil
 }
+
+func ExportConfigBackupJSON(requestJSON string) (string, error) {
+	out, err := profile.ExportConfigBackupJSON([]byte(requestJSON))
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func ValidateConfigBackupJSON(backupJSON string) (string, error) {
+	out, err := profile.ValidateConfigBackupJSON([]byte(backupJSON))
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}

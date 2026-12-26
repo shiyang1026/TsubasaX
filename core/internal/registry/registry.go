@@ -55,6 +55,7 @@ type Options struct {
 	ExtraOutboundPlugins []OutboundPlugin
 	ExtraControlRoutes   []controlapi.RouteProvider
 	LocalDNSTransport    dns.TransportConstructorFunc[option.LocalDNSServerOptions]
+	DNSObserver          DNSObserver
 }
 
 type Capabilities struct {
@@ -190,7 +191,7 @@ func Context(ctx context.Context, opts Options) (context.Context, error) {
 		InboundRegistry(),
 		OutboundRegistry(plugins...),
 		EndpointRegistry(),
-		DNSTransportRegistry(opts.LocalDNSTransport),
+		wrapDNSTransportRegistry(DNSTransportRegistry(opts.LocalDNSTransport), opts.DNSObserver),
 		ServiceRegistry(),
 		CertificateProviderRegistry(),
 	), nil

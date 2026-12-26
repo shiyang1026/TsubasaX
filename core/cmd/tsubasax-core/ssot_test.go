@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,6 +16,7 @@ import (
 
 	"github.com/shiyang1026/TsubasaX/core/outbound/tsubasa"
 	"github.com/shiyang1026/TsubasaX/core/profile"
+	"github.com/shiyang1026/TsubasaX/core/ruleset"
 )
 
 func TestCLISSOTCommands(t *testing.T) {
@@ -91,6 +94,80 @@ func TestCLISSOTCommands(t *testing.T) {
 		require.NoError(t, json.Unmarshal(probeOut.Bytes(), &probeResp))
 		assert.Equal(t, []string{"198.51.100.10"}, probeResp.ServerHosts)
 		assert.Contains(t, probeResp.ConfigJSON, `"inbounds":[]`)
+		assert.Contains(t, probeResp.ConfigJSON, `"Tokyo-01::anytls"`)
+	})
+
+	t.Run("ruleset-status and ruleset-delete", func(t *testing.T) {
+		dir := t.TempDir()
+		customFile := filepath.Join(dir, "custom-list.srs")
+		compiled, err := ruleset.ValidateAndCompileRuleSet(t.Context(), []byte(`{"version":3,"rules":[{"domain":["example.com"]}]}`), ruleset.FormatSource)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(customFile, compiled, 0o600))
+
+		includeBuiltin := false
+		statusReq, err := json.Marshal(ruleset.StatusRequest{
+			Dir:            dir,
+			IncludeBuiltin: &includeBuiltin,
+			CustomSources: []ruleset.CustomSourceInput{
+				{Tag: "custom-list", URL: "https://example.com/list.srs", Format: "binary"},
+			},
+		})
+		require.NoError(t, err)
+
+		var stdout, stderr bytes.Buffer
+		code := runCLIWithStdin([]string{"ruleset-status"}, bytes.NewReader(statusReq), &stdout, &stderr)
+		require.Equal(t, 0, code, stderr.String())
+		var stResp ruleset.StatusResponse
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &stResp))
+		require.Len(t, stResp.Rulesets, 1)
+		assert.Equal(t, "custom-list", stResp.Rulesets[0].Tag)
+		assert.NotEmpty(t, stResp.Rulesets[0].SHA256)
+
+		delReq, err := json.Marshal(ruleset.DeleteRequest{Dir: dir, Tag: "custom-list"})
+		require.NoError(t, err)
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLIWithStdin([]string{"ruleset-delete"}, bytes.NewReader(delReq), &stdout, &stderr)
+		require.Equal(t, 0, code, stderr.String())
+		assert.NoFileExists(t, customFile)
+
+		delBuiltinReq, err := json.Marshal(ruleset.DeleteRequest{Dir: dir, Tag: ruleset.TagGeositeCN})
+		require.NoError(t, err)
+		stdout.Reset()
+		stderr.Reset()
+		assert.Equal(t, 1, runCLIWithStdin([]string{"ruleset-delete"}, bytes.NewReader(delBuiltinReq), &stdout, &stderr))
+	})
+
+	t.Run("export-backup and validate-backup", func(t *testing.T) {
+		exportReq, err := json.Marshal(profile.ExportBackupRequest{
+			Mode: profile.BackupExportModeRedacted,
+			Backup: profile.ConfigBackup{
+				SourcePlatform: profile.AppPlatformMacOS,
+				ManualNodes: []profile.AppNodeInput{
+					{Name: "Tokyo-01", Server: "198.51.100.10:443", Password: "secret"},
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		var stdout, stderr bytes.Buffer
+		code := runCLIWithStdin([]string{"export-backup"}, bytes.NewReader(exportReq), &stdout, &stderr)
+		require.Equal(t, 0, code, stderr.String())
+		assert.NotContains(t, stdout.String(), "secret")
+
+		var valOut, valErr bytes.Buffer
+		code = runCLIWithStdin([]string{"validate-backup"}, bytes.NewReader(stdout.Bytes()), &valOut, &valErr)
+		require.Equal(t, 0, code, valErr.String())
+		var valRes profile.BackupValidationResult
+		require.NoError(t, json.Unmarshal(valOut.Bytes(), &valRes))
+		assert.True(t, valRes.Valid)
+		assert.True(t, valRes.Redacted)
+		assert.Equal(t, 1, valRes.Summary.ManualNodeCount)
+
+		// Reject unsupported future schema_version
+		valOut.Reset()
+		valErr.Reset()
+		assert.Equal(t, 1, runCLIWithStdin([]string{"validate-backup"}, strings.NewReader(`{"schema_version":999}`), &valOut, &valErr))
 	})
 
 	t.Run("invalid inputs return non-zero", func(t *testing.T) {

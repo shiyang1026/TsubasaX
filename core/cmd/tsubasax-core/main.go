@@ -52,6 +52,16 @@ func runCLIWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		return buildProfileCommand(args[1:], stdin, stdout, stderr)
 	case "build-delay-probe":
 		return buildDelayProbeCommand(args[1:], stdin, stdout, stderr)
+	case "ruleset-sync":
+		return rulesetSyncCommand(args[1:], stdin, stdout, stderr)
+	case "ruleset-status":
+		return rulesetStatusCommand(args[1:], stdin, stdout, stderr)
+	case "ruleset-delete":
+		return rulesetDeleteCommand(args[1:], stdin, stdout, stderr)
+	case "export-backup":
+		return exportBackupCommand(args[1:], stdin, stdout, stderr)
+	case "validate-backup":
+		return validateBackupCommand(args[1:], stdin, stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -63,7 +73,7 @@ func runCLIWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: tsubasax-core <run|check|version|parse-uri|parse-subscription|validate-node|format-uri|build-profile|build-delay-probe> [flags]")
+	fmt.Fprintln(w, "Usage: tsubasax-core <run|check|version|parse-uri|parse-subscription|validate-node|format-uri|build-profile|build-delay-probe|ruleset-sync|ruleset-status|ruleset-delete|export-backup|validate-backup> [flags]")
 }
 
 type commonFlags struct {

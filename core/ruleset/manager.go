@@ -55,15 +55,19 @@ const (
 type SourceSpec struct {
 	Tag              string
 	URL              string
+	Format           string
 	SHA256           string
 	SHA256URL        string
 	FallbackBaseline []byte
+	Custom           bool
 }
 
 type Record struct {
 	Tag           string    `json:"tag"`
 	Path          string    `json:"path"`
 	URL           string    `json:"url"`
+	Format        string    `json:"format,omitempty"`
+	Custom        bool      `json:"custom,omitempty"`
 	Origin        Origin    `json:"origin"`
 	SHA256        string    `json:"sha256"`
 	ETag          string    `json:"etag,omitempty"`
@@ -128,18 +132,19 @@ func (c Cadence) Interval() time.Duration {
 type Manager struct {
 	dir            string
 	cadence        Cadence
-	sources        []SourceSpec
-	sourceByTag    map[string]SourceSpec
-	tagMu          map[string]*sync.Mutex
 	httpClient     *http.Client
+	requireHTTPS   bool
 	maxBodyBytes   int64
 	requestTimeout time.Duration
 	logger         *slog.Logger
 	onUpdated      func(Record)
 
-	mu         sync.RWMutex
-	records    map[string]Record
-	failCounts map[string]int
+	mu          sync.RWMutex
+	sources     []SourceSpec
+	sourceByTag map[string]SourceSpec
+	tagMu       map[string]*sync.Mutex
+	records     map[string]Record
+	failCounts  map[string]int
 
 	manifestMu sync.Mutex
 
@@ -183,6 +188,11 @@ func NewManager(cfg Config) (*Manager, error) {
 		norm := src
 		norm.Tag = tag
 		norm.URL = strings.TrimSpace(src.URL)
+		normFormat, fmtErr := NormalizeFormat(src.Format)
+		if fmtErr != nil {
+			return nil, fmt.Errorf("ruleset %q invalid format: %w", tag, fmtErr)
+		}
+		norm.Format = normFormat
 		norm.SHA256 = strings.ToLower(strings.TrimSpace(src.SHA256))
 		norm.SHA256URL = strings.TrimSpace(src.SHA256URL)
 		if norm.URL != "" {
@@ -240,6 +250,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		sourceByTag:    byTag,
 		tagMu:          tagMu,
 		httpClient:     httpClient,
+		requireHTTPS:   requireHTTPS,
 		maxBodyBytes:   maxBody,
 		requestTimeout: timeout,
 		logger:         logger,
@@ -266,17 +277,20 @@ func (m *Manager) EnsureBaseline(ctx context.Context) ([]Record, error) {
 	}
 
 	persisted := m.loadManifest()
-	out := make([]Record, 0, len(m.sources))
+	sources := m.snapshotSources()
+	out := make([]Record, 0, len(sources))
 
-	for _, src := range m.sources {
-		mu := m.tagMu[src.Tag]
+	for _, src := range sources {
+		mu := m.lockForTag(src.Tag)
 		mu.Lock()
 		rec, err := m.ensureOneBaseline(ctx, src, persisted)
 		mu.Unlock()
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, rec)
+		if rec.Tag != "" {
+			out = append(out, rec)
+		}
 	}
 
 	if err := m.saveManifest(); err != nil {
@@ -293,10 +307,18 @@ func (m *Manager) ensureOneBaseline(ctx context.Context, src SourceSpec, persist
 			rec.Tag = src.Tag
 			rec.Path = targetPath
 			rec.URL = src.URL
+			if rec.Format == "" {
+				rec.Format = src.Format
+			}
+			rec.Custom = src.Custom
 			rec.SHA256 = sha256Hex(existingData)
 			rec.Size = int64(len(existingData))
 			if rec.Origin == "" {
-				rec.Origin = OriginBaseline
+				if src.Custom {
+					rec.Origin = OriginRemote
+				} else {
+					rec.Origin = OriginBaseline
+				}
 			}
 			if rec.UpdatedAt.IsZero() {
 				rec.UpdatedAt = time.Now().UTC()
@@ -304,11 +326,30 @@ func (m *Manager) ensureOneBaseline(ctx context.Context, src SourceSpec, persist
 			m.setRecord(rec, true)
 			return rec, nil
 		}
-		m.logger.Warn(
-			"corrupted local ruleset replaced with cold-start baseline",
-			logging.KeyEvent, "ruleset_baseline_restore",
-			"tag", src.Tag,
-		)
+		if src.Custom {
+			m.logger.Warn(
+				"corrupted local custom ruleset ignored until next sync",
+				logging.KeyEvent, "ruleset_custom_corrupt",
+				"tag", src.Tag,
+			)
+		} else {
+			m.logger.Warn(
+				"corrupted local ruleset replaced with cold-start baseline",
+				logging.KeyEvent, "ruleset_baseline_restore",
+				"tag", src.Tag,
+			)
+		}
+	}
+
+	if src.Custom && len(src.FallbackBaseline) == 0 {
+		rec := persisted[src.Tag]
+		rec.Tag = src.Tag
+		rec.Path = targetPath
+		rec.URL = src.URL
+		rec.Format = src.Format
+		rec.Custom = true
+		m.setRecord(rec, true)
+		return rec, nil
 	}
 
 	baselineData, err := resolveBaselineBytes(src)
@@ -326,6 +367,8 @@ func (m *Manager) ensureOneBaseline(ctx context.Context, src SourceSpec, persist
 		Tag:       src.Tag,
 		Path:      targetPath,
 		URL:       src.URL,
+		Format:    FormatBinary,
+		Custom:    src.Custom,
 		Origin:    OriginBaseline,
 		SHA256:    sha256Hex(baselineData),
 		Size:      int64(len(baselineData)),
@@ -342,7 +385,7 @@ func (m *Manager) ensureOneBaseline(ctx context.Context, src SourceSpec, persist
 }
 
 func (m *Manager) UpdateOne(ctx context.Context, tag string) (Record, error) {
-	src, ok := m.sourceByTag[tag]
+	src, ok := m.sourceSpec(tag)
 	if !ok {
 		return Record{}, fmt.Errorf("unknown ruleset tag %q", tag)
 	}
@@ -358,9 +401,10 @@ func (m *Manager) UpdateOne(ctx context.Context, tag string) (Record, error) {
 }
 
 func (m *Manager) UpdateAll(ctx context.Context) (map[string]Record, error) {
-	results := make(map[string]Record, len(m.sources))
+	sources := m.snapshotSources()
+	results := make(map[string]Record, len(sources))
 	var errs []error
-	for _, src := range m.sources {
+	for _, src := range sources {
 		if ctx.Err() != nil {
 			errs = append(errs, ctx.Err())
 			break
@@ -394,12 +438,20 @@ func (m *Manager) fetchAndApply(ctx context.Context, src SourceSpec) (Record, bo
 			latest, _ := m.record(src.Tag)
 			return latest, false, err
 		}
-		mu := m.tagMu[src.Tag]
+		mu := m.lockForTag(src.Tag)
 		mu.Lock()
+		if _, stillRegistered := m.sourceSpec(src.Tag); !stillRegistered {
+			mu.Unlock()
+			return Record{}, false, fmt.Errorf("ruleset %q was deleted during update", src.Tag)
+		}
 		latest, _ := m.record(src.Tag)
 		latest.Tag = src.Tag
 		latest.Path = targetPath
 		latest.URL = src.URL
+		if latest.Format == "" {
+			latest.Format = src.Format
+		}
+		latest.Custom = src.Custom
 		latest.LastAttemptAt = attemptAt
 		latest.LastError = err.Error()
 		m.setRecord(latest, false)
@@ -433,12 +485,20 @@ func (m *Manager) fetchAndApply(ctx context.Context, src SourceSpec) (Record, bo
 
 	switch resp.StatusCode {
 	case http.StatusNotModified:
-		mu := m.tagMu[src.Tag]
+		mu := m.lockForTag(src.Tag)
 		mu.Lock()
+		if _, stillRegistered := m.sourceSpec(src.Tag); !stillRegistered {
+			mu.Unlock()
+			return Record{}, false, fmt.Errorf("ruleset %q was deleted during update", src.Tag)
+		}
 		updated := prev
 		updated.Tag = src.Tag
 		updated.Path = targetPath
 		updated.URL = src.URL
+		if updated.Format == "" {
+			updated.Format = src.Format
+		}
+		updated.Custom = src.Custom
 		updated.UpdatedAt = attemptAt
 		updated.LastAttemptAt = attemptAt
 		updated.LastError = ""
@@ -457,26 +517,40 @@ func (m *Manager) fetchAndApply(ctx context.Context, src SourceSpec) (Record, bo
 		return recordFailure(fmt.Errorf("read remote ruleset: %w", err))
 	}
 
-	actualSum := sha256Hex(data)
+	rawSum := sha256Hex(data)
 	expectedSum, err := m.resolveExpectedSHA256(reqCtx, src)
 	if err != nil {
 		return recordFailure(err)
 	}
-	if expectedSum != "" && subtle.ConstantTimeCompare([]byte(actualSum), []byte(expectedSum)) != 1 {
-		return recordFailure(fmt.Errorf("sha256 mismatch: expected %s, got %s", expectedSum, actualSum))
+	if expectedSum != "" && subtle.ConstantTimeCompare([]byte(rawSum), []byte(expectedSum)) != 1 {
+		return recordFailure(fmt.Errorf("sha256 mismatch: expected %s, got %s", expectedSum, rawSum))
 	}
 
-	if err := ValidateSRS(reqCtx, data); err != nil {
-		return recordFailure(fmt.Errorf("invalid binary srs: %w", err))
+	effectiveFormat := src.Format
+	if effectiveFormat == "" {
+		effectiveFormat = inferFormatFromURL(src.URL)
+	}
+	compiledSRS, resolvedFormat, err := validateAndCompileRuleSetWithFormat(reqCtx, data, effectiveFormat)
+	if err != nil {
+		return recordFailure(fmt.Errorf("invalid ruleset payload: %w", err))
 	}
 
-	mu := m.tagMu[src.Tag]
+	storedSum := rawSum
+	if resolvedFormat == FormatSource {
+		storedSum = sha256Hex(compiledSRS)
+	}
+
+	mu := m.lockForTag(src.Tag)
 	mu.Lock()
+	if _, stillRegistered := m.sourceSpec(src.Tag); !stillRegistered {
+		mu.Unlock()
+		return Record{}, false, fmt.Errorf("ruleset %q was deleted during update", src.Tag)
+	}
 	if err := os.MkdirAll(m.dir, 0o750); err != nil {
 		mu.Unlock()
 		return recordFailure(fmt.Errorf("ensure ruleset dir: %w", err))
 	}
-	if err := writeFileAtomic(targetPath, data); err != nil {
+	if err := writeFileAtomic(targetPath, compiledSRS); err != nil {
 		mu.Unlock()
 		return recordFailure(fmt.Errorf("atomic replace ruleset: %w", err))
 	}
@@ -484,10 +558,12 @@ func (m *Manager) fetchAndApply(ctx context.Context, src SourceSpec) (Record, bo
 		Tag:           src.Tag,
 		Path:          targetPath,
 		URL:           src.URL,
+		Format:        resolvedFormat,
+		Custom:        src.Custom,
 		Origin:        OriginRemote,
-		SHA256:        actualSum,
+		SHA256:        storedSum,
 		ETag:          strings.TrimSpace(resp.Header.Get("ETag")),
-		Size:          int64(len(data)),
+		Size:          int64(len(compiledSRS)),
 		UpdatedAt:     attemptAt,
 		LastAttemptAt: attemptAt,
 	}
@@ -662,15 +738,16 @@ func (m *Manager) Snapshot() []Record {
 }
 
 func (m *Manager) Path(tag string) (string, bool) {
-	if _, ok := m.sourceByTag[tag]; !ok {
+	if _, ok := m.sourceSpec(tag); !ok {
 		return "", false
 	}
 	return m.filePathFor(tag), true
 }
 
 func (m *Manager) RuleSetOptions() []option.RuleSet {
-	opts := make([]option.RuleSet, 0, len(m.sources))
-	for _, src := range m.sources {
+	sources := m.snapshotSources()
+	opts := make([]option.RuleSet, 0, len(sources))
+	for _, src := range sources {
 		opts = append(opts, option.RuleSet{
 			Type:   C.RuleSetTypeLocal,
 			Tag:    []string{src.Tag},
@@ -683,24 +760,173 @@ func (m *Manager) RuleSetOptions() []option.RuleSet {
 	return opts
 }
 
+func (m *Manager) UpsertCustomSources(customSources []CustomSourceInput) error {
+	specs, err := buildSourcesFromInputs(false, customSources, m.requireHTTPS)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, spec := range specs {
+		if existing, exists := m.sourceByTag[spec.Tag]; exists {
+			if !existing.Custom {
+				return fmt.Errorf("cannot overwrite builtin ruleset %q", spec.Tag)
+			}
+			m.sourceByTag[spec.Tag] = spec
+			for i := range m.sources {
+				if m.sources[i].Tag == spec.Tag {
+					m.sources[i] = spec
+					break
+				}
+			}
+		} else {
+			m.sources = append(m.sources, spec)
+			m.sourceByTag[spec.Tag] = spec
+			if m.tagMu[spec.Tag] == nil {
+				m.tagMu[spec.Tag] = &sync.Mutex{}
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) DeleteCustom(tag string) error {
+	trimmed := strings.TrimSpace(tag)
+	if err := ValidateTag(trimmed); err != nil {
+		return err
+	}
+	if IsBuiltinTag(trimmed) {
+		return fmt.Errorf("cannot delete builtin ruleset %q", trimmed)
+	}
+	mu := m.lockForTag(trimmed)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err := DeleteCustomFile(m.dir, trimmed); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	delete(m.sourceByTag, trimmed)
+	delete(m.records, trimmed)
+	delete(m.failCounts, trimmed)
+	filtered := make([]SourceSpec, 0, len(m.sources))
+	for _, src := range m.sources {
+		if src.Tag != trimmed {
+			filtered = append(filtered, src)
+		}
+	}
+	m.sources = filtered
+	m.mu.Unlock()
+	return m.saveManifest()
+}
+
 func (m *Manager) ControlRoutes(_ adapter.OutboundManager) map[string]http.Handler {
 	return map[string]http.Handler{
-		"/tsubasax/rulesets":        http.HandlerFunc(m.handleList),
+		"/tsubasax/rulesets":        http.HandlerFunc(m.handleRulesets),
 		"/tsubasax/rulesets/update": http.HandlerFunc(m.handleUpdate),
+		"/tsubasax/rulesets/sync":   http.HandlerFunc(m.handleSync),
 	}
 }
 
-func (m *Manager) handleList(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
+func (m *Manager) handleRulesets(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cadence":  m.cadence,
+			"rulesets": m.Snapshot(),
+		})
+	case http.MethodDelete:
+		tag := strings.TrimSpace(r.URL.Query().Get("tag"))
+		if tag == "" {
+			writeJSONError(w, http.StatusBadRequest, "missing tag query parameter")
+			return
+		}
+		if err := m.DeleteCustom(tag); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(DeleteResponse{
+			Tag:     tag,
+			Deleted: true,
+		})
+	default:
+		w.Header().Set("Allow", "GET, DELETE")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (m *Manager) handleSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	var payload struct {
+		CustomSources []CustomSourceInput `json:"custom_sources,omitempty"`
+		Tags          []string            `json:"tags,omitempty"`
+	}
+	if r.Body != nil {
+		raw, err := readLimited(r.Body, 1<<20)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+				return
+			}
+		}
+	}
+	if len(payload.CustomSources) > 0 {
+		if err := m.UpsertCustomSources(payload.CustomSources); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	targetTags := make([]string, 0)
+	if len(payload.Tags) > 0 {
+		for _, rawTag := range payload.Tags {
+			t := strings.TrimSpace(rawTag)
+			if t == "" {
+				continue
+			}
+			if _, ok := m.sourceSpec(t); !ok {
+				writeJSONError(w, http.StatusNotFound, fmt.Sprintf("ruleset %q not found", t))
+				return
+			}
+			if !slices.Contains(targetTags, t) {
+				targetTags = append(targetTags, t)
+			}
+		}
+	} else {
+		for _, src := range m.snapshotSources() {
+			if src.URL != "" {
+				targetTags = append(targetTags, src.Tag)
+			}
+		}
+	}
+
+	errs := make(map[string]string)
+	for _, tag := range targetTags {
+		if _, err := m.UpdateOne(r.Context(), tag); err != nil {
+			errs[tag] = err.Error()
+		}
+	}
+	resp := SyncResponse{
+		Rulesets: m.Snapshot(),
+	}
+	if len(errs) > 0 {
+		resp.Errors = errs
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"cadence":  m.cadence,
-		"rulesets": m.Snapshot(),
-	})
+	if len(errs) > 0 {
+		w.WriteHeader(http.StatusBadGateway)
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (m *Manager) handleUpdate(w http.ResponseWriter, r *http.Request) {
@@ -711,7 +937,7 @@ func (m *Manager) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	tag := strings.TrimSpace(r.URL.Query().Get("tag"))
 	if tag != "" {
-		if _, ok := m.sourceByTag[tag]; !ok {
+		if _, ok := m.sourceSpec(tag); !ok {
 			writeJSONError(w, http.StatusNotFound, "ruleset not found")
 			return
 		}
@@ -732,8 +958,9 @@ func (m *Manager) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	results, err := m.UpdateAll(r.Context())
+	sources := m.snapshotSources()
 	ordered := make([]Record, 0, len(results))
-	for _, src := range m.sources {
+	for _, src := range sources {
 		if rec, ok := results[src.Tag]; ok {
 			ordered = append(ordered, rec)
 		}
@@ -750,6 +977,30 @@ func (m *Manager) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"rulesets": ordered,
 	})
+}
+
+func (m *Manager) sourceSpec(tag string) (SourceSpec, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	src, ok := m.sourceByTag[tag]
+	return src, ok
+}
+
+func (m *Manager) snapshotSources() []SourceSpec {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return slices.Clone(m.sources)
+}
+
+func (m *Manager) lockForTag(tag string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mu := m.tagMu[tag]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		m.tagMu[tag] = mu
+	}
+	return mu
 }
 
 func (m *Manager) filePathFor(tag string) string {

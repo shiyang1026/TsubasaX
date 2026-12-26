@@ -1,9 +1,13 @@
 package libtsubasax
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
+
+	"github.com/shiyang1026/TsubasaX/core/engine"
 )
 
 func (s *BoxService) ResetNetwork() error {
@@ -136,4 +140,59 @@ func (s *BoxService) URLTestGroupJSON(groupTag, testURL string, timeoutMS int32)
 		return nil, err
 	}
 	return json.Marshal(delays)
+}
+
+func (s *BoxService) CloseMatchingConnectionsJSON(requestJSON string) ([]byte, error) {
+	s.mu.Lock()
+	instance := s.instance
+	s.mu.Unlock()
+	if instance == nil {
+		return nil, errors.New("service not initialized")
+	}
+	var req engine.ConnectionRuleMatcher
+	if err := json.Unmarshal([]byte(requestJSON), &req); err != nil {
+		return nil, fmt.Errorf("decode close matching connections request: %w", err)
+	}
+	res, err := instance.CloseConnectionsByRule(context.Background(), req)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(res)
+}
+
+func (s *BoxService) TryRuleJSON(domain, ip, network, process string, port int32) ([]byte, error) {
+	s.mu.Lock()
+	instance := s.instance
+	s.mu.Unlock()
+	if instance == nil {
+		return nil, errors.New("service not initialized")
+	}
+	if port < 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid port %d (expected 0-65535)", port)
+	}
+	res, err := instance.TryRule(context.Background(), engine.RuleTryRequest{
+		Domain:  domain,
+		IP:      ip,
+		Port:    uint16(port),
+		Network: network,
+		Process: process,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(res)
+}
+
+func (s *BoxService) DNSDecisionsJSON(limit int32) ([]byte, error) {
+	s.mu.Lock()
+	instance := s.instance
+	s.mu.Unlock()
+	if instance == nil {
+		return nil, errors.New("service not initialized")
+	}
+	snap, err := instance.DNSDecisions(int(limit), "")
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(snap)
 }

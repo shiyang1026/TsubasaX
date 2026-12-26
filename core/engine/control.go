@@ -623,12 +623,22 @@ func reclaimOutboundAfterProbe(mgr adapter.OutboundManager, target adapter.Outbo
 	if !IsLowMemory() || target == nil {
 		return
 	}
-	keeper, ok := target.(adapter.IdleConnectionKeeper)
-	if !ok {
-		return
-	}
 	if defTag := defaultOutboundRealTag(mgr); defTag != "" && defTag == normalizeLogicalOutboundTag(mgr, target.Tag()) {
 		return
 	}
-	keeper.CloseIdleConnections()
+	if controlapi.IsInternalNodeFallbackGroup(target) {
+		if grp, ok := target.(adapter.OutboundGroup); ok && mgr != nil {
+			for _, memberTag := range grp.All() {
+				if member, loaded := mgr.Outbound(memberTag); loaded && member != nil {
+					if keeper, ok := member.(adapter.IdleConnectionKeeper); ok {
+						keeper.CloseIdleConnections()
+					}
+				}
+			}
+		}
+		return
+	}
+	if keeper, ok := target.(adapter.IdleConnectionKeeper); ok {
+		keeper.CloseIdleConnections()
+	}
 }

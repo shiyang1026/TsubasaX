@@ -17,9 +17,11 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/experimental/clashmode"
 	boxlog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
@@ -59,6 +61,7 @@ type Options struct {
 	LocalDNSTransport    dns.TransportConstructorFunc[option.LocalDNSServerOptions]
 	ExtraOutboundPlugins []OutboundPlugin
 	ExtraControlRoutes   []ControlRouteProvider
+	dnsObserver          registry.DNSObserver
 }
 
 type instanceState uint8
@@ -79,6 +82,16 @@ type Instance struct {
 	cancel         context.CancelFunc
 	controlAPI     *controlapi.Runtime
 	trafficHistory *trafficHistoryRing
+	trafficMgr     *trafficcontrol.Manager
+	clashMode      *clashmode.Manager
+	dnsDecisions   *dnsDecisionRing
+	routeRef       *instanceRouteRef
+	dnsRuleOpts    []option.DNSRule
+	dnsFinalServer string
+	dnsTryMu       sync.Mutex
+	dnsTryRules    []adapter.DNSRule
+	dnsTryReady    bool
+	dnsTryClosed   bool
 	extraPlugins   []OutboundPlugin
 	state          instanceState
 	startDone      chan struct{}
@@ -205,6 +218,7 @@ func buildContext(ctx context.Context, opts Options) (context.Context, error) {
 		ExtraOutboundPlugins: opts.ExtraOutboundPlugins,
 		ExtraControlRoutes:   opts.ExtraControlRoutes,
 		LocalDNSTransport:    opts.LocalDNSTransport,
+		DNSObserver:          opts.dnsObserver,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build core registry context: %w", err)
@@ -267,10 +281,14 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 		return nil, errors.New("config json must not be empty")
 	}
 	trafficHistory := newTrafficHistoryRing()
+	dnsDecisions := newDNSDecisionRing(IsLowMemory())
+	routeRef := &instanceRouteRef{}
 	optsCopy := opts
+	optsCopy.dnsObserver = dnsDecisions.Observe
 	optsCopy.ExtraControlRoutes = append(
 		append([]controlapi.RouteProvider(nil), opts.ExtraControlRoutes...),
 		trafficHistoryRouteProvider(trafficHistory),
+		routeRef.provider(),
 	)
 	regCtx, err := buildContext(ctx, optsCopy)
 	if err != nil {
@@ -314,17 +332,38 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 		controlRuntime.SetHandler(extMux)
 	}
 
-	b.Router().AppendTracker(trafficHistory)
+	trafficMgr := service.PtrFromContext[trafficcontrol.Manager](runCtx)
+	clashMode := service.PtrFromContext[clashmode.Manager](runCtx)
 
-	return &Instance{
+	b.Router().AppendTracker(trafficHistory)
+	dnsDecisions.attach(b, clashMode)
+
+	var (
+		dnsRuleOpts    []option.DNSRule
+		dnsFinalServer string
+	)
+	if parsed.DNS != nil {
+		dnsRuleOpts = parsed.DNS.Rules
+		dnsFinalServer = parsed.DNS.Final
+	}
+
+	inst := &Instance{
 		box:            b,
 		runCtx:         runCtx,
 		cancel:         cancel,
 		controlAPI:     controlRuntime,
 		trafficHistory: trafficHistory,
+		trafficMgr:     trafficMgr,
+		clashMode:      clashMode,
+		dnsDecisions:   dnsDecisions,
+		routeRef:       routeRef,
+		dnsRuleOpts:    dnsRuleOpts,
+		dnsFinalServer: dnsFinalServer,
 		extraPlugins:   append([]OutboundPlugin(nil), opts.ExtraOutboundPlugins...),
 		state:          stateInit,
-	}, nil
+	}
+	routeRef.ptr.Store(inst)
+	return inst, nil
 }
 
 func (i *Instance) Start() error {
@@ -355,6 +394,7 @@ func (i *Instance) Start() error {
 		if i.state == stateStarting {
 			i.state = stateStarted
 			i.mu.Unlock()
+			i.initDNSDryRunRules()
 			return nil
 		}
 		// Close was requested while Start was running; Close owns box.Close once startDone closes.
@@ -394,6 +434,12 @@ func (i *Instance) Close() error {
 	i.state = stateClosing
 	i.closeDone = closeDone
 	b := i.box
+	if i.routeRef != nil {
+		i.routeRef.ptr.Store(nil)
+	}
+	if i.dnsDecisions != nil {
+		i.dnsDecisions.detach()
+	}
 	i.cancel()
 	i.mu.Unlock()
 
@@ -401,6 +447,7 @@ func (i *Instance) Close() error {
 		<-startDone
 	}
 	i.opWG.Wait()
+	i.closeDNSDryRunRules()
 
 	var closeErr error
 	if err := b.Close(); err != nil {
@@ -446,6 +493,9 @@ func (i *Instance) ReclaimMemory(level MemoryPressureLevel) []OutboundPlugin {
 		if dnsRouter := service.FromContext[adapter.DNSRouter](runCtx); dnsRouter != nil {
 			dnsRouter.ClearCache()
 		}
+	}
+	if i.dnsDecisions != nil {
+		i.dnsDecisions.Clear()
 	}
 	// Keep memory pressure reclaim non-destructive so active streams survive transient spikes;
 	// oom-killer owns the last-resort ResetNetwork near the hard Jetsam ceiling.
