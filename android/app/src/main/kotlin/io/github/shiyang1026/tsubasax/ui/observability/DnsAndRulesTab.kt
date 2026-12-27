@@ -30,8 +30,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.DnsDecisionRecord
 import io.github.shiyang1026.tsubasax.model.RuleTryResult
 import io.github.shiyang1026.tsubasax.ui.components.EmptyStateCard
@@ -52,16 +54,7 @@ fun DnsAndRulesTab(
 
     val filteredDns =
         remember(uiState.dnsDecisionsSnapshot.decisions, dnsQuery) {
-            val needle = dnsQuery.trim().lowercase(Locale.ROOT)
-            if (needle.isEmpty()) {
-                uiState.dnsDecisionsSnapshot.decisions
-            } else {
-                uiState.dnsDecisionsSnapshot.decisions.filter { rec ->
-                    rec.domain.lowercase(Locale.ROOT).contains(needle) ||
-                        rec.server.lowercase(Locale.ROOT).contains(needle) ||
-                        rec.resolvedOutbound.lowercase(Locale.ROOT).contains(needle)
-                }
-            }
+            filterDnsDecisions(uiState.dnsDecisionsSnapshot.decisions, dnsQuery)
         }
 
     LazyColumn(
@@ -77,27 +70,17 @@ fun DnsAndRulesTab(
             )
         }
         item(key = "dns_header") {
-            Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
-                Text(
-                    text = "近期 DNS 决策记录（${filteredDns.size}）",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                OutlinedTextField(
-                    value = dnsQuery,
-                    onValueChange = { dnsQuery = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    placeholder = { Text("搜索域名、DNS 服务器或出口") },
-                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                )
-            }
+            DnsDecisionsSearchHeader(
+                count = filteredDns.size,
+                dnsQuery = dnsQuery,
+                onQueryChange = { dnsQuery = it },
+            )
         }
         if (filteredDns.isEmpty()) {
             item(key = "dns_empty") {
                 EmptyStateCard(
-                    title = "暂无 DNS 决策记录",
-                    description = "连接隧道并产生域名解析流量后，将在此展示上游服务器、FakeIP 状态与命中规则。",
+                    title = stringResource(R.string.dns_tab_empty_title),
+                    description = stringResource(R.string.dns_tab_empty_desc),
                 )
             }
         } else {
@@ -119,6 +102,42 @@ fun DnsAndRulesTab(
     }
 }
 
+private fun filterDnsDecisions(
+    decisions: List<DnsDecisionRecord>,
+    query: String,
+): List<DnsDecisionRecord> {
+    val needle = query.trim()
+    if (needle.isEmpty()) return decisions
+    return decisions.filter { rec ->
+        rec.domain.contains(needle, ignoreCase = true) ||
+            rec.server.contains(needle, ignoreCase = true) ||
+            rec.resolvedOutbound.contains(needle, ignoreCase = true)
+    }
+}
+
+@Composable
+private fun DnsDecisionsSearchHeader(
+    count: Int,
+    dnsQuery: String,
+    onQueryChange: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
+        Text(
+            text = stringResource(R.string.dns_tab_recent_header, count),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+        OutlinedTextField(
+            value = dnsQuery,
+            onValueChange = onQueryChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            placeholder = { Text(stringResource(R.string.dns_tab_search_hint)) },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RuleTryFormCard(
@@ -131,11 +150,11 @@ private fun RuleTryFormCard(
     var portText by rememberSaveable { mutableStateOf("443") }
     var network by rememberSaveable { mutableStateOf("tcp") }
 
-    SectionCard(title = "内存规则试算") {
+    SectionCard(title = stringResource(R.string.dns_tab_rule_try_title)) {
         OutlinedTextField(
             value = domain,
             onValueChange = { domain = it },
-            label = { Text("目标域名（如 openai.com）") },
+            label = { Text(stringResource(R.string.dns_tab_domain_label)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -146,14 +165,14 @@ private fun RuleTryFormCard(
             OutlinedTextField(
                 value = ip,
                 onValueChange = { ip = it },
-                label = { Text("目标 IP（可选）") },
+                label = { Text(stringResource(R.string.dns_tab_ip_label)) },
                 singleLine = true,
                 modifier = Modifier.weight(2f),
             )
             OutlinedTextField(
                 value = portText,
                 onValueChange = { portText = it },
-                label = { Text("端口") },
+                label = { Text(stringResource(R.string.dns_tab_port_label)) },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
@@ -165,7 +184,7 @@ private fun RuleTryFormCard(
                     onClick = { network = proto },
                     shape = SegmentedButtonDefaults.itemShape(idx, 2),
                 ) {
-                    Text(proto.uppercase(Locale.US))
+                    Text(proto.uppercase(Locale.ROOT))
                 }
             }
         }
@@ -177,7 +196,7 @@ private fun RuleTryFormCard(
             if (isTryingRule) {
                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
             } else {
-                Text("执行规则试算")
+                Text(stringResource(R.string.dns_tab_run_try))
             }
         }
         ruleTryResult?.let { result -> RuleTryResultPanel(result = result) }
@@ -188,7 +207,11 @@ private fun RuleTryFormCard(
 private fun RuleTryResultPanel(result: RuleTryResult) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
-            text = "命中规则：${result.rule.ifBlank { "默认路由" }}",
+            text =
+                stringResource(
+                    R.string.dns_tab_matched_rule,
+                    result.rule.ifBlank { stringResource(R.string.dns_tab_default_route) },
+                ),
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.SemiBold,
         )
@@ -197,14 +220,18 @@ private fun RuleTryResultPanel(result: RuleTryResult) {
                 .joinToString(" -> ")
                 .ifBlank { result.resolvedOutbound.ifBlank { result.outbound } }
         Text(
-            text = "出口链：$chainText",
+            text = stringResource(R.string.dns_tab_outbound_chain, chainText),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary,
         )
         val dnsInfo =
             listOfNotNull(
-                result.dnsServer?.takeIf { it.isNotBlank() }?.let { "DNS 服务器：$it" },
-                result.dnsRule?.takeIf { it.isNotBlank() }?.let { "DNS 规则：$it" },
+                result.dnsServer?.takeIf { it.isNotBlank() }?.let {
+                    stringResource(R.string.dns_tab_dns_server_meta, it)
+                },
+                result.dnsRule?.takeIf { it.isNotBlank() }?.let {
+                    stringResource(R.string.dns_tab_dns_rule_meta, it)
+                },
             ).joinToString(" · ")
         if (dnsInfo.isNotEmpty()) {
             Text(
@@ -239,34 +266,37 @@ private fun DnsDecisionCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        val meta =
-            buildString {
-                append("上游 ${record.server.ifBlank { "-" }}")
-                if (record.isFakeIp) append(" · FakeIP")
-                if (record.resolvedOutbound.isNotBlank()) append(" · 出口 ${record.resolvedOutbound}")
+        val metaParts =
+            buildList {
+                add(stringResource(R.string.dns_tab_upstream, record.server.ifBlank { "-" }))
+                if (record.isFakeIp) add("FakeIP")
+                if (record.resolvedOutbound.isNotBlank()) {
+                    add(stringResource(R.string.dns_tab_outbound, record.resolvedOutbound))
+                }
             }
         Text(
-            text = meta,
+            text = metaParts.joinToString(" · "),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (record.answers.isNotEmpty()) {
             Text(
-                text = "应答：${record.answers.joinToString(", ")}",
+                text = stringResource(R.string.dns_tab_answers, record.answers.joinToString(", ")),
                 style = MaterialTheme.typography.labelSmall.tabularNumbers(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        if (!record.error.isNullOrBlank()) {
+        val errorText = record.error?.takeIf { it.isNotBlank() }
+        if (errorText != null) {
             Text(
-                text = "错误：${record.error}",
+                text = stringResource(R.string.dns_tab_error, errorText),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.error,
             )
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             TextButton(onClick = onCreateOverride, enabled = record.domain.isNotBlank()) {
-                Text("创建覆盖规则")
+                Text(stringResource(R.string.dns_tab_create_override))
             }
         }
     }

@@ -22,7 +22,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.ui.components.SectionCard
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
 
@@ -48,12 +50,12 @@ fun OnboardingOverlay(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Lg)) {
                 Text(
-                    text = "欢迎使用 TsubasaX",
+                    text = stringResource(R.string.onboarding_welcome),
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "步骤 ${step + 1} / 3",
+                    text = stringResource(R.string.onboarding_step_progress, step + 1),
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -72,11 +74,11 @@ fun OnboardingOverlay(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                TextButton(onClick = onCompleteAndGoHome) { Text("跳过引导") }
+                TextButton(onClick = onCompleteAndGoHome) { Text(stringResource(R.string.onboarding_skip)) }
                 if (step < 2) {
-                    Button(onClick = { step++ }) { Text("下一步") }
+                    Button(onClick = { step++ }) { Text(stringResource(R.string.onboarding_next)) }
                 } else {
-                    Button(onClick = onCompleteAndGoNodes) { Text("前往添加节点") }
+                    Button(onClick = onCompleteAndGoNodes) { Text(stringResource(R.string.home_go_add_nodes)) }
                 }
             }
         }
@@ -88,32 +90,32 @@ private fun OnboardingStepContent(
     step: Int,
     onRequestNotifications: () -> Unit,
 ) {
-    val privacyDesc =
-        "TsubasaX 将系统 VPN 隧道隔离在独立进程中运行，所有节点凭据与订阅链接均使用 " +
-            "Android Keystore 与 Google Tink 加密存储，本地日志与诊断包自动脱敏。"
     when (step) {
         0 ->
-            SectionCard(title = "独立进程与本地加密") {
-                Text(text = privacyDesc, style = MaterialTheme.typography.bodyMedium)
+            SectionCard(title = stringResource(R.string.onboarding_step1_title)) {
+                Text(
+                    text = stringResource(R.string.onboarding_step1_desc),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             }
 
         1 ->
-            SectionCard(title = "通知与系统 VPN 权限") {
+            SectionCard(title = stringResource(R.string.onboarding_step2_title)) {
                 Text(
-                    text = "为确保后台隧道连接稳定并显示实时状态，建议授予通知权限。首次启动连接时，系统还会弹出一次 VPN 建立授权确认。",
+                    text = stringResource(R.string.onboarding_step2_desc),
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = onRequestNotifications) {
-                        Text("授予通知权限")
+                        Text(stringResource(R.string.onboarding_grant_notifications))
                     }
                 }
             }
 
         else ->
-            SectionCard(title = "准备添加首个节点") {
+            SectionCard(title = stringResource(R.string.onboarding_step3_title)) {
                 Text(
-                    text = "你可以通过粘贴 tsubasa:// 链接、扫描二维码或添加远程订阅快速完成节点配置。",
+                    text = stringResource(R.string.onboarding_step3_desc),
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }

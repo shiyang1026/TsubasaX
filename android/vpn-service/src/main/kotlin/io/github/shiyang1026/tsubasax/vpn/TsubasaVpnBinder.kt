@@ -1,5 +1,6 @@
 package io.github.shiyang1026.tsubasax.vpn
 
+import io.github.shiyang1026.tsubasax.logging.TsubasaXLogging
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.vpn.bridge.CoreBridgeException
 import io.github.shiyang1026.tsubasax.vpn.bridge.ManagedCoreService
@@ -46,11 +47,13 @@ internal inline fun <T> runSafeBinderCall(block: () -> T): T =
     try {
         block()
     } catch (ex: CoreBridgeException) {
-        Timber.tag("TsubasaVpnBinder").w(ex, "core bridge error translated for AIDL")
-        throw IllegalStateException(ex.message ?: "VPN core operation failed", ex)
+        val safeMsg = TsubasaXLogging.redactUri(ex.message ?: "VPN core operation failed")
+        Timber.tag("TsubasaVpnBinder").w("core bridge error translated for AIDL: %s", safeMsg)
+        throw IllegalStateException(safeMsg)
     } catch (ex: IOException) {
-        Timber.tag("TsubasaVpnBinder").w(ex, "io error translated for AIDL")
-        throw IllegalStateException(ex.message ?: "VPN I/O operation failed", ex)
+        val safeMsg = TsubasaXLogging.redactUri(ex.message ?: "VPN I/O operation failed")
+        Timber.tag("TsubasaVpnBinder").w("io error translated for AIDL: %s", safeMsg)
+        throw IllegalStateException(safeMsg)
     }
 
 // Method count is fixed by ITsubasaVpnService.aidl IPC contract.
@@ -187,6 +190,19 @@ internal class TsubasaVpnBinder(
 
     override fun getDnsDecisionsJson(limit: Int): String =
         runSafeBinderCall { host.activeCoreService()?.dnsDecisionsJson(limit) ?: """{"decisions":[]}""" }
+
+    override fun invokeControlRoute(
+        method: String?,
+        pathAndQuery: String?,
+        bodyJson: String?,
+    ): String =
+        runSafeBinderCall {
+            val httpMethod = method?.trim().orEmpty()
+            val route = pathAndQuery?.trim().orEmpty()
+            require(httpMethod.isNotEmpty() && route.isNotEmpty()) { "method and pathAndQuery are required" }
+            checkNotNull(host.activeCoreService()) { SERVICE_NOT_RUNNING }
+                .invokeControlRoute(httpMethod, route, bodyJson.orEmpty())
+        }
 
     override fun resetNetwork() =
         runSafeBinderCall { checkNotNull(host.activeCoreService()) { SERVICE_NOT_RUNNING }.resetNetwork() }

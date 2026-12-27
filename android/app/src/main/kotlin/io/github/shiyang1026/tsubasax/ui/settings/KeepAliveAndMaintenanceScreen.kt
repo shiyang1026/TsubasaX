@@ -39,9 +39,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.core.content.ContextCompat
 import io.github.shiyang1026.tsubasax.BuildConfig
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.ui.components.ConfirmActionDialog
 import io.github.shiyang1026.tsubasax.ui.components.SectionCard
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
@@ -49,31 +51,16 @@ import io.github.shiyang1026.tsubasax.ui.viewmodel.ObservabilityAndSettingsActio
 
 private data class RomKeepAliveGuide(
     val vendor: String,
-    val steps: String,
+    val stepsRes: Int,
 )
 
 private val ROM_KEEP_ALIVE_GUIDES =
     listOf(
-        RomKeepAliveGuide(
-            vendor = "vivo / OriginOS",
-            steps = "i 管家 -> 应用管理 -> 权限管理 -> 自启动中允许 TsubasaX；电池 -> 后台耗电管理设为“允许后台高耗电”。",
-        ),
-        RomKeepAliveGuide(
-            vendor = "小米 / HyperOS / MIUI",
-            steps = "设置 -> 应用设置 -> 授权管理 -> 自启动管理开启；省电策略设为“无限制”，并在最近任务中锁定应用卡片。",
-        ),
-        RomKeepAliveGuide(
-            vendor = "OPPO / 一加 / ColorOS",
-            steps = "设置 -> 应用 -> 自启动允许；电池 -> 应用耗电管理开启“允许完全后台行为”与“允许应用自启动”。",
-        ),
-        RomKeepAliveGuide(
-            vendor = "华为 / 荣耀 / HarmonyOS / EMUI",
-            steps = "设置 -> 应用和服务 -> 应用启动管理 -> 关闭 TsubasaX 自动管理，手动勾选“允许自启动、关联启动、后台活动”。",
-        ),
-        RomKeepAliveGuide(
-            vendor = "三星 / OneUI",
-            steps = "设置 -> 应用程序 -> TsubasaX -> 电池 -> 设为“不受限制”，并确认未加入深度休眠列表。",
-        ),
+        RomKeepAliveGuide(vendor = "vivo / OriginOS", stepsRes = R.string.keepalive_rom_vivo),
+        RomKeepAliveGuide(vendor = "Xiaomi / HyperOS / MIUI", stepsRes = R.string.keepalive_rom_xiaomi),
+        RomKeepAliveGuide(vendor = "OPPO / OnePlus / ColorOS", stepsRes = R.string.keepalive_rom_oppo),
+        RomKeepAliveGuide(vendor = "Huawei / Honor / HarmonyOS", stepsRes = R.string.keepalive_rom_huawei),
+        RomKeepAliveGuide(vendor = "Samsung / OneUI", stepsRes = R.string.keepalive_rom_samsung),
     )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -91,60 +78,52 @@ fun KeepAliveAndMaintenanceScreen(
     val notificationLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             notificationsGranted = granted
-            onShowMessage(if (granted) "已授予通知权限" else "未授予通知权限，可在系统设置中重新开启")
+            val msgRes =
+                if (granted) R.string.keepalive_notif_granted_msg else R.string.keepalive_notif_denied_msg
+            onShowMessage(context.getString(msgRes))
         }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("保活引导与系统维护") },
+                title = { Text(stringResource(R.string.keepalive_title)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回设置")
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.action_back_settings),
+                        )
                     }
                 },
             )
         },
     ) { innerPadding ->
-        LazyColumn(
+        KeepAliveMaintenanceList(
             modifier = Modifier.fillMaxSize().padding(innerPadding),
-            contentPadding = PaddingValues(TsubasaXSpacing.Lg),
-            verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md),
-        ) {
-            item(key = "battery_and_notification") {
-                SystemPermissionsCard(
-                    batteryIgnored = batteryIgnored,
-                    notificationsGranted = notificationsGranted,
-                    onBatteryAction = {
-                        if (!batteryIgnored) openBatteryOptimizationRequest(context, onShowMessage)
-                        batteryIgnored = isIgnoringBatteryOptimizations(context)
-                    },
-                    onNotificationAction = {
-                        if (!notificationsGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        } else {
-                            openAppDetailsSettings(context)
-                        }
-                    },
-                )
-            }
-            item(key = "rom_guides") { RomKeepAliveGuidesCard() }
-            item(key = "maintenance_actions") {
-                MaintenanceActionsCard(
-                    onRepairTunnel = actions::repairTunnel,
-                    onClearCache = { actions.clearCacheAndReset(resetConfig = false) },
-                    onRequestReset = { showResetConfirm = true },
-                )
-            }
-            item(key = "about_and_license") { AboutAndLicenseCard() }
-        }
+            batteryIgnored = batteryIgnored,
+            notificationsGranted = notificationsGranted,
+            onBatteryAction = {
+                if (!batteryIgnored) openBatteryOptimizationRequest(context, onShowMessage)
+                batteryIgnored = isIgnoringBatteryOptimizations(context)
+            },
+            onNotificationAction = {
+                if (!notificationsGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    openAppDetailsSettings(context)
+                }
+            },
+            onRepairTunnel = actions::repairTunnel,
+            onClearCache = { actions.clearCacheAndReset(resetConfig = false) },
+            onRequestReset = { showResetConfirm = true },
+        )
     }
 
     if (showResetConfirm) {
         ConfirmActionDialog(
-            title = "重置全部配置",
-            message = "确认清空所有节点、订阅、规则、分应用列表并断开当前隧道吗？此操作无法撤销。",
-            confirmText = "确认重置",
+            title = stringResource(R.string.keepalive_reset_title),
+            message = stringResource(R.string.keepalive_reset_msg),
+            confirmText = stringResource(R.string.keepalive_reset_confirm),
             isDestructive = true,
             onDismiss = { showResetConfirm = false },
             onConfirm = {
@@ -156,24 +135,80 @@ fun KeepAliveAndMaintenanceScreen(
 }
 
 @Composable
+private fun KeepAliveMaintenanceList(
+    modifier: Modifier,
+    batteryIgnored: Boolean,
+    notificationsGranted: Boolean,
+    onBatteryAction: () -> Unit,
+    onNotificationAction: () -> Unit,
+    onRepairTunnel: () -> Unit,
+    onClearCache: () -> Unit,
+    onRequestReset: () -> Unit,
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(TsubasaXSpacing.Lg),
+        verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md),
+    ) {
+        item(key = "battery_and_notification") {
+            SystemPermissionsCard(
+                batteryIgnored = batteryIgnored,
+                notificationsGranted = notificationsGranted,
+                onBatteryAction = onBatteryAction,
+                onNotificationAction = onNotificationAction,
+            )
+        }
+        item(key = "rom_guides") { RomKeepAliveGuidesCard() }
+        item(key = "maintenance_actions") {
+            MaintenanceActionsCard(
+                onRepairTunnel = onRepairTunnel,
+                onClearCache = onClearCache,
+                onRequestReset = onRequestReset,
+            )
+        }
+        item(key = "about_and_license") { AboutAndLicenseCard() }
+    }
+}
+
+@Composable
 private fun SystemPermissionsCard(
     batteryIgnored: Boolean,
     notificationsGranted: Boolean,
     onBatteryAction: () -> Unit,
     onNotificationAction: () -> Unit,
 ) {
-    SectionCard(title = "系统权限与后台保活") {
+    SectionCard(title = stringResource(R.string.keepalive_perms_title)) {
         StatusActionRow(
-            title = "电池优化白名单",
-            status = if (batteryIgnored) "已加入白名单" else "受系统电池优化限制",
-            actionLabel = if (batteryIgnored) "刷新状态" else "前往授权",
+            title = stringResource(R.string.keepalive_battery_title),
+            status =
+                stringResource(
+                    if (batteryIgnored) R.string.keepalive_battery_ignored else R.string.keepalive_battery_restricted,
+                ),
+            actionLabel =
+                stringResource(
+                    if (batteryIgnored) {
+                        R.string.keepalive_action_refresh_status
+                    } else {
+                        R.string.keepalive_action_authorize
+                    },
+                ),
             onAction = onBatteryAction,
         )
         HorizontalDivider()
         StatusActionRow(
-            title = "常驻状态栏通知权限",
-            status = if (notificationsGranted) "已授予" else "未授予（可能影响前台服务可见性）",
-            actionLabel = if (notificationsGranted) "应用设置" else "申请权限",
+            title = stringResource(R.string.keepalive_notif_title),
+            status =
+                stringResource(
+                    if (notificationsGranted) R.string.keepalive_notif_granted else R.string.keepalive_notif_denied,
+                ),
+            actionLabel =
+                stringResource(
+                    if (notificationsGranted) {
+                        R.string.keepalive_action_app_settings
+                    } else {
+                        R.string.keepalive_action_request_perm
+                    },
+                ),
             onAction = onNotificationAction,
         )
     }
@@ -181,7 +216,7 @@ private fun SystemPermissionsCard(
 
 @Composable
 private fun RomKeepAliveGuidesCard() {
-    SectionCard(title = "国产 ROM 后台保活与自启动说明") {
+    SectionCard(title = stringResource(R.string.keepalive_rom_title)) {
         ROM_KEEP_ALIVE_GUIDES.forEachIndexed { idx, guide ->
             if (idx > 0) HorizontalDivider()
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs)) {
@@ -191,7 +226,7 @@ private fun RomKeepAliveGuidesCard() {
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = guide.steps,
+                    text = stringResource(guide.stepsRes),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -206,19 +241,19 @@ private fun MaintenanceActionsCard(
     onClearCache: () -> Unit,
     onRequestReset: () -> Unit,
 ) {
-    SectionCard(title = "故障恢复与清理") {
+    SectionCard(title = stringResource(R.string.keepalive_maint_title)) {
         Button(modifier = Modifier.fillMaxWidth(), onClick = onRepairTunnel) {
-            Text("一键修复并重建隧道")
+            Text(stringResource(R.string.keepalive_repair_tunnel))
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
         ) {
             OutlinedButton(modifier = Modifier.weight(1f), onClick = onClearCache) {
-                Text("清空缓存")
+                Text(stringResource(R.string.keepalive_clear_cache))
             }
             OutlinedButton(modifier = Modifier.weight(1f), onClick = onRequestReset) {
-                Text("重置配置", color = MaterialTheme.colorScheme.error)
+                Text(stringResource(R.string.keepalive_reset_config), color = MaterialTheme.colorScheme.error)
             }
         }
     }
@@ -226,22 +261,19 @@ private fun MaintenanceActionsCard(
 
 @Composable
 private fun AboutAndLicenseCard() {
-    val licenseNotice =
-        "许可声明：AFK-in-RL/tsubasa 采用 PolyForm-Noncommercial-1.0.0 许可，" +
-            "仅限非商业用途；其集成严格隔离在可插拔 Outbound 边界内。"
-    SectionCard(title = "版本与开源许可") {
+    SectionCard(title = stringResource(R.string.keepalive_about_title)) {
         Text(
             text = "TsubasaX Android v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.Medium,
         )
         Text(
-            text = "数据面基于 sing-box 与可插拔 outbound/tsubasa 构建。",
+            text = stringResource(R.string.keepalive_core_desc),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-            text = licenseNotice,
+            text = stringResource(R.string.keepalive_license_notice),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -300,7 +332,7 @@ private fun openBatteryOptimizationRequest(
         try {
             context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         } catch (_: Exception) {
-            onShowMessage("无法打开系统电池优化页面，请手动在系统设置中配置")
+            onShowMessage(context.getString(R.string.keepalive_battery_open_err))
         }
     }
 }

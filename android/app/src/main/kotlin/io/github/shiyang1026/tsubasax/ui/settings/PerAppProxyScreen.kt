@@ -44,8 +44,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.apps.InstalledAppFilter
 import io.github.shiyang1026.tsubasax.apps.InstalledAppItem
 import io.github.shiyang1026.tsubasax.apps.InstalledAppRepository
@@ -86,10 +88,13 @@ fun PerAppProxyScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("分应用代理") },
+                title = { Text(stringResource(R.string.perapp_title)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回设置")
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.action_back_settings),
+                        )
                     }
                 },
             )
@@ -105,26 +110,45 @@ fun PerAppProxyScreen(
                 onSearchChange = { searchQuery = it },
                 onToggleSystemApps = { showSystemApps = !showSystemApps },
             )
-            if (uiState.isLoadingApps && uiState.installedApps.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = TsubasaXSpacing.Lg, vertical = TsubasaXSpacing.Sm),
-                    verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs),
-                ) {
-                    items(filteredApps, key = { it.packageName }) { app ->
-                        InstalledAppRow(
-                            item = app,
-                            checked = app.packageName in perApp.packages,
-                            selectionEnabled = perApp.mode != PerAppProxyMode.OFF && !app.isSelfApp,
-                            appRepository = appRepository,
-                            onToggle = { onTogglePackage(app.packageName) },
-                        )
-                    }
-                }
+            PerAppProxyAppsBody(
+                isLoading = uiState.isLoadingApps && uiState.installedApps.isEmpty(),
+                filteredApps = filteredApps,
+                selectedPackages = perApp.packages,
+                mode = perApp.mode,
+                appRepository = appRepository,
+                onTogglePackage = onTogglePackage,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PerAppProxyAppsBody(
+    isLoading: Boolean,
+    filteredApps: List<InstalledAppItem>,
+    selectedPackages: Set<String>,
+    mode: PerAppProxyMode,
+    appRepository: InstalledAppRepository,
+    onTogglePackage: (String) -> Unit,
+) {
+    if (isLoading) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+    } else {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = TsubasaXSpacing.Lg, vertical = TsubasaXSpacing.Sm),
+            verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs),
+        ) {
+            items(filteredApps, key = { it.packageName }) { app ->
+                InstalledAppRow(
+                    item = app,
+                    checked = app.packageName in selectedPackages,
+                    selectionEnabled = mode != PerAppProxyMode.OFF && !app.isSelfApp,
+                    appRepository = appRepository,
+                    onToggle = { onTogglePackage(app.packageName) },
+                )
             }
         }
     }
@@ -147,9 +171,9 @@ private fun PerAppFilterHeader(
     ) {
         val modes =
             listOf(
-                PerAppProxyMode.OFF to "关闭",
-                PerAppProxyMode.BYPASS to "绕过所选",
-                PerAppProxyMode.PROXY to "仅代理所选",
+                PerAppProxyMode.OFF to stringResource(R.string.perapp_mode_off),
+                PerAppProxyMode.BYPASS to stringResource(R.string.perapp_mode_bypass),
+                PerAppProxyMode.PROXY to stringResource(R.string.perapp_mode_proxy),
             )
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             modes.forEachIndexed { idx, (itemMode, label) ->
@@ -167,7 +191,7 @@ private fun PerAppFilterHeader(
             onValueChange = onSearchChange,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            placeholder = { Text("搜索应用名称或包名") },
+            placeholder = { Text(stringResource(R.string.perapp_search_hint)) },
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
         )
         Row(
@@ -178,10 +202,10 @@ private fun PerAppFilterHeader(
             FilterChip(
                 selected = showSystemApps,
                 onClick = onToggleSystemApps,
-                label = { Text("显示系统应用") },
+                label = { Text(stringResource(R.string.perapp_show_system)) },
             )
             Text(
-                text = "已勾选 $selectedCount 项",
+                text = stringResource(R.string.perapp_selected_count, selectedCount),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -213,21 +237,7 @@ private fun InstalledAppRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md),
     ) {
-        val bmp = iconBitmap
-        if (bmp != null) {
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = null,
-                modifier = Modifier.size(36.dp),
-            )
-        } else {
-            Icon(
-                imageVector = Icons.Filled.Android,
-                contentDescription = null,
-                modifier = Modifier.size(36.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        AppIconThumbnail(bitmap = iconBitmap)
 
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -239,7 +249,7 @@ private fun InstalledAppRow(
             Text(
                 text =
                     if (item.isSelfApp) {
-                        "${item.packageName} · 已自动排除防回环"
+                        stringResource(R.string.perapp_self_excluded, item.packageName)
                     } else {
                         item.packageName
                     },
@@ -253,7 +263,7 @@ private fun InstalledAppRow(
         if (item.isSelfApp) {
             Icon(
                 imageVector = Icons.Filled.Lock,
-                contentDescription = "本应用已自动排除防回环",
+                contentDescription = stringResource(R.string.perapp_cd_self_excluded),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         } else {
@@ -263,5 +273,23 @@ private fun InstalledAppRow(
                 onCheckedChange = { onToggle() },
             )
         }
+    }
+}
+
+@Composable
+private fun AppIconThumbnail(bitmap: Bitmap?) {
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = null,
+            modifier = Modifier.size(36.dp),
+        )
+    } else {
+        Icon(
+            imageVector = Icons.Filled.Android,
+            contentDescription = null,
+            modifier = Modifier.size(36.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }

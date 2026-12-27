@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -42,9 +43,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.AppCustomRuleSet
 import io.github.shiyang1026.tsubasax.model.AppUserRule
 import io.github.shiyang1026.tsubasax.model.RulesetRecord
@@ -84,10 +87,13 @@ fun RulesAndRuleSetsScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("规则与规则集") },
+                title = { Text(stringResource(R.string.rules_screen_title)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回设置")
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.action_back_settings),
+                        )
                     }
                 },
             )
@@ -105,31 +111,50 @@ fun RulesAndRuleSetsScreen(
         )
     }
 
+    RulesDialogsHost(
+        showCreateRule = showCreateRule,
+        editingRule = editingRule,
+        showCreateRuleSet = showCreateRuleSet,
+        editingRuleSet = editingRuleSet,
+        actions = actions,
+        onCloseRuleDialog = {
+            showCreateRule = false
+            editingRule = null
+        },
+        onCloseRuleSetDialog = {
+            showCreateRuleSet = false
+            editingRuleSet = null
+        },
+    )
+}
+
+@Composable
+private fun RulesDialogsHost(
+    showCreateRule: Boolean,
+    editingRule: StoredUserRule?,
+    showCreateRuleSet: Boolean,
+    editingRuleSet: AppCustomRuleSet?,
+    actions: ObservabilityAndSettingsActions,
+    onCloseRuleDialog: () -> Unit,
+    onCloseRuleSetDialog: () -> Unit,
+) {
     if (showCreateRule || editingRule != null) {
         UserRuleEditorDialog(
             initial = editingRule,
-            onDismiss = {
-                showCreateRule = false
-                editingRule = null
-            },
+            onDismiss = onCloseRuleDialog,
             onSave = { saved ->
                 actions.saveUserRule(saved)
-                showCreateRule = false
-                editingRule = null
+                onCloseRuleDialog()
             },
         )
     }
     if (showCreateRuleSet || editingRuleSet != null) {
         CustomRuleSetEditorDialog(
             initial = editingRuleSet,
-            onDismiss = {
-                showCreateRuleSet = false
-                editingRuleSet = null
-            },
+            onDismiss = onCloseRuleSetDialog,
             onSave = { rs, origTag ->
                 actions.saveCustomRuleSet(rs, origTag)
-                showCreateRuleSet = false
-                editingRuleSet = null
+                onCloseRuleSetDialog()
             },
         )
     }
@@ -152,11 +177,18 @@ private fun RulesAndRuleSetsList(
         verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md),
     ) {
         item(key = "user_rules_header") {
-            SectionActionHeader("自定义规则（${uiState.config.userRules.size}）", " 新增规则", onCreateRule)
+            SectionActionHeader(
+                stringResource(R.string.rules_user_header, uiState.config.userRules.size),
+                " ${stringResource(R.string.rules_add_rule)}",
+                onCreateRule,
+            )
         }
         if (uiState.config.userRules.isEmpty()) {
             item(key = "user_rules_empty") {
-                EmptyStateCard("暂无自定义规则", "自定义规则按从上到下优先级匹配，可覆盖内置分流。")
+                EmptyStateCard(
+                    stringResource(R.string.rules_user_empty_title),
+                    stringResource(R.string.rules_user_empty_desc),
+                )
             }
         } else {
             itemsIndexed(uiState.config.userRules, key = { _, item -> item.id }) { idx, item ->
@@ -179,24 +211,51 @@ private fun RulesAndRuleSetsList(
                 onSyncAll = { actions.syncRulesets(emptyList()) },
             )
         }
-        item(key = "custom_rulesets_header") {
-            SectionActionHeader("自定义远程规则集（${uiState.config.customRuleSets.size}）", " 新增规则集", onCreateRuleSet)
+        customRuleSetsSectionItems(
+            customRuleSets = uiState.config.customRuleSets,
+            recordMap = recordMap,
+            isSyncing = uiState.isSyncingRulesets,
+            onCreateRuleSet = onCreateRuleSet,
+            onSync = { tag -> actions.syncRulesets(listOf(tag)) },
+            onEditRuleSet = onEditRuleSet,
+            onDeleteRuleSet = actions::deleteCustomRuleSet,
+        )
+    }
+}
+
+private fun LazyListScope.customRuleSetsSectionItems(
+    customRuleSets: List<AppCustomRuleSet>,
+    recordMap: Map<String, RulesetRecord>,
+    isSyncing: Boolean,
+    onCreateRuleSet: () -> Unit,
+    onSync: (String) -> Unit,
+    onEditRuleSet: (AppCustomRuleSet) -> Unit,
+    onDeleteRuleSet: (String) -> Unit,
+) {
+    item(key = "custom_rulesets_header") {
+        SectionActionHeader(
+            stringResource(R.string.rules_custom_sets_header, customRuleSets.size),
+            " ${stringResource(R.string.rules_add_set)}",
+            onCreateRuleSet,
+        )
+    }
+    if (customRuleSets.isEmpty()) {
+        item(key = "custom_rulesets_empty") {
+            EmptyStateCard(
+                stringResource(R.string.rules_custom_sets_empty_title),
+                stringResource(R.string.rules_custom_sets_empty_desc),
+            )
         }
-        if (uiState.config.customRuleSets.isEmpty()) {
-            item(key = "custom_rulesets_empty") {
-                EmptyStateCard("暂无自定义规则集", "支持添加 .srs 二进制或 JSON 规则集 URL 并统一受 32 MiB 配额保护。")
-            }
-        } else {
-            itemsIndexed(uiState.config.customRuleSets, key = { _, rs -> rs.tag }) { _, rs ->
-                CustomRuleSetCard(
-                    ruleSet = rs,
-                    record = recordMap[rs.tag],
-                    isSyncing = uiState.isSyncingRulesets,
-                    onSync = { actions.syncRulesets(listOf(rs.tag)) },
-                    onEdit = { onEditRuleSet(rs) },
-                    onDelete = { actions.deleteCustomRuleSet(rs.tag) },
-                )
-            }
+    } else {
+        itemsIndexed(customRuleSets, key = { _, rs -> rs.tag }) { _, rs ->
+            CustomRuleSetCard(
+                ruleSet = rs,
+                record = recordMap[rs.tag],
+                isSyncing = isSyncing,
+                onSync = { onSync(rs.tag) },
+                onEdit = { onEditRuleSet(rs) },
+                onDelete = { onDeleteRuleSet(rs.tag) },
+            )
         }
     }
 }
@@ -233,12 +292,13 @@ private fun UserRuleRowCard(
 ) {
     val targetLabel =
         if (item.rule.reject) {
-            "拦截 (block)"
+            stringResource(R.string.rules_action_block_full)
         } else {
             item.rule.outbound
                 .orEmpty()
                 .ifBlank { TsubasaConstants.GROUP_DEFAULT }
         }
+    val actionPrefix = stringResource(R.string.rules_row_action, targetLabel)
     SectionCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -252,7 +312,7 @@ private fun UserRuleRowCard(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "动作：$targetLabel" + if (item.note.isNotBlank()) " · ${item.note}" else "",
+                    text = actionPrefix + if (item.note.isNotBlank()) " · ${item.note}" else "",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -261,16 +321,16 @@ private fun UserRuleRowCard(
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             IconButton(onClick = onMoveUp, enabled = canMoveUp) {
-                Icon(Icons.Filled.ArrowUpward, contentDescription = "提高优先级")
+                Icon(Icons.Filled.ArrowUpward, contentDescription = stringResource(R.string.rules_cd_move_up))
             }
             IconButton(onClick = onMoveDown, enabled = canMoveDown) {
-                Icon(Icons.Filled.ArrowDownward, contentDescription = "降低优先级")
+                Icon(Icons.Filled.ArrowDownward, contentDescription = stringResource(R.string.rules_cd_move_down))
             }
             IconButton(onClick = onEdit) {
-                Icon(Icons.Filled.Edit, contentDescription = "编辑规则")
+                Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.rules_cd_edit))
             }
             IconButton(onClick = onDelete) {
-                Icon(Icons.Filled.Delete, contentDescription = "删除规则")
+                Icon(Icons.Filled.Delete, contentDescription = stringResource(R.string.rules_cd_delete))
             }
         }
     }
@@ -282,8 +342,10 @@ private fun BuiltinRulesetsCard(
     isSyncing: Boolean,
     onSyncAll: () -> Unit,
 ) {
+    val baselineLabel = stringResource(R.string.rules_builtin_baseline)
+    val notSyncedLabel = stringResource(R.string.rules_not_synced)
     SectionCard(
-        title = "内置规则集（.srs）",
+        title = stringResource(R.string.rules_builtin_title),
         trailing = {
             OutlinedButton(onClick = onSyncAll, enabled = !isSyncing) {
                 if (isSyncing) {
@@ -291,7 +353,7 @@ private fun BuiltinRulesetsCard(
                 } else {
                     Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                 }
-                Text(" 一键更新")
+                Text(" ${stringResource(R.string.rules_sync_all)}")
             }
         },
     ) {
@@ -299,10 +361,10 @@ private fun BuiltinRulesetsCard(
             val rec = recordMap[tag]
             val detail =
                 if (rec != null && rec.size > 0L) {
-                    val updated = formatRulesetUpdatedAt(rec.updatedAt).ifBlank { "内置基线" }
+                    val updated = formatRulesetUpdatedAt(rec.updatedAt).ifBlank { baselineLabel }
                     "${TrafficFormatter.formatBytes(rec.size)} · $updated"
                 } else {
-                    "尚未同步"
+                    notSyncedLabel
                 }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -341,39 +403,54 @@ private fun CustomRuleSetCard(
         trailing = {
             Row {
                 IconButton(onClick = onSync, enabled = !isSyncing) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "同步规则集 ${ruleSet.tag}")
+                    Icon(
+                        Icons.Filled.Refresh,
+                        contentDescription = stringResource(R.string.rules_cd_sync_set, ruleSet.tag),
+                    )
                 }
                 IconButton(onClick = onEdit) {
-                    Icon(Icons.Filled.Edit, contentDescription = "编辑规则集 ${ruleSet.tag}")
+                    Icon(
+                        Icons.Filled.Edit,
+                        contentDescription = stringResource(R.string.rules_cd_edit_set, ruleSet.tag),
+                    )
                 }
                 IconButton(onClick = onDelete) {
-                    Icon(Icons.Filled.Delete, contentDescription = "删除规则集 ${ruleSet.tag}")
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = stringResource(R.string.rules_cd_delete_set, ruleSet.tag),
+                    )
                 }
             }
         },
     ) {
         val actionText =
             if (ruleSet.reject) {
-                "拦截"
+                stringResource(R.string.rules_action_block)
             } else {
                 ruleSet.outbound.orEmpty().ifBlank { TsubasaConstants.GROUP_DEFAULT }
             }
-        val stateText = if (ruleSet.isEffectivelyEnabled()) "已启用" else "已停用"
+        val stateText =
+            stringResource(if (ruleSet.isEffectivelyEnabled()) R.string.status_enabled else R.string.status_disabled)
         Text(
-            text = "格式 ${ruleSet.format ?: "binary"} · 动作 $actionText · $stateText",
+            text = stringResource(R.string.rules_set_meta, ruleSet.format ?: "binary", actionText, stateText),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         record?.let { rec ->
             val updated = formatRulesetUpdatedAt(rec.updatedAt).ifBlank { "-" }
             Text(
-                text = "大小 ${TrafficFormatter.formatBytes(rec.size)} · 更新于 $updated",
+                text =
+                    stringResource(
+                        R.string.rules_set_size_updated,
+                        TrafficFormatter.formatBytes(rec.size),
+                        updated,
+                    ),
                 style = MaterialTheme.typography.labelSmall.tabularNumbers(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             rec.lastError?.takeIf { it.isNotBlank() }?.let { err ->
                 Text(
-                    text = "错误：$err",
+                    text = stringResource(R.string.rules_set_error, err),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -397,66 +474,100 @@ private fun UserRuleEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "新增自定义规则" else "编辑自定义规则") },
+        title = {
+            Text(
+                stringResource(
+                    if (initial == null) R.string.rules_editor_new_title else R.string.rules_editor_edit_title,
+                ),
+            )
+        },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
-                val kinds =
-                    listOf(
-                        "DOMAIN-SUFFIX" to "后缀",
-                        "DOMAIN" to "域名",
-                        "DOMAIN-KEYWORD" to "关键字",
-                        "IP-CIDR" to "IP段",
-                    )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    kinds.forEachIndexed { idx, (key, label) ->
-                        SegmentedButton(
-                            selected = kind == key,
-                            onClick = { kind = key },
-                            shape = SegmentedButtonDefaults.itemShape(idx, kinds.size),
-                        ) { Text(label) }
-                    }
-                }
-                OutlinedTextField(
-                    value = pattern,
-                    onValueChange = { pattern = it },
-                    label = { Text("匹配值（如 example.com 或 1.1.1.0/24）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("直接拦截流量", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = reject, onCheckedChange = { reject = it })
-                }
-                if (!reject) {
-                    OutlinedTextField(
-                        value = outbound,
-                        onValueChange = { outbound = it },
-                        label = { Text("目标出口（默认出口 / direct / AI 专线）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                OutlinedTextField(
-                    value = note,
-                    onValueChange = { note = it },
-                    label = { Text("备注（可选）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            UserRuleEditorFields(
+                kind = kind,
+                pattern = pattern,
+                outbound = outbound,
+                reject = reject,
+                note = note,
+                onKindChange = { kind = it },
+                onPatternChange = { pattern = it },
+                onOutboundChange = { outbound = it },
+                onRejectChange = { reject = it },
+                onNoteChange = { note = it },
+            )
         },
         confirmButton = {
             TextButton(
                 enabled = pattern.isNotBlank(),
                 onClick = { onSave(buildStoredUserRule(initial, kind, pattern, outbound, reject, note)) },
-            ) { Text("保存") }
+            ) { Text(stringResource(R.string.action_save)) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun UserRuleEditorFields(
+    kind: String,
+    pattern: String,
+    outbound: String,
+    reject: Boolean,
+    note: String,
+    onKindChange: (String) -> Unit,
+    onPatternChange: (String) -> Unit,
+    onOutboundChange: (String) -> Unit,
+    onRejectChange: (Boolean) -> Unit,
+    onNoteChange: (String) -> Unit,
+) {
+    val kinds =
+        listOf(
+            "DOMAIN-SUFFIX" to stringResource(R.string.rules_kind_suffix),
+            "DOMAIN" to stringResource(R.string.rules_kind_domain),
+            "DOMAIN-KEYWORD" to stringResource(R.string.rules_kind_keyword),
+            "IP-CIDR" to stringResource(R.string.rules_kind_cidr),
+        )
+    Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            kinds.forEachIndexed { idx, (key, label) ->
+                SegmentedButton(
+                    selected = kind == key,
+                    onClick = { onKindChange(key) },
+                    shape = SegmentedButtonDefaults.itemShape(idx, kinds.size),
+                ) { Text(label) }
+            }
+        }
+        OutlinedTextField(
+            value = pattern,
+            onValueChange = onPatternChange,
+            label = { Text(stringResource(R.string.rules_pattern_label)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(stringResource(R.string.rules_reject_switch), style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = reject, onCheckedChange = onRejectChange)
+        }
+        if (!reject) {
+            OutlinedTextField(
+                value = outbound,
+                onValueChange = onOutboundChange,
+                label = { Text(stringResource(R.string.rules_outbound_label)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        OutlinedTextField(
+            value = note,
+            onValueChange = onNoteChange,
+            label = { Text(stringResource(R.string.rules_note_label)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
 }
 
 internal fun formatRulesetUpdatedAt(
@@ -468,7 +579,7 @@ internal fun formatRulesetUpdatedAt(
     return try {
         val instant = Instant.parse(trimmed)
         DateTimeFormatter
-            .ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+            .ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT)
             .withZone(zoneId)
             .format(instant)
     } catch (_: Exception) {
@@ -527,58 +638,28 @@ private fun CustomRuleSetEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "新增远程规则集" else "编辑规则集") },
+        title = {
+            Text(
+                stringResource(
+                    if (initial == null) R.string.rules_set_editor_new_title else R.string.rules_set_editor_edit_title,
+                ),
+            )
+        },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
-                OutlinedTextField(
-                    value = tag,
-                    onValueChange = { tag = it },
-                    label = { Text("规则集标识 tag") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it },
-                    label = { Text("远程地址 URL") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    listOf("binary" to ".srs 二进制", "source" to "JSON 源码").forEachIndexed { idx, (key, label) ->
-                        SegmentedButton(
-                            selected = format == key,
-                            onClick = { format = key },
-                            shape = SegmentedButtonDefaults.itemShape(idx, 2),
-                        ) { Text(label) }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("命中后拦截", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = reject, onCheckedChange = { reject = it })
-                }
-                if (!reject) {
-                    OutlinedTextField(
-                        value = outbound,
-                        onValueChange = { outbound = it },
-                        label = { Text("目标出口") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("启用该规则集", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = enabled, onCheckedChange = { enabled = it })
-                }
-            }
+            CustomRuleSetEditorFields(
+                tag = tag,
+                url = url,
+                format = format,
+                outbound = outbound,
+                reject = reject,
+                enabled = enabled,
+                onTagChange = { tag = it },
+                onUrlChange = { url = it },
+                onFormatChange = { format = it },
+                onOutboundChange = { outbound = it },
+                onRejectChange = { reject = it },
+                onEnabledChange = { enabled = it },
+            )
         },
         confirmButton = {
             TextButton(
@@ -591,8 +672,91 @@ private fun CustomRuleSetEditorDialog(
                         initial?.tag,
                     )
                 },
-            ) { Text("保存") }
+            ) { Text(stringResource(R.string.action_save)) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CustomRuleSetEditorFields(
+    tag: String,
+    url: String,
+    format: String,
+    outbound: String,
+    reject: Boolean,
+    enabled: Boolean,
+    onTagChange: (String) -> Unit,
+    onUrlChange: (String) -> Unit,
+    onFormatChange: (String) -> Unit,
+    onOutboundChange: (String) -> Unit,
+    onRejectChange: (Boolean) -> Unit,
+    onEnabledChange: (Boolean) -> Unit,
+) {
+    val formatChoices =
+        listOf(
+            "binary" to stringResource(R.string.rules_set_format_binary),
+            "source" to stringResource(R.string.rules_set_format_source),
+        )
+    Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
+        OutlinedTextField(
+            value = tag,
+            onValueChange = onTagChange,
+            label = { Text(stringResource(R.string.rules_set_tag_label)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = url,
+            onValueChange = onUrlChange,
+            label = { Text(stringResource(R.string.rules_set_url_label)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            formatChoices.forEachIndexed { idx, (key, label) ->
+                SegmentedButton(
+                    selected = format == key,
+                    onClick = { onFormatChange(key) },
+                    shape = SegmentedButtonDefaults.itemShape(idx, 2),
+                ) { Text(label) }
+            }
+        }
+        RuleSetSwitchRow(
+            label = stringResource(R.string.rules_set_reject_switch),
+            checked = reject,
+            onCheckedChange = onRejectChange,
+        )
+        if (!reject) {
+            OutlinedTextField(
+                value = outbound,
+                onValueChange = onOutboundChange,
+                label = { Text(stringResource(R.string.rules_set_outbound_label)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        RuleSetSwitchRow(
+            label = stringResource(R.string.rules_set_enable_switch),
+            checked = enabled,
+            onCheckedChange = onEnabledChange,
+        )
+    }
+}
+
+@Composable
+private fun RuleSetSwitchRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
 }

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.QueryStats
@@ -26,6 +27,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,13 +36,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import io.github.shiyang1026.tsubasax.AppContainer
+import io.github.shiyang1026.tsubasax.R
+import io.github.shiyang1026.tsubasax.locale.AppLocaleManager
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.ui.home.HomeScreen
+import io.github.shiyang1026.tsubasax.ui.machines.MachinesScreen
 import io.github.shiyang1026.tsubasax.ui.nodes.NodesScreen
 import io.github.shiyang1026.tsubasax.ui.observability.ObservabilityScreen
 import io.github.shiyang1026.tsubasax.ui.settings.BackupMigrationScreen
@@ -54,16 +62,18 @@ import io.github.shiyang1026.tsubasax.ui.settings.SettingsScreen
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXTheme
 import io.github.shiyang1026.tsubasax.ui.viewmodel.MainUiState
 import io.github.shiyang1026.tsubasax.ui.viewmodel.MainViewModel
+import io.github.shiyang1026.tsubasax.ui.viewmodel.PendingForceSwitch
 import io.github.shiyang1026.tsubasax.ui.viewmodel.PendingUriImport
 
 enum class TopLevelTab(
-    val label: String,
+    val labelRes: Int,
     val icon: ImageVector,
 ) {
-    HOME("首页", Icons.Filled.Home),
-    NODES("节点", Icons.Filled.Dns),
-    OBSERVABILITY("观测", Icons.Filled.QueryStats),
-    SETTINGS("设置", Icons.Filled.Settings),
+    HOME(R.string.tab_home, Icons.Filled.Home),
+    NODES(R.string.tab_nodes, Icons.Filled.Dns),
+    MACHINES(R.string.tab_machines, Icons.Filled.Devices),
+    OBSERVABILITY(R.string.tab_observability, Icons.Filled.QueryStats),
+    SETTINGS(R.string.tab_settings, Icons.Filled.Settings),
 }
 
 @Composable
@@ -76,6 +86,23 @@ fun TsubasaXAppRoot(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val baseContext = LocalContext.current
+    val localizedContext =
+        remember(baseContext, uiState.config.appLanguage) {
+            AppLocaleManager.wrapLocalizedContext(baseContext, uiState.config.appLanguage)
+        }
+
+    // Sync system Per-App Language on API 33+ once config loads, without emitting a spurious change log.
+    LaunchedEffect(uiState.configLoaded, uiState.config.appLanguage) {
+        if (uiState.configLoaded) {
+            AppLocaleManager.applyLanguage(
+                context = baseContext,
+                languagePreference = uiState.config.appLanguage,
+                previousLanguage = uiState.config.appLanguage,
+                emitLog = false,
+            )
+        }
+    }
 
     // Follows repeatOnLifecycle(STARTED) so UI performs zero background polling when app is not visible.
     LaunchedEffect(lifecycleOwner) {
@@ -89,6 +116,40 @@ fun TsubasaXAppRoot(
         }
     }
 
+    CompositionLocalProvider(
+        LocalContext provides localizedContext,
+        LocalConfiguration provides localizedContext.resources.configuration,
+    ) {
+        TsubasaXAppThemedContent(
+            uiState = uiState,
+            viewModel = viewModel,
+            container = container,
+            widthSizeClass = widthSizeClass,
+            onToggleConnection = onToggleConnection,
+            onRetryVpnPermission = onRetryVpnPermission,
+            onUpdateAppLanguage = { targetLanguage ->
+                AppLocaleManager.applyLanguage(
+                    context = baseContext,
+                    languagePreference = targetLanguage,
+                    previousLanguage = uiState.config.appLanguage,
+                    emitLog = true,
+                )
+                viewModel.updateAppLanguage(targetLanguage)
+            },
+        )
+    }
+}
+
+@Composable
+private fun TsubasaXAppThemedContent(
+    uiState: MainUiState,
+    viewModel: MainViewModel,
+    container: AppContainer,
+    widthSizeClass: WindowWidthSizeClass,
+    onToggleConnection: () -> Unit,
+    onRetryVpnPermission: () -> Unit,
+    onUpdateAppLanguage: (String) -> Unit,
+) {
     TsubasaXTheme(
         themeMode = uiState.config.themeMode,
         dynamicColor = uiState.config.dynamicColor,
@@ -115,6 +176,7 @@ fun TsubasaXAppRoot(
                 useNavigationRail = widthSizeClass != WindowWidthSizeClass.Compact,
                 onToggleConnection = onToggleConnection,
                 onRetryVpnPermission = onRetryVpnPermission,
+                onUpdateAppLanguage = onUpdateAppLanguage,
             )
         }
 
@@ -123,6 +185,14 @@ fun TsubasaXAppRoot(
                 pending = pending,
                 onDismiss = viewModel.nodeActions::dismissPendingUriImport,
                 onConfirm = viewModel.nodeActions::confirmPendingUriImport,
+            )
+        }
+
+        uiState.pendingForceSwitch?.let { pending ->
+            ForceSwitchConfirmDialog(
+                pending = pending,
+                onDismiss = viewModel.nodeActions::dismissPendingForceSwitch,
+                onConfirm = viewModel.nodeActions::confirmPendingForceSwitch,
             )
         }
     }
@@ -139,6 +209,7 @@ private fun MainAppShell(
     useNavigationRail: Boolean,
     onToggleConnection: () -> Unit,
     onRetryVpnPermission: () -> Unit,
+    onUpdateAppLanguage: (String) -> Unit,
 ) {
     var settingsSubPage by rememberSaveable { mutableStateOf(SettingsDestination.ROOT) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -165,7 +236,7 @@ private fun MainAppShell(
     }
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text(currentTab.label) }) },
+        topBar = { TopAppBar(title = { Text(stringResource(currentTab.labelRes)) }) },
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         bottomBar = {
             if (!useNavigationRail) {
@@ -187,6 +258,7 @@ private fun MainAppShell(
                 onNavigateSettingsSub = { settingsSubPage = it },
                 onToggleConnection = onToggleConnection,
                 onRetryVpnPermission = onRetryVpnPermission,
+                onUpdateAppLanguage = onUpdateAppLanguage,
                 modifier = contentModifier,
             )
         }
@@ -200,11 +272,12 @@ private fun TsubasaBottomBar(
 ) {
     NavigationBar {
         TopLevelTab.entries.forEach { tab ->
+            val label = stringResource(tab.labelRes)
             NavigationBarItem(
                 selected = currentTab == tab,
                 onClick = { onSelectTab(tab) },
-                icon = { Icon(tab.icon, contentDescription = tab.label) },
-                label = { Text(tab.label) },
+                icon = { Icon(tab.icon, contentDescription = label) },
+                label = { Text(label) },
             )
         }
     }
@@ -222,11 +295,12 @@ private fun MainShellBody(
         Row(modifier = modifier) {
             NavigationRail {
                 TopLevelTab.entries.forEach { tab ->
+                    val label = stringResource(tab.labelRes)
                     NavigationRailItem(
                         selected = currentTab == tab,
                         onClick = { onSelectTab(tab) },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) },
+                        icon = { Icon(tab.icon, contentDescription = label) },
+                        label = { Text(label) },
                     )
                 }
             }
@@ -250,6 +324,7 @@ private fun TopLevelTabContent(
     onNavigateSettingsSub: (SettingsDestination) -> Unit,
     onToggleConnection: () -> Unit,
     onRetryVpnPermission: () -> Unit,
+    onUpdateAppLanguage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     when (currentTab) {
@@ -276,6 +351,16 @@ private fun TopLevelTabContent(
                 modifier = modifier,
             )
 
+        TopLevelTab.MACHINES ->
+            MachinesScreen(
+                uiState = uiState,
+                actions = viewModel.meshActions,
+                onToggleConnection = onToggleConnection,
+                onVisibilityChanged = viewModel::setMachinesTabVisible,
+                onShowMessage = viewModel::showMessage,
+                modifier = modifier,
+            )
+
         TopLevelTab.OBSERVABILITY ->
             ObservabilityScreen(
                 uiState = uiState,
@@ -289,6 +374,7 @@ private fun TopLevelTabContent(
             SettingsScreen(
                 uiState = uiState,
                 onUpdateTheme = viewModel::updateTheme,
+                onUpdateAppLanguage = onUpdateAppLanguage,
                 onNavigateSub = onNavigateSettingsSub,
                 modifier = modifier,
             )
@@ -381,6 +467,50 @@ private fun UriImportConfirmDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text(if (parsed != null) "取消" else "关闭")
+            }
+        },
+    )
+}
+
+@Composable
+private fun ForceSwitchConfirmDialog(
+    pending: PendingForceSwitch,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val detailText =
+        buildString {
+            append("目标节点暂不可达，已保持当前连接。")
+            if (pending.previousTarget.isNotBlank()) {
+                append("\n\n当前保持：${pending.previousTarget}")
+            }
+            append("\n目标节点：${pending.target}")
+            if (pending.reason.isNotBlank()) {
+                append("\n检测结果：${pending.reason}")
+            }
+            append("\n\n是否仍要强制切换？强制切换可能导致当前流量短暂中断。")
+        }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("目标节点暂不可达") },
+        text = {
+            Text(
+                text = detailText,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(
+                    text = "强制切换",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("保持当前连接")
             }
         },
     )

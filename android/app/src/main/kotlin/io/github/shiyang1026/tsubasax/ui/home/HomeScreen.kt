@@ -44,10 +44,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.TrafficFormatter
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.ui.components.SectionCard
@@ -80,37 +82,18 @@ fun HomeScreen(
         contentPadding = PaddingValues(horizontal = TsubasaXSpacing.Lg, vertical = TsubasaXSpacing.Md),
         verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md),
     ) {
-        if (uiState.recoveryBanner != null) {
-            item(key = "recovery_banner") {
-                AlertBannerCard(
-                    title = "配置已自动恢复",
-                    message = uiState.recoveryBanner,
-                    primaryLabel = "知道了",
-                    onPrimary = onDismissRecoveryBanner,
-                )
-            }
-        }
-
-        if (uiState.vpnPermissionDenied) {
-            item(key = "permission_denied_banner") {
-                AlertBannerCard(
-                    title = "VPN 权限未授予",
-                    message = "系统未允许建立 VPN 隧道。请重新授予 VPN 权限，若持续失败请检查是否开启了其他常驻 VPN。",
-                    primaryLabel = "重新授权",
-                    onPrimary = onRetryVpnPermission,
-                    secondaryLabel = "忽略",
-                    onSecondary = onDismissPermissionBanner,
-                )
-            }
-        }
-
-        if (!uiState.hasActiveNodes && uiState.configLoaded) {
-            item(key = "empty_nodes_guide") {
-                AlertBannerCard(
-                    title = "尚未配置代理节点",
-                    message = "前往节点页添加订阅、粘贴 tsubasa:// 链接或扫描二维码后即可一键启动隧道。",
-                    primaryLabel = "前往添加节点",
-                    onPrimary = onNavigateToNodes,
+        val hasBanners =
+            uiState.recoveryBanner != null ||
+                uiState.vpnPermissionDenied ||
+                (!uiState.canStartTunnel && uiState.configLoaded)
+        if (hasBanners) {
+            item(key = "home_banners") {
+                HomeAlertBanners(
+                    uiState = uiState,
+                    onNavigateToNodes = onNavigateToNodes,
+                    onRetryVpnPermission = onRetryVpnPermission,
+                    onDismissPermissionBanner = onDismissPermissionBanner,
+                    onDismissRecoveryBanner = onDismissRecoveryBanner,
                 )
             }
         }
@@ -134,6 +117,44 @@ fun HomeScreen(
             item(key = "tsubasa_telemetry") {
                 TsubasaTelemetryCard(telemetry = telemetry)
             }
+        }
+    }
+}
+
+@Composable
+private fun HomeAlertBanners(
+    uiState: MainUiState,
+    onNavigateToNodes: () -> Unit,
+    onRetryVpnPermission: () -> Unit,
+    onDismissPermissionBanner: () -> Unit,
+    onDismissRecoveryBanner: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md)) {
+        if (uiState.recoveryBanner != null) {
+            AlertBannerCard(
+                title = stringResource(R.string.home_recovery_title),
+                message = uiState.recoveryBanner,
+                primaryLabel = stringResource(R.string.home_ack),
+                onPrimary = onDismissRecoveryBanner,
+            )
+        }
+        if (uiState.vpnPermissionDenied) {
+            AlertBannerCard(
+                title = stringResource(R.string.home_vpn_denied_title),
+                message = stringResource(R.string.home_vpn_denied_message),
+                primaryLabel = stringResource(R.string.home_retry_authorize),
+                onPrimary = onRetryVpnPermission,
+                secondaryLabel = stringResource(R.string.home_ignore),
+                onSecondary = onDismissPermissionBanner,
+            )
+        }
+        if (!uiState.canStartTunnel && uiState.configLoaded) {
+            AlertBannerCard(
+                title = stringResource(R.string.home_empty_nodes_title),
+                message = stringResource(R.string.home_empty_nodes_message),
+                primaryLabel = stringResource(R.string.home_go_add_nodes),
+                onPrimary = onNavigateToNodes,
+            )
         }
     }
 }
@@ -213,8 +234,6 @@ private fun ConnectionStatusHeader(
 ) {
     val state = uiState.runtimeStatus.state
     val stateTint = vpnStateColor(state, uiState.isTcpFallback)
-    val stateLabel = vpnStateTitle(state, uiState.isTcpFallback)
-    val stateIcon = vpnStateIcon(state, uiState.isTcpFallback)
     val isConnected = uiState.runtimeStatus.isConnected
 
     Row(
@@ -226,48 +245,68 @@ private fun ConnectionStatusHeader(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
         ) {
-            StatusPill(label = stateLabel, icon = stateIcon, tint = stateTint)
+            StatusPill(
+                label = vpnStateTitle(state, uiState.isTcpFallback),
+                icon = vpnStateIcon(state, uiState.isTcpFallback),
+                tint = stateTint,
+            )
             Text(
-                text =
-                    if (isConnected) {
-                        "会话时长 ${TrafficFormatter.formatDuration(uiState.sessionDurationSeconds)}"
-                    } else {
-                        "点击右侧开关建立系统隧道"
-                    },
+                text = connectionSubtitleText(uiState, isConnected),
                 style = MaterialTheme.typography.bodyMedium.tabularNumbers(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             uiState.runtimeStatus.lastError?.takeIf { it.isNotBlank() && !isConnected }?.let { err ->
-                Text(
-                    text = err,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
+                Text(text = err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }
-
-        FilledIconButton(
-            onClick = onToggleConnection,
+        ConnectionPowerButton(
+            isConnected = isConnected,
             enabled = !uiState.runtimeStatus.isTransitioning,
-            shape = CircleShape,
-            colors =
-                IconButtonDefaults.filledIconButtonColors(
-                    containerColor = if (isConnected) stateTint else MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                ),
-            modifier =
-                Modifier
-                    .size(64.dp)
-                    .semantics {
-                        contentDescription = if (isConnected) "断开 VPN 连接" else "启动 VPN 连接"
-                    },
-        ) {
-            Icon(
-                imageVector = Icons.Filled.PowerSettingsNew,
-                contentDescription = null,
-                modifier = Modifier.size(30.dp),
-            )
-        }
+            stateTint = stateTint,
+            onClick = onToggleConnection,
+        )
+    }
+}
+
+@Composable
+private fun connectionSubtitleText(
+    uiState: MainUiState,
+    isConnected: Boolean,
+): String {
+    val duration = TrafficFormatter.formatDuration(uiState.sessionDurationSeconds)
+    return when {
+        uiState.isMeshOnlyMode && isConnected -> stringResource(R.string.home_mesh_only_connected, duration)
+        uiState.isMeshOnlyMode -> stringResource(R.string.home_mesh_only_idle)
+        isConnected -> stringResource(R.string.home_session_duration, duration)
+        else -> stringResource(R.string.home_tap_to_connect)
+    }
+}
+
+@Composable
+private fun ConnectionPowerButton(
+    isConnected: Boolean,
+    enabled: Boolean,
+    stateTint: androidx.compose.ui.graphics.Color,
+    onClick: () -> Unit,
+) {
+    val powerContentDesc =
+        stringResource(if (isConnected) R.string.home_cd_disconnect else R.string.home_cd_connect)
+    FilledIconButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = CircleShape,
+        colors =
+            IconButtonDefaults.filledIconButtonColors(
+                containerColor = if (isConnected) stateTint else MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            ),
+        modifier = Modifier.size(64.dp).semantics { contentDescription = powerContentDesc },
+    ) {
+        Icon(
+            imageVector = Icons.Filled.PowerSettingsNew,
+            contentDescription = null,
+            modifier = Modifier.size(30.dp),
+        )
     }
 }
 
@@ -307,12 +346,9 @@ private fun OutboundQuickSelectorRow(
     val candidateNames =
         defaultGroup?.all?.takeIf { it.isNotEmpty() }
             ?: uiState.config.allActiveNodes().map { it.name }
-    val activeOutbound =
-        uiState.statusSnapshot?.selectedDefault
-            ?: defaultGroup?.now
-            ?: uiState.config.selectedMembers[TsubasaConstants.GROUP_DEFAULT]
-            ?: candidateNames.firstOrNull()
-            ?: "未选择"
+    val activeOutbound = resolveActiveOutboundLabel(uiState, defaultGroup?.now, candidateNames)
+    val labelRes =
+        if (uiState.isMeshOnlyMode) R.string.home_current_mode_label else R.string.home_current_outbound_label
 
     Box {
         Row(
@@ -323,48 +359,33 @@ private fun OutboundQuickSelectorRow(
                     .clip(RoundedCornerShape(TsubasaXRadius.Tile))
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                     .clickable {
-                        if (candidateNames.isNotEmpty()) {
-                            menuExpanded = true
-                        } else {
-                            onNavigateToNodes()
-                        }
+                        if (candidateNames.isNotEmpty()) menuExpanded = true else onNavigateToNodes()
                     }.padding(horizontal = TsubasaXSpacing.Md, vertical = TsubasaXSpacing.Sm),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "当前活跃出口",
+                    text = stringResource(labelRes),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Text(
-                    text = activeOutbound,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Text(activeOutbound, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "切换",
+                    text = stringResource(R.string.action_switch),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                 )
                 Icon(
                     imageVector = Icons.Filled.ChevronRight,
-                    contentDescription = "快速切换默认出口",
+                    contentDescription = stringResource(R.string.action_switch),
                     tint = MaterialTheme.colorScheme.primary,
                 )
             }
         }
-
-        DropdownMenu(
-            expanded = menuExpanded,
-            onDismissRequest = { menuExpanded = false },
-        ) {
+        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
             candidateNames.forEach { target ->
                 DropdownMenuItem(
                     text = { Text(target) },
@@ -379,15 +400,31 @@ private fun OutboundQuickSelectorRow(
 }
 
 @Composable
+private fun resolveActiveOutboundLabel(
+    uiState: MainUiState,
+    defaultGroupNow: String?,
+    candidateNames: List<String>,
+): String =
+    if (uiState.isMeshOnlyMode) {
+        stringResource(R.string.home_mesh_only_short)
+    } else {
+        uiState.statusSnapshot?.selectedDefault
+            ?: defaultGroupNow
+            ?: uiState.config.selectedMembers[TsubasaConstants.GROUP_DEFAULT]
+            ?: candidateNames.firstOrNull()
+            ?: stringResource(R.string.home_unselected)
+    }
+
+@Composable
 private fun RealtimeActivityCard(uiState: MainUiState) {
     val palette = MaterialTheme.tsubasaColors
     val snapshot = uiState.statusSnapshot
 
     SectionCard(
-        title = "实时活动",
+        title = stringResource(R.string.home_realtime_activity),
         trailing = {
             Text(
-                text = "活跃连接 ${snapshot?.activeConnections ?: 0}",
+                text = stringResource(R.string.home_active_connections, snapshot?.activeConnections ?: 0),
                 style = MaterialTheme.typography.labelMedium.tabularNumbers(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -400,17 +437,25 @@ private fun RealtimeActivityCard(uiState: MainUiState) {
             horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md),
         ) {
             SpeedStatColumn(
-                label = "下行速率",
+                label = stringResource(R.string.home_download_speed),
                 speedText = TrafficFormatter.formatSpeed(uiState.currentDownloadBps),
-                totalText = "累计 ${TrafficFormatter.formatBytes(snapshot?.downloadTotal ?: 0L)}",
+                totalText =
+                    stringResource(
+                        R.string.home_total_traffic,
+                        TrafficFormatter.formatBytes(snapshot?.downloadTotal ?: 0L),
+                    ),
                 tint = palette.download,
                 isDownload = true,
                 modifier = Modifier.weight(1f),
             )
             SpeedStatColumn(
-                label = "上行速率",
+                label = stringResource(R.string.home_upload_speed),
                 speedText = TrafficFormatter.formatSpeed(uiState.currentUploadBps),
-                totalText = "累计 ${TrafficFormatter.formatBytes(snapshot?.uploadTotal ?: 0L)}",
+                totalText =
+                    stringResource(
+                        R.string.home_total_traffic,
+                        TrafficFormatter.formatBytes(snapshot?.uploadTotal ?: 0L),
+                    ),
                 tint = palette.upload,
                 isDownload = false,
                 modifier = Modifier.weight(1f),

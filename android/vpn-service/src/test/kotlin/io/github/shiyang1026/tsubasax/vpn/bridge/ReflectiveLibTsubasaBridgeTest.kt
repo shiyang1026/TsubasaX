@@ -173,6 +173,34 @@ class ReflectiveLibTsubasaBridgeTest {
         }
     }
 
+    @Test
+    fun reflectiveCoreServiceInvokesControlRouteAndFallsBackOnLegacyBoxService() {
+        val bridge = ReflectiveLibTsubasaBridge(packageName = FAKE_PACKAGE)
+        val svc = bridge.newService("""{"inbounds":[]}""", null)
+        assertEquals(
+            """{"method":"POST","path":"/tsubasax/mesh/create","body_len":16}""",
+            svc.invokeControlRoute("POST", "/tsubasax/mesh/create", """{"name":"pixel"}"""),
+        )
+
+        val legacyBox =
+            object {
+                @Suppress("unused")
+                fun queryControlRoute(pathAndQuery: String): ByteArray =
+                    """{"legacy":"$pathAndQuery"}""".toByteArray(StandardCharsets.UTF_8)
+            }
+        val legacyService = ReflectiveCoreService(legacyBox)
+        assertEquals(
+            """{"legacy":"/tsubasax/mesh/status"}""",
+            legacyService.invokeControlRoute("GET", "/tsubasax/mesh/status", ""),
+        )
+        try {
+            legacyService.invokeControlRoute("POST", "/tsubasax/mesh/create", "{}")
+            fail("Expected CoreBridgeException for POST on legacy AAR")
+        } catch (ex: CoreBridgeException) {
+            assertTrue(ex.message.orEmpty().contains("POST"))
+        }
+    }
+
     companion object {
         private const val FAKE_PACKAGE = "io.github.shiyang1026.tsubasax.vpn.bridge.fakego"
     }

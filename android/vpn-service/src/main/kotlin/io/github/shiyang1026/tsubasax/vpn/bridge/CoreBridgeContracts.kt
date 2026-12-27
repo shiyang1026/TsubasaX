@@ -68,6 +68,13 @@ interface ManagedCoreService : ManagedCoreLifecycle {
 
     @Throws(CoreBridgeException::class)
     fun dnsDecisionsJson(limit: Int): String
+
+    @Throws(CoreBridgeException::class)
+    fun invokeControlRoute(
+        method: String,
+        pathAndQuery: String,
+        bodyJson: String,
+    ): String
 }
 
 interface CoreRuntimeBridge {

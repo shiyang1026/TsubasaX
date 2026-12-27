@@ -221,6 +221,7 @@ object ConfigMutationHelper {
             urlTestUrl = backup.settings.urlTestUrl?.ifBlank { null } ?: TsubasaConstants.DEFAULT_URL_TEST,
             rulesetCadence = backup.settings.rulesetCadence?.ifBlank { null } ?: "weekly",
             logLevel = backup.settings.logLevel?.ifBlank { null } ?: "info",
+            mesh = backup.settings.mesh ?: current.mesh,
         )
 
     fun createDomainRule(

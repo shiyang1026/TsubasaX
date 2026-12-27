@@ -61,6 +61,12 @@ class OfflineDelayProberTest {
 
         override fun closeMatchingConnectionsJson(requestJson: String): String = "{}"
 
+        override fun invokeControlRoute(
+            method: String,
+            pathAndQuery: String,
+            bodyJson: String,
+        ): String = "{}"
+
         override fun urlTestOutbound(
             tag: String,
             testUrl: String,

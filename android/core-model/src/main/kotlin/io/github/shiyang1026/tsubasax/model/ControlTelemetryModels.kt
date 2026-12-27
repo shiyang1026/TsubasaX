@@ -55,14 +55,16 @@ data class StatusSnapshot(
     @SerialName("traffic_history")
     val trafficHistory: TrafficHistorySnapshot? = null,
 ) {
-    fun tsubasaTelemetry(): TelemetryResponse? {
-        val raw = plugins["tsubasa"] ?: return null
+    fun decodeTsubasaTelemetry(): Result<TelemetryResponse?> {
+        val raw = plugins["tsubasa"] ?: return Result.success(null)
         return try {
-            TsubasaJson.codec.decodeFromJsonElement<TelemetryResponse>(raw)
-        } catch (_: SerializationException) {
-            null
+            Result.success(TsubasaJson.codec.decodeFromJsonElement<TelemetryResponse>(raw))
+        } catch (ex: SerializationException) {
+            Result.failure(ex)
         }
     }
+
+    fun tsubasaTelemetry(): TelemetryResponse? = decodeTsubasaTelemetry().getOrNull()
 }
 
 @Serializable
@@ -121,7 +123,13 @@ data class ConnectionSnapshotItem(
     val chains: List<String> = emptyList(),
     @SerialName("rule")
     val rule: String = "",
-)
+    @SerialName("process")
+    val process: String = "",
+    @SerialName("process_name")
+    val processName: String = "",
+) {
+    fun resolvedProcessName(): String = process.trim().ifEmpty { processName.trim() }
+}
 
 @Serializable
 data class ConnectionsSnapshot(
@@ -347,6 +355,14 @@ data class OutboundTelemetry(
     val fallbackActive: Boolean = false,
     @SerialName("http3_downgrade_count")
     val http3DowngradeCount: Long = 0L,
+    @SerialName("score_points")
+    val scorePoints: Int = 0,
+    @SerialName("score_available")
+    val scoreAvailable: Boolean = false,
+    @SerialName("scorecard")
+    val scorecard: String = "",
+    @SerialName("scorecard_updated_at")
+    val scorecardUpdatedAt: String = "",
     @SerialName("paths")
     val paths: List<PathTelemetry> = emptyList(),
     @SerialName("hops")

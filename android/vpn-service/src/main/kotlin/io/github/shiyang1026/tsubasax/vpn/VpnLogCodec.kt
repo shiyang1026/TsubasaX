@@ -6,6 +6,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
+import timber.log.Timber
 
 @Serializable
 private data class WireLogEntry(
@@ -63,3 +64,22 @@ object VpnLogCodec {
         }
     }
 }
+
+internal inline fun <reified T> decodeIpcOptional(
+    raw: String?,
+    logTag: String,
+): T? {
+    if (raw.isNullOrBlank()) return null
+    return try {
+        TsubasaJson.codec.decodeFromString<T>(raw)
+    } catch (ex: SerializationException) {
+        Timber.tag(logTag).w(ex, "failed to decode IPC payload for %s", T::class.java.simpleName)
+        null
+    }
+}
+
+internal inline fun <reified T> decodeIpcOrDefault(
+    raw: String?,
+    defaultValue: T,
+    logTag: String,
+): T = decodeIpcOptional<T>(raw, logTag) ?: defaultValue

@@ -6,6 +6,7 @@ data class ProfileBuildContext(
     val selfPackageName: String,
     val cacheFilePath: String? = null,
     val rulesetDir: String? = null,
+    val meshStateDir: String? = null,
     val controlApi: AppControlApiInput? = null,
     val logDisabled: Boolean = false,
     val routeExcludeAddress: List<String> = emptyList(),
@@ -25,12 +26,29 @@ object AppProfileRequestBuilder {
                 config.tunMtu < TsubasaConstants.MIN_TUN_MTU -> TsubasaConstants.MIN_TUN_MTU
                 else -> config.tunMtu
             }
+        // Android strictly runs in Consumer mode to stay within mobile memory budgets.
+        val meshInput =
+            if (config.mesh.enabled) {
+                AppMeshInput(
+                    enabled = true,
+                    stateDir = context.meshStateDir?.trim()?.ifEmpty { null },
+                    transport = TsubasaConstants.MESH_TRANSPORT_UDP,
+                    enableDht = config.mesh.enableDht,
+                    exposeLocalPorts = false,
+                    allowMeshOnly = true,
+                    allowRemoteManage = config.mesh.allowRemoteManage,
+                    exits = config.mesh.exits,
+                )
+            } else {
+                null
+            }
 
         return AppProfileRequest(
             platform = TsubasaConstants.PLATFORM_ANDROID,
             inboundMode = TsubasaConstants.INBOUND_TUN,
             outboundMode = config.outboundMode.trim().ifEmpty { TsubasaConstants.OUTBOUND_MODE_RULE },
             nodes = config.allActiveNodes(),
+            mesh = meshInput,
             selectedMembers = config.selectedMembers,
             customGroups = config.customGroups,
             customRuleSets = config.customRuleSets,

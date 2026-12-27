@@ -33,10 +33,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.LatencyClassifier
 import io.github.shiyang1026.tsubasax.model.LatencyTier
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
@@ -46,32 +48,37 @@ import io.github.shiyang1026.tsubasax.ui.theme.tabularNumbers
 import io.github.shiyang1026.tsubasax.ui.theme.tsubasaColors
 import io.github.shiyang1026.tsubasax.vpn.VpnLifecycleState
 
+@Composable
 fun outboundModeLabel(mode: String): String =
     when (mode) {
-        TsubasaConstants.OUTBOUND_MODE_GLOBAL -> "全局代理"
-        TsubasaConstants.OUTBOUND_MODE_DIRECT -> "全局直连"
-        else -> "规则分流"
+        TsubasaConstants.OUTBOUND_MODE_GLOBAL -> stringResource(R.string.outbound_mode_global_full)
+        TsubasaConstants.OUTBOUND_MODE_DIRECT -> stringResource(R.string.outbound_mode_direct_full)
+        else -> stringResource(R.string.outbound_mode_rule_full)
     }
 
+@Composable
 fun outboundModeShortLabel(mode: String): String =
     when (mode) {
-        TsubasaConstants.OUTBOUND_MODE_GLOBAL -> "全局"
-        TsubasaConstants.OUTBOUND_MODE_DIRECT -> "直连"
-        else -> "规则"
+        TsubasaConstants.OUTBOUND_MODE_GLOBAL -> stringResource(R.string.outbound_mode_global)
+        TsubasaConstants.OUTBOUND_MODE_DIRECT -> stringResource(R.string.outbound_mode_direct)
+        else -> stringResource(R.string.outbound_mode_rule)
     }
 
+@Composable
 fun vpnStateTitle(
     state: VpnLifecycleState,
     isTcpFallback: Boolean,
 ): String =
     when (state) {
-        VpnLifecycleState.DISCONNECTED -> "未连接"
-        VpnLifecycleState.AUTHORIZING -> "授权中"
-        VpnLifecycleState.CONNECTING -> "连接中"
-        VpnLifecycleState.CONNECTED -> if (isTcpFallback) "兼容模式" else "运行中"
-        VpnLifecycleState.DEGRADED -> if (isTcpFallback) "兼容模式" else "网络波动"
-        VpnLifecycleState.DISCONNECTING -> "断开中"
-        VpnLifecycleState.RECOVERING -> "恢复中"
+        VpnLifecycleState.DISCONNECTED -> stringResource(R.string.vpn_state_disconnected)
+        VpnLifecycleState.AUTHORIZING -> stringResource(R.string.vpn_state_authorizing)
+        VpnLifecycleState.CONNECTING -> stringResource(R.string.vpn_state_connecting)
+        VpnLifecycleState.CONNECTED ->
+            stringResource(if (isTcpFallback) R.string.vpn_state_compatible else R.string.vpn_state_connected)
+        VpnLifecycleState.DEGRADED ->
+            stringResource(if (isTcpFallback) R.string.vpn_state_compatible else R.string.vpn_state_degraded)
+        VpnLifecycleState.DISCONNECTING -> stringResource(R.string.vpn_state_disconnecting)
+        VpnLifecycleState.RECOVERING -> stringResource(R.string.vpn_state_recovering)
     }
 
 fun vpnStateIcon(
@@ -118,10 +125,11 @@ fun StatusPill(
     tint: Color,
     modifier: Modifier = Modifier,
 ) {
+    val cdText = stringResource(R.string.status_pill_cd, label)
     Surface(
         modifier =
             modifier.semantics(mergeDescendants = true) {
-                contentDescription = "状态：$label"
+                contentDescription = cdText
             },
         shape = RoundedCornerShape(TsubasaXRadius.Pill),
         color = tint.copy(alpha = 0.14f),
@@ -169,17 +177,17 @@ fun LatencyBadge(
         }
     val text =
         when (tier) {
-            LatencyTier.UNTESTED -> "未测速"
-            LatencyTier.TIMEOUT -> "超时"
+            LatencyTier.UNTESTED -> stringResource(R.string.latency_untested)
+            LatencyTier.TIMEOUT -> stringResource(R.string.latency_timeout)
             else -> "$delayMs ms"
         }
     val tierDesc =
         when (tier) {
-            LatencyTier.GOOD -> "延迟低"
-            LatencyTier.MODERATE -> "延迟中等"
-            LatencyTier.HIGH -> "延迟较高"
-            LatencyTier.TIMEOUT -> "连接超时"
-            LatencyTier.UNTESTED -> "尚未测速"
+            LatencyTier.GOOD -> stringResource(R.string.latency_tier_good)
+            LatencyTier.MODERATE -> stringResource(R.string.latency_tier_moderate)
+            LatencyTier.HIGH -> stringResource(R.string.latency_tier_high)
+            LatencyTier.TIMEOUT -> stringResource(R.string.latency_tier_timeout)
+            LatencyTier.UNTESTED -> stringResource(R.string.latency_tier_untested)
         }
 
     Row(
@@ -304,7 +312,7 @@ fun ConfirmActionDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消")
+                Text(stringResource(R.string.action_cancel))
             }
         },
     )

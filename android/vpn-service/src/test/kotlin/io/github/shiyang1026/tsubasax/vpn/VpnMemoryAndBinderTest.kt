@@ -101,6 +101,19 @@ class VpnMemoryAndBinderTest {
 
         binder.clearLogs()
         assertTrue(VpnLogCodec.decode(binder.getRecentLogs(10)).isEmpty())
+
+        assertEquals(
+            """{"ok":true}""",
+            binder.invokeControlRoute("GET", "/tsubasax/mesh/status", ""),
+        )
+        try {
+            binder.invokeControlRoute("POST", "/tsubasax/mesh/join", """{"line":"tsubasa-join:TOP_SECRET"}""")
+            fail("Expected IllegalStateException from redacted binder error")
+        } catch (ex: IllegalStateException) {
+            val msg = ex.message.orEmpty()
+            assertTrue(msg.contains("[REDACTED]"))
+            assertTrue(!msg.contains("TOP_SECRET"))
+        }
     }
 
     private class FakeBinderHost : VpnBinderHost {
@@ -162,6 +175,17 @@ class VpnMemoryAndBinderTest {
                 ): String = "{}"
 
                 override fun dnsDecisionsJson(limit: Int): String = """{"decisions":[]}"""
+
+                override fun invokeControlRoute(
+                    method: String,
+                    pathAndQuery: String,
+                    bodyJson: String,
+                ): String {
+                    if (method == "POST") {
+                        throw CoreBridgeException("join rejected: tsubasa-join:TOP_SECRET")
+                    }
+                    return """{"ok":true}"""
+                }
             }
 
         override fun currentSnapshot(): VpnServiceSnapshot = VpnServiceSnapshot()

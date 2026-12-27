@@ -42,6 +42,7 @@ interface ITsubasaVpnService {
     String urlTestGroupJson(String groupTag, String testUrl, int timeoutMs);
     String tryRuleJson(String domain, String ip, String network, String process, int port);
     String getDnsDecisionsJson(int limit);
+    String invokeControlRoute(String method, String pathAndQuery, String bodyJson);
 
     void resetNetwork();
     long readVpnProcessFootprint();

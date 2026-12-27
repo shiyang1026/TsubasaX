@@ -101,6 +101,11 @@ class ConfigMutationAndTelemetryTest {
                 viaPassword = "relay-pass",
                 viaPsk = "relay-psk",
                 transport = "auto",
+                obfs = true,
+                obfsPrefix = null,
+                look = "quic",
+                hello = "browser",
+                ip = "10.9.0.5/24",
                 also = listOf("alt1.example:443", "alt2.example:443"),
                 protocol = AppProtocolOptions(paths = 2, fec = true),
                 enabled = true,
@@ -110,6 +115,9 @@ class ConfigMutationAndTelemetryTest {
         assertEquals("alt1.example:443,alt2.example:443", parsed.also)
         assertEquals("relay-pass", parsed.via)
         assertEquals("auto", parsed.transport)
+        assertEquals("", parsed.obfsPrefix)
+        assertEquals("browser", parsed.hello)
+        assertEquals("10.9.0.5/24", parsed.ip)
 
         val merged =
             original.mergeValidatedNode(
@@ -118,6 +126,11 @@ class ConfigMutationAndTelemetryTest {
                     server = "jp.example:443",
                     password = "secret",
                     transport = "auto",
+                    obfs = true,
+                    obfsPrefix = "",
+                    look = "quic",
+                    hello = "browser",
+                    ip = "10.9.0.5/24",
                     also = "alt1.example:443, alt2.example:443",
                     via = "relay-pass",
                 ),
@@ -127,6 +140,9 @@ class ConfigMutationAndTelemetryTest {
         assertEquals("jp-tcp.example:443", merged.tcpServer)
         assertEquals(AppProtocolOptions(paths = 2, fec = true), merged.protocol)
         assertEquals(listOf("alt1.example:443", "alt2.example:443"), merged.also)
+        assertEquals(null, merged.obfsPrefix)
+        assertEquals("browser", merged.hello)
+        assertEquals("10.9.0.5/24", merged.ip)
     }
 
     @Test

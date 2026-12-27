@@ -10,10 +10,30 @@ import io.github.shiyang1026.tsubasax.model.ConnectionRuleMatcher
 import io.github.shiyang1026.tsubasax.model.ConnectionsSnapshot
 import io.github.shiyang1026.tsubasax.model.DnsDecisionsSnapshot
 import io.github.shiyang1026.tsubasax.model.GroupsSnapshot
+import io.github.shiyang1026.tsubasax.model.MeshChangeRequest
+import io.github.shiyang1026.tsubasax.model.MeshCreateRequest
+import io.github.shiyang1026.tsubasax.model.MeshCreateResponse
+import io.github.shiyang1026.tsubasax.model.MeshInviteRequest
+import io.github.shiyang1026.tsubasax.model.MeshInviteResponse
+import io.github.shiyang1026.tsubasax.model.MeshJoinRequest
+import io.github.shiyang1026.tsubasax.model.MeshJoinResponse
+import io.github.shiyang1026.tsubasax.model.MeshLeaveRequest
+import io.github.shiyang1026.tsubasax.model.MeshLeaveResponse
+import io.github.shiyang1026.tsubasax.model.MeshNodeThingsResponse
+import io.github.shiyang1026.tsubasax.model.MeshRemoteServerObservation
+import io.github.shiyang1026.tsubasax.model.MeshRemoteStatus
+import io.github.shiyang1026.tsubasax.model.MeshRemoteSwitchResult
+import io.github.shiyang1026.tsubasax.model.MeshRevokeRequest
+import io.github.shiyang1026.tsubasax.model.MeshRevokeResponse
+import io.github.shiyang1026.tsubasax.model.MeshShareRequest
+import io.github.shiyang1026.tsubasax.model.MeshShareResponse
+import io.github.shiyang1026.tsubasax.model.MeshStatusResponse
 import io.github.shiyang1026.tsubasax.model.RuleTryResult
 import io.github.shiyang1026.tsubasax.model.RulesetStatusResponse
 import io.github.shiyang1026.tsubasax.model.RulesetSyncResponse
+import io.github.shiyang1026.tsubasax.model.SelectorSwitchResult
 import io.github.shiyang1026.tsubasax.model.StatusSnapshot
+import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.model.TsubasaParsedNode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,6 +84,14 @@ interface VpnTunnelGateway {
         groupTag: String,
         outboundTag: String,
     ): Result<Unit>
+
+    suspend fun switchSelectorOutbound(
+        groupTag: String,
+        outboundTag: String,
+        prewarm: Boolean = true,
+        force: Boolean = false,
+        timeoutMs: Int = TsubasaConstants.DEFAULT_SELECTOR_SWITCH_TIMEOUT_MS,
+    ): Result<SelectorSwitchResult>
 
     suspend fun urlTestGroup(
         groupTag: String,
@@ -137,13 +165,66 @@ interface CoreSsotGateway {
     suspend fun deleteCustomRuleset(tag: String): Result<Unit>
 }
 
+interface MeshControlGateway {
+    suspend fun fetchStatus(): Result<MeshStatusResponse>
+
+    suspend fun createNetwork(request: MeshCreateRequest): Result<MeshCreateResponse>
+
+    suspend fun join(request: MeshJoinRequest): Result<MeshJoinResponse>
+
+    suspend fun invite(request: MeshInviteRequest): Result<MeshInviteResponse>
+
+    suspend fun share(request: MeshShareRequest): Result<MeshShareResponse>
+
+    suspend fun changeNode(request: MeshChangeRequest): Result<Unit>
+
+    suspend fun revoke(request: MeshRevokeRequest): Result<MeshRevokeResponse>
+
+    suspend fun leave(request: MeshLeaveRequest): Result<MeshLeaveResponse>
+
+    suspend fun fetchNodeThings(
+        nodeName: String,
+        networkId: String? = null,
+    ): Result<MeshNodeThingsResponse>
+
+    suspend fun getRemoteStatus(
+        nodeName: String,
+        networkId: String? = null,
+    ): Result<MeshRemoteStatus>
+
+    suspend fun getRemoteProxies(
+        nodeName: String,
+        networkId: String? = null,
+    ): Result<GroupsSnapshot>
+
+    suspend fun getRemoteConnections(
+        nodeName: String,
+        networkId: String? = null,
+    ): Result<ConnectionsSnapshot>
+
+    suspend fun getRemoteServerObservation(
+        nodeName: String,
+        networkId: String? = null,
+    ): Result<MeshRemoteServerObservation>
+
+    suspend fun switchRemoteOutbound(
+        nodeName: String,
+        group: String,
+        target: String,
+        networkId: String? = null,
+        prewarm: Boolean = true,
+        force: Boolean = false,
+    ): Result<MeshRemoteSwitchResult>
+}
+
 data class VpnRuntimeBridge(
     val tunnel: VpnTunnelGateway,
     val observability: VpnObservabilityGateway,
     val ssot: CoreSsotGateway,
+    val mesh: MeshControlGateway = FallbackMeshControlGateway(),
 )
 
-class FallbackTunnelGateway : VpnTunnelGateway {
+open class FallbackTunnelGateway : VpnTunnelGateway {
     private val _runtimeStatus = MutableStateFlow(VpnRuntimeStatus())
     override val runtimeStatus: StateFlow<VpnRuntimeStatus> = _runtimeStatus.asStateFlow()
 
@@ -167,6 +248,14 @@ class FallbackTunnelGateway : VpnTunnelGateway {
         outboundTag: String,
     ): Result<Unit> = notLinked()
 
+    override suspend fun switchSelectorOutbound(
+        groupTag: String,
+        outboundTag: String,
+        prewarm: Boolean,
+        force: Boolean,
+        timeoutMs: Int,
+    ): Result<SelectorSwitchResult> = notLinked()
+
     override suspend fun urlTestGroup(
         groupTag: String,
         testUrl: String,
@@ -176,7 +265,7 @@ class FallbackTunnelGateway : VpnTunnelGateway {
     override suspend fun onTrimMemory(level: Int) = Unit
 }
 
-class FallbackObservabilityGateway : VpnObservabilityGateway {
+open class FallbackObservabilityGateway : VpnObservabilityGateway {
     override suspend fun fetchStatusSnapshot(): Result<StatusSnapshot> = notLinked()
 
     override suspend fun fetchGroupsSnapshot(): Result<GroupsSnapshot> = notLinked()
@@ -238,6 +327,58 @@ open class FallbackCoreSsotGateway : CoreSsotGateway {
     ): Result<RulesetSyncResponse> = notLinked()
 
     override suspend fun deleteCustomRuleset(tag: String): Result<Unit> = notLinked()
+}
+
+open class FallbackMeshControlGateway : MeshControlGateway {
+    override suspend fun fetchStatus(): Result<MeshStatusResponse> = notLinked()
+
+    override suspend fun createNetwork(request: MeshCreateRequest): Result<MeshCreateResponse> = notLinked()
+
+    override suspend fun join(request: MeshJoinRequest): Result<MeshJoinResponse> = notLinked()
+
+    override suspend fun invite(request: MeshInviteRequest): Result<MeshInviteResponse> = notLinked()
+
+    override suspend fun share(request: MeshShareRequest): Result<MeshShareResponse> = notLinked()
+
+    override suspend fun changeNode(request: MeshChangeRequest): Result<Unit> = notLinked()
+
+    override suspend fun revoke(request: MeshRevokeRequest): Result<MeshRevokeResponse> = notLinked()
+
+    override suspend fun leave(request: MeshLeaveRequest): Result<MeshLeaveResponse> = notLinked()
+
+    override suspend fun fetchNodeThings(
+        nodeName: String,
+        networkId: String?,
+    ): Result<MeshNodeThingsResponse> = notLinked()
+
+    override suspend fun getRemoteStatus(
+        nodeName: String,
+        networkId: String?,
+    ): Result<MeshRemoteStatus> = notLinked()
+
+    override suspend fun getRemoteProxies(
+        nodeName: String,
+        networkId: String?,
+    ): Result<GroupsSnapshot> = notLinked()
+
+    override suspend fun getRemoteConnections(
+        nodeName: String,
+        networkId: String?,
+    ): Result<ConnectionsSnapshot> = notLinked()
+
+    override suspend fun getRemoteServerObservation(
+        nodeName: String,
+        networkId: String?,
+    ): Result<MeshRemoteServerObservation> = notLinked()
+
+    override suspend fun switchRemoteOutbound(
+        nodeName: String,
+        group: String,
+        target: String,
+        networkId: String?,
+        prewarm: Boolean,
+        force: Boolean,
+    ): Result<MeshRemoteSwitchResult> = notLinked()
 }
 
 private fun <T> notLinked(): Result<T> = Result.failure(IllegalStateException("VPN 服务与核心桥接尚未就绪"))

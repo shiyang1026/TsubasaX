@@ -10,11 +10,27 @@ object VpnStoragePaths {
     private const val CORE_BASE_DIR = "tsubasax-core"
     private const val CORE_WORK_DIR = "work"
     private const val CORE_TEMP_DIR = "tmp"
+    private const val MESH_STATE_DIR = "mesh"
     private const val VPN_LOG_DIR = "logs-vpn"
 
     fun coreBaseDir(context: Context): File = File(context.noBackupFilesDir, CORE_BASE_DIR)
 
     fun coreWorkingDir(context: Context): File = File(coreBaseDir(context), CORE_WORK_DIR)
+
+    fun meshStateDir(context: Context): File {
+        val dir = File(coreWorkingDir(context), MESH_STATE_DIR)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        // Best-effort owner-only permissions (0700) for Mesh node identity material.
+        dir.setReadable(false, false)
+        dir.setWritable(false, false)
+        dir.setExecutable(false, false)
+        dir.setReadable(true, true)
+        dir.setWritable(true, true)
+        dir.setExecutable(true, true)
+        return dir
+    }
 
     fun coreTempDir(context: Context): File = File(context.cacheDir, CORE_TEMP_DIR)
 

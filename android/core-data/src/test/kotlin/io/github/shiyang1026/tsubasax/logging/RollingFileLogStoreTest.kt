@@ -2,6 +2,7 @@ package io.github.shiyang1026.tsubasax.logging
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -37,6 +38,68 @@ class RollingFileLogStoreTest {
         assertTrue(subRedacted.contains("keep=yes"))
         assertFalse(TsubasaXLogging.isSensitiveKey("key"))
         assertFalse(TsubasaXLogging.isSensitiveKey("auth"))
+        assertTrue(TsubasaXLogging.isSensitiveKey("owner_key"))
+        assertTrue(TsubasaXLogging.isSensitiveKey("ownerKey"))
+    }
+
+    @Test
+    fun redactionScrubsMeshCredentialsCaseInsensitivelyAndIdempotently() {
+        val raw =
+            "owner=TSUBASA-OWNER:SECRET_ROOT_KEY join=Tsubasa-Join:JOIN_TOKEN_99 " +
+                "share=tsubasa-share:SHARE_TOKEN_42 net=tsubasa-net:PUBLIC_NET_ID"
+        val redacted = TsubasaXLogging.redactSensitiveText(raw)
+        assertFalse(redacted.contains("SECRET_ROOT_KEY"))
+        assertFalse(redacted.contains("JOIN_TOKEN_99"))
+        assertFalse(redacted.contains("SHARE_TOKEN_42"))
+        assertTrue(redacted.contains("TSUBASA-OWNER:${TsubasaXLogging.REDACTED_PLACEHOLDER}"))
+        assertTrue(redacted.contains("Tsubasa-Join:${TsubasaXLogging.REDACTED_PLACEHOLDER}"))
+        assertTrue(redacted.contains("tsubasa-share:${TsubasaXLogging.REDACTED_PLACEHOLDER}"))
+        assertTrue(redacted.contains("tsubasa-net:PUBLIC_NET_ID"))
+
+        val secondPass = TsubasaXLogging.redactUri(redacted)
+        assertEquals(redacted, secondPass)
+    }
+
+    @Test
+    fun redactionPreservesUtf16OffsetsWithNonAsciiAndSkipsLargeNoMatchText() {
+        val withTurkishI =
+            "İstanbul İİİ owner=TSUBASA-OWNER:SECRET_AFTER_I join=tsubasa-join:JOIN_AFTER_I txlan_KEY_AFTER_I"
+        val redacted = TsubasaXLogging.redactSensitiveText(withTurkishI)
+        assertTrue(redacted.startsWith("İstanbul İİİ "))
+        assertFalse(redacted.contains("SECRET_AFTER_I"))
+        assertFalse(redacted.contains("JOIN_AFTER_I"))
+        assertFalse(redacted.contains("KEY_AFTER_I"))
+        assertTrue(redacted.contains("TSUBASA-OWNER:${TsubasaXLogging.REDACTED_PLACEHOLDER}"))
+        assertTrue(redacted.contains("tsubasa-join:${TsubasaXLogging.REDACTED_PLACEHOLDER}"))
+        assertTrue(redacted.contains("txlan_${TsubasaXLogging.REDACTED_PLACEHOLDER}"))
+        assertEquals(redacted, TsubasaXLogging.redactSensitiveText(redacted))
+
+        val largeClean = "plain log entry without secrets 1234567890 ".repeat(2000)
+        assertSame(largeClean, MeshCredentialRedactor.redact(largeClean))
+
+        val nonSecretPrefix = "mesh info tsubasa-net:public-network-id ok"
+        assertSame(nonSecretPrefix, MeshCredentialRedactor.redact(nonSecretPrefix))
+    }
+
+    @Test
+    fun redactionScrubsTxlanLanKeysCaseInsensitivelyAndIdempotently() {
+        assertTrue(TsubasaXLogging.isSensitiveKey("lan_key"))
+        assertTrue(TsubasaXLogging.isSensitiveKey("socksKey"))
+
+        val raw =
+            "lan key txlan_0123456789abcdef0123456789abcdef and \"TXLAN_DeadBeef99887766554433221100\" " +
+                "plus http://tv:txlan_uri_secret@192.168.1.5:7890 empty=txlan_ end"
+        val redacted = TsubasaXLogging.redactUri(raw)
+        assertFalse(redacted.contains("0123456789abcdef"))
+        assertFalse(redacted.contains("DeadBeef99887766"))
+        assertFalse(redacted.contains("txlan_uri_secret"))
+        assertTrue(redacted.contains("txlan_${TsubasaXLogging.REDACTED_PLACEHOLDER}"))
+        assertTrue(redacted.contains("\"TXLAN_${TsubasaXLogging.REDACTED_PLACEHOLDER}\""))
+        assertTrue(redacted.contains("http://${TsubasaXLogging.REDACTED_PLACEHOLDER}@192.168.1.5:7890"))
+        assertTrue(redacted.contains("empty=txlan_ end"))
+
+        val secondPass = TsubasaXLogging.redactUri(redacted)
+        assertEquals(redacted, secondPass)
     }
 
     @Test

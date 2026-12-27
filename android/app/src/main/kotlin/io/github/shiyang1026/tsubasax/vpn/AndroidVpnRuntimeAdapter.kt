@@ -3,6 +3,7 @@ package io.github.shiyang1026.tsubasax.vpn
 import android.content.Context
 import io.github.shiyang1026.tsubasax.logging.RollingFileLogStore
 import io.github.shiyang1026.tsubasax.logging.TsubasaXLogEntry
+import io.github.shiyang1026.tsubasax.logging.TsubasaXLogging
 import io.github.shiyang1026.tsubasax.model.AppConfig
 import io.github.shiyang1026.tsubasax.model.AppNodeInput
 import io.github.shiyang1026.tsubasax.model.AppProfileRequestBuilder
@@ -20,6 +21,7 @@ import io.github.shiyang1026.tsubasax.model.RuleTryResult
 import io.github.shiyang1026.tsubasax.model.RulesetStatusResponse
 import io.github.shiyang1026.tsubasax.model.RulesetSyncRequest
 import io.github.shiyang1026.tsubasax.model.RulesetSyncResponse
+import io.github.shiyang1026.tsubasax.model.SelectorSwitchResult
 import io.github.shiyang1026.tsubasax.model.StatusSnapshot
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.model.TsubasaFormatUriResponse
@@ -73,10 +75,17 @@ object AndroidVpnBridgeFactory {
                 appContext = appContext,
                 vpnClient = vpnClient,
             )
+        val meshGateway =
+            MeshControlClient(
+                invokeRoute = { method, pathAndQuery, bodyJson ->
+                    vpnClient.invokeControlRoute(method, pathAndQuery, bodyJson)
+                },
+            )
         return VpnRuntimeBridge(
             tunnel = tunnelGateway,
             observability = observabilityGateway,
             ssot = ssotGateway,
+            mesh = meshGateway,
         )
     }
 }
@@ -88,6 +97,17 @@ private class AndroidVpnTunnelGateway(
     scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : VpnTunnelGateway {
+    private val selectorSwitchClient =
+        SelectorSwitchClient(
+            invokeRoute = { method, pathAndQuery, bodyJson ->
+                vpnClient.invokeControlRoute(method, pathAndQuery, bodyJson)
+            },
+            legacySelectOutbound = { groupTag, outboundTag ->
+                vpnClient.selectOutbound(groupTag, outboundTag)
+            },
+            ioDispatcher = ioDispatcher,
+        )
+
     override val runtimeStatus: StateFlow<VpnRuntimeStatus> =
         vpnClient.snapshot
             .map { snap -> snap.toRuntimeStatus() }
@@ -113,12 +133,16 @@ private class AndroidVpnTunnelGateway(
                     error("核心配置生成为空")
                 }
                 val activeNode =
-                    config.selectedMembers[TsubasaConstants.GROUP_DEFAULT]
-                        ?: config
-                            .allActiveNodes()
-                            .firstOrNull()
-                            ?.name
-                            .orEmpty()
+                    if (config.isMeshOnlyMode()) {
+                        TsubasaConstants.MESH_ONLY_NODE_LABEL
+                    } else {
+                        config.selectedMembers[TsubasaConstants.GROUP_DEFAULT]
+                            ?: config
+                                .allActiveNodes()
+                                .firstOrNull()
+                                ?.name
+                                .orEmpty()
+                    }
                 vpnClient.startTunnel(
                     configJson = built.configJson,
                     activeNodeName = activeNode,
@@ -147,6 +171,21 @@ private class AndroidVpnTunnelGateway(
         withContext(ioDispatcher) {
             runCatching { vpnClient.selectOutbound(groupTag, outboundTag) }
         }
+
+    override suspend fun switchSelectorOutbound(
+        groupTag: String,
+        outboundTag: String,
+        prewarm: Boolean,
+        force: Boolean,
+        timeoutMs: Int,
+    ): Result<SelectorSwitchResult> =
+        selectorSwitchClient.switchOutbound(
+            groupTag = groupTag,
+            outboundTag = outboundTag,
+            prewarm = prewarm,
+            force = force,
+            timeoutMs = timeoutMs,
+        )
 
     override suspend fun urlTestGroup(
         groupTag: String,
@@ -278,7 +317,19 @@ private class AndroidCoreSsotGateway(
             runCatching {
                 ensureMainProcessLowMemorySetup()
                 val raw = ssotBridge.parseTsubasaUriJson(uri)
-                TsubasaJson.codec.decodeFromString<TsubasaParsedNode>(raw)
+                val parsed = TsubasaJson.codec.decodeFromString<TsubasaParsedNode>(raw)
+                if (!parsed.ip.isNullOrBlank()) {
+                    Timber.tag(LOG_TAG).i(
+                        "event=uri_parsed_with_ip node=%s has_ip=true",
+                        parsed.name,
+                    )
+                }
+                parsed
+            }.onFailure { err ->
+                Timber.tag(LOG_TAG).w(
+                    "event=uri_parse_failed err=%s",
+                    TsubasaXLogging.redactUri(err.message ?: "unknown"),
+                )
             }
         }
 
@@ -288,10 +339,17 @@ private class AndroidCoreSsotGateway(
                 ensureMainProcessLowMemorySetup()
                 try {
                     val raw = ssotBridge.parseTsubasaSubscriptionJson(rawBody)
-                    TsubasaJson.codec.decodeFromString<TsubasaSubscriptionNodesResponse>(raw).nodes
+                    val nodes = TsubasaJson.codec.decodeFromString<TsubasaSubscriptionNodesResponse>(raw).nodes
+                    Timber.tag(LOG_TAG).i("event=subscription_parsed node_count=%d", nodes.size)
+                    nodes
                 } finally {
                     runtimeBridge.freeOSMemory()
                 }
+            }.onFailure { err ->
+                Timber.tag(LOG_TAG).w(
+                    "event=subscription_parse_failed err=%s",
+                    TsubasaXLogging.redactUri(err.message ?: "unknown"),
+                )
             }
         }
 
@@ -339,18 +397,38 @@ private class AndroidCoreSsotGateway(
                 try {
                     ensureBaselineRulesetsPresentIfNeeded()
                     val workDir = VpnStoragePaths.coreWorkingDir(appContext).apply { mkdirs() }
+                    val meshDir =
+                        if (config.mesh.enabled) {
+                            VpnStoragePaths.meshStateDir(appContext).absolutePath
+                        } else {
+                            null
+                        }
                     val ctx =
                         ProfileBuildContext(
                             selfPackageName = appContext.packageName,
                             cacheFilePath = File(workDir, "cache.db").absolutePath,
                             rulesetDir = rulesetDir.absolutePath,
+                            meshStateDir = meshDir,
                         )
                     val reqJson = AppProfileRequestBuilder.buildProfileRequestJson(config, ctx)
                     val respJson = ssotBridge.buildCoreProfileJson(reqJson)
-                    TsubasaJson.codec.decodeFromString<AppProfileResponse>(respJson)
+                    val resp = TsubasaJson.codec.decodeFromString<AppProfileResponse>(respJson)
+                    Timber.tag(LOG_TAG).i(
+                        "event=core_profile_built mesh_enabled=%s mesh_only=%s exits=%d has_autotune=%s",
+                        config.mesh.enabled,
+                        config.isMeshOnlyMode(),
+                        config.mesh.exits.count { it.isEffectivelyEnabled() },
+                        !config.protocolDefaults?.autotune.isNullOrBlank(),
+                    )
+                    resp
                 } finally {
                     runtimeBridge.freeOSMemory()
                 }
+            }.onFailure { err ->
+                Timber.tag(LOG_TAG).w(
+                    "event=core_profile_build_failed err=%s",
+                    TsubasaXLogging.redactUri(err.message ?: "unknown"),
+                )
             }
         }
 
@@ -497,6 +575,8 @@ internal fun AppNodeInput.toTsubasaParsedNode(): TsubasaParsedNode =
         sni = sni?.trim()?.ifEmpty { null },
         pin = pin?.trim()?.ifEmpty { null },
         look = look?.trim()?.ifEmpty { null },
+        hello = hello?.trim()?.ifEmpty { null },
+        ip = ip?.trim()?.ifEmpty { null },
         also =
             also
                 .map { it.trim() }
@@ -518,6 +598,8 @@ internal fun AppNodeInput.mergeValidatedNode(validated: TsubasaParsedNode): AppN
         sni = validated.sni?.ifBlank { null },
         pin = validated.pin?.ifBlank { null },
         look = validated.look?.ifBlank { null },
+        hello = validated.hello?.ifBlank { null },
+        ip = validated.ip?.ifBlank { null },
         also =
             validated.also
                 ?.split(',')

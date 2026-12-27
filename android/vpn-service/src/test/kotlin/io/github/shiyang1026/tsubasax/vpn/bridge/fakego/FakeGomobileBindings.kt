@@ -290,6 +290,17 @@ class BoxService(
 
     fun dnsDecisionsJSON(limit: Int): ByteArray =
         """{"capacity":$limit,"decisions":[]}""".toByteArray(StandardCharsets.UTF_8)
+
+    fun queryControlRoute(pathAndQuery: String): ByteArray =
+        """{"fallback_get":"$pathAndQuery"}""".toByteArray(StandardCharsets.UTF_8)
+
+    fun invokeControlRoute(
+        method: String,
+        pathAndQuery: String,
+        bodyJson: String,
+    ): ByteArray =
+        """{"method":"$method","path":"$pathAndQuery","body_len":${bodyJson.length}}"""
+            .toByteArray(StandardCharsets.UTF_8)
 }
 
 private class FakeStringIterator(

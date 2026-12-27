@@ -24,7 +24,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import timber.log.Timber
 import java.io.IOException
@@ -70,7 +69,7 @@ class TsubasaVpnClient(
                 uploadSpeedBps: Long,
                 downloadSpeedBps: Long,
             ) {
-                val parsed = decodeOptional<StatusSnapshot>(statusSnapshotJson)
+                val parsed = decodeIpcOptional<StatusSnapshot>(statusSnapshotJson, TAG)
                 _snapshot.update { current ->
                     current.copy(
                         activeNodeName = parsed?.selectedDefault?.ifBlank { null } ?: current.activeNodeName,
@@ -175,13 +174,15 @@ class TsubasaVpnClient(
     suspend fun resetNetwork() = withBoundService { svc -> svc.resetNetwork() }
 
     suspend fun fetchStatusSnapshot(): StatusSnapshot? =
-        withBoundService { svc -> decodeOptional<StatusSnapshot>(svc.statusSnapshotJson) }
+        withBoundService { svc -> decodeIpcOptional<StatusSnapshot>(svc.statusSnapshotJson, TAG) }
 
     suspend fun fetchGroupsSnapshot(): GroupsSnapshot =
-        withBoundService { svc -> decodeOrDefault(svc.groupsSnapshotJson, GroupsSnapshot()) }
+        withBoundService { svc -> decodeIpcOrDefault(svc.groupsSnapshotJson, GroupsSnapshot(), TAG) }
 
     suspend fun fetchConnectionsSnapshot(limit: Int = DEFAULT_QUERY_LIMIT): ConnectionsSnapshot =
-        withBoundService { svc -> decodeOrDefault(svc.getConnectionsSnapshotJson(limit), ConnectionsSnapshot()) }
+        withBoundService { svc ->
+            decodeIpcOrDefault(svc.getConnectionsSnapshotJson(limit), ConnectionsSnapshot(), TAG)
+        }
 
     suspend fun setOutboundMode(mode: String) = withBoundService { svc -> svc.setOutboundMode(mode) }
 
@@ -197,7 +198,7 @@ class TsubasaVpnClient(
     suspend fun closeMatchingConnections(matcher: ConnectionRuleMatcher): CloseConnectionsResult =
         withBoundService { svc ->
             val reqJson = TsubasaJson.codec.encodeToString(matcher)
-            decodeOrDefault(svc.closeMatchingConnectionsJson(reqJson), CloseConnectionsResult())
+            decodeIpcOrDefault(svc.closeMatchingConnectionsJson(reqJson), CloseConnectionsResult(), TAG)
         }
 
     suspend fun urlTestOutbound(
@@ -211,7 +212,9 @@ class TsubasaVpnClient(
         testUrl: String = TsubasaConstants.DEFAULT_URL_TEST,
         timeoutMs: Int = DEFAULT_URL_TEST_TIMEOUT_MS,
     ): Map<String, Int> =
-        withBoundService { svc -> decodeOrDefault(svc.urlTestGroupJson(groupTag, testUrl, timeoutMs), emptyMap()) }
+        withBoundService { svc ->
+            decodeIpcOrDefault(svc.urlTestGroupJson(groupTag, testUrl, timeoutMs), emptyMap(), TAG)
+        }
 
     suspend fun tryRule(
         domain: String = "",
@@ -221,11 +224,17 @@ class TsubasaVpnClient(
         port: Int = DEFAULT_TRY_RULE_PORT,
     ): RuleTryResult =
         withBoundService { svc ->
-            decodeOrDefault(svc.tryRuleJson(domain, ip, network, process, port), RuleTryResult())
+            decodeIpcOrDefault(svc.tryRuleJson(domain, ip, network, process, port), RuleTryResult(), TAG)
         }
 
     suspend fun fetchDnsDecisions(limit: Int = DEFAULT_QUERY_LIMIT): DnsDecisionsSnapshot =
-        withBoundService { svc -> decodeOrDefault(svc.getDnsDecisionsJson(limit), DnsDecisionsSnapshot()) }
+        withBoundService { svc -> decodeIpcOrDefault(svc.getDnsDecisionsJson(limit), DnsDecisionsSnapshot(), TAG) }
+
+    suspend fun invokeControlRoute(
+        method: String,
+        pathAndQuery: String,
+        bodyJson: String = "",
+    ): String = withBoundService { svc -> svc.invokeControlRoute(method, pathAndQuery, bodyJson) }
 
     suspend fun readVpnProcessFootprint(): Long = withBoundService { svc -> svc.readVpnProcessFootprint() }
 
@@ -249,7 +258,7 @@ class TsubasaVpnClient(
             val state = VpnTunnelState.fromCode(proxy.tunnelState)
             val status =
                 if (state == VpnTunnelState.CONNECTED) {
-                    decodeOptional<StatusSnapshot>(proxy.statusSnapshotJson)
+                    decodeIpcOptional<StatusSnapshot>(proxy.statusSnapshotJson, TAG)
                 } else {
                     null
                 }
@@ -268,21 +277,6 @@ class TsubasaVpnClient(
             Timber.tag(TAG).w(ex, "failed to sync initial state from TsubasaVpnService")
         }
     }
-
-    private inline fun <reified T> decodeOptional(raw: String?): T? {
-        if (raw.isNullOrBlank()) return null
-        return try {
-            TsubasaJson.codec.decodeFromString<T>(raw)
-        } catch (ex: SerializationException) {
-            Timber.tag(TAG).w(ex, "failed to decode IPC payload for %s", T::class.java.simpleName)
-            null
-        }
-    }
-
-    private inline fun <reified T> decodeOrDefault(
-        raw: String?,
-        defaultValue: T,
-    ): T = decodeOptional<T>(raw) ?: defaultValue
 
     companion object {
         private const val TAG = "TsubasaVpnClient"
