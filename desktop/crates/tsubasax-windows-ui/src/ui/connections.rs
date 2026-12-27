@@ -424,7 +424,6 @@ fn render_table_pane(
             .flex_1()
             .w_full()
             .min_h_0()
-            .overflow_y_scrollbar()
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
                     if !this.connection_hover_freeze.is_frozen() {
@@ -437,6 +436,7 @@ fn render_table_pane(
                     cx.notify();
                 }
             }))
+            .overflow_y_scrollbar()
             .child(list)
             .into_any_element()
     };

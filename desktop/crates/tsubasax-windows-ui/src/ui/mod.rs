@@ -531,7 +531,7 @@ impl TsubasaXAppView {
                 .title("目标节点暂不可达")
                 .child(
                     div()
-                        .text_size(text_size(TextRole::Body))
+                        .text_size(theme::text_size(theme::TextRole::Body))
                         .text_color(pal.text_secondary)
                         .child(detail.clone()),
                 )

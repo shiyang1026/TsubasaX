@@ -702,7 +702,7 @@ fn render_machine_inspector(
     view: &TsubasaXAppView,
     selected: Option<SelectedMachine<'_>>,
     cx: &mut Context<TsubasaXAppView>,
-) -> Div {
+) -> AnyElement {
     let pal = theme::palette(cx);
     let Some(sel) = selected else {
         return v_flex()
@@ -716,7 +716,8 @@ fn render_machine_inspector(
                     .text_size(text_size(TextRole::Caption))
                     .text_color(pal.text_tertiary)
                     .child("选择一台设备查看详情"),
-            );
+            )
+            .into_any_element();
     };
 
     let node = sel.node;
@@ -1022,6 +1023,7 @@ fn render_machine_inspector(
                 .child(div().h(px(1.0)).w_full().bg(pal.separator))
                 .child(actions),
         )
+        .into_any_element()
 }
 
 fn render_remote_manage_inspector_section(
@@ -1343,7 +1345,7 @@ impl TsubasaXAppView {
         let ctrl = self.controller.clone();
         let route_entries_rc = Rc::new(route_entries);
 
-        window.open_dialog(cx, move |dialog, _window, cx| {
+        window.open_dialog(cx, move |dialog, _window, _cx| {
             let sel_ok = route_select.clone();
             let entries_ok = Rc::clone(&route_entries_rc);
             let exit_ok = exit_owned.clone();
@@ -1563,7 +1565,7 @@ impl TsubasaXAppView {
         });
         let ctrl = self.controller.clone();
 
-        window.open_dialog(cx, move |dialog, _window, cx| {
+        window.open_dialog(cx, move |dialog, _window, _cx| {
             let t_ok = target_in.clone();
             let o_ok = owner_in.clone();
             let ctrl_ok = ctrl.clone();
@@ -1632,7 +1634,7 @@ impl TsubasaXAppView {
         });
         let ctrl = self.controller.clone();
 
-        window.open_dialog(cx, move |dialog, _window, cx| {
+        window.open_dialog(cx, move |dialog, _window, _cx| {
             let who_ok = who.clone();
             let n_ok = name_in.clone();
             let b_ok = behind_in.clone();
@@ -1691,7 +1693,7 @@ impl TsubasaXAppView {
         });
         let ctrl = self.controller.clone();
 
-        window.open_dialog(cx, move |dialog, _window, cx| {
+        window.open_dialog(cx, move |dialog, _window, _cx| {
             let who_ok = who_owned.clone();
             let o_ok = owner_in.clone();
             let ctrl_ok = ctrl.clone();
@@ -1812,7 +1814,7 @@ impl TsubasaXAppView {
         let ctrl = self.controller.clone();
         let group_tag = group.tag.clone();
 
-        window.open_dialog(cx, move |dialog, _window, cx| {
+        window.open_dialog(cx, move |dialog, _window, _cx| {
             let sel_ok = target_select.clone();
             let ctrl_ok = ctrl.clone();
             let node_ok = node_name.clone();
