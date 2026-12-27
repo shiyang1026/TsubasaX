@@ -449,7 +449,7 @@ impl TsubasaXAppView {
                     let key = (pending.group.clone(), pending.target.clone());
                     if self.force_switch_dialog_shown.as_ref() != Some(&key) {
                         self.force_switch_dialog_shown = Some(key);
-                        self.open_force_switch_dialog(pending, window, cx);
+                        self.open_force_switch_dialog(&pending, window, cx);
                     }
                 } else {
                     self.force_switch_dialog_shown = None;
@@ -491,7 +491,7 @@ impl TsubasaXAppView {
 
     fn open_force_switch_dialog(
         &self,
-        pending: PendingForceSwitch,
+        pending: &PendingForceSwitch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

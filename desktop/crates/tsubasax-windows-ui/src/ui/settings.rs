@@ -3459,7 +3459,7 @@ fn render_lan_devices_section(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let ctrl = this.controller.clone();
                                     this.confirm_action(
-                                        &format!("吊销设备「{dev_name_revoke}」的访问密钥？"),
+                                        format!("吊销设备「{dev_name_revoke}」的访问密钥？"),
                                         "吊销后该设备将立即无法通过局域网代理接入并自动重载配置。",
                                         "确认吊销",
                                         true,
