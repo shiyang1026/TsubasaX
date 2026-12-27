@@ -102,7 +102,7 @@ func Parse(data []byte) ([]Peer, error) {
 	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	for idx, rawLine := range lines {
 		lineNum := idx + 1
-		line := strings.TrimSpace(stripComment(rawLine))
+		line := strings.TrimSpace(trimInlineComment(rawLine))
 		if line == "" {
 			continue
 		}
@@ -127,7 +127,7 @@ func Parse(data []byte) ([]Peer, error) {
 		}
 		key, rhs, ok := strings.Cut(line, "=")
 		if !ok {
-			return nil, fmt.Errorf("line %d: expected key = value, got %q", lineNum, line)
+			return nil, fmt.Errorf("line %d: invalid assignment %q (expected key = value)", lineNum, line)
 		}
 		key = strings.TrimSpace(key)
 		rhs = strings.TrimSpace(rhs)
@@ -136,7 +136,7 @@ func Parse(data []byte) ([]Peer, error) {
 			if cur.hasPass {
 				return nil, fmt.Errorf("line %d: duplicate password in [%s]", lineNum, cur.name)
 			}
-			val, err := parseScalar(rhs)
+			val, err := parseScalarValue(rhs)
 			if err != nil {
 				return nil, fmt.Errorf("line %d: password: %w", lineNum, err)
 			}
@@ -146,7 +146,7 @@ func Parse(data []byte) ([]Peer, error) {
 			if cur.hasIPs {
 				return nil, fmt.Errorf("line %d: duplicate ips in [%s]", lineNum, cur.name)
 			}
-			vals, err := parseStringArray(rhs)
+			vals, err := parseStringList(rhs)
 			if err != nil {
 				return nil, fmt.Errorf("line %d: ips: %w", lineNum, err)
 			}
@@ -156,7 +156,7 @@ func Parse(data []byte) ([]Peer, error) {
 			if cur.hasRefuse {
 				return nil, fmt.Errorf("line %d: duplicate refuse in [%s]", lineNum, cur.name)
 			}
-			val, err := parseScalar(rhs)
+			val, err := parseScalarValue(rhs)
 			if err != nil {
 				return nil, fmt.Errorf("line %d: refuse: %w", lineNum, err)
 			}
@@ -595,103 +595,116 @@ func lastIPv4InPrefix(pfx netip.Prefix) netip.Addr {
 	return netip.AddrFrom4(out)
 }
 
-func stripComment(s string) string {
-	inQuote := false
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '"':
-			if !isEscaped(s, i) {
-				inQuote = !inQuote
+func trimInlineComment(line string) string {
+	quoted := false
+	for i := 0; i < len(line); i++ {
+		if quoted {
+			switch line[i] {
+			case '\\':
+				i++
+			case '"':
+				quoted = false
 			}
-		case '#':
-			if !inQuote {
-				return s[:i]
-			}
-		}
-	}
-	return s
-}
-
-func isEscaped(s string, idx int) bool {
-	n := 0
-	for idx--; idx >= 0 && s[idx] == '\\'; idx-- {
-		n++
-	}
-	return n%2 == 1
-}
-
-func parseScalar(rhs string) (string, error) {
-	if rhs == "" {
-		return "", errors.New("missing value")
-	}
-	if strings.HasPrefix(rhs, "[") {
-		return "", errors.New("expected scalar string, got array")
-	}
-	return parseAtom(rhs)
-}
-
-func parseStringArray(rhs string) ([]string, error) {
-	if !strings.HasPrefix(rhs, "[") || !strings.HasSuffix(rhs, "]") {
-		return nil, errors.New("expected array syntax [\"...\"]")
-	}
-	inner := strings.TrimSpace(rhs[1 : len(rhs)-1])
-	if inner == "" {
-		return []string{}, nil
-	}
-	var parts []string
-	var cur strings.Builder
-	inQuote := false
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if c == '"' && !isEscaped(inner, i) {
-			inQuote = !inQuote
-		}
-		if c == ',' && !inQuote {
-			parts = append(parts, cur.String())
-			cur.Reset()
 			continue
 		}
-		cur.WriteByte(c)
-	}
-	if inQuote {
-		return nil, errors.New("unterminated quoted string in array")
-	}
-	parts = append(parts, cur.String())
-
-	out := make([]string, 0, len(parts))
-	for i, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			if i == len(parts)-1 {
-				continue
-			}
-			return nil, errors.New("empty array element")
+		switch line[i] {
+		case '"':
+			quoted = true
+		case '#':
+			return line[:i]
 		}
-		atom, err := parseAtom(part)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, atom)
 	}
-	return out, nil
+	return line
 }
 
-func parseAtom(s string) (string, error) {
+func parseScalarValue(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", errors.New("missing value")
 	}
-	if s[0] != '"' {
-		if strings.ContainsAny(s, `"[]`) {
-			return "", fmt.Errorf("unexpected quote or bracket in %q", s)
+	if s[0] == '[' {
+		return "", errors.New("expected scalar string, got array")
+	}
+	if s[0] == '"' {
+		val, rest, err := consumeQuotedString(s)
+		if err != nil {
+			return "", err
 		}
-		return s, nil
+		if strings.TrimSpace(rest) != "" {
+			return "", fmt.Errorf("unexpected trailing characters %q", strings.TrimSpace(rest))
+		}
+		return val, nil
 	}
-	if len(s) < 2 || s[len(s)-1] != '"' || isEscaped(s, len(s)-1) {
-		return "", errors.New("unterminated quoted string")
+	if strings.ContainsAny(s, `"[]`) {
+		return "", fmt.Errorf("unexpected quote or bracket in %q", s)
 	}
-	v, err := strconv.Unquote(s)
+	return s, nil
+}
+
+func parseStringList(raw string) ([]string, error) {
+	s := strings.TrimSpace(raw)
+	if len(s) < 2 || s[0] != '[' || s[len(s)-1] != ']' {
+		return nil, errors.New("expected array syntax [\"...\"]")
+	}
+	rest := strings.TrimSpace(s[1 : len(s)-1])
+	if rest == "" {
+		return []string{}, nil
+	}
+
+	items := make([]string, 0, 2)
+	for len(rest) > 0 {
+		var (
+			val string
+			err error
+		)
+		switch rest[0] {
+		case ',':
+			return nil, errors.New("empty array element")
+		case '"':
+			val, rest, err = consumeQuotedString(rest)
+			if err != nil {
+				return nil, err
+			}
+		default:
+			end := strings.IndexByte(rest, ',')
+			if end < 0 {
+				end = len(rest)
+			}
+			token := strings.TrimSpace(rest[:end])
+			if token == "" {
+				return nil, errors.New("empty array element")
+			}
+			if strings.ContainsAny(token, `"[]`) {
+				return nil, fmt.Errorf("unexpected quote or bracket in %q", token)
+			}
+			val = token
+			rest = rest[end:]
+		}
+		items = append(items, val)
+
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			break
+		}
+		if rest[0] != ',' {
+			return nil, fmt.Errorf("expected ',' between array elements near %q", rest)
+		}
+		rest = strings.TrimSpace(rest[1:])
+	}
+	return items, nil
+}
+
+func consumeQuotedString(src string) (val string, rest string, err error) {
+	if len(src) == 0 || src[0] != '"' {
+		return "", "", errors.New("expected double-quoted string")
+	}
+	lit, err := strconv.QuotedPrefix(src)
 	if err != nil {
-		return "", fmt.Errorf("invalid quoted string: %w", err)
+		return "", "", fmt.Errorf("invalid quoted string: %w", err)
 	}
-	return v, nil
+	val, err = strconv.Unquote(lit)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid quoted string: %w", err)
+	}
+	return val, src[len(lit):], nil
 }

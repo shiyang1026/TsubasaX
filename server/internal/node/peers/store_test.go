@@ -128,6 +128,14 @@ func TestParseRejectsMalformedPeersTOML(t *testing.T) {
 		{name: "overlapping cidrs", body: "[a]\npassword = \"x\"\nips = [\"10.9.1.0/24\"]\n[b]\npassword = \"y\"\nips = [\"10.9.1.5\"]\n"},
 		{name: "duplicate password across peers", body: "[a]\npassword = \"same-secret\"\nips = [\"10.9.0.2\"]\n[b]\npassword = \"same-secret\"\nips = [\"10.9.0.3\"]\n"},
 		{name: "refuse with control newline", body: "[a]\npassword = \"x\"\nips = [\"10.9.0.2\"]\nrefuse = \"bad\\nline\"\n"},
+		{name: "unterminated quoted password", body: "[a]\npassword = \"unterminated\nips = [\"10.9.0.2\"]\n"},
+		{name: "trailing garbage after quoted scalar", body: "[a]\npassword = \"abc\" extra\nips = [\"10.9.0.2\"]\n"},
+		{name: "missing comma between array elements", body: "[a]\npassword = \"x\"\nips = [\"10.9.0.2\" \"fd09::2\"]\n"},
+		{name: "empty middle array element", body: "[a]\npassword = \"x\"\nips = [\"10.9.0.2\", , \"fd09::2\"]\n"},
+		{name: "leading comma in array", body: "[a]\npassword = \"x\"\nips = [, \"10.9.0.2\"]\n"},
+		{name: "double trailing comma in array", body: "[a]\npassword = \"x\"\nips = [\"10.9.0.2\",,]\n"},
+		{name: "nested bracket in array", body: "[a]\npassword = \"x\"\nips = [[\"10.9.0.2\"]]\n"},
+		{name: "unterminated quoted array element", body: "[a]\npassword = \"x\"\nips = [\"10.9.0.2]\n"},
 	}
 
 	for _, tc := range cases {
@@ -136,6 +144,34 @@ func TestParseRejectsMalformedPeersTOML(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestParseValidPeersTOMLEdgeCases(t *testing.T) {
+	body := `
+# leading comment
+[alice] # section comment
+password = "pass#with\"quote\\end" # inline comment
+ips = ["10.9.0.2", "fd09::2",] # trailing comma allowed
+refuse = "reason #1 \"quoted\" \\done" # comment after escaped backslash
+
+[bob]
+password = bare-secret-token
+ips = [10.9.0.3, fd09::3]
+refuse = "trailing-slash\\" # comment right after escaped backslash
+`
+	got, err := peers.Parse([]byte(body))
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+
+	assert.Equal(t, "alice", got[0].Name)
+	assert.Equal(t, `pass#with"quote\end`, got[0].Password)
+	assert.Equal(t, []string{"10.9.0.2", "fd09::2"}, got[0].IPs)
+	assert.Equal(t, `reason #1 "quoted" \done`, got[0].Refuse)
+
+	assert.Equal(t, "bob", got[1].Name)
+	assert.Equal(t, "bare-secret-token", got[1].Password)
+	assert.Equal(t, []string{"10.9.0.3", "fd09::3"}, got[1].IPs)
+	assert.Equal(t, `trailing-slash\`, got[1].Refuse)
 }
 
 func FuzzParsePeersTOML(f *testing.F) {
