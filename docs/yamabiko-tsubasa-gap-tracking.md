@@ -20,10 +20,10 @@
 
 ### 后续 Backlog（P2）
 
-| 状态 | 优先级 | Issue | 覆盖编号 | 涉及范围 | 主题 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `[ ]` | `p2` | [#29](https://github.com/shiyang1026/TsubasaX/issues/29) | P2-1、P2-2、P2-3 | `core/`、`desktop/`、`apple/` | 扩展生态与高阶体验：iOS 小组件与控制中心、受控局域网设备密钥与多语言国际化 |
-| `[ ]` | `p2` | [#30](https://github.com/shiyang1026/TsubasaX/issues/30) | P2-4、P2-5、P2-6 | `core/`、`desktop/`、`apple/` | 扩展连接与链路可观测性：按进程聚合视图、FakeTCP 驱动引导与本地指标端点 |
+| 状态 | 优先级 | Issue | 覆盖编号 | 涉及范围 | 主题 | 验证现状 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `[x]` | `p2` | [#29](https://github.com/shiyang1026/TsubasaX/issues/29) | P2-1、P2-2、P2-3 | `core/`、`pkg/logging/`、`desktop/`、`apple/`、`android/` | 扩展生态与高阶体验：受控局域网设备密钥（`txlan_` 与私网源 IP 保护）、中/英/日三语国际化、iOS AppIntents 与 Widget 共享快照 | 核心与多端本地验证及静态审计通过；待平台 CI Runner 终验 |
+| `[x]` | `p2` | [#30](https://github.com/shiyang1026/TsubasaX/issues/30) | P2-4、P2-5、P2-6 | `core/`、`desktop/`、`apple/`、`android/` | 扩展连接与链路可观测性：四端按进程聚合与桌面悬停冻结、Windows FakeTCP WinDivert 驱动引导、2 分钟链路评分卡与受鉴权 `/metrics` 端点 | 核心、真实 `tsubasax-core` 联调及多端本地验证通过；待平台 CI Runner 终验 |
 
 ---
 
@@ -210,3 +210,60 @@
 2. **一期后半段（P1：#25 → #26 → #27 → #28）**：按契约依赖顺序依次推进 #25（高级协议调优面板与 DNS 规则试算）、#26（macOS/iOS 离线测速、自定义远程规则集、桌面端自定义策略组）、#27（跨端配置导入导出、二维码分享与 `Subscription-Userinfo`）、#28（Windows 自动更新与 Winget / Homebrew Cask 分发）。
 3. **后续 Backlog（P2：#29、#30）**：一期验收收口后按需从 GitHub Issues 排期推进。
 4. **进度同步规范**：新会话每完成一项 Issue 或子任务，同步勾选本文档第 0 节对应状态并更新工作区持久化副本 [yamabiko-tsubasa-gap-tracking.md](file:///c:/Users/shiyang/Desktop/WorkSpace/Sia/TsubasaX/docs/yamabiko-tsubasa-gap-tracking.md)。
+
+---
+
+## 6. `tsubasa v313.05` Stage 1 协议同步与后续演进
+
+### 6.1 基线升级
+
+- 上游依赖 `AFK-in-RL/tsubasa` 已从 `v1.312.25` 升级至 `v313.05`（commit `14fe23b6c9`，`core/go.mod` 精确版本 `v1.313.6-0.20261227080004-14fe23b6c97e`，同步覆盖 `deploy/docker/Dockerfile`），包含流式内联 FEC、浏览器握手模拟以及 Linux 非特权 UDP 接收缓冲与单核读路径修复。
+
+### 6.2 Stage 1 已完成对齐项（P0 / P1）
+
+| 范围 | 对齐内容 | 状态 |
+| :--- | :--- | :--- |
+| **Go Core (`core/`)** | 接入 `hello`（`""` / `"browser"`）URI 解析、校验、序列化及共享 `relay.Hellos` 接线；将 `obfs_prefix` 默认值调整为 `""`（UDP 无前缀、FakeTCP 自动附加 TLS 头），`obfs=tls` 解析为 `obfs=true, obfs_prefix=""`；核查空闲休眠与 iOS 低内存策略、订阅与 URI 错误脱敏及 `look`/`sni` 占位目标。 | 已完成实现，待终验 |
+| **服务端与部署 (`server/`、`deploy/`)** | `DefaultObfsPrefix` 调整为 `""`，`RenderServerTOML` 显式输出 `firewall = false` 且仅在显式配置时输出 `obfs-prefix`；`look` 节点分享链接输出 `hello=browser`；`tsubasax-node doctor` 新增 FakeTCP 监听端口外部占用检测与 Linux `/proc/sys/net/core/rmem_max` 缓冲建议；同步 Docker 构建版本与主机调优说明。 | 已完成实现，待终验 |
+| **Apple 客户端 (`apple/`)** | 同步 `hello` 字段、`obfsPrefix` 自动默认语义与 `obfs=tls` 解析契约；macOS/iOS 节点编辑器支持自动/`none`/`tls` 混淆前缀选择与 UDP 手动指定 `tls` 提示，高级协议面板补充传统 FEC/HARQ 仅适用于 `<= v312` 服务端说明；完成占位目标与导入错误脱敏审计。 | 已完成实现，待终验 |
+| **Windows / Android 客户端 (`desktop/`、`android/`)** | 同步 `hello` 字段、`obfs_prefix` 自动默认及 URI 编解码契约；节点编辑器提供自动/`none`/`tls` 混淆前缀选择与 UDP 手动指定 `tls` 警告、握手模拟 `hello` 选择以及传统 FEC/HARQ 参数的 `<= v312` 版本适用说明；加固 `fetch_subscription` 与 URI/订阅导入错误脱敏并完成占位目标审计。 | 已完成实现，待终验 |
+
+### 6.3 第二阶段 Mesh 自组网（M2.1–M2.4）交付状态
+
+已围绕 [RFC-0001（#31）](rfcs/0001-mesh-self-networking.md) 按四个垂直里程碑推进 `tsubasa v313` 无中心 Mesh 自组网能力落地：
+
+| 里程碑 | Issue | 涉及范围 | 交付内容与现状 |
+| :--- | :--- | :--- | :--- |
+| **M2.1** | [#32](https://github.com/shiyang1026/TsubasaX/issues/32) | `core/`、`pkg/logging/` | 完成 `tsubasa-mesh` Endpoint（桌面端含 `FlowOutbound` 入站回注 Provider 模式、移动端强制 Consumer 模式）、`.internal` 私有 `mesh-dns`、`tsubasa-mesh-exit` 出站、9 个 `/tsubasax/mesh/*` 控制端点、中立 `InvokeControlRoute` 进程内通道、纯 Mesh 启动及凭据脱敏；已完成评审签收。 |
+| **M2.2** | [#33](https://github.com/shiyang1026/TsubasaX/issues/33) | `server/`、`deploy/` | 完成 `MeshDir`/`MeshOut` 配置与 `server.toml` 渲染、systemd `ReadWritePaths` 精确写路径隔离、`tsubasax-node mesh` 薄封装子命令与 `doctor` 检查；已完成评审签收。 |
+| **M2.3** | [#34](https://github.com/shiyang1026/TsubasaX/issues/34) | `apple/Apps/macOS/`、`desktop/` | Windows（`gpui-kit`）与 macOS（SwiftUI）补齐 `AppMeshInput` SSOT、`/tsubasax/mesh/*` 全部控制调用、纯 Mesh 启动与首页「仅组网（直连上网）」状态表达、凭据脱敏与诊断包排除 `mesh/`、以及单层「设备」视图（出站出口与本机服务共享分区隔离、无服务器穿透开关、一次性 Owner 密钥提示、24 小时临时分享二维码与吊销）；Windows 核心与 Go SSOT 联调已通过，UI 待 Windows Runner 终验。 |
+| **M2.4** | [#35](https://github.com/shiyang1026/TsubasaX/issues/35) | `apple/Apps/iOS/`、`android/` | Android（Material 3 Compose）与 iOS（SwiftUI）同步 `AppMeshInput`（强制 Consumer 模式 `expose_local_ports = false`）、经 `InvokeControlRoute` 对接 `/tsubasax/mesh/*`、纯 Mesh 启动与「仅组网（直连上网）」表达、凭据脱敏与诊断包隔离，以及单层「设备」列表、二级详情、扫码加入与 24 小时临时分享二维码；待对应平台 CI Runner 与真机终验。 |
+
+### 6.4 细颗粒度缺口补齐与全量演进交付汇总（#29、#30、#37–#40）
+
+| Issue | 主题 | 范围 | 状态与验证汇总 |
+| :--- | :--- | :--- | :--- |
+| [#37](https://github.com/shiyang1026/TsubasaX/issues/37) | 协议与 Mesh 细颗粒度缺口补齐（G-1 四端 Mesh 出口中转 `via_node` 选路、G-2 Desktop Provider 本机服务发现 `Things`、G-3 `relay.Hellos` 落盘持久化、G-4 `ip=` / `no_tail_repair` / `autotune` 全栈对齐与关键业务节点结构化脱敏日志） | `core/`、`server/`、`apple/`、`desktop/`、`android/` | 已完成实现、独立评审签收与本地全链路验证 |
+| [#38](https://github.com/shiyang1026/TsubasaX/issues/38) | Linux 服务端网络防护与观测特性（G-5 防陌生包 UDP Flood 限速与单端口空口兜底、G-6 OpenNAT 与 `doctor` 特性检查、G-7 `/v1/flows` 与 `/v1/map` 观测命令及结构化脱敏日志） | `server/`、`deploy/` | 已完成实现、独立评审签收与本地全链路验证 |
+| [#40](https://github.com/shiyang1026/TsubasaX/issues/40) | 节点切换 Make-Before-Break 无感热切（`POST /tsubasax/selector/switch` 预检、失败保留原连接与强制切换确认、404 兼容回退）与首启多节点竞速选优 | `core/`、`apple/`、`desktop/`、`android/` | 已完成实现、独立评审签收与本地全链路验证 |
+| [#30](https://github.com/shiyang1026/TsubasaX/issues/30) | 可观测性与体验增强（受鉴权 Prometheus `/metrics` 端点、周期性 2 分钟链路评分卡 Scorecard、四端连接按进程/应用分组聚合与桌面端悬停冻结重排、Windows FakeTCP WinDivert 驱动检测与引导） | `core/`、`apple/`、`desktop/`、`android/` | 已完成实现、独立评审签收与本地全链路验证 |
+| [#39](https://github.com/shiyang1026/TsubasaX/issues/39) | Mesh 二期：跨机远程运维（默认关闭 `allow_remote_manage` 纵深防御、`relay.Mesh.Keeper` 安全只读/切换子集、60 秒失联自动回滚事务、`/tsubasax/mesh/remote/{name}/*` 控制代理、服务端 `ProtectSystem=strict` 边界检查与四端「远程查看」界面） | `core/`、`server/`、`deploy/`、`apple/`、`desktop/`、`android/` | 已完成实现与本地联调验证，待评审收口 |
+| [#29](https://github.com/shiyang1026/TsubasaX/issues/29) | 高阶生态与体验：受控局域网设备密钥（`[socks-keys]`、`txlan_` 256-bit 密钥与脱敏、私有网段源 IP 保护、二维码分发与吊销）、四端中/英/日三语国际化以及 iOS AppIntents 快捷指令与 Widget 共享快照 | `core/`、`pkg/logging/`、`apple/`、`desktop/`、`android/` | 已完成实现与本地联调验证，待评审收口 |
+
+> 平台 CI Runner 复验边界说明（macOS 主机受限项）：
+> - Linux 内核 `nft -c -f` 与 `nf_tables`/`nft_socket` 实机特性加载交由 Linux Runner 复验；
+> - Apple `make apple/test`（`XCTest.framework`）与 iOS target 构建交由安装完整 Xcode 的 macOS Runner 复验；
+> - Windows `#[cfg(target_os = "windows")]` 专属 UI 模块（`desktop/crates/tsubasax-windows-ui/src/ui/` 与 `src/platform_win.rs`）交由 Windows Runner 编译验收；
+> - Android Gradle（`spotlessCheck`、`detekt`、`testDebugUnitTest` 及 APK 构建）交由配置 JDK 21 与 Android SDK 的 Android Runner 验收。
+
+### 6.5 全仓性能、复杂度与对齐深度加固记录
+
+在全量交付后，项目开展了源码级时空复杂度审计（含 iOS 50 MiB Jetsam 边界与标准库/成熟依赖复用评估）及上游特性对齐巡查，并针对全部 P0/P1 与高价值 P2 项完成收敛修复：
+
+| 范围 | 核心加固项 | 复杂度 / 行为改进 |
+| :--- | :--- | :--- |
+| **`core/` & `pkg/logging/`** | Desktop Provider 监听端口索引缓存 + `singleflight`；共享有界 `datagramPacketConn`（低内存流上限与超时收紧）；`runtime/metrics` 无 STW 替换 `ReadMemStats`；`RedactURI` 单遍零分配 ASCII 扫描；`MeshEndpoint` `.internal` 快路径、`netipx.IPSet` $O(\log P)$ 查找与 `sync.Pool` 缓冲；`Selector.RaceStartup` 立即应用胜者并清理非胜出者；上游 `tsubasa` 同步 PR #60；远端 `/status` 补充 `mode`/`selected_default` 与 `lan_no_key_cidrs` fail-fast 校验 | 消除每连接 `lsof` 风暴与无界 UDP 流增长；热路径零分配且消除 STW 停顿 |
+| **`server/` & `deploy/`** | `appendFakeTCPPortDoctorCheck` 合并为单次 `ss` 范围查询；`redactKeyFlagValues` 无命中零分配早退；Docker 镜像同步上游 PR #60 版本 | 端口段检查由 $O(P)$ 次子进程收敛为 $O(1)$ |
+| **`apple/`** | 消除 `Dictionary(uniqueKeysWithValues:)` 重复 ID 崩溃隐患；macOS `MacConnectionsStore` 单次缓存分组与 $O(1)$ 子连接查表；UTF-8 零分配脱敏、`getifaddrs` 缓存与字符串切片替代 `NSURL`；macOS/iOS 三语本地化全场景接入与远端服务端 `/v1/{users,flows}` 回退 | 消除主线程每秒 $(2+E) \cdot O(N \log N)$ 重算，三语实时生效 |
+| **`desktop/`** | `connections_group.rs` 接收 `&[&ActiveConnection]` 并全面改用 `HashMap` + 借用 `Cow` 键；`ui/connections.rs` 仅在按应用模式聚合、以 `HashMap` $O(1)$ 渲染展开子行且消除每行 `ActiveConnection` 深拷贝；`tsubasax-logging` 零分配 `Cow` 脱敏与 `&'static str` 字段收集；`profile_gen.rs` 对齐 `lan_no_key_cidrs` fail-fast；远端查看支持 `/v1/{users,flows}` 服务端回退与版本/默认出口展示；核心页面接入中/英/日三语 | 连接页消除 $O(N^2)$ 线性查找与每帧深拷贝；脱敏热路径无命中零分配 |
+| **`android/`** | `MeshCredentialRedactor` 改用零分配 `indexOf(..., ignoreCase = true)`；`ConnectionsTab` 展开子连接打平至 `LazyColumn` 独立 `items(...)` 并消除排序/搜索中的 `lowercase()` 分配；核心页面高频中文迁入三语 `strings.xml`；远端查看兼容 `/v1/{users,flows}` 服务端回退 | 消除千级连接展开卡顿与 $O(N \log N)$ 字符串分配，三语核心界面全面生效 |
