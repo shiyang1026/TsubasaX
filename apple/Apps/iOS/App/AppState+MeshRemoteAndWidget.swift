@@ -141,14 +141,16 @@ extension AppState {
     }
 
     func syncWidgetSnapshot() {
+        let uploadRate = UInt64(max(0, telemetry.latestTrafficSample?.uploadBytesPerSec ?? 0))
+        let downloadRate = UInt64(max(0, telemetry.latestTrafficSample?.downloadBytesPerSec ?? 0))
         let snapshot = WidgetStatusSnapshot(
             state: lifecycleState,
             outboundMode: config.settings.outboundMode,
             selectedNode: selectedDefaultMember,
             isMeshOnly: config.isMeshOnlyMode,
-            activeConnections: telemetry.statusSnapshot?.activeConnections ?? 0,
-            uploadRateBytesPerSec: telemetry.uploadRateBytesPerSec,
-            downloadRateBytesPerSec: telemetry.downloadRateBytesPerSec,
+            activeConnections: telemetry.coreStatus.activeConnections,
+            uploadRateBytesPerSec: uploadRate,
+            downloadRateBytesPerSec: downloadRate,
             updatedAt: Date()
         )
         do {
