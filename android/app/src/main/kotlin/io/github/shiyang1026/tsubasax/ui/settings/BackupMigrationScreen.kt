@@ -33,7 +33,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.ui.components.SectionCard
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
 import io.github.shiyang1026.tsubasax.ui.viewmodel.MainUiState
@@ -60,18 +62,7 @@ fun BackupMigrationScreen(
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
             if (uri != null) {
                 scope.launch {
-                    actions
-                        .exportBackupJson(pendingExportIncludeCreds)
-                        .onSuccess { json ->
-                            val writeRes = writeUtf8ToUri(context, uri, json)
-                            if (writeRes.isSuccess) {
-                                onShowMessage("配置备份已导出")
-                            } else {
-                                onShowMessage("写入文件失败: ${writeRes.exceptionOrNull()?.message ?: "IO 错误"}")
-                            }
-                        }.onFailure { err ->
-                            onShowMessage("生成备份失败: ${err.message ?: "核心未就绪"}")
-                        }
+                    handleBackupExport(context, uri, pendingExportIncludeCreds, actions, onShowMessage)
                 }
             }
         }
@@ -79,22 +70,20 @@ fun BackupMigrationScreen(
     val importLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
-                scope.launch {
-                    val readRes = readUtf8FromUri(context, uri)
-                    readRes
-                        .onSuccess { json -> actions.validateBackupImportJson(json) }
-                        .onFailure { err -> onShowMessage("读取备份文件失败: ${err.message ?: "IO 错误"}") }
-                }
+                scope.launch { handleBackupImport(context, uri, actions, onShowMessage) }
             }
         }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("配置备份与迁移") },
+                title = { Text(stringResource(R.string.backup_title)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回设置")
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.action_back_settings),
+                        )
                     }
                 },
             )
@@ -136,9 +125,9 @@ private fun BackupMigrationBody(
         verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md),
     ) {
         item(key = "export_card") {
-            SectionCard(title = "导出配置备份") {
+            SectionCard(title = stringResource(R.string.backup_export_card)) {
                 Text(
-                    text = "脱敏模式会移除所有节点密码、PSK 与订阅鉴权参数，适合分享排查；含凭据模式适合个人跨设备迁移，请妥善保管文件。",
+                    text = stringResource(R.string.backup_export_desc),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -147,23 +136,23 @@ private fun BackupMigrationBody(
                     horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
                 ) {
                     Button(modifier = Modifier.weight(1f), onClick = onExportRedacted) {
-                        Text("导出脱敏备份")
+                        Text(stringResource(R.string.backup_export_redacted))
                     }
                     OutlinedButton(modifier = Modifier.weight(1f), onClick = onExportFull) {
-                        Text("含凭据导出")
+                        Text(stringResource(R.string.backup_export_full))
                     }
                 }
             }
         }
         item(key = "import_card") {
-            SectionCard(title = "导入配置备份") {
+            SectionCard(title = stringResource(R.string.backup_import_card)) {
                 Text(
-                    text = "导入前将调用 Go Core 校验 Schema 版本与兼容性，并向你展示节点、订阅、规则统计及警告项，确认后覆盖当前配置。",
+                    text = stringResource(R.string.backup_import_desc),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Button(modifier = Modifier.fillMaxWidth(), onClick = onImportFile) {
-                    Text("选择 JSON 备份文件")
+                    Text(stringResource(R.string.backup_choose_file))
                 }
             }
         }
@@ -181,31 +170,47 @@ private fun BackupValidationConfirmDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("确认恢复配置备份") },
+        title = { Text(stringResource(R.string.backup_confirm_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs)) {
                 Text(
-                    text = "备份摘要（Schema v${validation.schemaVersion}）",
+                    text = stringResource(R.string.backup_summary_schema, validation.schemaVersion),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Text("手动节点：${summary.manualNodeCount}（缺少凭据 ${summary.nodesMissingCredentials}）")
-                Text("订阅数量：${summary.subscriptionCount}（已脱敏 ${summary.subscriptionsRedacted}）")
-                val extraCounts =
-                    "自定义规则：${summary.userRuleCount} · " +
-                        "策略组：${summary.customGroupCount} · " +
-                        "规则集：${summary.customRuleSetCount}"
-                Text(extraCounts)
+                Text(
+                    stringResource(
+                        R.string.backup_summary_nodes,
+                        summary.manualNodeCount,
+                        summary.nodesMissingCredentials,
+                    ),
+                )
+                Text(
+                    stringResource(
+                        R.string.backup_summary_subs,
+                        summary.subscriptionCount,
+                        summary.subscriptionsRedacted,
+                    ),
+                )
+                Text(
+                    stringResource(
+                        R.string.backup_summary_extra,
+                        summary.userRuleCount,
+                        summary.customGroupCount,
+                        summary.customRuleSetCount,
+                    ),
+                )
                 if (validation.migrated) {
                     Text(
-                        text = "已从 Schema v${validation.originalSchemaVersion} 自动迁移。",
+                        text = stringResource(R.string.backup_migrated_notice, validation.originalSchemaVersion),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
                 if (validation.warnings.isNotEmpty()) {
+                    val bullets = validation.warnings.joinToString("\n") { "- $it" }
                     Text(
-                        text = "警告：\n" + validation.warnings.joinToString("\n") { "- $it" },
+                        text = stringResource(R.string.backup_warnings_header, bullets),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -213,16 +218,49 @@ private fun BackupValidationConfirmDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) {
-                Text("确认覆盖导入")
-            }
+            TextButton(onClick = onConfirm) { Text(stringResource(R.string.backup_confirm_overwrite)) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
-            }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
         },
     )
+}
+
+private suspend fun handleBackupExport(
+    context: Context,
+    uri: Uri,
+    includeCredentials: Boolean,
+    actions: ObservabilityAndSettingsActions,
+    onShowMessage: (String) -> Unit,
+) {
+    actions
+        .exportBackupJson(includeCredentials)
+        .onSuccess { json ->
+            val writeRes = writeUtf8ToUri(context, uri, json)
+            if (writeRes.isSuccess) {
+                onShowMessage(context.getString(R.string.backup_exported_msg))
+            } else {
+                val detail = writeRes.exceptionOrNull()?.message ?: context.getString(R.string.backup_io_error)
+                onShowMessage(context.getString(R.string.backup_write_failed, detail))
+            }
+        }.onFailure { err ->
+            val detail = err.message ?: context.getString(R.string.nodes_core_not_ready)
+            onShowMessage(context.getString(R.string.backup_generate_failed, detail))
+        }
+}
+
+private suspend fun handleBackupImport(
+    context: Context,
+    uri: Uri,
+    actions: ObservabilityAndSettingsActions,
+    onShowMessage: (String) -> Unit,
+) {
+    readUtf8FromUri(context, uri)
+        .onSuccess { json -> actions.validateBackupImportJson(json) }
+        .onFailure { err ->
+            val detail = err.message ?: context.getString(R.string.backup_io_error)
+            onShowMessage(context.getString(R.string.backup_read_failed, detail))
+        }
 }
 
 private suspend fun writeUtf8ToUri(

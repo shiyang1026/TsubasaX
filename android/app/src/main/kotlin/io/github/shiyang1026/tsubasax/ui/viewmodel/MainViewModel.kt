@@ -9,6 +9,7 @@ import io.github.shiyang1026.tsubasax.data.storage.SecureConfigStore
 import io.github.shiyang1026.tsubasax.logging.TsubasaXLogEntry
 import io.github.shiyang1026.tsubasax.logging.TsubasaXLogRingBuffer
 import io.github.shiyang1026.tsubasax.model.AppConfig
+import io.github.shiyang1026.tsubasax.model.AppLanguagePreference
 import io.github.shiyang1026.tsubasax.model.ThemeMode
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.vpn.VpnLifecycleState
@@ -38,10 +39,14 @@ class MainViewModel(
 
     private val speedHistoryBuffer = SpeedHistoryBuffer()
     private val actionGuard = ConnectionActionGuard(clockMillis = clockMillis)
+    private val telemetryDecodeMonitor = TelemetryDecodeMonitor()
     private var pollingJob: Job? = null
 
     @Volatile
     private var logsTabVisible: Boolean = false
+
+    @Volatile
+    private var machinesTabVisible: Boolean = false
 
     private val actionHost: ViewModelActionHost =
         object : ViewModelActionHost {
@@ -82,6 +87,14 @@ class MainViewModel(
             ioDispatcher = ioDispatcher,
         )
 
+    val meshActions: MeshActions =
+        MeshActions(
+            scope = viewModelScope,
+            vpnBridge = vpnBridge,
+            host = actionHost,
+            ioDispatcher = ioDispatcher,
+        )
+
     init {
         vpnBridge.tunnel.bind()
         observeConfig()
@@ -118,6 +131,13 @@ class MainViewModel(
         }
     }
 
+    fun setMachinesTabVisible(visible: Boolean) {
+        machinesTabVisible = visible
+        if (visible && _uiState.value.runtimeStatus.isConnected) {
+            meshActions.refreshStatus(silent = false)
+        }
+    }
+
     fun requestStartOrStop(
         isVpnPrepared: Boolean,
         onNeedVpnPermission: () -> Unit,
@@ -129,9 +149,9 @@ class MainViewModel(
             stopActiveVpn()
             return
         }
-        if (!current.hasActiveNodes) {
+        if (!current.canStartTunnel) {
             actionGuard.release()
-            showMessage("请先在节点页添加至少一个节点")
+            showMessage("请先在节点页添加节点，或在设备页开启组网")
             return
         }
         if (!isVpnPrepared) {
@@ -190,6 +210,13 @@ class MainViewModel(
     ) {
         viewModelScope.launch {
             mutateConfig(false) { cfg -> cfg.copy(themeMode = themeMode, dynamicColor = dynamicColor) }
+        }
+    }
+
+    fun updateAppLanguage(language: String) {
+        val normalized = AppLanguagePreference.normalize(language)
+        viewModelScope.launch {
+            mutateConfig(false) { cfg -> cfg.copy(appLanguage = normalized) }
         }
     }
 
@@ -268,6 +295,10 @@ class MainViewModel(
                         speedHistory = if (status.isConnected) cur.speedHistory else emptyList(),
                         currentUploadBps = if (status.isConnected) cur.currentUploadBps else 0L,
                         currentDownloadBps = if (status.isConnected) cur.currentDownloadBps else 0L,
+                        meshStatus = if (status.isConnected) cur.meshStatus else null,
+                        nodeThingsByName = if (status.isConnected) cur.nodeThingsByName else emptyMap(),
+                        remoteMachinesByName = if (status.isConnected) cur.remoteMachinesByName else emptyMap(),
+                        pendingForceSwitch = if (status.isConnected) cur.pendingForceSwitch else null,
                     )
                 }
             }
@@ -302,9 +333,16 @@ class MainViewModel(
             } ?: current.sessionDurationSeconds
 
         val status = vpnBridge.observability.fetchStatusSnapshot().getOrNull()
+        telemetryDecodeMonitor.inspect(status)
         val groups = vpnBridge.observability.fetchGroupsSnapshot().getOrNull()
         val connections = vpnBridge.observability.fetchConnectionsSnapshot().getOrNull()
         val dns = vpnBridge.observability.fetchDnsDecisions().getOrNull()
+        val meshSnap =
+            if (machinesTabVisible && current.config.mesh.enabled) {
+                vpnBridge.mesh.fetchStatus().getOrNull()
+            } else {
+                null
+            }
 
         val sample =
             if (status != null) {
@@ -331,6 +369,7 @@ class MainViewModel(
                 groupsSnapshot = groups ?: state.groupsSnapshot,
                 connectionsSnapshot = connections ?: state.connectionsSnapshot,
                 dnsDecisionsSnapshot = dns ?: state.dnsDecisionsSnapshot,
+                meshStatus = meshSnap ?: state.meshStatus,
                 speedHistory = speedHistoryBuffer.snapshot(),
                 currentUploadBps = sample.uploadBytesPerSec,
                 currentDownloadBps = sample.downloadBytesPerSec,

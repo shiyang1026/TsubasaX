@@ -47,6 +47,13 @@ class ObservabilityAndSettingsActions(
     private val bridge get() = container.vpnBridge
     private val selfPackageName get() = container.appContext.packageName
 
+    val connectionGroups: ConnectionGroupActions =
+        ConnectionGroupActions(
+            scope = scope,
+            observability = container.vpnBridge.observability,
+            host = host,
+        )
+
     fun closeConnection(connectionId: String) {
         scope.launch {
             bridge.observability
@@ -352,7 +359,7 @@ class ObservabilityAndSettingsActions(
         scope.launch {
             bridge.tunnel.stopVpn()
             val cfg = host.currentState().config
-            if (cfg.allActiveNodes().isNotEmpty()) {
+            if (cfg.hasActiveNodesOrMesh()) {
                 bridge.tunnel
                     .startVpn(cfg)
                     .onSuccess { host.showMessage("已重新建立隧道") }

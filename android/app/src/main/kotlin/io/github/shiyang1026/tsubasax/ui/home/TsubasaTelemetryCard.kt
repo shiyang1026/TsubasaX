@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandLess
@@ -28,8 +27,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.HopTelemetry
 import io.github.shiyang1026.tsubasax.model.OutboundTelemetry
 import io.github.shiyang1026.tsubasax.model.PathTelemetry
@@ -52,7 +54,7 @@ fun TsubasaTelemetryCard(
 
     SectionCard(
         modifier = modifier,
-        title = "Tsubasa 协议遥测",
+        title = stringResource(R.string.telemetry_title),
     ) {
         telemetry.outbounds.forEachIndexed { idx, outbound ->
             if (idx > 0) {
@@ -71,7 +73,7 @@ private fun OutboundTelemetryBlock(outbound: OutboundTelemetry) {
         outbound.activeTransport
             .ifBlank { outbound.transport }
             .ifBlank { outbound.channelMode }
-            .uppercase(Locale.US)
+            .uppercase(Locale.ROOT)
 
     Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
         Row(
@@ -81,7 +83,7 @@ private fun OutboundTelemetryBlock(outbound: OutboundTelemetry) {
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = outbound.tag.ifBlank { "默认通道" },
+                    text = outbound.tag.ifBlank { stringResource(R.string.telemetry_default_channel) },
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -94,7 +96,12 @@ private fun OutboundTelemetryBlock(outbound: OutboundTelemetry) {
                 }
             }
             StatusPill(
-                label = if (outbound.fallbackActive) "AnyTLS 回退 ($transportLabel)" else transportLabel,
+                label =
+                    if (outbound.fallbackActive) {
+                        stringResource(R.string.telemetry_fallback_pill, transportLabel)
+                    } else {
+                        transportLabel
+                    },
                 icon = if (outbound.fallbackActive) Icons.Filled.Warning else Icons.Filled.Shield,
                 tint = if (outbound.fallbackActive) palette.warning else palette.connected,
             )
@@ -102,39 +109,59 @@ private fun OutboundTelemetryBlock(outbound: OutboundTelemetry) {
 
         TelemetryMetricGrid(outbound = outbound)
 
-        if (outbound.paths.isNotEmpty() || outbound.hops.isNotEmpty()) {
-            Row(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(TsubasaXRadius.Sm))
-                        .clickable { expanded = !expanded }
-                        .padding(horizontal = TsubasaXSpacing.Sm),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "路径与中继拓扑（${outbound.paths.size} 路 / ${outbound.hops.size} 跳）",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Icon(
-                    imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = if (expanded) "收起路径详情" else "展开路径详情",
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            }
+        if (outbound.scoreAvailable || outbound.scorecard.isNotBlank()) {
+            ScorecardSection(outbound = outbound)
+        }
 
-            AnimatedVisibility(visible = expanded) {
-                Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
-                    if (outbound.paths.isNotEmpty()) {
-                        PathsBreakdownList(paths = outbound.paths)
-                    }
-                    if (outbound.hops.isNotEmpty()) {
-                        HopsBreakdownList(hops = outbound.hops)
-                    }
-                }
+        if (outbound.paths.isNotEmpty() || outbound.hops.isNotEmpty()) {
+            PathsAndHopsExpandableSection(
+                outbound = outbound,
+                expanded = expanded,
+                onToggle = { expanded = !expanded },
+            )
+        }
+    }
+}
+
+@Composable
+private fun PathsAndHopsExpandableSection(
+    outbound: OutboundTelemetry,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(TsubasaXRadius.Sm))
+                .clickable(onClick = onToggle)
+                .padding(horizontal = TsubasaXSpacing.Sm),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = stringResource(R.string.telemetry_paths_hops_toggle, outbound.paths.size, outbound.hops.size),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Icon(
+            imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+            contentDescription =
+                stringResource(
+                    if (expanded) R.string.telemetry_cd_collapse_paths else R.string.telemetry_cd_expand_paths,
+                ),
+            tint = MaterialTheme.colorScheme.primary,
+        )
+    }
+
+    AnimatedVisibility(visible = expanded) {
+        Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
+            if (outbound.paths.isNotEmpty()) {
+                PathsBreakdownList(paths = outbound.paths)
+            }
+            if (outbound.hops.isNotEmpty()) {
+                HopsBreakdownList(hops = outbound.hops)
             }
         }
     }
@@ -143,17 +170,24 @@ private fun OutboundTelemetryBlock(outbound: OutboundTelemetry) {
 @Composable
 private fun TelemetryMetricGrid(outbound: OutboundTelemetry) {
     val weightedLoss = computeWeightedActiveLoss(outbound)
-    val fecSummary =
-        buildString {
-            append(if (outbound.fecEnabled) "FEC 开" else "FEC 关")
-            append(" / ")
-            append(if (outbound.harqEnabled) "HARQ 开" else "HARQ 关")
-            if (outbound.fecEnabled) {
-                append(" (修复 ${outbound.fecRecovered}/${outbound.fecDelivered})")
-            }
+    val fecState = stringResource(if (outbound.fecEnabled) R.string.telemetry_fec_on else R.string.telemetry_fec_off)
+    val harqState =
+        stringResource(if (outbound.harqEnabled) R.string.telemetry_harq_on else R.string.telemetry_harq_off)
+    val fecDetail =
+        if (outbound.fecEnabled) {
+            " (${stringResource(R.string.telemetry_fec_recovered, outbound.fecRecovered, outbound.fecDelivered)})"
+        } else {
+            ""
         }
-    val fallbackSummary =
-        "回退 ${outbound.fallbackCount} 次 · H3降级 ${outbound.http3DowngradeCount}"
+    val fecSummary = "$fecState / $harqState$fecDetail"
+    val metaLine =
+        stringResource(
+            R.string.telemetry_meta_summary,
+            outbound.fallbackCount,
+            outbound.http3DowngradeCount,
+            outbound.openStreams,
+            outbound.maxWire,
+        )
 
     Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
         Row(
@@ -161,18 +195,18 @@ private fun TelemetryMetricGrid(outbound: OutboundTelemetry) {
             horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
         ) {
             MetricTile(
-                label = "活跃丢包率",
+                label = stringResource(R.string.telemetry_metric_loss),
                 value = TrafficFormatter.formatLossPercent(weightedLoss),
                 modifier = Modifier.weight(1f),
             )
             MetricTile(
-                label = "瓶颈带宽",
+                label = stringResource(R.string.telemetry_metric_bw),
                 value = TrafficFormatter.formatMbps(outbound.btlBwMbps),
                 modifier = Modifier.weight(1f),
             )
             MetricTile(
-                label = "往返延迟",
-                value = String.format(Locale.US, "%.0f ms", outbound.rttMs.coerceAtLeast(0.0)),
+                label = stringResource(R.string.telemetry_metric_rtt),
+                value = String.format(Locale.ROOT, "%.0f ms", outbound.rttMs.coerceAtLeast(0.0)),
                 modifier = Modifier.weight(1f),
             )
         }
@@ -181,18 +215,18 @@ private fun TelemetryMetricGrid(outbound: OutboundTelemetry) {
             horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
         ) {
             MetricTile(
-                label = "丢包窗口",
+                label = stringResource(R.string.telemetry_metric_window),
                 value = "${outbound.windowLo} .. ${outbound.windowHi}",
                 modifier = Modifier.weight(1f),
             )
             MetricTile(
-                label = "抗丢包机制",
+                label = stringResource(R.string.telemetry_metric_fec),
                 value = fecSummary,
                 modifier = Modifier.weight(2f),
             )
         }
         Text(
-            text = "$fallbackSummary · 活跃流 ${outbound.openStreams} · MTU上限 ${outbound.maxWire}",
+            text = metaLine,
             style = MaterialTheme.typography.bodySmall.tabularNumbers(),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -232,18 +266,20 @@ private fun PathsBreakdownList(paths: List<PathTelemetry>) {
     val palette = MaterialTheme.tsubasaColors
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = "多路径明细",
+            text = stringResource(R.string.telemetry_paths_title),
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
         )
         paths.forEach { path ->
             val stateLabel =
-                when {
-                    path.dead -> "失效"
-                    path.pressed -> "受压"
-                    path.active -> "活跃"
-                    else -> "待命"
-                }
+                stringResource(
+                    when {
+                        path.dead -> R.string.telemetry_path_dead
+                        path.pressed -> R.string.telemetry_path_pressed
+                        path.active -> R.string.telemetry_path_active
+                        else -> R.string.telemetry_path_standby
+                    },
+                )
             val stateColor =
                 when {
                     path.dead -> palette.danger
@@ -251,6 +287,7 @@ private fun PathsBreakdownList(paths: List<PathTelemetry>) {
                     path.active -> palette.connected
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
+            val rttFormatted = String.format(Locale.ROOT, "%.0f", path.rttMs.coerceAtLeast(0.0))
             Row(
                 modifier =
                     Modifier
@@ -263,17 +300,16 @@ private fun PathsBreakdownList(paths: List<PathTelemetry>) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "路径 #${path.id} · $stateLabel",
+                    text = stringResource(R.string.telemetry_path_label, path.id, stateLabel),
                     style = MaterialTheme.typography.bodySmall,
                     color = stateColor,
                     fontWeight = FontWeight.Medium,
                 )
                 Text(
                     text =
-                        String.format(
-                            Locale.US,
-                            "RTT %.0f ms · 丢包 %s · 收/发 %d/%d",
-                            path.rttMs.coerceAtLeast(0.0),
+                        stringResource(
+                            R.string.telemetry_path_metrics,
+                            rttFormatted,
                             TrafficFormatter.formatLossPercent(path.lossRate),
                             path.received,
                             path.sent,
@@ -290,11 +326,12 @@ private fun PathsBreakdownList(paths: List<PathTelemetry>) {
 private fun HopsBreakdownList(hops: List<HopTelemetry>) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = "中继链拓扑",
+            text = stringResource(R.string.telemetry_hops_title),
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
         )
         hops.forEach { hop ->
+            val minRttFormatted = String.format(Locale.ROOT, "%.0f", hop.minRttMs.coerceAtLeast(0.0))
             Row(
                 modifier =
                     Modifier
@@ -307,16 +344,15 @@ private fun HopsBreakdownList(hops: List<HopTelemetry>) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "第 ${hop.hop} 跳",
+                    text = stringResource(R.string.telemetry_hop_label, hop.hop),
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Medium,
                 )
                 Text(
                     text =
-                        String.format(
-                            Locale.US,
-                            "minRTT %.0f ms · 丢包 %s · %s · 窗口 %d..%d",
-                            hop.minRttMs.coerceAtLeast(0.0),
+                        stringResource(
+                            R.string.telemetry_hop_metrics,
+                            minRttFormatted,
                             TrafficFormatter.formatLossPercent(hop.lossRate),
                             TrafficFormatter.formatMbps(hop.btlBwMbps),
                             hop.windowLo,
@@ -327,6 +363,124 @@ private fun HopsBreakdownList(hops: List<HopTelemetry>) {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ScorecardSection(outbound: OutboundTelemetry) {
+    var scorecardExpanded by rememberSaveable(outbound.tag, "scorecard") { mutableStateOf(false) }
+    val palette = MaterialTheme.tsubasaColors
+    val clampedScore = outbound.scorePoints.coerceIn(0, 100)
+    val scoreColor =
+        when {
+            clampedScore >= 80 -> palette.connected
+            clampedScore >= 60 -> palette.warning
+            else -> palette.danger
+        }
+    val hasRawCard = outbound.scorecard.isNotBlank()
+
+    Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs)) {
+        Row(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .then(
+                        if (hasRawCard) {
+                            Modifier.clickable { scorecardExpanded = !scorecardExpanded }
+                        } else {
+                            Modifier
+                        },
+                    ).padding(horizontal = TsubasaXSpacing.Xs, vertical = TsubasaXSpacing.Xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
+            ) {
+                Text(
+                    text = stringResource(R.string.telemetry_score_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (outbound.scoreAvailable) {
+                    Text(
+                        text = "$clampedScore/100",
+                        style = MaterialTheme.typography.titleSmall.tabularNumbers(),
+                        fontWeight = FontWeight.SemiBold,
+                        color = scoreColor,
+                    )
+                }
+            }
+            if (hasRawCard) {
+                ScorecardExpandToggle(expanded = scorecardExpanded)
+            }
+        }
+
+        if (hasRawCard) {
+            AnimatedVisibility(visible = scorecardExpanded) {
+                ScorecardRawBody(
+                    scorecard = outbound.scorecard.trim(),
+                    updatedAt = outbound.scorecardUpdatedAt,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScorecardExpandToggle(expanded: Boolean) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs),
+    ) {
+        Text(
+            text =
+                stringResource(
+                    if (expanded) R.string.telemetry_score_collapse else R.string.telemetry_score_expand,
+                ),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Icon(
+            imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+            contentDescription =
+                stringResource(
+                    if (expanded) R.string.telemetry_score_cd_collapse else R.string.telemetry_score_cd_expand,
+                ),
+            tint = MaterialTheme.colorScheme.primary,
+        )
+    }
+}
+
+@Composable
+private fun ScorecardRawBody(
+    scorecard: String,
+    updatedAt: String,
+) {
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .background(
+                    MaterialTheme.colorScheme.surfaceContainer,
+                    RoundedCornerShape(TsubasaXRadius.Sm),
+                ).padding(TsubasaXSpacing.Sm),
+        verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs),
+    ) {
+        if (updatedAt.isNotBlank()) {
+            Text(
+                text = stringResource(R.string.telemetry_score_updated, updatedAt),
+                style = MaterialTheme.typography.labelSmall.tabularNumbers(),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Text(
+            text = scorecard,
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            color = MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 

@@ -32,10 +32,14 @@ class SsotSerializationTest {
         assertEquals("hop-secret", nodeObj["via_password"]?.jsonPrimitive?.content)
         assertEquals("ddeeff", nodeObj["via_psk"]?.jsonPrimitive?.content)
         assertEquals("tls", nodeObj["obfs_prefix"]?.jsonPrimitive?.content)
+        assertEquals("browser", nodeObj["hello"]?.jsonPrimitive?.content)
+        assertEquals("10.9.0.5/24,fd09::5/64", nodeObj["ip"]?.jsonPrimitive?.content)
 
         val protoObj = nodeObj["protocol"]!!.jsonObject
         assertEquals(2, protoObj["paths"]?.jsonPrimitive?.int)
         assertEquals(4, protoObj["fec_min_redundancy"]?.jsonPrimitive?.int)
+        assertTrue(protoObj["no_tail_repair"]!!.jsonPrimitive.boolean)
+        assertEquals("30m", protoObj["autotune"]?.jsonPrimitive?.content)
         assertEquals("100M", protoObj["max_rate"]?.jsonPrimitive?.content)
         assertEquals("4194304", protoObj["conn_window"]?.jsonPrimitive?.content)
         assertTrue(protoObj["http3_downgrade"]!!.jsonPrimitive.boolean)
@@ -104,6 +108,7 @@ class SsotSerializationTest {
         assertEquals(0, minimalAppConfig.tunMtu)
         assertEquals(PerAppProxyMode.OFF, minimalAppConfig.perAppProxy.mode)
         assertTrue(minimalAppConfig.dynamicColor)
+        assertEquals(TsubasaConstants.LANGUAGE_SYSTEM, minimalAppConfig.appLanguage)
         assertFalse(minimalAppConfig.onboardingCompleted)
 
         val minimalRulesetSync =
@@ -173,6 +178,47 @@ class SsotSerializationTest {
     }
 
     @Test
+    fun tsubasaParsedNodeMapsHelloAndAutoObfsPrefix() {
+        val raw =
+            """
+            {
+              "name": "JP-Hello",
+              "server": "edge.example.com:443",
+              "password": "secret",
+              "transport": "udp",
+              "obfs": false,
+              "obfs_prefix": "",
+              "sni": "cdn.example.com",
+              "look": "quic",
+              "hello": "browser",
+              "ip": "10.9.0.5/24"
+            }
+            """.trimIndent()
+        val parsed = TsubasaJson.codec.decodeFromString<TsubasaParsedNode>(raw)
+        assertEquals("browser", parsed.hello)
+        assertEquals("10.9.0.5/24", parsed.ip)
+        assertEquals("", parsed.obfsPrefix)
+
+        val input = parsed.toAppNodeInput()
+        assertEquals("browser", input.hello)
+        assertEquals("10.9.0.5/24", input.ip)
+        assertNull(input.obfsPrefix)
+
+        val autoObfsNode =
+            AppNodeInput(
+                name = "JP-AutoObfs",
+                server = "edge2.example.com:443",
+                password = "secret",
+                obfs = true,
+                obfsPrefix = null,
+            )
+        val encoded = TsubasaJson.codec.encodeToString(autoObfsNode)
+        val obj = TsubasaJson.codec.parseToJsonElement(encoded).jsonObject
+        assertTrue(obj["obfs"]!!.jsonPrimitive.boolean)
+        assertNull(obj["obfs_prefix"])
+    }
+
+    @Test
     fun appProfileRequestBuilderPreservesAutoMtuForConservativeMode() {
         val config = AppConfig(conservativeMtu = true)
         val req = AppProfileRequestBuilder.buildProfileRequest(config, ProfileBuildContext("io.pkg"))
@@ -187,6 +233,30 @@ class SsotSerializationTest {
                 .jsonObject
         assertNull(tunObj["mtu"])
         assertTrue(tunObj["conservative_mtu"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun appLanguagePreferenceNormalizesAndSerializesBackwardCompatibly() {
+        assertEquals(TsubasaConstants.LANGUAGE_SYSTEM, AppLanguagePreference.normalize(null))
+        assertEquals(TsubasaConstants.LANGUAGE_SYSTEM, AppLanguagePreference.normalize(""))
+        assertEquals(TsubasaConstants.LANGUAGE_SYSTEM, AppLanguagePreference.normalize("auto"))
+        assertEquals(TsubasaConstants.LANGUAGE_ZH_CN, AppLanguagePreference.normalize("zh_CN"))
+        assertEquals(TsubasaConstants.LANGUAGE_ZH_CN, AppLanguagePreference.normalize("zh-Hans"))
+        assertEquals(TsubasaConstants.LANGUAGE_EN, AppLanguagePreference.normalize("EN-US"))
+        assertEquals(TsubasaConstants.LANGUAGE_JA, AppLanguagePreference.normalize("ja_JP"))
+        assertEquals(TsubasaConstants.LANGUAGE_SYSTEM, AppLanguagePreference.normalize("fr-FR"))
+
+        assertNull(AppLanguagePreference.toBcp47Tag("system"))
+        assertEquals("zh-Hans", AppLanguagePreference.toBcp47Tag("zh-CN"))
+        assertEquals("en", AppLanguagePreference.toBcp47Tag("en"))
+        assertEquals("ja", AppLanguagePreference.toBcp47Tag("ja"))
+
+        val cfg = AppConfig(appLanguage = TsubasaConstants.LANGUAGE_JA)
+        val encoded = TsubasaJson.codec.encodeToString(cfg)
+        val obj = TsubasaJson.codec.parseToJsonElement(encoded).jsonObject
+        assertEquals("ja", obj["app_language"]?.jsonPrimitive?.content)
+        val decoded = TsubasaJson.codec.decodeFromString<AppConfig>(encoded)
+        assertEquals(TsubasaConstants.LANGUAGE_JA, decoded.appLanguage)
     }
 
     private fun buildFullProfileRequest(): AppProfileRequest =
@@ -257,6 +327,8 @@ class SsotSerializationTest {
             sni = "example.com",
             pin = "sha256:0011",
             look = "quic",
+            hello = "browser",
+            ip = "10.9.0.5/24,fd09::5/64",
             also = listOf("203.0.113.2:443"),
             protocol =
                 AppProtocolOptions(
@@ -266,6 +338,8 @@ class SsotSerializationTest {
                     fecMinRedundancy = 4,
                     fecResidualTarget = 0.01,
                     harq = true,
+                    noTailRepair = true,
+                    autotune = "30m",
                     udpOverStream = false,
                     maxRate = "100M",
                     connWindow = 4194304L,

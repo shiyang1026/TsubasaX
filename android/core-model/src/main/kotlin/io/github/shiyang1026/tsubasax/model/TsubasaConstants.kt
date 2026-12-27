@@ -23,6 +23,15 @@ object TsubasaConstants {
     const val OUTBOUND_DIRECT = "direct"
     const val OUTBOUND_BLOCK = "block"
 
+    const val MESH_ENDPOINT_TAG = "mesh"
+    const val MESH_TRANSPORT_UDP = "udp"
+    const val MESH_CONTROL_PREFIX = "/tsubasax/mesh"
+    const val MESH_ONLY_NODE_LABEL = "仅组网"
+    const val MESH_PRIMARY_NETWORK_ID = "primary"
+
+    const val SELECTOR_SWITCH_ROUTE = "/tsubasax/selector/switch"
+    const val DEFAULT_SELECTOR_SWITCH_TIMEOUT_MS = 5000
+
     val RESERVED_OUTBOUND_TAGS: Set<String> =
         setOf(
             OUTBOUND_DIRECT,
@@ -59,6 +68,11 @@ object TsubasaConstants {
     const val BACKUP_EXPORT_MODE_WITH_CREDENTIALS = "with_credentials"
 
     const val APP_CONFIG_SCHEMA_VERSION = 1
+
+    const val LANGUAGE_SYSTEM = "system"
+    const val LANGUAGE_ZH_CN = "zh-CN"
+    const val LANGUAGE_EN = "en"
+    const val LANGUAGE_JA = "ja"
 
     const val LOG_FILE_MAX_BYTES = 10L * 1024 * 1024
     const val LOG_MAX_FILE_COUNT = 5

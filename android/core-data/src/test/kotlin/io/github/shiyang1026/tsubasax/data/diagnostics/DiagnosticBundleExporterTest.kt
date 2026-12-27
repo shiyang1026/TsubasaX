@@ -162,6 +162,50 @@ class DiagnosticBundleExporterTest {
         assertTrue(entries.containsKey("config-summary.json"))
     }
 
+    @Test
+    fun excludesMeshStateDirectoryAndRedactsMeshSecrets() {
+        val logDir = tempFolder.newFolder("diag-mesh-logs")
+        val logStore = RollingFileLogStore(logDir = logDir, maxFileBytes = 64 * 1024L, maxFileCount = 2)
+        logStore.appendRaw(
+            "WARN",
+            "Mesh",
+            "join failed for tsubasa-join:MESH_LOG_JOIN_SECRET owner=tsubasa-owner:MESH_LOG_OWNER_SECRET " +
+                "net=tsubasa-net:SAFE_NET_ID",
+        )
+
+        val exporter = DiagnosticBundleExporter()
+        val outputZip = File(tempFolder.root, "mesh-bundle.zip")
+        exporter.exportBundle(
+            outputFile = outputZip,
+            config = AppConfig(),
+            metadata =
+                DiagnosticMetadata(
+                    exportedAt = "2026-12-27T00:00:00Z",
+                    appVersion = "0.1.0",
+                    androidSdkInt = 36,
+                    deviceModel = "Pixel Test",
+                ),
+            logStore = logStore,
+            extraTextFiles =
+                mapOf(
+                    "mesh/primary/private.key" to "RAW_MESH_PRIVATE_KEY",
+                    "work/MESH/shares/s1/map" to "RAW_MESH_SHARE_MAP",
+                    "notes.txt" to "share tsubasa-share:EXTRA_SHARE_SECRET keep tsubasa-net:SAFE_NET_ID",
+                ),
+        )
+
+        val entries = readAllZipEntries(outputZip)
+        assertFalse(entries.keys.any { it.contains("private.key") || it.contains("map") })
+        assertTrue(entries.containsKey("extra/notes.txt"))
+        val combined = entries.values.joinToString("\n")
+        assertFalse(combined.contains("RAW_MESH_PRIVATE_KEY"))
+        assertFalse(combined.contains("RAW_MESH_SHARE_MAP"))
+        assertFalse(combined.contains("MESH_LOG_JOIN_SECRET"))
+        assertFalse(combined.contains("MESH_LOG_OWNER_SECRET"))
+        assertFalse(combined.contains("EXTRA_SHARE_SECRET"))
+        assertTrue(combined.contains("tsubasa-net:SAFE_NET_ID"))
+    }
+
     private fun readAllZipEntries(file: File): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         ZipFile(file).use { zip ->

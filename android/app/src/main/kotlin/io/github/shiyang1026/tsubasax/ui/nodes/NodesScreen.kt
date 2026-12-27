@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,9 +57,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.AppCustomGroup
 import io.github.shiyang1026.tsubasax.model.AppNodeInput
 import io.github.shiyang1026.tsubasax.model.GroupInfo
@@ -115,24 +119,12 @@ fun NodesScreen(
     var sortByLatency by rememberSaveable { mutableStateOf(false) }
     var dialogs by remember { mutableStateOf(NodesDialogState()) }
     val scope = rememberCoroutineScope()
-
+    val context = LocalContext.current
     Column(modifier = modifier.fillMaxSize()) {
-        SingleChoiceSegmentedButtonRow(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = TsubasaXSpacing.Lg, vertical = TsubasaXSpacing.Sm),
-        ) {
-            listOf("策略组", "节点与订阅").forEachIndexed { idx, label ->
-                SegmentedButton(
-                    selected = selectedSegment == idx,
-                    onClick = { selectedSegment = idx },
-                    shape = SegmentedButtonDefaults.itemShape(index = idx, count = 2),
-                ) {
-                    Text(label)
-                }
-            }
-        }
+        NodesSegmentBar(
+            selectedSegment = selectedSegment,
+            onSelect = { selectedSegment = it },
+        )
 
         if (selectedSegment == 0) {
             PolicyGroupsContent(
@@ -165,7 +157,10 @@ fun NodesScreen(
                         actions
                             .formatNodeShareUri(node)
                             .onSuccess { uri -> dialogs = dialogs.copy(sharingNode = node.name to uri) }
-                            .onFailure { err -> onShowMessage("生成分享链接失败: ${err.message ?: "核心未就绪"}") }
+                            .onFailure { err ->
+                                val detail = err.message ?: context.getString(R.string.nodes_core_not_ready)
+                                onShowMessage(context.getString(R.string.nodes_share_uri_failed, detail))
+                            }
                     }
                 },
             )
@@ -179,6 +174,35 @@ fun NodesScreen(
         onShowMessage = onShowMessage,
         onUpdateDialogs = { dialogs = it },
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NodesSegmentBar(
+    selectedSegment: Int,
+    onSelect: (Int) -> Unit,
+) {
+    val labels =
+        listOf(
+            stringResource(R.string.nodes_seg_groups),
+            stringResource(R.string.nodes_seg_sources),
+        )
+    SingleChoiceSegmentedButtonRow(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = TsubasaXSpacing.Lg, vertical = TsubasaXSpacing.Sm),
+    ) {
+        labels.forEachIndexed { idx, label ->
+            SegmentedButton(
+                selected = selectedSegment == idx,
+                onClick = { onSelect(idx) },
+                shape = SegmentedButtonDefaults.itemShape(index = idx, count = 2),
+            ) {
+                Text(label)
+            }
+        }
+    }
 }
 
 @Composable
@@ -219,12 +243,13 @@ private fun NodesDialogsHost(
             onError = onShowMessage,
         )
     }
+    val shareCopiedMsg = stringResource(R.string.nodes_share_copied)
     dialogs.sharingNode?.let { (name, uri) ->
         QrShareDialog(
             nodeName = name,
             uri = uri,
             onDismiss = { onUpdateDialogs(dialogs.copy(sharingNode = null)) },
-            onCopied = { onShowMessage("已复制节点分享链接") },
+            onCopied = { onShowMessage(shareCopiedMsg) },
         )
     }
     NodesSubAndGroupDialogs(uiState, dialogs, actions, onUpdateDialogs)
@@ -306,8 +331,8 @@ private fun PolicyGroupsContent(
         if (!uiState.hasActiveNodes) {
             item(key = "no_nodes_for_groups") {
                 EmptyStateCard(
-                    title = "暂无可用节点",
-                    description = "请切换至“节点与订阅”分段添加手动节点或订阅，策略组将自动填充候选出口。",
+                    title = stringResource(R.string.nodes_empty_groups_title),
+                    description = stringResource(R.string.nodes_empty_groups_desc),
                 )
             }
         }
@@ -346,7 +371,7 @@ private fun PolicyGroupsToolbar(
             onValueChange = onSearchChange,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            placeholder = { Text("搜索策略组内的节点名称") },
+            placeholder = { Text(stringResource(R.string.nodes_search_hint)) },
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
         )
         Row(
@@ -357,7 +382,7 @@ private fun PolicyGroupsToolbar(
             FilterChip(
                 selected = sortByLatency,
                 onClick = onToggleSort,
-                label = { Text("按延迟排序", maxLines = 1, softWrap = false) },
+                label = { Text(stringResource(R.string.nodes_sort_latency), maxLines = 1, softWrap = false) },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Sort,
@@ -376,14 +401,14 @@ private fun PolicyGroupsToolbar(
                 } else {
                     Icon(Icons.Filled.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
                 }
-                Text(text = " 全部测速", maxLines = 1, softWrap = false)
+                Text(text = " ${stringResource(R.string.nodes_test_all)}", maxLines = 1, softWrap = false)
             }
             OutlinedButton(
                 onClick = onCreateGroup,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                Text(text = " 新建组", maxLines = 1, softWrap = false)
+                Text(text = " ${stringResource(R.string.nodes_create_group)}", maxLines = 1, softWrap = false)
             }
         }
     }
@@ -403,59 +428,30 @@ private fun PolicyGroupCard(
     onDeleteGroup: () -> Unit,
 ) {
     val selectable = isSelectablePolicyGroup(group)
-    val needle = searchQuery.trim().lowercase(Locale.ROOT)
     val members =
-        remember(group.all, delays, needle, sortByLatency) {
-            val filtered =
-                if (needle.isEmpty()) {
-                    group.all
-                } else {
-                    group.all.filter { it.lowercase(Locale.ROOT).contains(needle) }
-                }
-            if (sortByLatency) {
-                filtered.sortedBy { name ->
-                    val ms = delays[name]
-                    if (ms == null || ms <= 0) Int.MAX_VALUE else ms
-                }
-            } else {
-                filtered
-            }
+        remember(group.all, delays, searchQuery, sortByLatency) {
+            filterAndSortGroupMembers(group.all, delays, searchQuery, sortByLatency)
         }
 
     SectionCard(
         title = group.tag,
         trailing = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = groupTypeLabel(group.type),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                IconButton(onClick = onTestGroup, enabled = !isTesting) {
-                    if (isTesting) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Filled.Speed, contentDescription = "测试 ${group.tag} 延迟")
-                    }
-                }
-                if (customDefinition != null) {
-                    IconButton(onClick = onEditGroup) {
-                        Icon(Icons.Filled.Edit, contentDescription = "编辑策略组 ${group.tag}")
-                    }
-                    IconButton(onClick = onDeleteGroup) {
-                        Icon(Icons.Filled.Delete, contentDescription = "删除策略组 ${group.tag}")
-                    }
-                }
-            }
+            PolicyGroupCardTrailing(
+                group = group,
+                isCustom = customDefinition != null,
+                isTesting = isTesting,
+                onTestGroup = onTestGroup,
+                onEditGroup = onEditGroup,
+                onDeleteGroup = onDeleteGroup,
+            )
         },
     ) {
         if (group.now.isNotBlank()) {
             val statusText =
-                if (selectable) {
-                    "当前选中：${group.now}"
-                } else {
-                    "当前选中：${group.now}（自动策略 · 只读）"
-                }
+                stringResource(
+                    if (selectable) R.string.nodes_group_selected else R.string.nodes_group_selected_auto,
+                    group.now,
+                )
             Text(
                 text = statusText,
                 style = MaterialTheme.typography.bodySmall,
@@ -464,7 +460,7 @@ private fun PolicyGroupCard(
         }
         if (members.isEmpty()) {
             Text(
-                text = "没有匹配的候选成员",
+                text = stringResource(R.string.nodes_group_no_matches),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -476,6 +472,71 @@ private fun PolicyGroupCard(
                 selectable = selectable,
                 onSelectMember = onSelectMember,
             )
+        }
+    }
+}
+
+private fun filterAndSortGroupMembers(
+    allMembers: List<String>,
+    delays: Map<String, Int>,
+    searchQuery: String,
+    sortByLatency: Boolean,
+): List<String> {
+    val needle = searchQuery.trim()
+    val filtered =
+        if (needle.isEmpty()) {
+            allMembers
+        } else {
+            allMembers.filter { it.contains(needle, ignoreCase = true) }
+        }
+    return if (sortByLatency) {
+        filtered.sortedBy { name ->
+            val ms = delays[name]
+            if (ms == null || ms <= 0) Int.MAX_VALUE else ms
+        }
+    } else {
+        filtered
+    }
+}
+
+@Composable
+private fun PolicyGroupCardTrailing(
+    group: GroupInfo,
+    isCustom: Boolean,
+    isTesting: Boolean,
+    onTestGroup: () -> Unit,
+    onEditGroup: () -> Unit,
+    onDeleteGroup: () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = groupTypeLabel(group.type),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        IconButton(onClick = onTestGroup, enabled = !isTesting) {
+            if (isTesting) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(
+                    Icons.Filled.Speed,
+                    contentDescription = stringResource(R.string.nodes_cd_test_group, group.tag),
+                )
+            }
+        }
+        if (isCustom) {
+            IconButton(onClick = onEditGroup) {
+                Icon(
+                    Icons.Filled.Edit,
+                    contentDescription = stringResource(R.string.nodes_cd_edit_group, group.tag),
+                )
+            }
+            IconButton(onClick = onDeleteGroup) {
+                Icon(
+                    Icons.Filled.Delete,
+                    contentDescription = stringResource(R.string.nodes_cd_delete_group, group.tag),
+                )
+            }
         }
     }
 }
@@ -586,7 +647,7 @@ private fun NodesAndSubscriptionsContent(
         }
         item(key = "subs_header") {
             Text(
-                text = "订阅列表（${uiState.config.subscriptions.size}）",
+                text = stringResource(R.string.nodes_subs_header, uiState.config.subscriptions.size),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -594,8 +655,8 @@ private fun NodesAndSubscriptionsContent(
         if (uiState.config.subscriptions.isEmpty()) {
             item(key = "subs_empty") {
                 EmptyStateCard(
-                    title = "暂无订阅",
-                    description = "添加远程订阅链接以自动同步节点列表并查看流量配额与到期时间。",
+                    title = stringResource(R.string.nodes_subs_empty_title),
+                    description = stringResource(R.string.nodes_subs_empty_desc),
                 )
             }
         } else {
@@ -609,30 +670,46 @@ private fun NodesAndSubscriptionsContent(
                 )
             }
         }
-        item(key = "manual_nodes_header") {
-            Text(
-                text = "手动节点（${uiState.config.manualNodes.size}）",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
+        manualNodesSectionItems(
+            manualNodes = uiState.config.manualNodes,
+            nodeDelaysMs = uiState.nodeDelaysMs,
+            onShareNode = onShareNode,
+            onEditNode = onEditNode,
+            onDeleteNode = onDeleteNode,
+        )
+    }
+}
+
+private fun LazyListScope.manualNodesSectionItems(
+    manualNodes: List<AppNodeInput>,
+    nodeDelaysMs: Map<String, Int>,
+    onShareNode: (AppNodeInput) -> Unit,
+    onEditNode: (AppNodeInput) -> Unit,
+    onDeleteNode: (String) -> Unit,
+) {
+    item(key = "manual_nodes_header") {
+        Text(
+            text = stringResource(R.string.nodes_manual_header, manualNodes.size),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+    if (manualNodes.isEmpty()) {
+        item(key = "manual_nodes_empty") {
+            EmptyStateCard(
+                title = stringResource(R.string.nodes_manual_empty_title),
+                description = stringResource(R.string.nodes_manual_empty_desc),
             )
         }
-        if (uiState.config.manualNodes.isEmpty()) {
-            item(key = "manual_nodes_empty") {
-                EmptyStateCard(
-                    title = "暂无手动节点",
-                    description = "可点击上方粘贴 tsubasa:// 链接、扫描二维码或手动填写节点信息。",
-                )
-            }
-        } else {
-            items(uiState.config.manualNodes, key = { it.name }) { node ->
-                ManualNodeCard(
-                    node = node,
-                    delayMs = uiState.nodeDelaysMs[node.name],
-                    onShare = { onShareNode(node) },
-                    onEdit = { onEditNode(node) },
-                    onDelete = { onDeleteNode(node.name) },
-                )
-            }
+    } else {
+        items(manualNodes, key = { it.name }) { node ->
+            ManualNodeCard(
+                node = node,
+                delayMs = nodeDelaysMs[node.name],
+                onShare = { onShareNode(node) },
+                onEdit = { onEditNode(node) },
+                onDelete = { onDeleteNode(node.name) },
+            )
         }
     }
 }
@@ -651,19 +728,19 @@ private fun QuickImportActionsRow(
     ) {
         Button(onClick = onOpenBulkImport) {
             Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-            Text(" 粘贴导入")
+            Text(" ${stringResource(R.string.nodes_action_paste)}")
         }
         OutlinedButton(onClick = onOpenQrScanner) {
             Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-            Text(" 扫码导入")
+            Text(" ${stringResource(R.string.nodes_action_scan)}")
         }
         OutlinedButton(onClick = onOpenCreateNode) {
             Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-            Text(" 手动节点")
+            Text(" ${stringResource(R.string.nodes_action_manual)}")
         }
         OutlinedButton(onClick = onOpenCreateSub) {
             Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-            Text(" 新增订阅")
+            Text(" ${stringResource(R.string.nodes_action_add_sub)}")
         }
     }
 }
@@ -684,68 +761,94 @@ private fun SubscriptionCard(
                     if (isRefreshing) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
-                        Icon(Icons.Filled.Refresh, contentDescription = "刷新订阅 ${subscription.name}")
+                        Icon(
+                            Icons.Filled.Refresh,
+                            contentDescription = stringResource(R.string.nodes_cd_refresh_sub, subscription.name),
+                        )
                     }
                 }
                 IconButton(onClick = onEdit) {
-                    Icon(Icons.Filled.Edit, contentDescription = "编辑订阅 ${subscription.name}")
+                    Icon(
+                        Icons.Filled.Edit,
+                        contentDescription = stringResource(R.string.nodes_cd_edit_sub, subscription.name),
+                    )
                 }
                 IconButton(onClick = onDelete) {
-                    Icon(Icons.Filled.Delete, contentDescription = "删除订阅 ${subscription.name}")
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = stringResource(R.string.nodes_cd_delete_sub, subscription.name),
+                    )
                 }
             }
         },
     ) {
+        val stateLabel =
+            stringResource(if (subscription.enabled) R.string.status_enabled else R.string.status_disabled)
         val statusLine =
-            buildString {
-                append(if (subscription.enabled) "已启用" else "已停用")
-                append(" · 节点 ${subscription.nodes.size} 个 · 周期 ")
-                append(cadenceLabel(subscription.cadence))
-            }
+            stringResource(
+                R.string.nodes_sub_status,
+                stateLabel,
+                subscription.nodes.size,
+                cadenceLabel(subscription.cadence),
+            )
         Text(
             text = statusLine,
             style = MaterialTheme.typography.bodySmall.tabularNumbers(),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        subscription.userinfo?.let { info ->
-            val ratio = info.usageRatio?.toFloat()
-            if (ratio != null) {
-                LinearProgressIndicator(
-                    progress = { ratio },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            val usageLine =
-                buildString {
-                    info.usedBytes?.let { append("已用 ${TrafficFormatter.formatBytes(it)}") }
-                    info.totalBytes?.let { append(" / 总量 ${TrafficFormatter.formatBytes(it)}") }
-                    info.expireEpochSeconds?.let { exp ->
-                        if (isNotEmpty()) append(" · ")
-                        append("到期 ${formatEpochDate(exp)}")
-                    }
-                }
-            if (usageLine.isNotEmpty()) {
-                Text(
-                    text = usageLine,
-                    style = MaterialTheme.typography.labelMedium.tabularNumbers(),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
+        SubscriptionUsageSection(subscription = subscription)
         subscription.lastUpdatedAt?.let { updatedAt ->
             Text(
-                text = "最近更新：$updatedAt",
+                text = stringResource(R.string.nodes_sub_updated, updatedAt),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         subscription.lastError?.takeIf { it.isNotBlank() }?.let { err ->
             Text(
-                text = "最近错误：$err",
+                text = stringResource(R.string.nodes_sub_error, err),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.error,
             )
         }
+    }
+}
+
+@Composable
+private fun SubscriptionUsageSection(subscription: SubscriptionProfile) {
+    val info = subscription.userinfo ?: return
+    val ratio = info.usageRatio?.toFloat()
+    if (ratio != null) {
+        LinearProgressIndicator(
+            progress = { ratio },
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+    val usageParts =
+        buildList {
+            val usedText =
+                info.usedBytes?.let {
+                    stringResource(R.string.nodes_sub_used, TrafficFormatter.formatBytes(it))
+                }
+            val totalText =
+                info.totalBytes?.let {
+                    stringResource(R.string.nodes_sub_total, TrafficFormatter.formatBytes(it))
+                }
+            when {
+                usedText != null && totalText != null -> add("$usedText / $totalText")
+                usedText != null -> add(usedText)
+                totalText != null -> add(totalText)
+            }
+            info.expireEpochSeconds?.let { exp ->
+                add(stringResource(R.string.nodes_sub_expire, formatEpochDate(exp)))
+            }
+        }
+    if (usageParts.isNotEmpty()) {
+        Text(
+            text = usageParts.joinToString(" · "),
+            style = MaterialTheme.typography.labelMedium.tabularNumbers(),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -772,7 +875,7 @@ private fun ManualNodeCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${node.server} · ${(node.transport ?: "udp").uppercase(Locale.US)}",
+                    text = "${node.server} · ${(node.transport ?: "udp").uppercase(Locale.ROOT)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -787,13 +890,13 @@ private fun ManualNodeCard(
         ) {
             TextButton(onClick = onShare) {
                 Icon(Icons.Filled.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
-                Text(" 二维码")
+                Text(" ${stringResource(R.string.nodes_action_qr)}")
             }
             TextButton(onClick = onEdit) {
-                Text("编辑")
+                Text(stringResource(R.string.action_edit))
             }
             TextButton(onClick = onDelete) {
-                Text("删除", color = MaterialTheme.colorScheme.error)
+                Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error)
             }
         }
     }
@@ -823,7 +926,6 @@ private fun buildDisplayGroups(uiState: MainUiState): List<GroupInfo> {
             GroupInfo(
                 tag = tag,
                 type = type,
-                displayType = groupTypeLabel(type),
                 now = uiState.config.selectedMembers[tag] ?: members.firstOrNull().orEmpty(),
                 all = members,
             )
@@ -837,7 +939,6 @@ private fun buildDisplayGroups(uiState: MainUiState): List<GroupInfo> {
             GroupInfo(
                 tag = custom.tag,
                 type = custom.type,
-                displayType = groupTypeLabel(custom.type),
                 now = selectedNow,
                 all = custom.outbounds,
             )
@@ -860,25 +961,31 @@ internal fun sortDisplayGroups(
     )
 }
 
+@Composable
 private fun groupTypeLabel(type: String): String =
-    when (type.lowercase(Locale.ROOT)) {
-        "urltest" -> "自动测速"
-        "fallback" -> "故障转移"
-        "loadbalance" -> "负载均衡"
-        else -> "手动选择"
-    }
+    stringResource(
+        when (type.lowercase(Locale.ROOT)) {
+            "urltest" -> R.string.nodes_group_type_urltest
+            "fallback" -> R.string.nodes_group_type_fallback
+            "loadbalance" -> R.string.nodes_group_type_loadbalance
+            else -> R.string.nodes_group_type_selector
+        },
+    )
 
+@Composable
 private fun cadenceLabel(cadence: String): String =
-    when (cadence.lowercase(Locale.ROOT)) {
-        "manual" -> "手动"
-        "weekly" -> "每周"
-        else -> "每日"
-    }
+    stringResource(
+        when (cadence.lowercase(Locale.ROOT)) {
+            "manual" -> R.string.nodes_cadence_manual
+            "weekly" -> R.string.nodes_cadence_weekly
+            else -> R.string.nodes_cadence_daily
+        },
+    )
 
 private fun formatEpochDate(epochSeconds: Long): String =
     try {
         DateTimeFormatter
-            .ofPattern("yyyy-MM-dd", Locale.US)
+            .ofPattern("yyyy-MM-dd", Locale.ROOT)
             .withZone(ZoneId.systemDefault())
             .format(Instant.ofEpochSecond(epochSeconds))
     } catch (_: Exception) {

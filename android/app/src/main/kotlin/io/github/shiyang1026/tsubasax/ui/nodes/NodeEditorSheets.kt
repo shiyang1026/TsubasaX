@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import io.github.shiyang1026.tsubasax.model.AppNodeInput
 import io.github.shiyang1026.tsubasax.model.AppProtocolOptions
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
+import java.util.Locale
 
 private data class NodeFormDraft(
     val name: String = "",
@@ -50,6 +51,8 @@ private data class NodeFormDraft(
     val sni: String = "",
     val pin: String = "",
     val look: String = "",
+    val hello: String = "",
+    val ip: String = "",
     val alsoText: String = "",
 ) {
     fun toNodeInput(
@@ -59,6 +62,23 @@ private data class NodeFormDraft(
         val alsoList = alsoText.split(',').map { it.trim() }.filter { it.isNotEmpty() }
         val passwordChanged = initial?.password.orEmpty().trim() != password.trim()
         val viaChanged = initial?.viaPassword.orEmpty().trim() != viaPassword.trim()
+        val cleanLook = look.trim().lowercase(Locale.ROOT).ifEmpty { null }
+        val normalizedPrefix =
+            if (obfs) {
+                when (obfsPrefix.trim().lowercase(Locale.ROOT)) {
+                    "none" -> "none"
+                    "tls" -> "tls"
+                    else -> null
+                }
+            } else {
+                null
+            }
+        val normalizedHello =
+            if (cleanLook != null && hello.trim().lowercase(Locale.ROOT) == "browser") {
+                "browser"
+            } else {
+                null
+            }
         return AppNodeInput(
             name = name.trim(),
             server = server.trim(),
@@ -69,10 +89,12 @@ private data class NodeFormDraft(
             viaPsk = if (viaChanged) null else initial?.viaPsk,
             transport = transport,
             obfs = obfs,
-            obfsPrefix = obfsPrefix.trim().ifEmpty { null },
+            obfsPrefix = normalizedPrefix,
             sni = sni.trim().ifEmpty { null },
             pin = pin.trim().ifEmpty { null },
-            look = look.trim().ifEmpty { null },
+            look = cleanLook,
+            hello = normalizedHello,
+            ip = ip.trim().ifEmpty { null },
             also = alsoList,
             protocol = protocol,
             enabled = initial?.enabled ?: true,
@@ -89,10 +111,22 @@ private data class NodeFormDraft(
                 viaPassword = initial?.viaPassword.orEmpty(),
                 transport = initial?.transport?.ifBlank { "udp" } ?: "udp",
                 obfs = initial?.obfs ?: false,
-                obfsPrefix = initial?.obfsPrefix.orEmpty(),
+                obfsPrefix =
+                    when (initial?.obfsPrefix?.trim()?.lowercase(Locale.ROOT)) {
+                        "none" -> "none"
+                        "tls" -> "tls"
+                        else -> ""
+                    },
                 sni = initial?.sni.orEmpty(),
                 pin = initial?.pin.orEmpty(),
                 look = initial?.look.orEmpty(),
+                hello =
+                    if (initial?.hello?.trim()?.lowercase(Locale.ROOT) == "browser") {
+                        "browser"
+                    } else {
+                        ""
+                    },
+                ip = initial?.ip.orEmpty(),
                 alsoText = initial?.also?.joinToString(", ").orEmpty(),
             )
     }
@@ -227,13 +261,9 @@ private fun NodeObfsAndTlsFields(
         Text("启用混淆（obfs）", style = MaterialTheme.typography.bodyMedium)
         Switch(checked = draft.obfs, onCheckedChange = { onDraftChange(draft.copy(obfs = it)) })
     }
-    OutlinedTextField(
-        value = draft.obfsPrefix,
-        onValueChange = { onDraftChange(draft.copy(obfsPrefix = it)) },
-        label = { Text("混淆前缀 obfs_prefix（可选）") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
+    if (draft.obfs) {
+        ObfsPrefixSelector(draft = draft, onDraftChange = onDraftChange)
+    }
     OutlinedTextField(
         value = draft.sni,
         onValueChange = { onDraftChange(draft.copy(sni = it)) },
@@ -245,6 +275,14 @@ private fun NodeObfsAndTlsFields(
         value = draft.look,
         onValueChange = { onDraftChange(draft.copy(look = it)) },
         label = { Text("伪装特征 look（可选）") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    HelloModeSelector(draft = draft, onDraftChange = onDraftChange)
+    OutlinedTextField(
+        value = draft.ip,
+        onValueChange = { onDraftChange(draft.copy(ip = it)) },
+        label = { Text("隧道内网段 ip（可选，如 10.9.0.5/24）") },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
@@ -264,6 +302,69 @@ private fun NodeObfsAndTlsFields(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ObfsPrefixSelector(
+    draft: NodeFormDraft,
+    onDraftChange: (NodeFormDraft) -> Unit,
+) {
+    val prefixes = listOf("" to "自动", "none" to "无前缀", "tls" to "TLS")
+    Text("混淆前缀（obfs_prefix）", style = MaterialTheme.typography.labelMedium)
+    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        prefixes.forEachIndexed { idx, (key, label) ->
+            SegmentedButton(
+                selected = draft.obfsPrefix == key,
+                onClick = { onDraftChange(draft.copy(obfsPrefix = key)) },
+                shape = SegmentedButtonDefaults.itemShape(idx, prefixes.size),
+            ) {
+                Text(label)
+            }
+        }
+    }
+    val warnTlsOnUdp = draft.obfsPrefix == "tls" && draft.transport != "faketcp"
+    Text(
+        text =
+            if (warnTlsOnUdp) {
+                "警告：UDP 路径手动指定 tls 前缀会暴露固定 TLS 记录头特征，建议改为自动。"
+            } else {
+                "默认自动：UDP 无前缀，FakeTCP 自动附加 TLS 头。"
+            },
+        style = MaterialTheme.typography.bodySmall,
+        color =
+            if (warnTlsOnUdp) {
+                MaterialTheme.colorScheme.error
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HelloModeSelector(
+    draft: NodeFormDraft,
+    onDraftChange: (NodeFormDraft) -> Unit,
+) {
+    val helloModes = listOf("" to "默认", "browser" to "浏览器 (browser)")
+    Text("握手模拟（hello）", style = MaterialTheme.typography.labelMedium)
+    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        helloModes.forEachIndexed { idx, (key, label) ->
+            SegmentedButton(
+                selected = draft.hello == key,
+                onClick = { onDraftChange(draft.copy(hello = key)) },
+                shape = SegmentedButtonDefaults.itemShape(idx, helloModes.size),
+            ) {
+                Text(label)
+            }
+        }
+    }
+    Text(
+        text = "配合 look 伪装与 v313+ 服务端启用浏览器握手模拟，未启用 look 时自动忽略。",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
 data class ProtocolDraft(
     val paths: String = "",
     val hop: String = "",
@@ -271,6 +372,8 @@ data class ProtocolDraft(
     val fecMinRedundancy: String = "",
     val fecResidualTarget: String = "",
     val harq: Boolean? = null,
+    val noTailRepair: Boolean? = null,
+    val autotune: String = "",
     val udpOverStream: Boolean? = null,
     val maxRate: String = "",
     val connWindow: String = "",
@@ -288,6 +391,8 @@ data class ProtocolDraft(
                 fecMinRedundancy = fecMinRedundancy.trim().toIntOrNull(),
                 fecResidualTarget = fecResidualTarget.trim().toDoubleOrNull(),
                 harq = harq,
+                noTailRepair = noTailRepair,
+                autotune = autotune.trim().ifEmpty { null },
                 udpOverStream = udpOverStream,
                 maxRate = maxRate.trim().ifEmpty { null },
                 connWindow = connWindow.trim().toLongOrNull(),
@@ -311,6 +416,8 @@ data class ProtocolDraft(
                     fecMinRedundancy = opts.fecMinRedundancy?.toString().orEmpty(),
                     fecResidualTarget = opts.fecResidualTarget?.toString().orEmpty(),
                     harq = opts.harq,
+                    noTailRepair = opts.noTailRepair,
+                    autotune = opts.autotune.orEmpty(),
                     udpOverStream = opts.udpOverStream,
                     maxRate = opts.maxRate.orEmpty(),
                     connWindow = opts.connWindow?.toString().orEmpty(),
@@ -343,22 +450,7 @@ fun ProtocolOptionsEditorFields(
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
-        TriStateToggleRow("前向纠错 fec", draft.fec) { onDraftChange(draft.copy(fec = it)) }
-        OutlinedTextField(
-            value = draft.fecMinRedundancy,
-            onValueChange = { onDraftChange(draft.copy(fecMinRedundancy = it)) },
-            label = { Text("FEC 最小冗余 fec_min_redundancy") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = draft.fecResidualTarget,
-            onValueChange = { onDraftChange(draft.copy(fecResidualTarget = it)) },
-            label = { Text("FEC 残余丢包目标 fec_residual_target") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        TriStateToggleRow("混合重传 harq", draft.harq) { onDraftChange(draft.copy(harq = it)) }
+        ProtocolFecAndAutotuneFields(draft = draft, onDraftChange = onDraftChange)
         TriStateToggleRow("UDP over Stream", draft.udpOverStream) {
             onDraftChange(draft.copy(udpOverStream = it))
         }
@@ -395,6 +487,47 @@ fun ProtocolOptionsEditorFields(
         }
         TriStateToggleRow("静默休眠 rests", draft.rests) { onDraftChange(draft.copy(rests = it)) }
     }
+}
+
+@Composable
+private fun ProtocolFecAndAutotuneFields(
+    draft: ProtocolDraft,
+    onDraftChange: (ProtocolDraft) -> Unit,
+) {
+    Text(
+        text =
+            "传统 FEC / HARQ 参数（fec_max_gen、fec_min_redundancy、" +
+                "fec_residual_target、harq）仅适用于 <= v312 服务端；" +
+                "v313+ 自动启用流式内联 FEC。",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    TriStateToggleRow("前向纠错 fec", draft.fec) { onDraftChange(draft.copy(fec = it)) }
+    OutlinedTextField(
+        value = draft.fecMinRedundancy,
+        onValueChange = { onDraftChange(draft.copy(fecMinRedundancy = it)) },
+        label = { Text("FEC 最小冗余 fec_min_redundancy") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = draft.fecResidualTarget,
+        onValueChange = { onDraftChange(draft.copy(fecResidualTarget = it)) },
+        label = { Text("FEC 残余丢包目标 fec_residual_target") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    TriStateToggleRow("混合重传 harq", draft.harq) { onDraftChange(draft.copy(harq = it)) }
+    TriStateToggleRow("禁用尾包修复 no_tail_repair", draft.noTailRepair) {
+        onDraftChange(draft.copy(noTailRepair = it))
+    }
+    OutlinedTextField(
+        value = draft.autotune,
+        onValueChange = { onDraftChange(draft.copy(autotune = it)) },
+        label = { Text("混淆前缀寻优 autotune（如 30m，仅混淆模式生效）") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 @Composable

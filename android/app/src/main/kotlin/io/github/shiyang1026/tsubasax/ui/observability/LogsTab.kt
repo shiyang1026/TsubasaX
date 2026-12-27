@@ -43,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -50,6 +51,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.logging.TsubasaXLogEntry
 import io.github.shiyang1026.tsubasax.model.TrafficFormatter
 import io.github.shiyang1026.tsubasax.ui.components.EmptyStateCard
@@ -104,16 +106,7 @@ fun LogsTab(
                 onExportDiagnostics = {
                     exporting = true
                     scope.launch {
-                        actions
-                            .exportDiagnosticBundle()
-                            .onSuccess { res ->
-                                shareDiagnosticZip(context, res.outputFile)
-                                onShowMessage(
-                                    "已生成脱敏诊断包（${TrafficFormatter.formatBytes(res.sizeBytes)}）",
-                                )
-                            }.onFailure { err ->
-                                onShowMessage("导出诊断包失败: ${err.message ?: "未知错误"}")
-                            }
+                        runDiagnosticsExport(context, actions, onShowMessage)
                         exporting = false
                     }
                 },
@@ -123,8 +116,8 @@ fun LogsTab(
         if (filteredLogs.isEmpty()) {
             item(key = "logs_empty") {
                 EmptyStateCard(
-                    title = "暂无日志记录",
-                    description = "系统运行时将自动记录已脱敏的结构化日志，并限制内存缓存上限为 1000 条。",
+                    title = stringResource(R.string.logs_empty_title),
+                    description = stringResource(R.string.logs_empty_desc),
                 )
             }
         } else {
@@ -153,68 +146,82 @@ private fun LogsToolbar(
             onValueChange = onSearchChange,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            placeholder = { Text("按模块或关键字搜索日志") },
+            placeholder = { Text(stringResource(R.string.logs_search_hint)) },
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            val allLabel = stringResource(R.string.logs_level_all)
             LogLevelFilter.entries.forEach { level ->
                 val isSelected = levelFilter == level
                 CompactLevelChip(
-                    label = level.label,
+                    label = if (level == LogLevelFilter.ALL) allLabel else level.label,
                     selected = isSelected,
                     onClick = { onLevelChange(level) },
                     modifier = Modifier.weight(1f),
                 )
             }
         }
-        val compactPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
+        LogsActionButtonsRow(
+            logsPaused = logsPaused,
+            exporting = exporting,
+            onTogglePause = onTogglePause,
+            onClear = onClear,
+            onExportDiagnostics = onExportDiagnostics,
+        )
+    }
+}
+
+@Composable
+private fun LogsActionButtonsRow(
+    logsPaused: Boolean,
+    exporting: Boolean,
+    onTogglePause: () -> Unit,
+    onClear: () -> Unit,
+    onExportDiagnostics: () -> Unit,
+) {
+    val compactPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
+    ) {
+        OutlinedButton(
+            onClick = onTogglePause,
+            modifier = Modifier.weight(1f),
+            contentPadding = compactPadding,
         ) {
-            OutlinedButton(
-                onClick = onTogglePause,
-                modifier = Modifier.weight(1f),
-                contentPadding = compactPadding,
-            ) {
-                Icon(
-                    imageVector = if (logsPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(if (logsPaused) "继续" else "暂停", maxLines = 1, softWrap = false)
-            }
-            OutlinedButton(
-                onClick = onClear,
-                modifier = Modifier.weight(1f),
-                contentPadding = compactPadding,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.DeleteSweep,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("清空", maxLines = 1, softWrap = false)
-            }
-            OutlinedButton(
-                enabled = !exporting,
-                onClick = onExportDiagnostics,
-                modifier = Modifier.weight(1f),
-                contentPadding = compactPadding,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Share,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("诊断包", maxLines = 1, softWrap = false)
-            }
+            Icon(
+                imageVector = if (logsPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                stringResource(if (logsPaused) R.string.logs_action_resume else R.string.logs_action_pause),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        OutlinedButton(
+            onClick = onClear,
+            modifier = Modifier.weight(1f),
+            contentPadding = compactPadding,
+        ) {
+            Icon(Icons.Filled.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(stringResource(R.string.logs_action_clear), maxLines = 1, softWrap = false)
+        }
+        OutlinedButton(
+            enabled = !exporting,
+            onClick = onExportDiagnostics,
+            modifier = Modifier.weight(1f),
+            contentPadding = compactPadding,
+        ) {
+            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(stringResource(R.string.logs_action_diagnostics), maxLines = 1, softWrap = false)
         }
     }
 }
@@ -273,7 +280,7 @@ private fun CompactLevelChip(
 private fun LogLineCard(entry: TsubasaXLogEntry) {
     val palette = MaterialTheme.tsubasaColors
     val levelColor =
-        when (entry.level.uppercase(Locale.US)) {
+        when (entry.level.uppercase(Locale.ROOT)) {
             "ERROR" -> palette.danger
             "WARN" -> palette.warning
             "DEBUG" -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -342,16 +349,37 @@ internal fun filterLogEntries(
     levelFilter: LogLevelFilter,
     query: String,
 ): List<TsubasaXLogEntry> {
-    val needle = query.trim().lowercase(Locale.ROOT)
+    val needle = query.trim()
     return entries.filter { entry ->
         val levelOk =
             levelFilter == LogLevelFilter.ALL ||
                 entry.level.equals(levelFilter.name, ignoreCase = true)
         if (!levelOk) return@filter false
         if (needle.isEmpty()) return@filter true
-        entry.tag.lowercase(Locale.ROOT).contains(needle) ||
-            entry.message.lowercase(Locale.ROOT).contains(needle)
+        entry.tag.contains(needle, ignoreCase = true) ||
+            entry.message.contains(needle, ignoreCase = true)
     }
+}
+
+private suspend fun runDiagnosticsExport(
+    context: Context,
+    actions: ObservabilityAndSettingsActions,
+    onShowMessage: (String) -> Unit,
+) {
+    actions
+        .exportDiagnosticBundle()
+        .onSuccess { res ->
+            shareDiagnosticZip(context, res.outputFile)
+            onShowMessage(
+                context.getString(
+                    R.string.logs_export_success,
+                    TrafficFormatter.formatBytes(res.sizeBytes),
+                ),
+            )
+        }.onFailure { err ->
+            val detail = err.message ?: context.getString(R.string.logs_unknown_error)
+            onShowMessage(context.getString(R.string.logs_export_failed, detail))
+        }
 }
 
 private fun shareDiagnosticZip(
@@ -364,8 +392,8 @@ private fun shareDiagnosticZip(
         Intent(Intent.ACTION_SEND).apply {
             type = "application/zip"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "TsubasaX 脱敏诊断包")
+            putExtra(Intent.EXTRA_SUBJECT, context.getString(R.string.logs_share_subject))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-    context.startActivity(Intent.createChooser(intent, "导出脱敏诊断包"))
+    context.startActivity(Intent.createChooser(intent, context.getString(R.string.logs_share_chooser)))
 }

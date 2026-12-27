@@ -9,9 +9,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -20,6 +23,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -37,20 +42,31 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
+import io.github.shiyang1026.tsubasax.model.ConnectionGroupSummary
+import io.github.shiyang1026.tsubasax.model.ConnectionGrouper
 import io.github.shiyang1026.tsubasax.model.ConnectionSnapshotItem
 import io.github.shiyang1026.tsubasax.model.TrafficFormatter
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.ui.components.ConfirmActionDialog
 import io.github.shiyang1026.tsubasax.ui.components.EmptyStateCard
-import io.github.shiyang1026.tsubasax.ui.components.SectionCard
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
 import io.github.shiyang1026.tsubasax.ui.theme.tabularNumbers
 import io.github.shiyang1026.tsubasax.ui.viewmodel.ConnectionFilter
 import io.github.shiyang1026.tsubasax.ui.viewmodel.MainUiState
 import io.github.shiyang1026.tsubasax.ui.viewmodel.ObservabilityAndSettingsActions
 import java.util.Locale
+
+private enum class ConnectionsViewMode(
+    val labelRes: Int,
+) {
+    DETAIL(R.string.connections_view_detail),
+    BY_APP(R.string.connections_view_by_app),
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -60,7 +76,10 @@ fun ConnectionsTab(
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(ConnectionFilter.ALL) }
+    var viewMode by rememberSaveable { mutableStateOf(ConnectionsViewMode.DETAIL) }
+    var expandedGroups by remember { mutableStateOf(emptySet<String>()) }
     var selectedConnection by remember { mutableStateOf<ConnectionSnapshotItem?>(null) }
+    var pendingCloseGroup by remember { mutableStateOf<ConnectionGroupSummary?>(null) }
     var quickRuleTargetDomain by remember { mutableStateOf<String?>(null) }
     var showCloseAllConfirm by remember { mutableStateOf(false) }
 
@@ -68,52 +87,45 @@ fun ConnectionsTab(
         remember(uiState.connectionsSnapshot.connections, searchQuery, filter) {
             filterConnections(uiState.connectionsSnapshot.connections, searchQuery, filter)
         }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(TsubasaXSpacing.Lg),
-        verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md),
-    ) {
-        item(key = "conn_controls") {
-            ConnectionsToolbar(
-                searchQuery = searchQuery,
-                filter = filter,
-                hasConnections = uiState.connectionsSnapshot.connections.isNotEmpty(),
-                onSearchChange = { searchQuery = it },
-                onFilterChange = { filter = it },
-                onRequestCloseAll = { showCloseAllConfirm = true },
-            )
-        }
-
-        if (filtered.isEmpty()) {
-            item(key = "conn_empty") {
-                EmptyStateCard(
-                    title = if (uiState.runtimeStatus.isConnected) "暂无匹配的活跃连接" else "隧道未连接",
-                    description =
-                        if (uiState.runtimeStatus.isConnected) {
-                            "当前筛选条件下没有活跃连接。"
-                        } else {
-                            "启动 VPN 隧道后可实时查看所有连接详情、命中规则与流量。"
-                        },
-                )
-            }
-        } else {
-            items(filtered, key = { it.id }) { item ->
-                ConnectionListItem(
-                    item = item,
-                    onClick = { selectedConnection = item },
-                )
+    val grouped =
+        remember(filtered, viewMode) {
+            if (viewMode == ConnectionsViewMode.BY_APP) {
+                ConnectionGrouper.groupConnections(filtered)
+            } else {
+                emptyList()
             }
         }
-    }
+
+    ConnectionsListBody(
+        isConnected = uiState.runtimeStatus.isConnected,
+        hasAnyConnections = uiState.connectionsSnapshot.connections.isNotEmpty(),
+        searchQuery = searchQuery,
+        filter = filter,
+        viewMode = viewMode,
+        filtered = filtered,
+        grouped = grouped,
+        expandedGroups = expandedGroups,
+        onSearchChange = { searchQuery = it },
+        onFilterChange = { filter = it },
+        onViewModeChange = { viewMode = it },
+        onRequestCloseAll = { showCloseAllConfirm = true },
+        onSelectConnection = { selectedConnection = it },
+        onToggleGroupExpanded = { key ->
+            expandedGroups =
+                if (key in expandedGroups) expandedGroups - key else expandedGroups + key
+        },
+        onRequestCloseGroup = { pendingCloseGroup = it },
+    )
 
     ConnectionsDialogsHost(
         selectedConnection = selectedConnection,
+        pendingCloseGroup = pendingCloseGroup,
         quickRuleTargetDomain = quickRuleTargetDomain,
         showCloseAllConfirm = showCloseAllConfirm,
         totalConnections = uiState.connectionsSnapshot.totalCount,
         actions = actions,
         onDismissConnection = { selectedConnection = null },
+        onDismissCloseGroup = { pendingCloseGroup = null },
         onOpenQuickRule = { domain ->
             selectedConnection = null
             quickRuleTargetDomain = domain
@@ -123,15 +135,140 @@ fun ConnectionsTab(
     )
 }
 
+@Composable
+private fun ConnectionsListBody(
+    isConnected: Boolean,
+    hasAnyConnections: Boolean,
+    searchQuery: String,
+    filter: ConnectionFilter,
+    viewMode: ConnectionsViewMode,
+    filtered: List<ConnectionSnapshotItem>,
+    grouped: List<ConnectionGroupSummary>,
+    expandedGroups: Set<String>,
+    onSearchChange: (String) -> Unit,
+    onFilterChange: (ConnectionFilter) -> Unit,
+    onViewModeChange: (ConnectionsViewMode) -> Unit,
+    onRequestCloseAll: () -> Unit,
+    onSelectConnection: (ConnectionSnapshotItem) -> Unit,
+    onToggleGroupExpanded: (String) -> Unit,
+    onRequestCloseGroup: (ConnectionGroupSummary) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = TsubasaXSpacing.Lg),
+    ) {
+        item(key = "conn_controls") {
+            ConnectionsToolbar(
+                searchQuery = searchQuery,
+                filter = filter,
+                viewMode = viewMode,
+                hasConnections = hasAnyConnections,
+                onSearchChange = onSearchChange,
+                onFilterChange = onFilterChange,
+                onViewModeChange = onViewModeChange,
+                onRequestCloseAll = onRequestCloseAll,
+            )
+            HorizontalDivider()
+        }
+
+        if (filtered.isEmpty()) {
+            item(key = "conn_empty") {
+                ConnectionsEmptyPlaceholder(isConnected = isConnected)
+            }
+        } else if (viewMode == ConnectionsViewMode.DETAIL) {
+            items(filtered, key = { it.id }) { item ->
+                ConnectionListItem(
+                    item = item,
+                    onClick = { onSelectConnection(item) },
+                )
+                HorizontalDivider()
+            }
+        } else {
+            groupedConnectionItems(
+                grouped = grouped,
+                expandedGroups = expandedGroups,
+                onToggleGroupExpanded = onToggleGroupExpanded,
+                onRequestCloseGroup = onRequestCloseGroup,
+                onSelectConnection = onSelectConnection,
+            )
+        }
+    }
+}
+
+private fun LazyListScope.groupedConnectionItems(
+    grouped: List<ConnectionGroupSummary>,
+    expandedGroups: Set<String>,
+    onToggleGroupExpanded: (String) -> Unit,
+    onRequestCloseGroup: (ConnectionGroupSummary) -> Unit,
+    onSelectConnection: (ConnectionSnapshotItem) -> Unit,
+) {
+    grouped.forEach { group ->
+        val isExpanded = group.key in expandedGroups
+        item(key = "group:${group.key}", contentType = "connection_group") {
+            ConnectionGroupRow(
+                group = group,
+                expanded = isExpanded,
+                onToggleExpanded = { onToggleGroupExpanded(group.key) },
+                onRequestCloseGroup = { onRequestCloseGroup(group) },
+            )
+            if (!isExpanded) {
+                HorizontalDivider()
+            }
+        }
+        if (isExpanded) {
+            items(
+                items = group.connections,
+                key = { "${group.key}:${it.id}" },
+                contentType = { "connection_group_child" },
+            ) { conn ->
+                HorizontalDivider(modifier = Modifier.padding(start = TsubasaXSpacing.Lg))
+                GroupedConnectionChildRow(
+                    item = conn,
+                    onClick = { onSelectConnection(conn) },
+                )
+            }
+            item(key = "group_end:${group.key}", contentType = "divider") {
+                HorizontalDivider()
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionsEmptyPlaceholder(isConnected: Boolean) {
+    Column(modifier = Modifier.padding(TsubasaXSpacing.Lg)) {
+        EmptyStateCard(
+            title =
+                stringResource(
+                    if (isConnected) {
+                        R.string.connections_empty_connected_title
+                    } else {
+                        R.string.connections_empty_disconnected_title
+                    },
+                ),
+            description =
+                stringResource(
+                    if (isConnected) {
+                        R.string.connections_empty_connected_desc
+                    } else {
+                        R.string.connections_empty_disconnected_desc
+                    },
+                ),
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ConnectionsDialogsHost(
     selectedConnection: ConnectionSnapshotItem?,
+    pendingCloseGroup: ConnectionGroupSummary?,
     quickRuleTargetDomain: String?,
     showCloseAllConfirm: Boolean,
     totalConnections: Int,
     actions: ObservabilityAndSettingsActions,
     onDismissConnection: () -> Unit,
+    onDismissCloseGroup: () -> Unit,
     onOpenQuickRule: (String) -> Unit,
     onDismissQuickRule: () -> Unit,
     onDismissCloseAll: () -> Unit,
@@ -149,6 +286,21 @@ private fun ConnectionsDialogsHost(
         }
     }
 
+    pendingCloseGroup?.let { group ->
+        val msg = stringResource(R.string.connections_close_group_msg, group.displayName, group.connectionCount)
+        ConfirmActionDialog(
+            title = stringResource(R.string.connections_close_group_title),
+            message = msg,
+            confirmText = stringResource(R.string.connections_confirm_disconnect),
+            isDestructive = true,
+            onDismiss = onDismissCloseGroup,
+            onConfirm = {
+                actions.connectionGroups.closeGroup(group.displayName, group.connectionIds)
+                onDismissCloseGroup()
+            },
+        )
+    }
+
     quickRuleTargetDomain?.let { domain ->
         QuickDomainRuleDialog(
             domain = domain,
@@ -162,9 +314,9 @@ private fun ConnectionsDialogsHost(
 
     if (showCloseAllConfirm) {
         ConfirmActionDialog(
-            title = "断开全部活跃连接",
-            message = "确认立即中断当前全部 $totalConnections 条活跃连接吗？",
-            confirmText = "确认断开",
+            title = stringResource(R.string.connections_close_all_title),
+            message = stringResource(R.string.connections_close_all_msg, totalConnections),
+            confirmText = stringResource(R.string.connections_confirm_disconnect),
             isDestructive = true,
             onDismiss = onDismissCloseAll,
             onConfirm = {
@@ -175,24 +327,42 @@ private fun ConnectionsDialogsHost(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ConnectionsToolbar(
     searchQuery: String,
     filter: ConnectionFilter,
+    viewMode: ConnectionsViewMode,
     hasConnections: Boolean,
     onSearchChange: (String) -> Unit,
     onFilterChange: (ConnectionFilter) -> Unit,
+    onViewModeChange: (ConnectionsViewMode) -> Unit,
     onRequestCloseAll: () -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
+    val modes = ConnectionsViewMode.entries
+    Column(
+        modifier = Modifier.padding(horizontal = TsubasaXSpacing.Lg, vertical = TsubasaXSpacing.Md),
+        verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
+    ) {
         OutlinedTextField(
             value = searchQuery,
             onValueChange = onSearchChange,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            placeholder = { Text("按域名、IP、规则或出口搜索连接") },
+            placeholder = { Text(stringResource(R.string.connections_search_hint)) },
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
         )
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            modes.forEachIndexed { idx, mode ->
+                SegmentedButton(
+                    selected = viewMode == mode,
+                    onClick = { onViewModeChange(mode) },
+                    shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
+                ) {
+                    Text(stringResource(mode.labelRes))
+                }
+            }
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -202,21 +372,21 @@ private fun ConnectionsToolbar(
                 FilterChip(
                     selected = filter == ConnectionFilter.ALL,
                     onClick = { onFilterChange(ConnectionFilter.ALL) },
-                    label = { Text("全部") },
+                    label = { Text(stringResource(R.string.connections_filter_all)) },
                 )
                 FilterChip(
                     selected = filter == ConnectionFilter.PROXY,
                     onClick = { onFilterChange(ConnectionFilter.PROXY) },
-                    label = { Text("代理") },
+                    label = { Text(stringResource(R.string.connections_filter_proxy)) },
                 )
                 FilterChip(
                     selected = filter == ConnectionFilter.DIRECT,
                     onClick = { onFilterChange(ConnectionFilter.DIRECT) },
-                    label = { Text("直连") },
+                    label = { Text(stringResource(R.string.connections_filter_direct)) },
                 )
             }
             TextButton(enabled = hasConnections, onClick = onRequestCloseAll) {
-                Text("断开全部", color = MaterialTheme.colorScheme.error)
+                Text(stringResource(R.string.connections_disconnect_all), color = MaterialTheme.colorScheme.error)
             }
         }
     }
@@ -227,58 +397,202 @@ private fun ConnectionListItem(
     item: ConnectionSnapshotItem,
     onClick: () -> Unit,
 ) {
-    val target = item.host.ifBlank { item.destinationIp }.ifBlank { "未知目标" }
-    val chainSummary = formatDisplayChains(item.chains).ifBlank { "未知出口" }
+    val target =
+        item.host
+            .ifBlank { item.destinationIp }
+            .ifBlank { stringResource(R.string.connections_unknown_target) }
+    val chainSummary =
+        formatDisplayChains(item.chains).ifBlank { stringResource(R.string.connections_unknown_outbound) }
+    val processName = item.resolvedProcessName()
+    val ruleLabel = item.rule.ifBlank { stringResource(R.string.connections_default_rule) }
+    val trafficSummary =
+        stringResource(
+            R.string.connections_traffic_up_down,
+            TrafficFormatter.formatBytes(item.upload),
+            TrafficFormatter.formatBytes(item.download),
+        )
+    val metaPrefix = if (processName.isNotEmpty()) "$processName · " else ""
+    val outboundLine = stringResource(R.string.connections_outbound_meta, metaPrefix, chainSummary)
 
-    SectionCard(modifier = Modifier.clickable(onClick = onClick)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    ListItem(
+        modifier = Modifier.clickable(onClick = onClick),
+        headlineContent = {
             Text(
                 text = "$target:${item.destinationPort}",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
+        },
+        supportingContent = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = outboundLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "$ruleLabel · $trafficSummary",
+                    style = MaterialTheme.typography.labelSmall.tabularNumbers(),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        trailingContent = {
             Text(
-                text = item.network.uppercase(Locale.US),
+                text = item.network.uppercase(Locale.ROOT),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
             )
-        }
-        Text(
-            text = "出口：$chainSummary",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        },
+    )
+}
+
+@Composable
+private fun ConnectionGroupRow(
+    group: ConnectionGroupSummary,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onRequestCloseGroup: () -> Unit,
+) {
+    val outboundDisplay = formatDisplayChains(listOf(group.primaryOutbound)).ifBlank { group.primaryOutbound }
+    val trafficLine =
+        stringResource(
+            R.string.connections_group_traffic,
+            TrafficFormatter.formatBytes(group.totalBytes),
+            TrafficFormatter.formatBytes(group.totalUpload),
+            TrafficFormatter.formatBytes(group.totalDownload),
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
+    val ruleOutboundLine =
+        stringResource(
+            R.string.connections_group_rule_outbound,
+            group.primaryRule,
+            outboundDisplay,
+        )
+
+    ListItem(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onToggleExpanded),
+        headlineContent = {
             Text(
-                text = item.rule.ifBlank { "默认规则" },
-                style = MaterialTheme.typography.labelSmall,
+                text =
+                    stringResource(
+                        R.string.connections_group_title_count,
+                        group.displayName,
+                        group.connectionCount,
+                    ),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        supportingContent = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = trafficLine,
+                    style = MaterialTheme.typography.labelSmall.tabularNumbers(),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = ruleOutboundLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        trailingContent = {
+            ConnectionGroupTrailingActions(
+                displayName = group.displayName,
+                expanded = expanded,
+                onRequestCloseGroup = onRequestCloseGroup,
+            )
+        },
+    )
+}
+
+@Composable
+private fun ConnectionGroupTrailingActions(
+    displayName: String,
+    expanded: Boolean,
+    onRequestCloseGroup: () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onRequestCloseGroup) {
+            Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = stringResource(R.string.connections_cd_close_group, displayName),
+                tint = MaterialTheme.colorScheme.error,
+            )
+        }
+        Icon(
+            imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+            contentDescription =
+                stringResource(
+                    if (expanded) {
+                        R.string.connections_cd_collapse_group
+                    } else {
+                        R.string.connections_cd_expand_group
+                    },
+                ),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun GroupedConnectionChildRow(
+    item: ConnectionSnapshotItem,
+    onClick: () -> Unit,
+) {
+    val target =
+        item.host
+            .ifBlank { item.destinationIp }
+            .ifBlank { stringResource(R.string.connections_unknown_target) }
+    val chainSummary =
+        formatDisplayChains(item.chains).ifBlank { stringResource(R.string.connections_unknown_outbound) }
+    val traffic =
+        stringResource(
+            R.string.connections_traffic_up_down,
+            TrafficFormatter.formatBytes(item.upload),
+            TrafficFormatter.formatBytes(item.download),
+        )
+
+    ListItem(
+        modifier = Modifier.clickable(onClick = onClick).padding(start = TsubasaXSpacing.Md),
+        headlineContent = {
+            Text(
+                text = "$target:${item.destinationPort}",
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        supportingContent = {
+            Text(
+                text = "$chainSummary · $traffic",
+                style = MaterialTheme.typography.labelSmall.tabularNumbers(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
-            val trafficSummary =
-                "上 ${TrafficFormatter.formatBytes(item.upload)} / " +
-                    "下 ${TrafficFormatter.formatBytes(item.download)}"
+        },
+        trailingContent = {
             Text(
-                text = trafficSummary,
-                style = MaterialTheme.typography.labelSmall.tabularNumbers(),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = item.network.uppercase(Locale.ROOT),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
             )
-        }
-    }
+        },
+    )
 }
 
 @Composable
@@ -288,6 +602,7 @@ private fun ConnectionDetailSheetContent(
     onCreateRule: (String) -> Unit,
 ) {
     val targetHost = conn.host.ifBlank { conn.destinationIp }
+    val processName = conn.resolvedProcessName()
     Column(
         modifier =
             Modifier
@@ -296,18 +611,24 @@ private fun ConnectionDetailSheetContent(
         verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
     ) {
         Text(
-            text = "连接详情",
+            text = stringResource(R.string.connections_detail_title),
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
         )
-        DetailRow("目标主机", "$targetHost:${conn.destinationPort}")
-        DetailRow("目标 IP", "${conn.destinationIp}:${conn.destinationPort}")
-        DetailRow("来源地址", "${conn.sourceIp}:${conn.sourcePort}")
-        DetailRow("传输协议", conn.network.uppercase(Locale.US))
-        DetailRow("命中规则", conn.rule.ifBlank { "默认规则" })
-        DetailRow("出口链", formatDisplayChains(conn.chains).ifBlank { "-" })
-        DetailRow("上行流量", TrafficFormatter.formatBytes(conn.upload))
-        DetailRow("下行流量", TrafficFormatter.formatBytes(conn.download))
+        if (processName.isNotEmpty()) {
+            DetailRow(stringResource(R.string.connections_detail_app), processName)
+        }
+        DetailRow(stringResource(R.string.connections_detail_host), "$targetHost:${conn.destinationPort}")
+        DetailRow(stringResource(R.string.connections_detail_ip), "${conn.destinationIp}:${conn.destinationPort}")
+        DetailRow(stringResource(R.string.connections_detail_source), "${conn.sourceIp}:${conn.sourcePort}")
+        DetailRow(stringResource(R.string.connections_detail_protocol), conn.network.uppercase(Locale.ROOT))
+        DetailRow(
+            stringResource(R.string.connections_detail_rule),
+            conn.rule.ifBlank { stringResource(R.string.connections_default_rule) },
+        )
+        DetailRow(stringResource(R.string.connections_detail_chain), formatDisplayChains(conn.chains).ifBlank { "-" })
+        DetailRow(stringResource(R.string.connections_detail_upload), TrafficFormatter.formatBytes(conn.upload))
+        DetailRow(stringResource(R.string.connections_detail_download), TrafficFormatter.formatBytes(conn.download))
         HorizontalDivider()
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -318,7 +639,7 @@ private fun ConnectionDetailSheetContent(
                     onClick = { onCreateRule(conn.host) },
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("为该域名新建规则")
+                    Text(stringResource(R.string.connections_action_create_rule))
                 }
             }
             OutlinedButton(
@@ -326,7 +647,7 @@ private fun ConnectionDetailSheetContent(
                 modifier = Modifier.weight(1f),
             ) {
                 Icon(Icons.Filled.Close, contentDescription = null)
-                Text(" 断开此连接")
+                Text(" ${stringResource(R.string.connections_action_close_single)}")
             }
         }
     }
@@ -365,18 +686,18 @@ fun QuickDomainRuleDialog(
     var closeMatching by remember { mutableStateOf(true) }
     val choices =
         listOf(
-            Triple(TsubasaConstants.GROUP_DEFAULT, false, "代理"),
-            Triple(TsubasaConstants.OUTBOUND_DIRECT, false, "直连"),
-            Triple(TsubasaConstants.OUTBOUND_BLOCK, true, "拦截"),
+            Triple(TsubasaConstants.GROUP_DEFAULT, false, stringResource(R.string.connections_quick_rule_proxy)),
+            Triple(TsubasaConstants.OUTBOUND_DIRECT, false, stringResource(R.string.connections_quick_rule_direct)),
+            Triple(TsubasaConstants.OUTBOUND_BLOCK, true, stringResource(R.string.connections_quick_rule_block)),
         )
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("为域名新建规则") },
+        title = { Text(stringResource(R.string.connections_quick_rule_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
                 Text(
-                    text = "目标域名后缀：$domain",
+                    text = stringResource(R.string.connections_quick_rule_domain, domain),
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,
                 )
@@ -396,7 +717,10 @@ fun QuickDomainRuleDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Checkbox(checked = closeMatching, onCheckedChange = { closeMatching = it })
-                    Text("立即切断匹配的存量连接", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        stringResource(R.string.connections_quick_rule_close_matching),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
         },
@@ -407,12 +731,12 @@ fun QuickDomainRuleDialog(
                     onConfirm(outbound, reject, closeMatching)
                 },
             ) {
-                Text("创建规则")
+                Text(stringResource(R.string.connections_quick_rule_confirm))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消")
+                Text(stringResource(R.string.action_cancel))
             }
         },
     )
@@ -458,7 +782,7 @@ private fun parseSyntheticOutbound(tag: String): Pair<String, String>? {
             "anytls" -> "AnyTLS"
             "tcp" -> "TCP"
             "faketcp" -> "FakeTCP"
-            else -> suffix.uppercase(Locale.US)
+            else -> suffix.uppercase(Locale.ROOT)
         }
     return base to label
 }
@@ -468,7 +792,7 @@ internal fun filterConnections(
     query: String,
     filter: ConnectionFilter,
 ): List<ConnectionSnapshotItem> {
-    val needle = query.trim().lowercase(Locale.ROOT)
+    val needle = query.trim()
     return connections.filter { conn ->
         val isDirect =
             conn.chains.any { it.equals(TsubasaConstants.OUTBOUND_DIRECT, ignoreCase = true) }
@@ -478,11 +802,20 @@ internal fun filterConnections(
                 ConnectionFilter.DIRECT -> isDirect
                 ConnectionFilter.PROXY -> !isDirect
             }
-        if (!modeMatch) return@filter false
-        if (needle.isEmpty()) return@filter true
-        conn.host.lowercase(Locale.ROOT).contains(needle) ||
-            conn.destinationIp.lowercase(Locale.ROOT).contains(needle) ||
-            conn.rule.lowercase(Locale.ROOT).contains(needle) ||
-            conn.chains.any { it.lowercase(Locale.ROOT).contains(needle) }
+        modeMatch && matchesConnectionQuery(conn, needle)
     }
+}
+
+private fun matchesConnectionQuery(
+    conn: ConnectionSnapshotItem,
+    needle: String,
+): Boolean {
+    if (needle.isEmpty()) return true
+    val matchesTarget =
+        conn.resolvedProcessName().contains(needle, ignoreCase = true) ||
+            conn.host.contains(needle, ignoreCase = true) ||
+            conn.destinationIp.contains(needle, ignoreCase = true)
+    if (matchesTarget) return true
+    return conn.rule.contains(needle, ignoreCase = true) ||
+        conn.chains.any { it.contains(needle, ignoreCase = true) }
 }

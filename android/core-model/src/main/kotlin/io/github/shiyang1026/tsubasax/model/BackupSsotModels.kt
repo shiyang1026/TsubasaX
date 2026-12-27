@@ -102,6 +102,8 @@ data class BackupCoreSettings(
     val dns: AppDnsInput = AppDnsInput(),
     @SerialName("protocol_defaults")
     val protocolDefaults: AppProtocolOptions? = null,
+    @SerialName("mesh")
+    val mesh: MeshConfig? = null,
 )
 
 @Serializable

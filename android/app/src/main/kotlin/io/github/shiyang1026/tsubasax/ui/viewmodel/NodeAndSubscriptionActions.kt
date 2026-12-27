@@ -78,8 +78,9 @@ class NodeAndSubscriptionActions(
                     }
                     host.showMessage("成功导入 $addedCount 个节点")
                 }.onFailure { err ->
-                    Timber.tag(LOG_TAG).w("Bulk import failed: %s", err.message)
-                    host.showMessage("导入失败: ${err.message ?: "无法解析内容"}")
+                    val safeErr = TsubasaXLogging.redactUri(err.message ?: "无法解析内容")
+                    Timber.tag(LOG_TAG).w("Bulk import failed: %s", safeErr)
+                    host.showMessage("导入失败: $safeErr")
                 }
         }
     }
@@ -98,7 +99,7 @@ class NodeAndSubscriptionActions(
                         PendingUriImport(
                             rawUri = trimmed,
                             parsedNode = parsed.getOrNull(),
-                            parseError = parsed.exceptionOrNull()?.message,
+                            parseError = parsed.exceptionOrNull()?.message?.let(TsubasaXLogging::redactUri),
                         ),
                 )
             }
@@ -212,21 +213,78 @@ class NodeAndSubscriptionActions(
         memberTag: String,
     ) {
         scope.launch {
-            host.mutateConfig(false) { cfg ->
-                cfg.copy(selectedMembers = cfg.selectedMembers + (groupTag to memberTag))
+            if (!host.currentState().runtimeStatus.isConnected) {
+                host.mutateConfig(false) { cfg ->
+                    cfg.copy(selectedMembers = cfg.selectedMembers + (groupTag to memberTag))
+                }
+                return@launch
             }
-            if (host.currentState().runtimeStatus.isConnected) {
-                vpnBridge.tunnel
-                    .selectOutbound(groupTag, memberTag)
-                    .onSuccess {
-                        vpnBridge.observability.fetchGroupsSnapshot().onSuccess { snapshot ->
-                            host.updateState { it.copy(groupsSnapshot = snapshot) }
-                        }
-                    }.onFailure { err ->
-                        host.showMessage("切换出口失败: ${err.message ?: "未知错误"}")
-                    }
-            }
+            performConnectedSwitch(groupTag = groupTag, memberTag = memberTag, force = false)
         }
+    }
+
+    fun confirmPendingForceSwitch() {
+        val pending = host.currentState().pendingForceSwitch ?: return
+        host.updateState { it.copy(pendingForceSwitch = null) }
+        scope.launch {
+            if (!host.currentState().runtimeStatus.isConnected) {
+                host.mutateConfig(false) { cfg ->
+                    cfg.copy(selectedMembers = cfg.selectedMembers + (pending.groupTag to pending.target))
+                }
+                return@launch
+            }
+            performConnectedSwitch(groupTag = pending.groupTag, memberTag = pending.target, force = true)
+        }
+    }
+
+    fun dismissPendingForceSwitch() {
+        host.updateState { it.copy(pendingForceSwitch = null) }
+    }
+
+    private suspend fun performConnectedSwitch(
+        groupTag: String,
+        memberTag: String,
+        force: Boolean,
+    ) {
+        vpnBridge.tunnel
+            .switchSelectorOutbound(
+                groupTag = groupTag,
+                outboundTag = memberTag,
+                prewarm = true,
+                force = force,
+            ).onSuccess { result ->
+                if (result.switched) {
+                    host.mutateConfig(false) { cfg ->
+                        cfg.copy(selectedMembers = cfg.selectedMembers + (groupTag to memberTag))
+                    }
+                    host.updateState { it.copy(pendingForceSwitch = null) }
+                    vpnBridge.observability.fetchGroupsSnapshot().onSuccess { snapshot ->
+                        host.updateState { it.copy(groupsSnapshot = snapshot) }
+                    }
+                    if (force) {
+                        host.showMessage("已强制切换至 $memberTag")
+                    }
+                } else if (!force) {
+                    val safeReason = TsubasaXLogging.redactUri(result.reason.trim())
+                    host.updateState { state ->
+                        state.copy(
+                            pendingForceSwitch =
+                                PendingForceSwitch(
+                                    groupTag = groupTag,
+                                    previousTarget = result.previous.trim(),
+                                    target = memberTag,
+                                    reason = safeReason,
+                                ),
+                        )
+                    }
+                    host.showMessage("目标节点暂不可达，已保持当前连接")
+                } else {
+                    host.showMessage("强制切换未生效，已保持当前连接")
+                }
+            }.onFailure { err ->
+                val safeErr = TsubasaXLogging.redactUri(err.message ?: "未知错误")
+                host.showMessage("切换出口失败: $safeErr")
+            }
     }
 
     fun saveCustomGroup(

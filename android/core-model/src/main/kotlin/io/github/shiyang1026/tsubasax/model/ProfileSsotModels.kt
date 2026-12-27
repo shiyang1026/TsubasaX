@@ -21,6 +21,10 @@ data class AppProtocolOptions(
     val fecResidualTarget: Double? = null,
     @SerialName("harq")
     val harq: Boolean? = null,
+    @SerialName("no_tail_repair")
+    val noTailRepair: Boolean? = null,
+    @SerialName("autotune")
+    val autotune: String? = null,
     @SerialName("udp_over_stream")
     val udpOverStream: Boolean? = null,
     @SerialName("max_rate")
@@ -65,6 +69,10 @@ data class AppNodeInput(
     val pin: String? = null,
     @SerialName("look")
     val look: String? = null,
+    @SerialName("hello")
+    val hello: String? = null,
+    @SerialName("ip")
+    val ip: String? = null,
     @SerialName("also")
     val also: List<String> = emptyList(),
     @SerialName("protocol")
@@ -219,6 +227,48 @@ data class AppControlApiInput(
 )
 
 @Serializable
+data class AppMeshExitInput(
+    @SerialName("tag")
+    val tag: String,
+    @SerialName("exit_node")
+    val exitNode: String,
+    @SerialName("via_node")
+    val viaNode: String? = null,
+    @SerialName("enabled")
+    val enabled: Boolean? = null,
+) {
+    fun isEffectivelyEnabled(): Boolean = enabled != false
+}
+
+@Serializable
+data class AppMeshInput(
+    @SerialName("enabled")
+    val enabled: Boolean = false,
+    @SerialName("state_dir")
+    val stateDir: String? = null,
+    @SerialName("transport")
+    val transport: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    @SerialName("enable_dht")
+    val enableDht: Boolean? = true,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    @SerialName("expose_local_ports")
+    val exposeLocalPorts: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    @SerialName("allow_mesh_only")
+    val allowMeshOnly: Boolean = true,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    @SerialName("allow_remote_manage")
+    val allowRemoteManage: Boolean = false,
+    @SerialName("adapter_addr")
+    val adapterAddr: String? = null,
+    @SerialName("adapter_mtu")
+    val adapterMtu: Int = 0,
+    @SerialName("exits")
+    val exits: List<AppMeshExitInput> = emptyList(),
+)
+
+@Serializable
 data class AppProfileRequest(
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     @SerialName("platform")
@@ -230,6 +280,8 @@ data class AppProfileRequest(
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     @SerialName("nodes")
     val nodes: List<AppNodeInput> = emptyList(),
+    @SerialName("mesh")
+    val mesh: AppMeshInput? = null,
     @SerialName("selected_members")
     val selectedMembers: Map<String, String> = emptyMap(),
     @SerialName("custom_groups")
@@ -317,6 +369,10 @@ data class TsubasaParsedNode(
     val pin: String? = null,
     @SerialName("look")
     val look: String? = null,
+    @SerialName("hello")
+    val hello: String? = null,
+    @SerialName("ip")
+    val ip: String? = null,
     @SerialName("also")
     val also: String? = null,
     @SerialName("via")
@@ -339,6 +395,8 @@ data class TsubasaParsedNode(
             sni = sni?.ifBlank { null },
             pin = pin?.ifBlank { null },
             look = look?.ifBlank { null },
+            hello = hello?.trim()?.ifEmpty { null },
+            ip = ip?.trim()?.ifEmpty { null },
             also =
                 also
                     ?.split(',')

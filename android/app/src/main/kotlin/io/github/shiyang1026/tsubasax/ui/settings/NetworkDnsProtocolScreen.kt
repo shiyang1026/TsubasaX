@@ -35,7 +35,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.AppConfig
 import io.github.shiyang1026.tsubasax.model.AppDnsInput
 import io.github.shiyang1026.tsubasax.model.AppProtocolOptions
@@ -128,10 +130,13 @@ fun NetworkDnsProtocolScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("网络、DNS 与高级协议") },
+                title = { Text(stringResource(R.string.netdns_title)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回设置")
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.action_back_settings),
+                        )
                     }
                 },
             )
@@ -171,7 +176,7 @@ fun NetworkDnsProtocolScreen(
                         )
                     },
                 ) {
-                    Text("保存并应用配置")
+                    Text(stringResource(R.string.netdns_save_apply))
                 }
             }
         }
@@ -183,32 +188,36 @@ private fun FakeIpAndTunnelCard(
     draft: NetworkDnsDraft,
     onDraftChange: (NetworkDnsDraft) -> Unit,
 ) {
-    SectionCard(title = "FakeIP 与隧道网络") {
-        LabeledSwitchRow("启用 FakeIP", draft.fakeIpEnabled) { onDraftChange(draft.copy(fakeIpEnabled = it)) }
+    SectionCard(title = stringResource(R.string.netdns_fakeip_card)) {
+        LabeledSwitchRow(stringResource(R.string.netdns_enable_fakeip), draft.fakeIpEnabled) {
+            onDraftChange(draft.copy(fakeIpEnabled = it))
+        }
         if (draft.fakeIpEnabled) {
             OutlinedTextField(
                 value = draft.fakeIpv4,
                 onValueChange = { onDraftChange(draft.copy(fakeIpv4 = it)) },
-                label = { Text("FakeIP IPv4 网段") },
+                label = { Text(stringResource(R.string.netdns_fakeip_v4)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = draft.fakeIpv6,
                 onValueChange = { onDraftChange(draft.copy(fakeIpv6 = it)) },
-                label = { Text("FakeIP IPv6 网段") },
+                label = { Text(stringResource(R.string.netdns_fakeip_v6)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        LabeledSwitchRow("启用 IPv6 隧道与解析", draft.enableIpv6) { onDraftChange(draft.copy(enableIpv6 = it)) }
-        LabeledSwitchRow("保守 MTU 模式（减少移动网络分片）", draft.conservativeMtu) {
+        LabeledSwitchRow(stringResource(R.string.netdns_enable_ipv6), draft.enableIpv6) {
+            onDraftChange(draft.copy(enableIpv6 = it))
+        }
+        LabeledSwitchRow(stringResource(R.string.netdns_conservative_mtu), draft.conservativeMtu) {
             onDraftChange(draft.copy(conservativeMtu = it))
         }
         OutlinedTextField(
             value = draft.tunMtu,
             onValueChange = { onDraftChange(draft.copy(tunMtu = it)) },
-            label = { Text("自定义 TUN MTU（留空使用平台默认值）") },
+            label = { Text(stringResource(R.string.netdns_custom_mtu)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -233,7 +242,7 @@ private fun RemoteDnsCard(
     draft: NetworkDnsDraft,
     onDraftChange: (NetworkDnsDraft) -> Unit,
 ) {
-    SectionCard(title = "远程代理 DNS") {
+    SectionCard(title = stringResource(R.string.netdns_remote_card)) {
         val remoteProtos = listOf("doh" to "DoH", "dot" to "DoT", "doq" to "DoQ")
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             remoteProtos.forEachIndexed { idx, (key, label) ->
@@ -249,7 +258,7 @@ private fun RemoteDnsCard(
         OutlinedTextField(
             value = draft.remoteServer,
             onValueChange = { onDraftChange(draft.copy(remoteServer = it)) },
-            label = { Text("远程 DNS 主机（如 dns.google）") },
+            label = { Text(stringResource(R.string.netdns_remote_host)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -257,14 +266,14 @@ private fun RemoteDnsCard(
             OutlinedTextField(
                 value = draft.remotePort,
                 onValueChange = { onDraftChange(draft.copy(remotePort = it)) },
-                label = { Text("端口（可选）") },
+                label = { Text(stringResource(R.string.netdns_port_optional)) },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
             OutlinedTextField(
                 value = draft.remotePath,
                 onValueChange = { onDraftChange(draft.copy(remotePath = it)) },
-                label = { Text("DoH 路径（可选）") },
+                label = { Text(stringResource(R.string.netdns_doh_path_optional)) },
                 singleLine = true,
                 modifier = Modifier.weight(2f),
             )
@@ -278,7 +287,7 @@ private fun DirectDnsCard(
     draft: NetworkDnsDraft,
     onDraftChange: (NetworkDnsDraft) -> Unit,
 ) {
-    SectionCard(title = "直连 DNS 与 Bootstrap") {
+    SectionCard(title = stringResource(R.string.netdns_direct_card)) {
         val directProtos = listOf("doh" to "DoH", "dot" to "DoT", "udp" to "UDP", "local" to "Local")
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             directProtos.forEachIndexed { idx, (key, label) ->
@@ -295,7 +304,7 @@ private fun DirectDnsCard(
             OutlinedTextField(
                 value = draft.directServer,
                 onValueChange = { onDraftChange(draft.copy(directServer = it)) },
-                label = { Text("直连 DNS 主机（如 223.5.5.5）") },
+                label = { Text(stringResource(R.string.netdns_direct_host)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -303,14 +312,14 @@ private fun DirectDnsCard(
                 OutlinedTextField(
                     value = draft.directPort,
                     onValueChange = { onDraftChange(draft.copy(directPort = it)) },
-                    label = { Text("端口（可选）") },
+                    label = { Text(stringResource(R.string.netdns_port_optional)) },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
                 OutlinedTextField(
                     value = draft.directPath,
                     onValueChange = { onDraftChange(draft.copy(directPath = it)) },
-                    label = { Text("DoH 路径（可选）") },
+                    label = { Text(stringResource(R.string.netdns_doh_path_optional)) },
                     singleLine = true,
                     modifier = Modifier.weight(2f),
                 )
@@ -319,7 +328,7 @@ private fun DirectDnsCard(
         OutlinedTextField(
             value = draft.bootstrapServer,
             onValueChange = { onDraftChange(draft.copy(bootstrapServer = it)) },
-            label = { Text("Bootstrap IP（解析 DoH/DoT 域名，如 223.5.5.5）") },
+            label = { Text(stringResource(R.string.netdns_bootstrap_ip)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -340,16 +349,19 @@ private fun GlobalProtocolDefaultsCard(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("全局 Tsubasa 高级协议参数", style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.netdns_protocol_title), style = MaterialTheme.typography.titleMedium)
                 Text(
-                    text = "多路径、FEC/HARQ、流控窗口与 HTTP/3 降级全局默认值",
+                    text = stringResource(R.string.netdns_protocol_desc),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             Icon(
                 imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                contentDescription = if (expanded) "收起高级协议参数" else "展开高级协议参数",
+                contentDescription =
+                    stringResource(
+                        if (expanded) R.string.netdns_cd_collapse_protocol else R.string.netdns_cd_expand_protocol,
+                    ),
             )
         }
         AnimatedVisibility(visible = expanded) {

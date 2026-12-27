@@ -35,6 +35,9 @@ object TsubasaXLogging {
             "credentials",
             "apikey",
             "privatekey",
+            "ownerkey",
+            "lankey",
+            "sockskey",
             "passphrase",
             "cookie",
             "via",
@@ -129,9 +132,19 @@ object TsubasaXLogging {
         return tokens
     }
 
-    fun redactUri(raw: String): String {
-        if (!raw.contains("://")) return raw
+    fun redactSensitiveText(raw: String): String = redactUri(raw)
 
+    fun redactUri(raw: String): String {
+        val afterSchemes =
+            if (!raw.contains("://")) {
+                raw
+            } else {
+                redactUriSchemes(raw)
+            }
+        return MeshCredentialRedactor.redact(afterSchemes)
+    }
+
+    private fun redactUriSchemes(raw: String): String {
         val out = StringBuilder()
         var changed = false
         var cursor = 0

@@ -50,6 +50,18 @@ data class StoredUserRule(
 )
 
 @Serializable
+data class MeshConfig(
+    @SerialName("enabled")
+    val enabled: Boolean = false,
+    @SerialName("enable_dht")
+    val enableDht: Boolean = true,
+    @SerialName("allow_remote_manage")
+    val allowRemoteManage: Boolean = false,
+    @SerialName("exits")
+    val exits: List<AppMeshExitInput> = emptyList(),
+)
+
+@Serializable
 data class AppConfig(
     @SerialName("schema_version")
     val schemaVersion: Int = TsubasaConstants.APP_CONFIG_SCHEMA_VERSION,
@@ -87,9 +99,17 @@ data class AppConfig(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     @SerialName("dynamic_color")
     val dynamicColor: Boolean = true,
+    @SerialName("app_language")
+    val appLanguage: String = TsubasaConstants.LANGUAGE_SYSTEM,
     @SerialName("onboarding_completed")
     val onboardingCompleted: Boolean = false,
+    @SerialName("mesh")
+    val mesh: MeshConfig = MeshConfig(),
 ) {
+    fun hasActiveNodesOrMesh(): Boolean = allActiveNodes().isNotEmpty() || mesh.enabled
+
+    fun isMeshOnlyMode(): Boolean = allActiveNodes().isEmpty() && mesh.enabled
+
     fun allActiveNodes(): List<AppNodeInput> {
         val seenNames = LinkedHashSet<String>()
         val result = ArrayList<AppNodeInput>(manualNodes.size)
@@ -147,6 +167,10 @@ data class AppConfig(
                     logLevel = logLevel,
                     dns = dns,
                     protocolDefaults = protocolDefaults,
+                    mesh =
+                        mesh.takeIf {
+                            it.enabled || !it.enableDht || it.allowRemoteManage || it.exits.isNotEmpty()
+                        },
                 ),
         )
 }

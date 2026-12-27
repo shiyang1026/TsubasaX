@@ -15,6 +15,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
 import io.github.shiyang1026.tsubasax.ui.viewmodel.MainUiState
 import io.github.shiyang1026.tsubasax.ui.viewmodel.ObservabilityAndSettingsActions
@@ -37,7 +39,13 @@ fun ObservabilityScreen(
                     .fillMaxWidth()
                     .padding(horizontal = TsubasaXSpacing.Lg, vertical = TsubasaXSpacing.Sm),
         ) {
-            listOf("连接", "DNS 与试算", "日志").forEachIndexed { idx, label ->
+            val segmentLabels =
+                listOf(
+                    stringResource(R.string.obs_tab_connections),
+                    stringResource(R.string.obs_tab_dns_rules),
+                    stringResource(R.string.obs_tab_logs),
+                )
+            segmentLabels.forEachIndexed { idx, label ->
                 SegmentedButton(
                     selected = selectedSegment == idx,
                     onClick = { selectedSegment = idx },

@@ -1,5 +1,7 @@
 package io.github.shiyang1026.tsubasax.vpn.bridge
 
+import java.util.Locale
+
 internal class ReflectiveCoreService(
     private val boxService: Any,
 ) : ManagedCoreService {
@@ -153,4 +155,55 @@ internal class ReflectiveCoreService(
                 args = arrayOf(limit),
             ),
         )
+
+    override fun invokeControlRoute(
+        method: String,
+        pathAndQuery: String,
+        bodyJson: String,
+    ): String {
+        val hasInvoke =
+            hasPublicMethod(
+                boxService.javaClass,
+                "invokeControlRoute",
+                String::class.java,
+                String::class.java,
+                String::class.java,
+            )
+        if (hasInvoke) {
+            return ReflectiveBridgeInvoker.toUtf8String(
+                ReflectiveBridgeInvoker.invokeInstance(
+                    target = boxService,
+                    methodName = "invokeControlRoute",
+                    parameterTypes = arrayOf(String::class.java, String::class.java, String::class.java),
+                    args = arrayOf(method, pathAndQuery, bodyJson),
+                ),
+            )
+        }
+        // Fallback for older AAR builds that only expose GET-only queryControlRoute(pathAndQuery).
+        if (method.trim().uppercase(Locale.ROOT) == "GET" &&
+            hasPublicMethod(boxService.javaClass, "queryControlRoute", String::class.java)
+        ) {
+            return ReflectiveBridgeInvoker.toUtf8String(
+                ReflectiveBridgeInvoker.invokeInstance(
+                    target = boxService,
+                    methodName = "queryControlRoute",
+                    parameterTypes = arrayOf(String::class.java),
+                    args = arrayOf(pathAndQuery),
+                ),
+            )
+        }
+        throw CoreBridgeException("Go core AAR does not support control route $method $pathAndQuery")
+    }
+
+    private fun hasPublicMethod(
+        clazz: Class<*>,
+        name: String,
+        vararg parameterTypes: Class<*>,
+    ): Boolean =
+        try {
+            clazz.getMethod(name, *parameterTypes)
+            true
+        } catch (_: NoSuchMethodException) {
+            false
+        }
 }

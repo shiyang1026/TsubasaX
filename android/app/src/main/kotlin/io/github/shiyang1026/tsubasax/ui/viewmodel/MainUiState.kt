@@ -6,7 +6,13 @@ import io.github.shiyang1026.tsubasax.model.AppConfig
 import io.github.shiyang1026.tsubasax.model.BackupValidationResult
 import io.github.shiyang1026.tsubasax.model.ConnectionsSnapshot
 import io.github.shiyang1026.tsubasax.model.DnsDecisionsSnapshot
+import io.github.shiyang1026.tsubasax.model.GroupInfo
 import io.github.shiyang1026.tsubasax.model.GroupsSnapshot
+import io.github.shiyang1026.tsubasax.model.MeshCreateResponse
+import io.github.shiyang1026.tsubasax.model.MeshRemoteServerObservation
+import io.github.shiyang1026.tsubasax.model.MeshRemoteStatus
+import io.github.shiyang1026.tsubasax.model.MeshServiceThing
+import io.github.shiyang1026.tsubasax.model.MeshStatusResponse
 import io.github.shiyang1026.tsubasax.model.RuleTryResult
 import io.github.shiyang1026.tsubasax.model.RulesetRecord
 import io.github.shiyang1026.tsubasax.model.StatusSnapshot
@@ -139,6 +145,30 @@ data class PendingBackupImport(
     val validation: BackupValidationResult,
 )
 
+data class MeshShareCodeDisplay(
+    val title: String,
+    val code: String,
+    val subtitle: String,
+)
+
+data class PendingForceSwitch(
+    val groupTag: String,
+    val previousTarget: String,
+    val target: String,
+    val reason: String,
+)
+
+data class RemoteMachineSnapshot(
+    val status: MeshRemoteStatus? = null,
+    val groups: List<GroupInfo> = emptyList(),
+    val connections: ConnectionsSnapshot? = null,
+    val serverObservation: MeshRemoteServerObservation? = null,
+    val isLoading: Boolean = false,
+    val isSwitching: Boolean = false,
+    val remoteManageDisabled: Boolean = false,
+    val error: String? = null,
+)
+
 data class MainUiState(
     val configLoaded: Boolean = false,
     val config: AppConfig = AppConfig(),
@@ -166,11 +196,28 @@ data class MainUiState(
     val isLoadingApps: Boolean = false,
     val pendingUriImport: PendingUriImport? = null,
     val pendingBackupImport: PendingBackupImport? = null,
+    val pendingForceSwitch: PendingForceSwitch? = null,
+    val meshStatus: MeshStatusResponse? = null,
+    val isMeshLoading: Boolean = false,
+    val isMeshMutating: Boolean = false,
+    val meshError: String? = null,
+    val pendingOwnerKeyReveal: MeshCreateResponse? = null,
+    val pendingShareCode: MeshShareCodeDisplay? = null,
+    val nodeThingsByName: Map<String, List<MeshServiceThing>> = emptyMap(),
+    val loadingThingsNode: String? = null,
+    val nodeThingsError: String? = null,
+    val remoteMachinesByName: Map<String, RemoteMachineSnapshot> = emptyMap(),
     val recoveryBanner: String? = null,
     val snackbarMessage: String? = null,
 ) {
     val hasActiveNodes: Boolean
         get() = config.allActiveNodes().isNotEmpty()
+
+    val isMeshOnlyMode: Boolean
+        get() = config.isMeshOnlyMode()
+
+    val canStartTunnel: Boolean
+        get() = config.hasActiveNodesOrMesh()
 
     val isTcpFallback: Boolean
         get() = statusSnapshot?.tsubasaTelemetry()?.outbounds?.any { it.fallbackActive } == true

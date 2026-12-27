@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.Apps
@@ -20,6 +22,7 @@ import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -29,10 +32,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
+import io.github.shiyang1026.tsubasax.model.AppLanguagePreference
 import io.github.shiyang1026.tsubasax.model.PerAppProxyMode
 import io.github.shiyang1026.tsubasax.model.ThemeMode
+import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.ui.components.SectionCard
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
 import io.github.shiyang1026.tsubasax.ui.viewmodel.MainUiState
@@ -50,17 +58,11 @@ enum class SettingsDestination {
 fun SettingsScreen(
     uiState: MainUiState,
     onUpdateTheme: (ThemeMode, Boolean) -> Unit,
+    onUpdateAppLanguage: (String) -> Unit,
     onNavigateSub: (SettingsDestination) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val cfg = uiState.config
-    val perAppSummary =
-        when (cfg.perAppProxy.mode) {
-            PerAppProxyMode.OFF -> "未启用（全部应用走分流）"
-            PerAppProxyMode.BYPASS -> "绕过列表（${cfg.perAppProxy.packages.size} 个应用）"
-            PerAppProxyMode.PROXY -> "仅代理列表（${cfg.perAppProxy.packages.size} 个应用）"
-        }
-
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(TsubasaXSpacing.Lg),
@@ -73,44 +75,77 @@ fun SettingsScreen(
                 onUpdateTheme = onUpdateTheme,
             )
         }
+        item(key = "language_card") {
+            LanguageSettingsCard(
+                selectedLanguage = cfg.appLanguage,
+                onSelectLanguage = onUpdateAppLanguage,
+            )
+        }
         item(key = "feature_entries") {
-            SectionCard(title = "代理与网络设置") {
-                SettingsEntryRow(
-                    icon = Icons.Filled.Apps,
-                    title = "分应用代理",
-                    subtitle = perAppSummary,
-                    onClick = { onNavigateSub(SettingsDestination.PER_APP_PROXY) },
-                )
-                SettingsEntryRow(
-                    icon = Icons.AutoMirrored.Filled.Rule,
-                    title = "自定义规则与规则集",
-                    subtitle = "${cfg.userRules.size} 条自定义规则 · ${cfg.customRuleSets.size} 个远程规则集",
-                    onClick = { onNavigateSub(SettingsDestination.RULES_AND_RULESETS) },
-                )
-                SettingsEntryRow(
-                    icon = Icons.Filled.Dns,
-                    title = "网络、DNS 与高级协议",
-                    subtitle = "FakeIP、DoH/DoT/DoQ、IPv6、MTU 与 Tsubasa 全局协议调优",
-                    onClick = { onNavigateSub(SettingsDestination.NETWORK_DNS_PROTOCOL) },
-                )
-            }
+            ProxyNetworkSettingsCard(uiState = uiState, onNavigateSub = onNavigateSub)
         }
         item(key = "maintenance_entries") {
-            SectionCard(title = "数据与系统维护") {
-                SettingsEntryRow(
-                    icon = Icons.Filled.Backup,
-                    title = "配置备份与迁移",
-                    subtitle = "导出脱敏或含凭据 JSON 备份，经核心校验后安全导入",
-                    onClick = { onNavigateSub(SettingsDestination.BACKUP_MIGRATION) },
-                )
-                SettingsEntryRow(
-                    icon = Icons.Filled.BatteryChargingFull,
-                    title = "保活引导与系统维护",
-                    subtitle = "电池优化白名单、国产 ROM 后台指引、通知权限、隧道修复与许可",
-                    onClick = { onNavigateSub(SettingsDestination.KEEP_ALIVE_MAINTENANCE) },
-                )
-            }
+            MaintenanceSettingsCard(onNavigateSub = onNavigateSub)
         }
+    }
+}
+
+@Composable
+private fun ProxyNetworkSettingsCard(
+    uiState: MainUiState,
+    onNavigateSub: (SettingsDestination) -> Unit,
+) {
+    val cfg = uiState.config
+    val perAppSummary =
+        when (cfg.perAppProxy.mode) {
+            PerAppProxyMode.OFF -> stringResource(R.string.settings_per_app_off)
+            PerAppProxyMode.BYPASS ->
+                stringResource(R.string.settings_per_app_bypass, cfg.perAppProxy.packages.size)
+            PerAppProxyMode.PROXY ->
+                stringResource(R.string.settings_per_app_proxy, cfg.perAppProxy.packages.size)
+        }
+    SectionCard(title = stringResource(R.string.settings_proxy_network_section)) {
+        SettingsEntryRow(
+            icon = Icons.Filled.Apps,
+            title = stringResource(R.string.settings_per_app_title),
+            subtitle = perAppSummary,
+            onClick = { onNavigateSub(SettingsDestination.PER_APP_PROXY) },
+        )
+        SettingsEntryRow(
+            icon = Icons.AutoMirrored.Filled.Rule,
+            title = stringResource(R.string.settings_rules_title),
+            subtitle =
+                stringResource(
+                    R.string.settings_rules_subtitle,
+                    cfg.userRules.size,
+                    cfg.customRuleSets.size,
+                ),
+            onClick = { onNavigateSub(SettingsDestination.RULES_AND_RULESETS) },
+        )
+        SettingsEntryRow(
+            icon = Icons.Filled.Dns,
+            title = stringResource(R.string.settings_network_dns_title),
+            subtitle = stringResource(R.string.settings_network_dns_subtitle),
+            onClick = { onNavigateSub(SettingsDestination.NETWORK_DNS_PROTOCOL) },
+        )
+    }
+}
+
+@Composable
+private fun MaintenanceSettingsCard(onNavigateSub: (SettingsDestination) -> Unit) {
+    SectionCard(title = stringResource(R.string.settings_maintenance_section)) {
+        SettingsEntryRow(
+            icon = Icons.Filled.Backup,
+            title = stringResource(R.string.settings_backup_title),
+            subtitle = stringResource(R.string.settings_backup_subtitle),
+            onClick = { onNavigateSub(SettingsDestination.BACKUP_MIGRATION) },
+        )
+        SettingsEntryRow(
+            icon = Icons.Filled.BatteryChargingFull,
+            title = stringResource(R.string.settings_keep_alive_title),
+            subtitle = stringResource(R.string.settings_keep_alive_subtitle),
+            onClick = { onNavigateSub(SettingsDestination.KEEP_ALIVE_MAINTENANCE) },
+        )
     }
 }
 
@@ -121,8 +156,13 @@ private fun AppearanceSettingsCard(
     dynamicColor: Boolean,
     onUpdateTheme: (ThemeMode, Boolean) -> Unit,
 ) {
-    SectionCard(title = "外观与主题") {
-        val modes = listOf(ThemeMode.SYSTEM to "跟随系统", ThemeMode.LIGHT to "浅色", ThemeMode.DARK to "深色")
+    SectionCard(title = stringResource(R.string.settings_appearance_title)) {
+        val modes =
+            listOf(
+                ThemeMode.SYSTEM to stringResource(R.string.settings_theme_system),
+                ThemeMode.LIGHT to stringResource(R.string.settings_theme_light),
+                ThemeMode.DARK to stringResource(R.string.settings_theme_dark),
+            )
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             modes.forEachIndexed { idx, (mode, label) ->
                 SegmentedButton(
@@ -141,9 +181,19 @@ private fun AppearanceSettingsCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("跟随系统壁纸动态配色", style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        text = if (dynamicColor) "当前启用 Material You 动态色彩" else "当前使用 TsubasaX 冰川蓝品牌主题",
+                        text = stringResource(R.string.settings_dynamic_color_title),
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        text =
+                            stringResource(
+                                if (dynamicColor) {
+                                    R.string.settings_dynamic_color_on
+                                } else {
+                                    R.string.settings_dynamic_color_off
+                                },
+                            ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -152,6 +202,49 @@ private fun AppearanceSettingsCard(
                     checked = dynamicColor,
                     onCheckedChange = { enabled -> onUpdateTheme(themeMode, enabled) },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LanguageSettingsCard(
+    selectedLanguage: String,
+    onSelectLanguage: (String) -> Unit,
+) {
+    val current = AppLanguagePreference.normalize(selectedLanguage)
+    val options =
+        listOf(
+            TsubasaConstants.LANGUAGE_SYSTEM to stringResource(R.string.language_system),
+            TsubasaConstants.LANGUAGE_ZH_CN to stringResource(R.string.language_zh_cn),
+            TsubasaConstants.LANGUAGE_EN to stringResource(R.string.language_en),
+            TsubasaConstants.LANGUAGE_JA to stringResource(R.string.language_ja),
+        )
+    SectionCard(title = stringResource(R.string.settings_language_title)) {
+        Text(
+            text = stringResource(R.string.settings_language_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Column(modifier = Modifier.fillMaxWidth().selectableGroup()) {
+            options.forEach { (tag, label) ->
+                val isSelected = current == tag
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .selectable(
+                                selected = isSelected,
+                                onClick = { if (!isSelected) onSelectLanguage(tag) },
+                                role = Role.RadioButton,
+                            ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
+                ) {
+                    RadioButton(selected = isSelected, onClick = null)
+                    Text(text = label, style = MaterialTheme.typography.bodyLarge)
+                }
             }
         }
     }
@@ -192,7 +285,7 @@ private fun SettingsEntryRow(
         }
         Icon(
             imageVector = Icons.Filled.ChevronRight,
-            contentDescription = "进入$title",
+            contentDescription = title,
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }

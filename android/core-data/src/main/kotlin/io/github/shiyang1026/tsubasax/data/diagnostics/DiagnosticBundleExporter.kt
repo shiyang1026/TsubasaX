@@ -19,6 +19,7 @@ import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -131,7 +132,11 @@ class DiagnosticBundleExporter(
                         maxBundleBytes = effectiveBudget,
                     )
 
-                val logFiles = logStore?.listLogFilesNewestFirst().orEmpty()
+                val logFiles =
+                    logStore
+                        ?.listLogFilesNewestFirst()
+                        .orEmpty()
+                        .filterNot { isExcludedMeshStatePath(it.absolutePath) }
                 val logResult =
                     writeLogEntries(
                         zos = zos,
@@ -239,6 +244,7 @@ class DiagnosticBundleExporter(
         var truncated = false
         val entries =
             extraTextFiles.entries
+                .filterNot { (name, _) -> isExcludedMeshStatePath(name) }
                 .mapNotNull { (name, rawText) ->
                     sanitizeZipEntryName(name).takeIf { it.isNotEmpty() }?.let { it to rawText }
                 }
@@ -338,6 +344,12 @@ class DiagnosticBundleExporter(
         maxBundleBytes: Long,
     ): Long = maxBundleBytes - counting.bytesWritten
 
+    internal fun isExcludedMeshStatePath(rawPath: String): Boolean =
+        rawPath
+            .replace('\\', '/')
+            .split('/')
+            .any { segment -> segment.trim().lowercase(Locale.ROOT) == MESH_STATE_DIR_SEGMENT }
+
     private fun sanitizeZipEntryName(rawName: String): String {
         val base = rawName.trim().substringAfterLast('/').substringAfterLast('\\')
         if (base.isEmpty() || base == "." || base == "..") return ""
@@ -368,6 +380,7 @@ class DiagnosticBundleExporter(
     }
 
     companion object {
+        private const val MESH_STATE_DIR_SEGMENT = "mesh"
         private const val MIN_BUNDLE_BYTES = 16 * 1024L
         private const val ZIP_OVERHEAD_RESERVE = 4 * 1024L
         private const val DEFLATER_MAX_BUFFERED_BYTES = 32 * 1024L
