@@ -1045,119 +1045,7 @@ fn render_remote_manage_inspector_section(
             .text_color(pal.text_tertiary)
             .child("正在拉取远端状态…")
     } else if let Some(snap) = remote {
-        if snap.forbidden {
-            div()
-                .text_size(text_size(TextRole::Caption))
-                .text_color(pal.warning)
-                .child(t(lang, TextKey::MeshRemoteDenied))
-        } else if let Some(err) = &snap.error {
-            div()
-                .text_size(text_size(TextRole::Caption))
-                .text_color(pal.danger)
-                .child(err.clone())
-        } else {
-            let mut box_el = v_flex().w_full().gap(px(4.0));
-            if let Some(st) = &snap.status {
-                let mode_text = if st.mode.is_empty() { "-" } else { &st.mode };
-                let fallback_sel = snap
-                    .groups
-                    .first()
-                    .or_else(|| st.groups.first())
-                    .map(|g| g.now.as_str())
-                    .filter(|s| !s.is_empty());
-                let sel_text = if !st.selected_default.is_empty() {
-                    st.selected_default.as_str()
-                } else {
-                    fallback_sel.unwrap_or("-")
-                };
-                box_el = box_el
-                    .child(inspector_kv_row(
-                        t(lang, TextKey::MeshRemoteModeLabel),
-                        mode_text,
-                        false,
-                        cx,
-                    ))
-                    .child(inspector_kv_row(
-                        t(lang, TextKey::MeshRemoteDefaultExitLabel),
-                        sel_text,
-                        false,
-                        cx,
-                    ))
-                    .child(inspector_kv_row(
-                        t(lang, TextKey::MeshRemoteActiveConnsLabel),
-                        &snap.active_connections.to_string(),
-                        true,
-                        cx,
-                    ));
-                if !st.version.is_empty() {
-                    box_el = box_el.child(inspector_kv_row(
-                        t(lang, TextKey::MeshRemoteVersionLabel),
-                        &st.version,
-                        true,
-                        cx,
-                    ));
-                }
-            } else if let Some(srv) = &snap.server_summary {
-                box_el = box_el
-                    .child(inspector_kv_row(
-                        t(lang, TextKey::MeshRemoteServerUsersLabel),
-                        &srv.users_count.to_string(),
-                        true,
-                        cx,
-                    ))
-                    .child(inspector_kv_row(
-                        t(lang, TextKey::MeshRemoteServerFlowsLabel),
-                        &srv.flows_count.to_string(),
-                        true,
-                        cx,
-                    ));
-            }
-            for (idx, group) in snap.groups.iter().take(4).enumerate() {
-                if group.all.is_empty() {
-                    continue;
-                }
-                let g_clone = group.clone();
-                let n_click = node_name.clone();
-                let net_click = net_id.clone();
-                let current = if group.now.is_empty() {
-                    "-"
-                } else {
-                    &group.now
-                };
-                box_el = box_el.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(text_size(TextRole::Caption))
-                                .text_color(pal.text_primary)
-                                .truncate()
-                                .child(format!("{} · {current}", group.tag)),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("mesh-remote-sw-{idx}")))
-                                .ghost()
-                                .xsmall()
-                                .label("切换")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_mesh_remote_switch_dialog(
-                                        n_click.clone(),
-                                        net_click.clone(),
-                                        g_clone.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                );
-            }
-            box_el
-        }
+        render_remote_snapshot_body(snap, lang, &node_name, &net_id, cx)
     } else {
         div()
             .text_size(text_size(TextRole::Caption))
@@ -1198,6 +1086,142 @@ fn render_remote_manage_inspector_section(
                 ),
         )
         .child(body)
+}
+
+fn render_remote_snapshot_body(
+    snap: &crate::runtime::MeshRemoteNodeSnapshot,
+    lang: crate::model::AppLanguage,
+    node_name: &str,
+    net_id: &str,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
+    let pal = theme::palette(cx);
+    if snap.forbidden {
+        return div()
+            .text_size(text_size(TextRole::Caption))
+            .text_color(pal.warning)
+            .child(t(lang, TextKey::MeshRemoteDenied));
+    }
+    if let Some(err) = &snap.error {
+        return div()
+            .text_size(text_size(TextRole::Caption))
+            .text_color(pal.danger)
+            .child(err.clone());
+    }
+
+    let mut box_el = v_flex().w_full().gap(px(4.0));
+    if let Some(st) = &snap.status {
+        let mode_text = if st.mode.is_empty() { "-" } else { &st.mode };
+        let fallback_sel = snap
+            .groups
+            .first()
+            .or_else(|| st.groups.first())
+            .map(|g| g.now.as_str())
+            .filter(|s| !s.is_empty());
+        let sel_text = if st.selected_default.is_empty() {
+            fallback_sel.unwrap_or("-")
+        } else {
+            st.selected_default.as_str()
+        };
+        box_el = box_el
+            .child(inspector_kv_row(
+                t(lang, TextKey::MeshRemoteModeLabel),
+                mode_text,
+                false,
+                cx,
+            ))
+            .child(inspector_kv_row(
+                t(lang, TextKey::MeshRemoteDefaultExitLabel),
+                sel_text,
+                false,
+                cx,
+            ))
+            .child(inspector_kv_row(
+                t(lang, TextKey::MeshRemoteActiveConnsLabel),
+                &snap.active_connections.to_string(),
+                true,
+                cx,
+            ));
+        if !st.version.is_empty() {
+            box_el = box_el.child(inspector_kv_row(
+                t(lang, TextKey::MeshRemoteVersionLabel),
+                &st.version,
+                true,
+                cx,
+            ));
+        }
+    } else if let Some(srv) = &snap.server_summary {
+        box_el = box_el
+            .child(inspector_kv_row(
+                t(lang, TextKey::MeshRemoteServerUsersLabel),
+                &srv.users_count.to_string(),
+                true,
+                cx,
+            ))
+            .child(inspector_kv_row(
+                t(lang, TextKey::MeshRemoteServerFlowsLabel),
+                &srv.flows_count.to_string(),
+                true,
+                cx,
+            ));
+    }
+
+    render_remote_group_rows(box_el, &snap.groups, node_name, net_id, cx)
+}
+
+fn render_remote_group_rows(
+    mut box_el: Div,
+    groups: &[GroupInfo],
+    node_name: &str,
+    net_id: &str,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
+    let pal = theme::palette(cx);
+    for (idx, group) in groups.iter().take(4).enumerate() {
+        if group.all.is_empty() {
+            continue;
+        }
+        let g_clone = group.clone();
+        let n_click = node_name.to_string();
+        let net_click = net_id.to_string();
+        let current = if group.now.is_empty() {
+            "-"
+        } else {
+            &group.now
+        };
+        box_el = box_el.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_primary)
+                        .truncate()
+                        .child(format!("{} · {current}", group.tag)),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("mesh-remote-sw-{idx}")))
+                        .ghost()
+                        .xsmall()
+                        .label("切换")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_mesh_remote_switch_dialog(
+                                n_click.clone(),
+                                net_click.clone(),
+                                &g_clone,
+                                window,
+                                cx,
+                            );
+                        })),
+                ),
+        );
+    }
+    box_el
 }
 
 fn inspector_kv_row(label: &str, value: &str, mono: bool, cx: &App) -> Div {
@@ -1799,7 +1823,7 @@ impl TsubasaXAppView {
         &self,
         node_name: String,
         network: String,
-        group: GroupInfo,
+        group: &GroupInfo,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1821,7 +1845,7 @@ impl TsubasaXAppView {
             let net_ok = network.clone();
             let group_ok = group_tag.clone();
             let on_confirm: DialogConfirmFn = Rc::new(move |_, cx| {
-                let Some(target) = sel_ok.read(cx).selected_value().map(|s| s.to_string()) else {
+                let Some(target) = sel_ok.read(cx).selected_value().map(ToString::to_string) else {
                     return false;
                 };
                 ctrl_ok.send(UiCommand::MeshRemoteSwitchOutbound {
