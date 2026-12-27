@@ -73,7 +73,15 @@ struct ConnectionsView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 10) {
+        let lang = appState.config.settings.language
+        return HStack(spacing: 10) {
+            MacGlassSegmented(
+                options: ConnectionsViewMode.allCases,
+                selection: store.viewMode,
+                metrics: .compact,
+                title: { $0.title(language: lang) },
+                onSelect: { store.viewMode = $0 }
+            )
             MacGlassSegmented(
                 options: ConnectionsFilterScope.allCases,
                 selection: store.filterScope,
@@ -84,7 +92,7 @@ struct ConnectionsView: View {
             MacSearchPill(
                 prompt: "搜索域名、进程或规则",
                 text: $store.searchText,
-                width: 196,
+                width: 176,
                 showsShortcutHint: true,
                 focus: $isSearchFocused
             )
@@ -107,32 +115,69 @@ struct ConnectionsView: View {
     }
 
     private var tablePanel: some View {
-        let rows = store.filteredConnections
+        let isByApp = store.viewMode == .byApp
+        let detailRows = isByApp ? [] : store.displayedConnections
+        let groups = isByApp ? store.displayedProcessGroups : []
+        let activeCount = isByApp ? store.filteredConnections.count : detailRows.count
         return VStack(spacing: 0) {
-            header
+            if isByApp {
+                groupedHeader
+            } else {
+                header
+            }
             Rectangle().fill(MacPalette.separator(scheme)).frame(height: 0.5)
             if !appState.isActive {
                 placeholder("代理未运行", detail: "启动代理后可实时查看每个进程的活跃连接与路由决策路径")
-            } else if rows.isEmpty {
+            } else if activeCount == 0 {
                 placeholder(
                     "暂无活跃连接",
                     detail: store.searchText.isEmpty ? "当前没有正在传输的网络会话" : "没有匹配当前筛选条件的连接"
                 )
+            } else if isByApp {
+                ConnectionsGroupedListView(appState: appState, store: store, groups: groups)
+                    .onHover { store.setHoverFrozen($0) }
             } else {
-                rowsList(rows)
+                rowsList(detailRows)
+                    .onHover { store.setHoverFrozen($0) }
             }
-            footer(count: rows.count)
+            footer(count: activeCount, groupCount: groups.count)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MacPalette.cardSurface(scheme))
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
+        let lang = appState.config.settings.language
+        return HStack(spacing: 8) {
             headerCell("应用", column: .process, width: ConnectionColumns.app, alignment: .leading)
             headerCell("目标", column: .target, width: nil, alignment: .leading)
+            if store.isHoverFrozen {
+                Text(AppStrings.text(.connectionsHoverPaused, language: lang))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(MacPalette.warning(scheme))
+            }
             headerCell("出口", column: .outbound, width: ConnectionColumns.outbound, alignment: .leading)
             headerCell("下载", column: .download, width: ConnectionColumns.download, alignment: .trailing)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 30)
+    }
+
+    private var groupedHeader: some View {
+        let lang = appState.config.settings.language
+        return HStack(spacing: 8) {
+            Text("应用与连接汇总")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(MacPalette.secondaryText(scheme))
+            Spacer()
+            if store.isHoverFrozen {
+                Text(AppStrings.text(.connectionsHoverPaused, language: lang))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(MacPalette.warning(scheme))
+            }
+            Text("实时速率 / 累计流量")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(MacPalette.secondaryText(scheme))
         }
         .padding(.horizontal, 14)
         .frame(height: 30)
@@ -209,8 +254,10 @@ struct ConnectionsView: View {
         proxy.scrollTo(rows[next].id)
         return .handled
     }
+}
 
-    private func placeholder(_ title: String, detail: String) -> some View {
+private extension ConnectionsView {
+    func placeholder(_ title: String, detail: String) -> some View {
         VStack(spacing: 6) {
             Image(systemName: "point.3.connected.trianglepath.dotted")
                 .font(.system(size: 20))
@@ -227,9 +274,13 @@ struct ConnectionsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func footer(count: Int) -> some View {
+    func footer(count: Int, groupCount: Int) -> some View {
         HStack {
-            Text("\(count) 个活跃连接")
+            if store.viewMode == .byApp {
+                Text("\(groupCount) 个应用 · \(count) 个活跃连接")
+            } else {
+                Text("\(count) 个活跃连接")
+            }
             Spacer()
             Text(
                 "累计 ↓\(DesktopByteFormat.bytes(store.downloadTotal))  "
@@ -320,7 +371,7 @@ enum ConnectionChainText {
     }
 }
 
-private struct ConnectionContextMenu: View {
+struct ConnectionContextMenu: View {
     let connection: DesktopActiveConnection
     let appState: MacAppState
 

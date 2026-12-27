@@ -115,6 +115,15 @@ public enum DiagnosticBundleBuilder {
         return bundleURL
     }
 
+    public static func shouldExcludeFromDiagnostics(relativePath: String) -> Bool {
+        let normalized = relativePath
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+        let components = normalized.split(separator: "/")
+        return components.contains("mesh")
+    }
+
     public static func sanitizePathAndSecrets(_ text: String) -> String {
         var result = sanitizeLinesStructurally(text)
         result = TsubasaXLogging.redactText(result)
@@ -278,6 +287,10 @@ extension DiagnosticBundleBuilder {
                     + "obfs=\(node.obfs) look=\(node.look) psk=\(TsubasaXLogging.redactedPlaceholder)"
             )
         }
+        lines.append("MeshEnabled: \(config.settings.mesh.enabled)")
+        lines.append("MeshRemoteManage: \(config.settings.mesh.allowRemoteManage)")
+        lines.append("MeshExits: \(config.activeMeshExits.count)")
+        lines.append("LANDevices: \(config.settings.desktopNetwork.lanDevices.count)")
         lines.append("UserRules: \(config.userRules.count)")
         return lines.joined(separator: "\n")
     }

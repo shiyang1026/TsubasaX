@@ -33,6 +33,9 @@ public enum TsubasaXLogging {
         "passphrase",
         "cookie",
         "via",
+        "ownerkey",
+        "lankey",
+        "sockskey",
     ]
 
     public static func logger(category: String) -> Logger {
@@ -65,7 +68,8 @@ public enum TsubasaXLogging {
 
     public static func redactText(_ raw: String) -> String {
         let uriRedacted = redactURI(raw)
-        return redactSubscriptionTokenPaths(uriRedacted)
+        let subRedacted = redactSubscriptionTokenPaths(uriRedacted)
+        return TsubasaXMeshSecretRedactor.redact(subRedacted)
     }
 
     private static func redactSubscriptionTokenPaths(_ input: String) -> String {

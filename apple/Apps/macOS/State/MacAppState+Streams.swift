@@ -32,6 +32,10 @@ extension MacAppState {
             oldInterval: oldPlan.groupsPollIntervalMS,
             newInterval: nextPlan.groupsPollIntervalMS
         )
+        reconcileMeshPoll(
+            oldInterval: oldPlan.meshPollIntervalMS,
+            newInterval: nextPlan.meshPollIntervalMS
+        )
     }
 
     func stopAllLiveSubscriptions() {
@@ -46,6 +50,8 @@ extension MacAppState {
         telemetryPollTask = nil
         groupsPollTask?.cancel()
         groupsPollTask = nil
+        meshPollTask?.cancel()
+        meshPollTask = nil
     }
 
     func refreshOverviewSnapshotOnce() async {
@@ -71,6 +77,9 @@ extension MacAppState {
         }
         if let rs = try? await client.fetchRulesets() {
             rulesets = rs.rulesets
+        }
+        if config.settings.mesh.enabled {
+            await refreshMeshStatus(silent: true)
         }
     }
 
@@ -148,6 +157,28 @@ extension MacAppState {
         groupsPollTask = Task { [weak self] in
             guard let self else { return }
             await runGroupsPollLoop(intervalMS: intervalMS)
+        }
+    }
+
+    private func reconcileMeshPoll(oldInterval: Int?, newInterval: Int?) {
+        if oldInterval == newInterval, (newInterval == nil) == (meshPollTask == nil) {
+            return
+        }
+        meshPollTask?.cancel()
+        meshPollTask = nil
+        guard let intervalMS = newInterval else { return }
+        meshPollTask = Task { [weak self] in
+            guard let self else { return }
+            await runMeshPollLoop(intervalMS: intervalMS)
+        }
+    }
+
+    private func runMeshPollLoop(intervalMS: Int) async {
+        while !Task.isCancelled {
+            if config.settings.mesh.enabled, controlClient != nil {
+                await refreshMeshStatus(silent: true)
+            }
+            try? await Task.sleep(for: .milliseconds(intervalMS))
         }
     }
 

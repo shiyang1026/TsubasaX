@@ -115,8 +115,10 @@ public struct CoreCLISSOTRuntime: CoreRuntimeProvider {
             timeout: timeoutOverride ?? timeoutSeconds
         )
         if result.status != 0 {
-            let errText = String(data: result.stderr, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let errText = TsubasaXLogging.redactText(
+                String(data: result.stderr, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            )
             if result.status == 2, errText.lowercased().contains("unknown command") {
                 throw CoreBridgeError.runtimeUnavailable
             }

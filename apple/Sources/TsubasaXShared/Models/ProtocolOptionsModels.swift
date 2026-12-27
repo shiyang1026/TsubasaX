@@ -15,6 +15,8 @@ public struct TsubasaProtocolOptions: Codable, Sendable, Equatable {
     public var http3Downgrade: Bool?
     public var rests: Bool?
     public var fallbackTimeout: String?
+    public var noTailRepair: Bool?
+    public var autotune: String?
 
     enum CodingKeys: String, CodingKey {
         case paths
@@ -30,6 +32,8 @@ public struct TsubasaProtocolOptions: Codable, Sendable, Equatable {
         case http3Downgrade = "http3_downgrade"
         case rests
         case fallbackTimeout = "fallback_timeout"
+        case noTailRepair = "no_tail_repair"
+        case autotune
     }
 
     public init(
@@ -45,7 +49,9 @@ public struct TsubasaProtocolOptions: Codable, Sendable, Equatable {
         mtu: Int? = nil,
         http3Downgrade: Bool? = nil,
         rests: Bool? = nil,
-        fallbackTimeout: String? = nil
+        fallbackTimeout: String? = nil,
+        noTailRepair: Bool? = nil,
+        autotune: String? = nil
     ) {
         self.paths = paths
         self.hop = hop
@@ -60,6 +66,8 @@ public struct TsubasaProtocolOptions: Codable, Sendable, Equatable {
         self.http3Downgrade = http3Downgrade
         self.rests = rests
         self.fallbackTimeout = fallbackTimeout
+        self.noTailRepair = noTailRepair
+        self.autotune = autotune
     }
 
     public var isEmpty: Bool {
@@ -80,7 +88,9 @@ public struct TsubasaProtocolOptions: Codable, Sendable, Equatable {
             mtu: mtu.flatMap { $0 > 0 ? $0 : nil },
             http3Downgrade: http3Downgrade,
             rests: rests,
-            fallbackTimeout: Self.nonEmptyTrimmed(fallbackTimeout)
+            fallbackTimeout: Self.nonEmptyTrimmed(fallbackTimeout),
+            noTailRepair: noTailRepair,
+            autotune: Self.nonEmptyTrimmed(autotune)
         )
         let hasAny = copy.paths != nil
             || copy.hop != nil
@@ -95,6 +105,8 @@ public struct TsubasaProtocolOptions: Codable, Sendable, Equatable {
             || copy.http3Downgrade != nil
             || copy.rests != nil
             || copy.fallbackTimeout != nil
+            || copy.noTailRepair != nil
+            || copy.autotune != nil
         return hasAny ? copy : nil
     }
 

@@ -12,6 +12,7 @@ struct MacActionBanner: Identifiable, Equatable {
         case adminPrivilegeRequired
         case daemonApprovalRequired
         case daemonVersionMismatch
+        case forceSwitchOutbound(groupTag: String, memberTag: String)
         case generalError
     }
 
@@ -42,6 +43,13 @@ final class MacAppState {
         didSet { reconcileLiveSubscriptions() }
     }
 
+    var effectiveLocale: Locale {
+        if let id = config.settings.language.localeIdentifier {
+            return Locale(identifier: id)
+        }
+        return .autoupdatingCurrent
+    }
+
     var lifecycleState: ConnectionLifecycleState = .disconnected
     var isTransitioning = false
     var helperMode: HelperRunMode = .userMode
@@ -61,6 +69,16 @@ final class MacAppState {
     var isTestingAllNodes = false
     var serviceProbeResults: [ServiceProbeResult] = DesktopServiceProbe.initialResults()
     var isProbingServices = false
+
+    var meshStatus: MeshControlStatus?
+    var meshNodeThings: [String: [MeshNodeThing]] = [:]
+    var loadingMeshThingsNode: String?
+    var meshRemoteSnapshots: [String: MeshRemoteNodeSnapshot] = [:]
+    var loadingMeshRemoteNode: String?
+    var switchingMeshRemoteNode: String?
+    var isRefreshingMesh = false
+    var selectedMeshNodeID: String?
+    var isMeshInspectorPresented = true
 
     var toast: TsubasaXToastItem?
     var actionBanner: MacActionBanner?
@@ -106,6 +124,7 @@ final class MacAppState {
     var connectionsPollTask: Task<Void, Never>?
     var telemetryPollTask: Task<Void, Never>?
     var groupsPollTask: Task<Void, Never>?
+    var meshPollTask: Task<Void, Never>?
     var approvalPollTask: Task<Void, Never>?
     var toastDismissTask: Task<Void, Never>?
     var credentialRefreshTask: Task<Void, Never>?
@@ -154,7 +173,9 @@ final class MacAppState {
         startNetworkPathMonitoring()
         rollingLogStore.pruneExpiredAndExcess()
     }
+}
 
+extension MacAppState {
     var isActive: Bool {
         lifecycleState == .connected || lifecycleState == .degraded
     }
@@ -369,6 +390,7 @@ extension MacAppState {
                 isIOS: false,
                 cacheFilePath: cachePath,
                 rulesetDirectory: nil,
+                meshStateDirectory: paths.meshStateDirectory.path,
                 nodeSecrets: collected.secrets
             ),
             runtime: ssotRuntime

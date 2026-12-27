@@ -260,6 +260,8 @@ public struct ConnectionItem: Codable, Sendable, Equatable, Identifiable {
     public let start: String
     public let chains: [String]
     public let rule: String
+    public let process: String
+    public let processPath: String
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -275,6 +277,61 @@ public struct ConnectionItem: Codable, Sendable, Equatable, Identifiable {
         case start
         case chains
         case rule
+        case process
+        case processPath = "process_path"
+    }
+
+    public init(
+        id: String,
+        network: String = "",
+        inbound: String = "",
+        host: String = "",
+        sourceIP: String = "",
+        sourcePort: UInt16 = 0,
+        destinationIP: String = "",
+        destinationPort: UInt16 = 0,
+        upload: Int64 = 0,
+        download: Int64 = 0,
+        start: String = "",
+        chains: [String] = [],
+        rule: String = "",
+        process: String = "",
+        processPath: String = ""
+    ) {
+        self.id = id
+        self.network = network
+        self.inbound = inbound
+        self.host = host
+        self.sourceIP = sourceIP
+        self.sourcePort = sourcePort
+        self.destinationIP = destinationIP
+        self.destinationPort = destinationPort
+        self.upload = upload
+        self.download = download
+        self.start = start
+        self.chains = chains
+        self.rule = rule
+        self.process = process
+        self.processPath = processPath
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        network = try c.decodeIfPresent(String.self, forKey: .network) ?? ""
+        inbound = try c.decodeIfPresent(String.self, forKey: .inbound) ?? ""
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        sourceIP = try c.decodeIfPresent(String.self, forKey: .sourceIP) ?? ""
+        sourcePort = try c.decodeIfPresent(UInt16.self, forKey: .sourcePort) ?? 0
+        destinationIP = try c.decodeIfPresent(String.self, forKey: .destinationIP) ?? ""
+        destinationPort = try c.decodeIfPresent(UInt16.self, forKey: .destinationPort) ?? 0
+        upload = try c.decodeIfPresent(Int64.self, forKey: .upload) ?? 0
+        download = try c.decodeIfPresent(Int64.self, forKey: .download) ?? 0
+        start = try c.decodeIfPresent(String.self, forKey: .start) ?? ""
+        chains = try c.decodeIfPresent([String].self, forKey: .chains) ?? []
+        rule = try c.decodeIfPresent(String.self, forKey: .rule) ?? ""
+        process = try c.decodeIfPresent(String.self, forKey: .process) ?? ""
+        processPath = try c.decodeIfPresent(String.self, forKey: .processPath) ?? ""
     }
 
     public var displayTarget: String {
@@ -284,6 +341,15 @@ public struct ConnectionItem: Codable, Sendable, Equatable, Identifiable {
 
     public var primaryOutbound: String {
         chains.last ?? TsubasaXConstants.outboundDirect
+    }
+
+    public var displayProcess: String {
+        ConnectionGrouping.normalizeProcessName(process, processPath: processPath)
+    }
+
+    public var isDirect: Bool {
+        let lower = primaryOutbound.lowercased()
+        return lower == "direct" || lower == "国内直连"
     }
 }
 

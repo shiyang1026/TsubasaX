@@ -3,6 +3,336 @@
   "strings" : {
     "TsubasaX" : {
       "comment" : "App brand title"
+    },
+    "概览" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Overview" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "概要" } }
+      }
+    },
+    "策略" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Proxies" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロキシ" } }
+      }
+    },
+    "设备" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Machines" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "デバイス" } }
+      }
+    },
+    "规则" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Rules" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ルール" } }
+      }
+    },
+    "连接" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Connections" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "接続" } }
+      }
+    },
+    "日志" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Logs" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ログ" } }
+      }
+    },
+    "活动" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Activity" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "アクティビティ" } }
+      }
+    },
+    "设置" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Settings" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "設定" } }
+      }
+    },
+    "通用" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "General" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "一般" } }
+      }
+    },
+    "网络" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Network" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ネットワーク" } }
+      }
+    },
+    "DNS 与核心" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "DNS & Core" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "DNS とコア" } }
+      }
+    },
+    "更新" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Updates" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "アップデート" } }
+      }
+    },
+    "分流" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Routing" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ルーティング" } }
+      }
+    },
+    "数据" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Data" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "データ" } }
+      }
+    },
+    "关于" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "About" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "情報" } }
+      }
+    },
+    "已连接" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Connected" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "接続済み" } }
+      }
+    },
+    "未连接" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Disconnected" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "未接続" } }
+      }
+    },
+    "启动代理" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Start Proxy" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロキシを開始" } }
+      }
+    },
+    "停止代理" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Stop Proxy" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロキシを停止" } }
+      }
+    },
+    "语言" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Language" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "言語" } }
+      }
+    },
+    "外观" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Appearance" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "外観" } }
+      }
+    },
+    "跟随系统" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "System Default" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "システムに従う" } }
+      }
+    },
+    "私有设备组网" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Private Mesh" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プライベートメッシュ" } }
+      }
+    },
+    "创建网络" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Create Network" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ネットワークを作成" } }
+      }
+    },
+    "加入或接收分享" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Join or Receive Share" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "参加または共有を受信" } }
+      }
+    },
+    "我的设备" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "My Machines" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "マイデバイス" } }
+      }
+    },
+    "远程查看" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Remote View" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "リモート表示" } }
+      }
+    },
+    "对方未开启远程管理" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Remote management is disabled on this peer" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "相手側でリモート管理が無効です" } }
+      }
+    },
+    "允许网内管理设备远程控制本机" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Allow authorized mesh admins to manage this device" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ネットワーク内の管理デバイスからの遠隔操作を許可" } }
+      }
+    },
+    "共享本机服务" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Share Local Services" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ローカルサービスを共有" } }
+      }
+    },
+    "无服务器穿透" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Serverless Discovery" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "サーバーレス探索" } }
+      }
+    },
+    "明细" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Detail" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "詳細" } }
+      }
+    },
+    "按应用" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "By App" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "アプリ別" } }
+      }
+    },
+    "已暂停排序" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Sorting Paused" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "並び替え一時停止中" } }
+      }
+    },
+    "全部" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "All" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "すべて" } }
+      }
+    },
+    "代理" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Proxy" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロキシ" } }
+      }
+    },
+    "直连" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Direct" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ダイレクト" } }
+      }
+    },
+    "允许局域网设备接入" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Allow LAN Connections" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "LAN 接続を許可" } }
+      }
+    },
+    "受控局域网设备密钥" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "LAN Device Keys" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "LAN デバイスキー" } }
+      }
+    },
+    "本地指标端点（Prometheus）" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Local Metrics Endpoint (Prometheus)" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ローカルメトリクス (Prometheus)" } }
+      }
+    },
+    "链路评分" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Link Score" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "リンクスコア" } }
+      }
+    },
+    "目标节点暂不可达，已保持当前连接" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Target unreachable; current connection kept" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "接続先に到達できないため現在の接続を維持しました" } }
+      }
+    },
+    "强制切换" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Force Switch" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "強制切替" } }
+      }
+    },
+    "刷新" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Refresh" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "更新" } }
+      }
+    },
+    "取消" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Cancel" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "キャンセル" } }
+      }
+    },
+    "保存" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Save" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "保存" } }
+      }
+    },
+    "复制" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Copy" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "コピー" } }
+      }
+    },
+    "断开" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Close" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "切断" } }
+      }
+    },
+    "吊销" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Revoke" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "失効" } }
+      }
+    },
+    "连接代理" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Connect Proxy" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロキシを接続" } }
+      }
+    },
+    "断开代理" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Disconnect Proxy" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロキシを切断" } }
+      }
+    },
+    "切换代理连接" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Toggle Proxy" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロキシ接続を切替" } }
+      }
+    },
+    "切换出站模式" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Switch Outbound Mode" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ルーティングモードを切替" } }
+      }
+    },
+    "导出诊断包" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Export Diagnostics" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "診断パッケージを出力" } }
+      }
+    },
+    "修复网络" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Repair Network" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ネットワーク修復" } }
+      }
     }
   },
   "version" : "1.0"

@@ -92,7 +92,7 @@ struct AddSubscriptionSheet: View {
             try await appState.addSubscription(name: name, urlString: url, cadence: cadence)
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
         }
     }
 }
@@ -166,7 +166,7 @@ struct ImportURISheet: View {
             appState.showToast(summary, style: .success)
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
         }
     }
 }
@@ -180,10 +180,11 @@ struct AddManualNodeSheet: View {
     @State private var password = ""
     @State private var transport = "udp"
     @State private var obfs = false
-    @State private var obfsPrefix = "tls"
+    @State private var obfsPrefix = ""
     @State private var sni = ""
     @State private var pin = ""
     @State private var look = ""
+    @State private var hello = ""
     @State private var via = ""
     @State private var protocolDraft = ProtocolOptionsDraft()
     @State private var isSubmitting = false
@@ -211,8 +212,18 @@ struct AddManualNodeSheet: View {
                     Toggle("启用流量混淆", isOn: $obfs)
                     if obfs {
                         Picker("混淆前缀", selection: $obfsPrefix) {
+                            Text("自动（推荐）").tag("")
+                            Text("无前缀（纯随机）").tag("none")
                             Text("TLS 记录头").tag("tls")
-                            Text("随机负载").tag("none")
+                        }
+                        Text("自动模式：UDP 无前缀，FakeTCP 使用 TLS 记录头。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        if obfsPrefix == "tls", usesUDPTransport {
+                            TsubasaXInlineNoticeRow(
+                                style: .warning,
+                                message: "UDP 传输手动选择 TLS 记录头会附加 17 03 03 前缀，易暴露特征，建议改用“自动”。"
+                            )
                         }
                     }
                     TextField("SNI 域名", text: $sni)
@@ -225,6 +236,12 @@ struct AddManualNodeSheet: View {
                         Text("关闭").tag("")
                         Text("QUIC").tag("quic")
                         Text("TLS").tag("tls")
+                    }
+                    if !look.isEmpty {
+                        Picker("握手指纹（hello）", selection: $hello) {
+                            Text("默认").tag("")
+                            Text("浏览器（browser）").tag("browser")
+                        }
                     }
                     SecureField("中继跳密码（可选）", text: $via)
                 }
@@ -261,6 +278,10 @@ struct AddManualNodeSheet: View {
         }
     }
 
+    private var usesUDPTransport: Bool {
+        transport == "udp" || transport == "auto" || transport == "faketcp-auto"
+    }
+
     private func submit() async {
         isSubmitting = true
         errorMessage = nil
@@ -280,6 +301,7 @@ struct AddManualNodeSheet: View {
                     sni: sni,
                     pin: pin,
                     look: look,
+                    hello: look.isEmpty ? "" : hello,
                     via: via,
                     also: parsedAlso,
                     protocolOptions: parsedOptions
@@ -287,7 +309,7 @@ struct AddManualNodeSheet: View {
             )
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
         }
     }
 }

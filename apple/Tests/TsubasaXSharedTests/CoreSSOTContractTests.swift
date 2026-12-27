@@ -16,7 +16,7 @@ final class CoreSSOTContractTests: XCTestCase {
           "password": "secret-pass",
           "transport": "auto",
           "obfs": true,
-          "obfs_prefix": "tls",
+          "obfs_prefix": "",
           "sni": "edge.example.com",
           "pin": "\(samplePin)",
           "look": "",
@@ -29,9 +29,10 @@ final class CoreSSOTContractTests: XCTestCase {
         XCTAssertEqual(dto.password, "secret-pass")
         XCTAssertEqual(dto.transport, "auto")
         XCTAssertTrue(dto.obfs)
-        XCTAssertEqual(dto.obfsPrefix, "tls")
+        XCTAssertEqual(dto.obfsPrefix, "")
         XCTAssertEqual(dto.sni, "edge.example.com")
         XCTAssertEqual(dto.pin, samplePin)
+        XCTAssertNil(dto.hello)
 
         let minimalJSON = """
         {"name":"SG","server":"198.51.100.2:443","password":"pw",\
@@ -41,6 +42,7 @@ final class CoreSSOTContractTests: XCTestCase {
         XCTAssertNil(minimal.sni)
         XCTAssertNil(minimal.pin)
         XCTAssertNil(minimal.look)
+        XCTAssertNil(minimal.hello)
         XCTAssertNil(minimal.via)
         XCTAssertEqual(minimal.toParsedTsubasaURI().transport, "tcp")
 
@@ -55,10 +57,11 @@ final class CoreSSOTContractTests: XCTestCase {
 
         let encoded = try JSONEncoder().encode(CoreSSOTNodeDTO(parsed: dto.toParsedTsubasaURI()))
         let encodedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        XCTAssertEqual(encodedObj["obfs_prefix"] as? String, "tls")
+        XCTAssertEqual(encodedObj["obfs_prefix"] as? String, "")
         XCTAssertEqual(encodedObj["sni"] as? String, "edge.example.com")
         XCTAssertEqual(encodedObj["pin"] as? String, samplePin)
         XCTAssertNil(encodedObj["look"])
+        XCTAssertNil(encodedObj["hello"])
         XCTAssertNil(encodedObj["via"])
     }
 
@@ -78,7 +81,10 @@ final class CoreSSOTContractTests: XCTestCase {
         let nodes = try XCTUnwrap(root["nodes"] as? [[String: Any]])
         XCTAssertEqual(nodes.first?["psk"] as? String, samplePSK)
         XCTAssertEqual(nodes.first?["password"] as? String, "auto-pw")
-        XCTAssertEqual(nodes.first?["obfs_prefix"] as? String, "tls")
+        XCTAssertNil(nodes.first?["obfs_prefix"])
+        XCTAssertNil(nodes.first?["hello"])
+        XCTAssertEqual(nodes.last?["look"] as? String, "quic")
+        XCTAssertEqual(nodes.last?["hello"] as? String, "browser")
 
         let groups = try XCTUnwrap(root["custom_groups"] as? [[String: Any]])
         XCTAssertEqual(groups.first?["type"] as? String, "urltest")
@@ -108,8 +114,17 @@ final class CoreSSOTContractTests: XCTestCase {
 
     func testMacOSAndDelayProbeEncodeGoSchema() throws {
         let node = TsubasaNode(name: "JP-TCP", server: "198.51.100.20:443", transport: "tcp")
+        let quicNode = TsubasaNode(
+            name: "Edge-QUIC",
+            server: "198.51.100.11:443",
+            derivedPSK: samplePSK,
+            transport: "udp",
+            sni: "cdn.example.com",
+            look: "quic",
+            hello: "browser"
+        )
         var config = AppConfig()
-        config.nodes = [node]
+        config.nodes = [node, quicNode]
         config.settings.desktopNetwork.mixedPort = 17890
         config.settings.desktopNetwork.allowLAN = true
         config.settings.desktopNetwork.excludeLocalAndContinuityInTUN = true
@@ -208,12 +223,22 @@ final class CoreSSOTContractTests: XCTestCase {
             derivedViaPSK: "",
             transport: "auto",
             obfs: true,
-            obfsPrefix: "tls",
+            obfsPrefix: "",
             sni: "edge.example.com",
-            pin: samplePin
+            pin: samplePin,
+            hello: "browser"
+        )
+        let quicNode = TsubasaNode(
+            name: "Edge-QUIC",
+            server: "198.51.100.11:443",
+            derivedPSK: samplePSK,
+            transport: "udp",
+            sni: "cdn.example.com",
+            look: "quic",
+            hello: "browser"
         )
         var config = AppConfig()
-        config.nodes = [node]
+        config.nodes = [node, quicNode]
         config.selectedMembers = [TsubasaXConstants.groupDefault: "Edge-Auto"]
         config.customGroups = [
             CustomGroupConfig(
@@ -307,6 +332,75 @@ final class CoreSSOTBridgeTests: XCTestCase {
         )
         XCTAssertEqual(fallbackParsed.name, "Fallback")
         XCTAssertEqual(fallbackParsed.transport, "tcp")
+    }
+
+    func testValidateNodeFallbackNormalizesAutoObfsAndHello() throws {
+        let quicHelloJSON = """
+        {"name":"QUIC","server":"edge.example.com:443","password":"pw","transport":"udp",\
+        "obfs":false,"obfs_prefix":"","sni":"cdn.example.com","look":"quic","hello":"browser"}
+        """
+        let quicDTO = try JSONDecoder().decode(CoreSSOTNodeDTO.self, from: Data(quicHelloJSON.utf8))
+        XCTAssertEqual(quicDTO.look, "quic")
+        XCTAssertEqual(quicDTO.hello, "browser")
+        let encodedQUIC = try JSONEncoder().encode(CoreSSOTNodeDTO(parsed: quicDTO.toParsedTsubasaURI()))
+        let encodedQUICObj = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedQUIC) as? [String: Any])
+        XCTAssertEqual(encodedQUICObj["look"] as? String, "quic")
+        XCTAssertEqual(encodedQUICObj["hello"] as? String, "browser")
+
+        let validatedAutoObfs = try CoreSSOTBridge.validateNode(
+            ParsedTsubasaURI(
+                name: "AutoObfs",
+                server: "198.51.100.1:443",
+                password: "pw",
+                transport: "udp",
+                obfs: true,
+                obfsPrefix: ""
+            ),
+            runtime: UnavailableCoreRuntime()
+        )
+        XCTAssertTrue(validatedAutoObfs.obfs)
+        XCTAssertEqual(validatedAutoObfs.obfsPrefix, "")
+
+        let validatedBrowserHello = try CoreSSOTBridge.validateNode(
+            ParsedTsubasaURI(
+                name: "BrowserHello",
+                server: "198.51.100.1:443",
+                password: "pw",
+                transport: "udp",
+                sni: "cdn.example.com",
+                look: "quic",
+                hello: "browser"
+            ),
+            runtime: UnavailableCoreRuntime()
+        )
+        XCTAssertEqual(validatedBrowserHello.hello, "browser")
+
+        let clearedHello = try CoreSSOTBridge.validateNode(
+            ParsedTsubasaURI(
+                name: "NoLookHello",
+                server: "198.51.100.1:443",
+                password: "pw",
+                transport: "udp",
+                look: "",
+                hello: "browser"
+            ),
+            runtime: UnavailableCoreRuntime()
+        )
+        XCTAssertEqual(clearedHello.hello, "")
+    }
+
+    func testSubscriptionFetchErrorRedactsSensitiveURLsAndCredentials() {
+        let subToken = "top-secret-sub-token-xyz"
+        let badURL = "ftp://sub.example.com/sub/\(subToken)?token=\(subToken)"
+        let invalidDesc = SubscriptionFetchError.invalidURL(badURL).localizedDescription
+        XCTAssertFalse(invalidDesc.contains(subToken))
+        XCTAssertFalse(invalidDesc.contains("sub.example.com"))
+
+        let transportDesc = SubscriptionFetchError.transport(
+            "failed to connect https://user:pw-secret@sub.example.com/sub/\(subToken)?token=\(subToken)"
+        ).localizedDescription
+        XCTAssertFalse(transportDesc.contains("pw-secret"))
+        XCTAssertFalse(transportDesc.contains(subToken))
     }
 
     func testBridgePropagatesRealCoreErrors() {

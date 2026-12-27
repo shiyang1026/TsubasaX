@@ -237,6 +237,10 @@ public final class LiveLibtsubasaxServiceHandle: CoreServiceHandle, @unchecked S
         try service.queryControlRoute(path)
     }
 
+    public func invokeControlRoute(method: String, path: String, bodyJSON: String) throws -> Data {
+        try service.invokeControlRoute(method, pathAndQuery: path, bodyJSON: bodyJSON)
+    }
+
     public func setOutboundMode(_ mode: String) throws {
         try service.setOutboundMode(mode)
     }

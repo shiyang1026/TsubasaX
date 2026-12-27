@@ -187,10 +187,11 @@ struct ManualNodeEditorSheet: View {
     @State private var password = ""
     @State private var transport = "udp"
     @State private var obfs = false
-    @State private var obfsPrefix = "tls"
+    @State private var obfsPrefix = ""
     @State private var sni = ""
     @State private var pin = ""
     @State private var look = ""
+    @State private var hello = ""
     @State private var viaPassword = ""
     @State private var alsoText = ""
     @State private var protocolDraft = ProtocolOptionsDraft()
@@ -226,8 +227,18 @@ struct ManualNodeEditorSheet: View {
                     Toggle("启用流量混淆", isOn: $obfs)
                     if obfs {
                         Picker("混淆前缀", selection: $obfsPrefix) {
+                            Text("自动（推荐）").tag("")
+                            Text("无前缀（纯随机）").tag("none")
                             Text("TLS 记录头").tag("tls")
-                            Text("随机负载").tag("none")
+                        }
+                        Text("自动模式：UDP 无前缀，FakeTCP 使用 TLS 记录头。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if obfsPrefix == "tls", usesUDPTransport {
+                            TsubasaXInlineNoticeRow(
+                                style: .warning,
+                                message: "UDP 传输手动选择 TLS 记录头会附加 17 03 03 前缀，易暴露特征，建议改用“自动”。"
+                            )
                         }
                     }
                     TextField("SNI", text: $sni, prompt: Text("可选"))
@@ -235,6 +246,12 @@ struct ManualNodeEditorSheet: View {
                     Picker("外层伪装", selection: $look) {
                         ForEach(lookPickerOptions, id: \.value) { option in
                             Text(option.title).tag(option.value)
+                        }
+                    }
+                    if !look.isEmpty {
+                        Picker("握手指纹（hello）", selection: $hello) {
+                            Text("默认").tag("")
+                            Text("浏览器（browser）").tag("browser")
                         }
                     }
                     SecureField("中继密钥（via）", text: $viaPassword, prompt: Text("可选"))
@@ -275,14 +292,21 @@ struct ManualNodeEditorSheet: View {
                 server = existing.server
                 transport = existing.transport
                 obfs = existing.obfs
-                obfsPrefix = existing.obfsPrefix.lowercased() == "none" ? "none" : "tls"
+                let normalizedPrefix = existing.obfsPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                obfsPrefix = ["", "none", "tls"].contains(normalizedPrefix) ? normalizedPrefix : ""
                 sni = existing.sni
                 pin = existing.pin
                 look = existing.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                hello = existing.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 alsoText = existing.also.joined(separator: ",")
                 protocolDraft = ProtocolOptionsDraft(options: existing.protocolOptions)
             }
         }
+    }
+
+    private var usesUDPTransport: Bool {
+        let normalized = transport.lowercased()
+        return normalized == "udp" || normalized == "auto" || normalized == "faketcp-auto"
     }
 
     // Per core-proto #18, `also` is only valid for UDP / FakeTCP-Auto without relay `via`.
@@ -307,6 +331,7 @@ struct ManualNodeEditorSheet: View {
         let cleanVia = viaPassword.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanLook = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanHello = cleanLook.isEmpty ? "" : hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let normalizedServer = try TsubasaURIParser.normalizeHostPortStrict(cleanServer)
@@ -345,6 +370,8 @@ struct ManualNodeEditorSheet: View {
                 sni: cleanSNI,
                 pin: normalizedPin,
                 look: cleanLook,
+                hello: cleanHello,
+                ip: existingNode?.ip ?? "",
                 via: effectiveVia,
                 also: parsedAlso.joined(separator: ",")
             )
@@ -362,6 +389,8 @@ struct ManualNodeEditorSheet: View {
                 sni: cleanSNI,
                 pin: normalizedPin,
                 look: cleanLook,
+                hello: cleanHello,
+                ip: existingNode?.ip ?? "",
                 also: parsedAlso,
                 protocolOptions: protocolOverrides,
                 subscriptionID: existingNode?.subscriptionID,
@@ -372,7 +401,7 @@ struct ManualNodeEditorSheet: View {
                 dismiss()
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
         }
     }
 }

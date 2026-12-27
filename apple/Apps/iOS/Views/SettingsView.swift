@@ -19,7 +19,7 @@ struct SettingsView: View {
                 dataSection
                 aboutSection
             }
-            .navigationTitle("设置")
+            .navigationTitle(AppStrings.text(.navSettings, language: appState.config.settings.language))
             .sheet(isPresented: $showDiagnosticSheet) {
                 DiagnosticExportSheet()
                     .environment(appState)
@@ -123,6 +123,17 @@ struct SettingsView: View {
                 }
             }
 
+            Picker(selection: languageBinding) {
+                ForEach(AppLanguage.allCases) { item in
+                    Text(item.displayTitle).tag(item)
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    TsubasaXIconBadge("character.book.closed.fill", tint: .blue)
+                    Text(AppStrings.text(.settingsLanguage, language: appState.config.settings.language))
+                }
+            }
+
             Button {
                 showDiagnosticSheet = true
             } label: {
@@ -204,6 +215,15 @@ struct SettingsView: View {
             set: { val in
                 appState.config.settings.theme = val
                 appState.saveConfig()
+            }
+        )
+    }
+
+    private var languageBinding: Binding<AppLanguage> {
+        Binding(
+            get: { appState.config.settings.language },
+            set: { val in
+                appState.setAppLanguage(val)
             }
         )
     }

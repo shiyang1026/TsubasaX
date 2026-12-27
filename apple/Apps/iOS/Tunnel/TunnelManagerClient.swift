@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import NetworkExtension
+import TsubasaXCoreBridge
 import TsubasaXShared
 
 public enum TunnelManagerError: LocalizedError {

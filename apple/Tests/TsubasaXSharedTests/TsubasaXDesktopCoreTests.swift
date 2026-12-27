@@ -98,6 +98,7 @@ final class TsubasaXDesktopCoreTests: XCTestCase {
         XCTAssertEqual(tsubasa["password"] as? String, "secret-pass")
         XCTAssertEqual(tsubasa["via_password"] as? String, "relay-pass")
         XCTAssertNil(tsubasa["psk"])
+        XCTAssertNil(tsubasa["obfs_prefix"])
 
         let route = try XCTUnwrap(obj["route"] as? [String: Any])
         XCTAssertEqual(route["find_process"] as? Bool, true)

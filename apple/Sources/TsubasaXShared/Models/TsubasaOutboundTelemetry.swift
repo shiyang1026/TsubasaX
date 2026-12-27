@@ -125,6 +125,10 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
     public let fallbackCount: UInt64
     public let fallbackActive: Bool
     public let http3DowngradeCount: UInt64
+    public let scorePoints: Int
+    public let scoreAvailable: Bool
+    public let scorecard: String
+    public let scorecardUpdatedAt: String
     public let paths: [TsubasaPathTelemetry]?
     public let hops: [TsubasaHopTelemetry]?
 
@@ -158,6 +162,10 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
         case fallbackCount = "fallback_count"
         case fallbackActive = "fallback_active"
         case http3DowngradeCount = "http3_downgrade_count"
+        case scorePoints = "score_points"
+        case scoreAvailable = "score_available"
+        case scorecard
+        case scorecardUpdatedAt = "scorecard_updated_at"
         case paths
         case hops
     }
@@ -194,6 +202,10 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
         fallbackCount = try container.decode(UInt64.self, forKey: .fallbackCount)
         fallbackActive = try container.decodeIfPresent(Bool.self, forKey: .fallbackActive) ?? false
         http3DowngradeCount = try container.decodeIfPresent(UInt64.self, forKey: .http3DowngradeCount) ?? 0
+        scorePoints = try container.decodeIfPresent(Int.self, forKey: .scorePoints) ?? 0
+        scoreAvailable = try container.decodeIfPresent(Bool.self, forKey: .scoreAvailable) ?? false
+        scorecard = try container.decodeIfPresent(String.self, forKey: .scorecard) ?? ""
+        scorecardUpdatedAt = try container.decodeIfPresent(String.self, forKey: .scorecardUpdatedAt) ?? ""
         paths = try container.decodeIfPresent([TsubasaPathTelemetry].self, forKey: .paths)
         hops = try container.decodeIfPresent([TsubasaHopTelemetry].self, forKey: .hops)
     }

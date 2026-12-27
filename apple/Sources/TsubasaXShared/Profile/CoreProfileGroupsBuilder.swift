@@ -1,6 +1,44 @@
 import Foundation
 
 extension CoreProfileGenerator {
+    static func buildMeshEndpoints(
+        config: AppConfig,
+        options: ProfileRenderOptions
+    ) -> [[String: Any]]? {
+        let mesh = config.settings.mesh
+        guard mesh.enabled else { return nil }
+        let rawTransport = mesh.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveTransport = (options.isIOS || rawTransport != "auto") ? "udp" : "auto"
+        var endpoint: [String: Any] = [
+            "type": TsubasaXConstants.meshEndpointType,
+            "tag": TsubasaXConstants.meshEndpointTag,
+            "transport": effectiveTransport,
+            "enable_dht": mesh.enableDHT,
+            "expose_local_ports": options.isIOS ? false : mesh.exposeLocalPorts,
+            "allow_remote_manage": options.isIOS ? false : mesh.allowRemoteManage,
+        ]
+        if let dir = options.meshStateDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty {
+            endpoint["state_dir"] = dir
+        }
+        return [endpoint]
+    }
+
+    static func applyProtocolTuningFields(
+        node: TsubasaNode,
+        defaults: TsubasaProtocolOptions?,
+        into obj: inout [String: Any]
+    ) {
+        let nodeOpts = node.protocolOptions?.normalized()
+        let defaultOpts = defaults?.normalized()
+        if let noTailRepair = nodeOpts?.noTailRepair ?? defaultOpts?.noTailRepair {
+            obj["no_tail_repair"] = noTailRepair
+        }
+        let rawAutotune = nodeOpts?.autotune ?? defaultOpts?.autotune
+        if node.obfs, node.look.isEmpty, let autotune = rawAutotune, !autotune.isEmpty {
+            obj["autotune"] = autotune
+        }
+    }
+
     static func appendBuiltInGroups(
         config: AppConfig,
         nodeTags: [String],
@@ -207,5 +245,53 @@ extension CoreProfileGenerator {
     private static func selectedOrFallback(_ candidate: String?, members: [String], fallback: String) -> String {
         if let candidate, members.contains(candidate) { return candidate }
         return fallback
+    }
+}
+
+extension CoreProfileRoutingBuilder {
+    private static let defaultPrivateSourceCIDRs: [String] = [
+        "127.0.0.0/8",
+        "::1/128",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "fc00::/7",
+        "fe80::/10",
+    ]
+
+    static func attachLANDeviceUsers(desktop: DesktopNetworkSettings, into mixedInbound: inout [String: Any]) {
+        let users = desktop.lanDevices.compactMap { device -> [String: String]? in
+            guard device.enabled else { return nil }
+            let name = device.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = device.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !key.isEmpty else { return nil }
+            return ["username": name, "password": key]
+        }
+        if !users.isEmpty {
+            mixedInbound["users"] = users
+        }
+    }
+
+    static func buildLANProtectionRule(config: AppConfig, isIOS: Bool) -> [String: Any]? {
+        guard !isIOS else { return nil }
+        let desktop = config.settings.desktopNetwork
+        guard desktop.allowLAN else { return nil }
+        let hasActiveDevices = desktop.lanDevices.contains {
+            $0.enabled
+                && !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let extraCIDRs = desktop.lanAllowCIDRs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard hasActiveDevices || !extraCIDRs.isEmpty else { return nil }
+        return [
+            "inbound": ["mixed-in"],
+            "source_ip_cidr": defaultPrivateSourceCIDRs + extraCIDRs,
+            "invert": true,
+            "action": "reject",
+        ]
     }
 }

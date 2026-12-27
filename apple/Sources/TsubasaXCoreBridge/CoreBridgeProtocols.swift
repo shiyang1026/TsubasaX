@@ -113,6 +113,7 @@ public protocol CoreServiceHandle: Sendable {
     func groupsSnapshotJSON() throws -> Data
     func connectionsSnapshotJSON(limit: Int32) throws -> Data
     func queryControlRoute(path: String) throws -> Data
+    func invokeControlRoute(method: String, path: String, bodyJSON: String) throws -> Data
     func setOutboundMode(_ mode: String) throws
     func selectOutbound(group: String, outbound: String) throws
     func closeConnection(id: String) throws
@@ -125,6 +126,13 @@ public protocol CoreServiceHandle: Sendable {
 }
 
 public extension CoreServiceHandle {
+    func invokeControlRoute(method: String, path: String, bodyJSON _: String) throws -> Data {
+        if method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "GET" {
+            return try queryControlRoute(path: path)
+        }
+        throw CoreBridgeError.coreFailure("当前核心库版本不支持写控制路由操作")
+    }
+
     func closeConnectionsByRuleJSON(_: String) throws -> Data {
         throw CoreBridgeError.runtimeUnavailable
     }
@@ -242,7 +250,7 @@ public enum AppMessageRouter {
         do {
             return try dispatchCoreAction(request: request, service: service, callbacks: callbacks)
         } catch {
-            return .failure(error.localizedDescription)
+            return .failure(TsubasaXLogging.redactText(error.localizedDescription))
         }
     }
 
@@ -347,6 +355,19 @@ extension AppMessageRouter {
         case .reclaimMemory:
             service.handleMemoryPressure(.warning)
             return .success()
+        case .controlRoute:
+            guard let path = request.routePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  path.hasPrefix("/")
+            else {
+                return .failure("缺少有效的控制路由路径")
+            }
+            let method = request.method?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? "GET"
+            let data = try service.invokeControlRoute(
+                method: method.isEmpty ? "GET" : method,
+                path: path,
+                bodyJSON: request.payloadJSON ?? ""
+            )
+            return .success(payloadJSON: String(data: data, encoding: .utf8))
         default:
             return .success()
         }

@@ -59,10 +59,43 @@ public final class ControlAPIClient: Sendable {
         return try decode(GroupsSnapshotEnvelope.self, from: data).groups
     }
 
+    public var metricsEndpointURLString: String {
+        let cleanBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return "\(cleanBase)/metrics"
+    }
+
     public func selectGroupMember(groupTag: String, memberTag: String) async throws {
         let encoded = encodePathSegment(groupTag)
         let body = try JSONEncoder().encode(["name": memberTag])
         _ = try await request(method: "PUT", path: "/proxies/\(encoded)", body: body)
+    }
+
+    public func switchSelectorMember(
+        _ switchRequest: SelectorSwitchRequest
+    ) async throws -> SelectorSwitchResponse {
+        let body = try JSONEncoder().encode(switchRequest)
+        let timeoutSec = max(10, TimeInterval(switchRequest.timeoutMS ?? 5000) / 1000.0 + 3.0)
+        let (data, statusCode) = try await rawRequest(
+            method: "POST",
+            path: "/tsubasax/selector/switch",
+            body: body,
+            timeout: timeoutSec
+        )
+        if statusCode == 404 || statusCode == 405 {
+            throw ControlAPIError.httpStatus(code: statusCode, body: "selector switch route unavailable")
+        }
+        if (200...299).contains(statusCode) {
+            return try decode(SelectorSwitchResponse.self, from: data)
+        }
+        // Core may return 502/503 with a structured SelectorSwitchResponse when prewarm fails.
+        if let structured = try? JSONDecoder().decode(SelectorSwitchResponse.self, from: data),
+           !structured.switched
+        {
+            return structured
+        }
+        let rawText = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let safeBody = TsubasaXLogging.redactText(extractErrorMessage(from: data) ?? rawText)
+        throw ControlAPIError.httpStatus(code: statusCode, body: safeBody)
     }
 
     public func testProxyDelay(proxyName: String, testURL: String, timeoutMS: Int = 5000) async throws -> Int {
@@ -322,6 +355,28 @@ extension ControlAPIClient {
         body: Data? = nil,
         timeout: TimeInterval = 10
     ) async throws -> Data {
+        let (data, statusCode) = try await rawRequest(
+            method: method,
+            path: path,
+            queryItems: queryItems,
+            body: body,
+            timeout: timeout
+        )
+        guard (200...299).contains(statusCode) else {
+            let rawText = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let safeBody = TsubasaXLogging.redactText(extractErrorMessage(from: data) ?? rawText)
+            throw ControlAPIError.httpStatus(code: statusCode, body: safeBody)
+        }
+        return data
+    }
+
+    private func rawRequest(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil,
+        timeout: TimeInterval = 10
+    ) async throws -> (Data, Int) {
         let cleanBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let fullRaw = "\(cleanBase)\(path)"
         guard var components = URLComponents(string: fullRaw) else {
@@ -352,11 +407,17 @@ extension ControlAPIClient {
         guard let http = response as? HTTPURLResponse else {
             throw ControlAPIError.transport("非 HTTP 响应")
         }
-        guard (200...299).contains(http.statusCode) else {
-            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw ControlAPIError.httpStatus(code: http.statusCode, body: text)
+        return (data, http.statusCode)
+    }
+
+    private func extractErrorMessage(from data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let message = obj["error"] as? String,
+              !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return nil
         }
-        return data
+        return message
     }
 
     private func decode<T: Decodable>(
@@ -375,5 +436,15 @@ extension ControlAPIClient {
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/?#%+")
         return segment.addingPercentEncoding(withAllowedCharacters: allowed) ?? segment
+    }
+}
+
+extension ControlAPIClient: MeshControlTransport {
+    public func makeMeshClient() -> MeshControlClient {
+        MeshControlClient(transport: self)
+    }
+
+    public func sendMeshControl(method: String, path: String, body: Data?) async throws -> Data {
+        try await request(method: method, path: path, body: body, timeout: 15)
     }
 }

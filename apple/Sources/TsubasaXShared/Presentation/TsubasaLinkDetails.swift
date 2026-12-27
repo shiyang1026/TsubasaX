@@ -31,6 +31,9 @@ public struct TsubasaLinkDetails: Sendable, Equatable {
     public let fallbackCount: UInt64
     public let http3DowngradeCount: UInt64
     public let openStreams: Int
+    public let scorePoints: Int?
+    public let scorecard: String
+    public let scorecardUpdatedAt: String
 
     public init(telemetry: TsubasaOutboundTelemetry) {
         paths = (telemetry.paths ?? []).sorted { $0.id < $1.id }
@@ -46,6 +49,13 @@ public struct TsubasaLinkDetails: Sendable, Equatable {
         fallbackCount = telemetry.fallbackCount
         http3DowngradeCount = telemetry.http3DowngradeCount
         openStreams = telemetry.openStreams
+        scorePoints = telemetry.scoreAvailable ? telemetry.scorePoints : nil
+        scorecard = telemetry.scorecard.trimmingCharacters(in: .whitespacesAndNewlines)
+        scorecardUpdatedAt = telemetry.scorecardUpdatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var hasScorecardInfo: Bool {
+        scorePoints != nil || !scorecard.isEmpty
     }
 
     public var activePathCount: Int {
@@ -130,5 +140,27 @@ public enum TsubasaTelemetryFormatter {
         case .dead:
             return "xmark.circle"
         }
+    }
+
+    private static let scorecardLogger = TsubasaXLogging.logger(category: "Telemetry")
+
+    public static func score(_ points: Int?) -> String {
+        guard let points else { return placeholder }
+        return "\(points)/100"
+    }
+
+    public static func scorecardUpdatedTime(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        if let date = fractional.date(from: trimmed) ?? standard.date(from: trimmed) {
+            return date.formatted(date: .omitted, time: .standard)
+        }
+        let safeRaw = TsubasaXLogging.redactText(trimmed)
+        scorecardLogger.warning("event=scorecard_timestamp_parse_failed raw=\(safeRaw, privacy: .public)")
+        return trimmed
     }
 }

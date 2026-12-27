@@ -6,6 +6,7 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
     public let inboundMode: String?
     public let outboundMode: String?
     public let nodes: [CoreSSOTAppNodeInput]
+    public let mesh: CoreSSOTMeshInput?
     public let selectedMembers: [String: String]?
     public let customGroups: [CoreSSOTCustomGroupInput]?
     public let userRules: [CoreSSOTUserRuleInput]?
@@ -14,6 +15,8 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
     public let protocolDefaults: TsubasaProtocolOptions?
     public let mixedPort: UInt16?
     public let allowLAN: Bool?
+    public let lanDevices: [CoreSSOTLANDeviceKeyInput]?
+    public let lanAllowCIDRs: [String]?
     public let tun: CoreSSOTTUNInput?
     public let urlTestURL: String?
     public let logLevel: String?
@@ -29,6 +32,7 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         case inboundMode = "inbound_mode"
         case outboundMode = "outbound_mode"
         case nodes
+        case mesh
         case selectedMembers = "selected_members"
         case customGroups = "custom_groups"
         case userRules = "user_rules"
@@ -37,6 +41,8 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         case protocolDefaults = "protocol_defaults"
         case mixedPort = "mixed_port"
         case allowLAN = "allow_lan"
+        case lanDevices = "lan_devices"
+        case lanAllowCIDRs = "lan_allow_cidrs"
         case tun
         case urlTestURL = "url_test_url"
         case logLevel = "log_level"
@@ -53,6 +59,7 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         inboundMode: String? = nil,
         outboundMode: String? = nil,
         nodes: [CoreSSOTAppNodeInput],
+        mesh: CoreSSOTMeshInput? = nil,
         selectedMembers: [String: String]? = nil,
         customGroups: [CoreSSOTCustomGroupInput]? = nil,
         userRules: [CoreSSOTUserRuleInput]? = nil,
@@ -61,6 +68,8 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         protocolDefaults: TsubasaProtocolOptions? = nil,
         mixedPort: UInt16? = nil,
         allowLAN: Bool? = nil,
+        lanDevices: [CoreSSOTLANDeviceKeyInput]? = nil,
+        lanAllowCIDRs: [String]? = nil,
         tun: CoreSSOTTUNInput? = nil,
         urlTestURL: String? = nil,
         logLevel: String? = nil,
@@ -75,6 +84,7 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         self.inboundMode = inboundMode
         self.outboundMode = outboundMode
         self.nodes = nodes
+        self.mesh = mesh
         self.selectedMembers = selectedMembers
         self.customGroups = customGroups
         self.userRules = userRules
@@ -83,6 +93,8 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         self.protocolDefaults = protocolDefaults
         self.mixedPort = mixedPort
         self.allowLAN = allowLAN
+        self.lanDevices = lanDevices
+        self.lanAllowCIDRs = lanAllowCIDRs
         self.tun = tun
         self.urlTestURL = urlTestURL
         self.logLevel = logLevel
@@ -96,6 +108,7 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
 
     public static func from(config: AppConfig, options: ProfileRenderOptions) -> CoreSSOTProfileRequest {
         let nodes = buildNodeInputs(config: config, nodeSecrets: options.nodeSecrets)
+        let mesh = buildMeshInput(config: config, options: options)
         let customGroups = buildCustomGroupInputs(config.customGroups)
         let userRules = buildUserRuleInputs(config.userRules)
         let customRuleSets = config.customRuleSets.map(CoreSSOTCustomRuleSetInput.init(config:))
@@ -106,11 +119,23 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
         let trimmedLogLevel = config.settings.logLevel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let trimmedURLTest = config.settings.urlTestURL.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let lanDevices: [CoreSSOTLANDeviceKeyInput]? = if options.isIOS || !desktop.allowLAN {
+            nil
+        } else {
+            buildLANDeviceInputs(desktop.lanDevices)
+        }
+        let lanAllowCIDRs: [String]? = if options.isIOS || !desktop.allowLAN {
+            nil
+        } else {
+            cleanCIDRList(desktop.lanAllowCIDRs)
+        }
+
         return CoreSSOTProfileRequest(
             platform: options.isIOS ? "ios" : "macos",
             inboundMode: options.isIOS ? "tun" : "both",
             outboundMode: config.settings.outboundMode.clashModeName,
             nodes: nodes,
+            mesh: mesh,
             selectedMembers: config.selectedMembers.isEmpty ? nil : config.selectedMembers,
             customGroups: customGroups.isEmpty ? nil : customGroups,
             userRules: userRules.isEmpty ? nil : userRules,
@@ -119,6 +144,8 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
             protocolDefaults: protocolDefaults,
             mixedPort: options.isIOS ? nil : (desktop.mixedPort > 0 ? desktop.mixedPort : 7890),
             allowLAN: options.isIOS ? nil : desktop.allowLAN,
+            lanDevices: lanDevices,
+            lanAllowCIDRs: lanAllowCIDRs,
             tun: tun,
             urlTestURL: trimmedURLTest.isEmpty ? nil : trimmedURLTest,
             logLevel: trimmedLogLevel.isEmpty ? AppSettings.defaultLogLevel : trimmedLogLevel,
@@ -128,7 +155,9 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
             oomSafetyMarginMB: options.isIOS ? TsubasaXConstants.extensionMemorySafetyMarginMiB : nil
         )
     }
+}
 
+extension CoreSSOTProfileRequest {
     static func buildNodeInputs(
         config: AppConfig,
         nodeSecrets: [UUID: NodeSecretCredentials]
@@ -155,11 +184,65 @@ public struct CoreSSOTProfileRequest: Codable, Sendable, Equatable {
                 sni: node.sni.isEmpty ? nil : node.sni,
                 pin: node.pin.isEmpty ? nil : node.pin,
                 look: node.look.isEmpty ? nil : node.look,
+                hello: (!node.look.isEmpty && !node.hello.isEmpty) ? node.hello : nil,
+                ip: node.ip.isEmpty ? nil : node.ip,
                 also: cleanedAlso.isEmpty ? nil : cleanedAlso,
                 protocolOptions: node.protocolOptions?.normalized(),
                 enabled: node.enabled
             )
         }
+    }
+
+    private static func buildMeshInput(
+        config: AppConfig,
+        options: ProfileRenderOptions
+    ) -> CoreSSOTMeshInput? {
+        let mesh = config.settings.mesh
+        guard mesh.enabled else { return nil }
+        let rawTransport = mesh.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveTransport = (options.isIOS || rawTransport != "auto") ? "udp" : "auto"
+        let trimmedDir = options.meshStateDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let exits = config.activeMeshExits.map { item in
+            let via = item.viaNode.trimmingCharacters(in: .whitespacesAndNewlines)
+            return CoreSSOTMeshExitInput(
+                tag: item.tag.trimmingCharacters(in: .whitespacesAndNewlines),
+                exitNode: item.exitNode.trimmingCharacters(in: .whitespacesAndNewlines),
+                viaNode: via.isEmpty ? nil : via,
+                enabled: item.enabled
+            )
+        }
+        return CoreSSOTMeshInput(
+            enabled: true,
+            stateDir: trimmedDir.isEmpty ? nil : trimmedDir,
+            transport: effectiveTransport,
+            enableDHT: mesh.enableDHT,
+            exposeLocalPorts: options.isIOS ? false : mesh.exposeLocalPorts,
+            allowRemoteManage: options.isIOS ? false : mesh.allowRemoteManage,
+            allowMeshOnly: true,
+            exits: exits.isEmpty ? nil : exits
+        )
+    }
+
+    private static func buildLANDeviceInputs(_ devices: [LANDeviceKey]) -> [CoreSSOTLANDeviceKeyInput]? {
+        let items = devices.compactMap { device -> CoreSSOTLANDeviceKeyInput? in
+            let name = device.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = device.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !key.isEmpty else { return nil }
+            return CoreSSOTLANDeviceKeyInput(
+                id: device.id.uuidString,
+                name: name,
+                key: key,
+                enabled: device.enabled
+            )
+        }
+        return items.isEmpty ? nil : items
+    }
+
+    private static func cleanCIDRList(_ cidrs: [String]) -> [String]? {
+        let cleaned = cidrs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     private static func buildCustomGroupInputs(_ groups: [CustomGroupConfig]) -> [CoreSSOTCustomGroupInput] {

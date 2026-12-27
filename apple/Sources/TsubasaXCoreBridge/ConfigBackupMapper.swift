@@ -113,6 +113,8 @@ public enum ConfigBackupMapper {
                     sni: node.sni.isEmpty ? nil : node.sni,
                     pin: node.pin.isEmpty ? nil : node.pin,
                     look: node.look.isEmpty ? nil : node.look,
+                    hello: (!node.look.isEmpty && !node.hello.isEmpty) ? node.hello : nil,
+                    ip: node.ip.isEmpty ? nil : node.ip,
                     also: node.also.isEmpty ? nil : node.also,
                     protocolOptions: node.protocolOptions?.normalized(),
                     enabled: node.enabled
@@ -175,7 +177,7 @@ public enum ConfigBackupMapper {
 
         next.deduplicateNodeNames()
         next.disableOrphanedUserRules()
-        if next.hasActiveNodes || !next.subscriptions.isEmpty {
+        if next.canStartCore || !next.subscriptions.isEmpty {
             next.settings.onboardingCompleted = true
         }
         return BackupApplyOutcome(
@@ -215,6 +217,8 @@ private extension ConfigBackupMapper {
                 sni: input.sni ?? "",
                 pin: input.pin ?? "",
                 look: input.look ?? "",
+                hello: (input.look ?? "").isEmpty ? "" : (input.hello ?? ""),
+                ip: input.ip ?? "",
                 also: input.also ?? [],
                 protocolOptions: input.protocolOptions?.normalized(),
                 subscriptionID: nil,

@@ -132,6 +132,45 @@ final class CoreProfileGeneratorTests: XCTestCase {
         })
         XCTAssertLessThan(customIdx, privateIdx)
     }
+
+    func testProfileGeneratorEmitsHelloOnlyWithLookAndOmitsAutoObfsPrefix() throws {
+        let node = TsubasaNode(
+            name: "Browser-QUIC",
+            server: "jp.example.com:443",
+            transport: "udp",
+            obfs: false,
+            obfsPrefix: "",
+            sni: "cdn.example.com",
+            look: "quic",
+            hello: "browser"
+        )
+        let noLookNode = TsubasaNode(
+            name: "NoLook-UDP",
+            server: "jp2.example.com:443",
+            transport: "udp",
+            look: "",
+            hello: "browser"
+        )
+        let config = AppConfig(nodes: [node, noLookNode])
+        let rendered = try CoreProfileGenerator.generate(
+            config: config,
+            options: ProfileRenderOptions(
+                isIOS: false,
+                nodeSecrets: [
+                    node.id: NodeSecretCredentials(password: "pw"),
+                    noLookNode.id: NodeSecretCredentials(password: "pw"),
+                ]
+            )
+        )
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rendered.json.utf8)) as? [String: Any])
+        let outbounds = try XCTUnwrap(obj["outbounds"] as? [[String: Any]])
+        let tsubasa = try XCTUnwrap(outbounds.first(where: { ($0["tag"] as? String) == "Browser-QUIC" }))
+        XCTAssertEqual(tsubasa["look"] as? String, "quic")
+        XCTAssertEqual(tsubasa["hello"] as? String, "browser")
+        XCTAssertNil(tsubasa["obfs_prefix"])
+        let noLookOutbound = try XCTUnwrap(outbounds.first(where: { ($0["tag"] as? String) == "NoLook-UDP" }))
+        XCTAssertNil(noLookOutbound["hello"])
+    }
 }
 
 final class CoreProfileFakeIPTests: XCTestCase {

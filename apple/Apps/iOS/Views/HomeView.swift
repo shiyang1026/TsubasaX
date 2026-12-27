@@ -36,7 +36,7 @@ struct HomeView: View {
     }
 
     private var hasConfiguredDashboard: Bool {
-        appState.config.hasActiveNodes || appState.isTunnelActive || appState.isTransitioning
+        appState.config.canStartCore || appState.isTunnelActive || appState.isTransitioning
     }
 
     private var ambientKey: AmbientVisualKey {
@@ -163,14 +163,17 @@ private struct HomeTopBarSection: View {
 
     var body: some View {
         let hasNodes = appState.config.hasActiveNodes || appState.isTunnelActive
-        let title: String = if !hasNodes {
+        let isMeshOnly = appState.config.isMeshOnlyMode
+        let title: String = if isMeshOnly {
+            "仅组网（直连上网）"
+        } else if !hasNodes {
             "未配置"
         } else if appState.isDirectPath {
             "直连"
         } else {
             OutboundDisplayName.displayName(for: appState.currentSelectedDefaultOutbound)
         }
-        let rtt: Int? = (appState.isTunnelActive && !appState.isDirectPath)
+        let rtt: Int? = (appState.isTunnelActive && !appState.isDirectPath && !isMeshOnly)
             ? appState.telemetry.displayedRTTMS
             : nil
 
@@ -180,8 +183,8 @@ private struct HomeTopBarSection: View {
             outboundTitle: title,
             rttMS: rtt,
             outboundMode: appState.config.settings.outboundMode,
-            canPickOutbound: hasNodes,
-            showModeControl: hasNodes,
+            canPickOutbound: appState.config.hasActiveNodes || !appState.config.activeMeshExits.isEmpty,
+            showModeControl: appState.config.hasActiveNodes || !appState.config.activeMeshExits.isEmpty,
             onOpenOutboundPicker: onOpenOutboundPicker,
             onSelectMode: { mode in
                 Task { await appState.setOutboundMode(mode) }
@@ -210,7 +213,8 @@ private struct HomeControlBarSection: View {
             isTransitioning: appState.isTransitioning,
             channelIndicator: indicator,
             enableIPv6: appState.config.settings.dns.enableIPv6,
-            hasElevatedLoss: elevatedLoss
+            hasElevatedLoss: elevatedLoss,
+            isMeshOnlyMode: appState.config.isMeshOnlyMode
         ) {
             Task { await appState.toggleConnection() }
         }

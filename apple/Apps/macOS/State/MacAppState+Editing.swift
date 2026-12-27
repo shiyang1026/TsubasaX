@@ -22,19 +22,6 @@ extension MacAppState {
         showToast(toastMessage, style: .success)
     }
 
-    func selectGroupMember(groupTag: String, memberTag: String) async {
-        config.selectedMembers[groupTag] = memberTag
-        persistConfig()
-        guard let client = controlClient, isActive else { return }
-        do {
-            try await client.selectGroupMember(groupTag: groupTag, memberTag: memberTag)
-            groups = await (try? client.fetchGroups()) ?? groups
-            showToast("\(groupTag) 已切换至 \(memberTag)", style: .info)
-        } catch {
-            presentError(error, context: "切换出口失败")
-        }
-    }
-
     func testAllNodesDelay() async {
         guard !isTestingAllNodes else { return }
         let names = config.activeNodes.map(\.name)
@@ -442,7 +429,7 @@ extension MacAppState {
             }
         } catch {
             if let liveIdx = config.subscriptions.firstIndex(where: { $0.id == id }) {
-                config.subscriptions[liveIdx].lastError = error.localizedDescription
+                config.subscriptions[liveIdx].lastError = TsubasaXLogging.redactText(error.localizedDescription)
             }
             if silent {
                 recordAppLog(

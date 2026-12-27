@@ -10,6 +10,8 @@ public struct ParsedTsubasaURI: Sendable, Equatable {
     public let sni: String
     public let pin: String
     public let look: String
+    public let hello: String
+    public let ip: String
     public let via: String
     public let also: String
 
@@ -23,6 +25,8 @@ public struct ParsedTsubasaURI: Sendable, Equatable {
         sni: String = "",
         pin: String = "",
         look: String = "",
+        hello: String = "",
+        ip: String = "",
         via: String = "",
         also: String = ""
     ) {
@@ -35,6 +39,8 @@ public struct ParsedTsubasaURI: Sendable, Equatable {
         self.sni = sni
         self.pin = pin
         self.look = look
+        self.hello = hello
+        self.ip = ip
         self.via = via
         self.also = also
     }
@@ -55,6 +61,8 @@ public struct ParsedTsubasaURI: Sendable, Equatable {
             sni: sni,
             pin: pin,
             look: look,
+            hello: hello,
+            ip: ip,
             also: parsedAlso,
             subscriptionID: subscriptionID,
             enabled: true
@@ -74,6 +82,8 @@ public enum TsubasaURIError: LocalizedError, Equatable {
     case unsupportedObfs(String)
     case invalidTLSPin
     case incompatibleLook(String)
+    case unsupportedHello(String)
+    case invalidAssignedIP(String)
     case bodyTooLarge
     case tooManyNodes
     case noNodesFound
@@ -102,6 +112,10 @@ public enum TsubasaURIError: LocalizedError, Equatable {
             return "TLS 指纹必须为 64 位 SHA-256 十六进制摘要"
         case let .incompatibleLook(reason):
             return "伪装参数冲突：\(reason)"
+        case let .unsupportedHello(hello):
+            return "不支持的握手指纹类型：\(hello)"
+        case let .invalidAssignedIP(reason):
+            return "节点分配的内网 IP 参数无效：\(reason)"
         case .bodyTooLarge:
             return "订阅内容超过 4 MiB 上限"
         case .tooManyNodes:
@@ -115,6 +129,7 @@ public enum TsubasaURIError: LocalizedError, Equatable {
 public enum TsubasaURIParser {
     public static let maxSubscriptionBytes = 4 * 1024 * 1024
     public static let maxSubscriptionNodes = 4096
+    private static let logger = TsubasaXLogging.logger(category: "URIParser")
 
     private static let validTransports: Set<String> = [
         "udp",
@@ -134,7 +149,7 @@ public enum TsubasaURIParser {
         // Split fragment before URLComponents so unencoded UTF-8 or spaces in "#name" match Go url.Parse.
         let (uriWithoutFragment, rawFragment) = splitFragment(trimmed)
         guard let components = URLComponents(string: uriWithoutFragment) else {
-            throw TsubasaURIError.invalidServerAddress(trimmed)
+            throw TsubasaURIError.invalidServerAddress("链接格式无效")
         }
         let scheme = (components.scheme ?? "").lowercased()
         guard scheme == "tsubasa" else {
@@ -157,6 +172,13 @@ public enum TsubasaURIParser {
         let sni = (queryMap["sni"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let look = (queryMap["look"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         try validateLook(look: look, sni: sni, transport: transport, obfs: obfs, pin: pin)
+        let rawHello = (queryMap["hello"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        try validateHello(rawHello)
+        let hello = look.isEmpty ? "" : rawHello
+        let ip = try normalizeAssignedIP(queryMap["ip"] ?? "")
+        if !ip.isEmpty {
+            logger.debug("event=uri_ip_parsed server=\(normalizedServer, privacy: .public) ip=\(ip, privacy: .public)")
+        }
 
         let decodedFragment = (rawFragment?.removingPercentEncoding ?? rawFragment ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -172,6 +194,8 @@ public enum TsubasaURIParser {
             sni: sni,
             pin: pin,
             look: look,
+            hello: hello,
+            ip: ip,
             via: via
         )
     }
@@ -226,7 +250,8 @@ public enum TsubasaURIParser {
             query.append(URLQueryItem(name: "transport", value: item.transport))
         }
         if item.obfs {
-            query.append(URLQueryItem(name: "obfs", value: item.obfsPrefix == "none" ? "random" : "tls"))
+            let normalizedPrefix = item.obfsPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            query.append(URLQueryItem(name: "obfs", value: normalizedPrefix == "none" ? "random" : "tls"))
         }
         if !item.sni.isEmpty {
             query.append(URLQueryItem(name: "sni", value: item.sni))
@@ -234,8 +259,16 @@ public enum TsubasaURIParser {
         if !item.pin.isEmpty {
             query.append(URLQueryItem(name: "pin", value: item.pin))
         }
-        if !item.look.isEmpty {
-            query.append(URLQueryItem(name: "look", value: item.look))
+        let normalizedLook = item.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedHello = item.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalizedLook.isEmpty {
+            query.append(URLQueryItem(name: "look", value: normalizedLook))
+            if normalizedHello == "browser" {
+                query.append(URLQueryItem(name: "hello", value: "browser"))
+            }
+        }
+        if !item.ip.isEmpty {
+            query.append(URLQueryItem(name: "ip", value: item.ip))
         }
         if !item.via.isEmpty {
             query.append(URLQueryItem(name: "via", value: item.via))
@@ -259,10 +292,19 @@ public enum TsubasaURIParser {
         if !via.isEmpty, transport == "tcp" || transport == "auto" {
             throw TsubasaURIError.incompatibleViaTransport(transport)
         }
+        if item.obfs {
+            let prefix = item.obfsPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard prefix.isEmpty || prefix == "none" || prefix == "tls" else {
+                throw TsubasaURIError.unsupportedObfs(item.obfsPrefix)
+            }
+        }
         let pin = try normalizeTLSPin(item.pin)
         let sni = item.sni.trimmingCharacters(in: .whitespacesAndNewlines)
         let look = item.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         try validateLook(look: look, sni: sni, transport: transport, obfs: item.obfs, pin: pin)
+        let hello = item.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        try validateHello(hello)
+        _ = try normalizeAssignedIP(item.ip)
     }
 
     public static func normalizeTLSPin(_ raw: String) throws -> String {
@@ -285,7 +327,8 @@ public enum TsubasaURIParser {
         guard !trimmed.isEmpty else { throw TsubasaURIError.missingHostPort }
         let (host, port) = splitHostPort(trimmed)
         guard !host.isEmpty, let port, (1...65535).contains(port) else {
-            throw TsubasaURIError.invalidServerAddress(raw)
+            let safeRaw = (raw.contains("@") || raw.contains("://")) ? "格式无效" : raw
+            throw TsubasaURIError.invalidServerAddress(safeRaw)
         }
         if host.contains(":") {
             return "[\(host)]:\(port)"
@@ -342,7 +385,8 @@ extension TsubasaURIParser {
         case "", "none", "false", "0":
             return (false, "")
         case "tls", "quic", "dtls":
-            return (true, "tls")
+            // Auto mode: plain on UDP (avoiding 17 03 03 fingerprint) and TLS record header on FakeTCP.
+            return (true, "")
         case "random", "plain", "true", "1":
             return (true, "none")
         default:
@@ -377,6 +421,12 @@ extension TsubasaURIParser {
         }
         if !pin.isEmpty {
             throw TsubasaURIError.incompatibleLook("look=\(look) 不能与 pin 同时启用")
+        }
+    }
+
+    private static func validateHello(_ hello: String) throws {
+        guard hello.isEmpty || hello == "browser" else {
+            throw TsubasaURIError.unsupportedHello(hello)
         }
     }
 

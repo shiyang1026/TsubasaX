@@ -111,12 +111,26 @@ enum CoreProfileRoutingBuilder {
             servers.append(fakeIP)
         }
 
-        let rules = buildDNSRules(
+        if config.settings.mesh.enabled {
+            servers.append([
+                "type": TsubasaXConstants.meshDNSType,
+                "tag": TsubasaXConstants.meshDNSTag,
+                "endpoint": TsubasaXConstants.meshEndpointTag,
+            ])
+        }
+
+        var rules = buildDNSRules(
             config: config,
             ruleSetTags: ruleSetTags,
             fakeIPEnabled: fakeIPEnabled,
             localDNSTag: localDNSTag
         )
+        if config.settings.mesh.enabled {
+            rules.insert([
+                "domain_suffix": [".internal"],
+                "server": TsubasaXConstants.meshDNSTag,
+            ], at: 0)
+        }
         var doc: [String: Any] = [
             "servers": servers,
             "rules": rules,
@@ -149,10 +163,21 @@ enum CoreProfileRoutingBuilder {
         if context.isIOS, !config.settings.dns.enableIPv6 {
             rules.append(["ip_version": 6, "action": "reject"])
         }
+        if let lanGuardRule = buildLANProtectionRule(config: config, isIOS: context.isIOS) {
+            rules.append(lanGuardRule)
+        }
 
         rules.append(contentsOf: [
             ["action": "sniff", "sniffer": ["tls", "http", "quic", "dns"]],
             ["protocol": "dns", "action": "hijack-dns"],
+        ])
+        if config.settings.mesh.enabled {
+            rules.append([
+                "preferred_by": [TsubasaXConstants.meshEndpointTag],
+                "outbound": TsubasaXConstants.meshEndpointTag,
+            ])
+        }
+        rules.append(contentsOf: [
             [
                 "clash_mode": "Direct",
                 "domain_suffix": TsubasaXConstants.localDomainSuffixes,
@@ -243,7 +268,9 @@ enum CoreProfileRoutingBuilder {
         }
         return entries
     }
+}
 
+extension CoreProfileRoutingBuilder {
     static func buildExperimental(config: AppConfig, cacheFilePath: String?) -> [String: Any] {
         var cacheFile: [String: Any] = [
             "enabled": true,
@@ -259,19 +286,20 @@ enum CoreProfileRoutingBuilder {
             ],
         ]
     }
-}
 
-extension CoreProfileRoutingBuilder {
     private static func buildDesktopInbounds(config: AppConfig) -> [[String: Any]] {
         let desktop = config.settings.desktopNetwork
         let effectivePort = desktop.mixedPort > 0 ? Int(desktop.mixedPort) : 7890
-        let mixedInbound: [String: Any] = [
+        var mixedInbound: [String: Any] = [
             "type": "mixed",
             "tag": "mixed-in",
             "listen": desktop.allowLAN ? "0.0.0.0" : "127.0.0.1",
             "listen_port": effectivePort,
             "set_system_proxy": false,
         ]
+        if desktop.allowLAN {
+            attachLANDeviceUsers(desktop: desktop, into: &mixedInbound)
+        }
 
         var excludeAddresses: [String] = []
         if desktop.excludeLocalAndContinuityInTUN {

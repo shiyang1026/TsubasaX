@@ -115,36 +115,19 @@ extension AppState {
 
     func updateManualNode(id: UUID, draft: ManualNodeDraft) async throws {
         guard let idx = config.nodes.firstIndex(where: { $0.id == id }) else { return }
-        let normalizedServer = try TsubasaURIParser.normalizeHostPortStrict(draft.server)
-        let normalizedPin = try TsubasaURIParser.normalizeTLSPin(draft.pin)
-        let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = trimmedName.isEmpty ? normalizedServer : trimmedName
         let trimmedPass = draft.password.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedVia = draft.via.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedLook = draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let trimmedSNI = draft.sni.trimmingCharacters(in: .whitespacesAndNewlines)
-
         let existingPass = keychain.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: id)) ?? ""
-        let effectivePass = trimmedPass.isEmpty ? existingPass : trimmedPass
-        let hasExistingVia = !draft.clearVia && trimmedVia.isEmpty && !config.nodes[idx].derivedViaPSK.isEmpty
-        let effectiveVia = hasExistingVia ? "placeholder" : trimmedVia
-        let validationDraft = ParsedTsubasaURI(
-            name: finalName,
-            server: normalizedServer,
-            password: effectivePass.isEmpty ? "placeholder" : effectivePass,
-            transport: draft.transport,
-            obfs: draft.obfs,
-            obfsPrefix: draft.obfs ? (draft.obfsPrefix.isEmpty ? "tls" : draft.obfsPrefix) : "",
-            sni: trimmedSNI,
-            pin: normalizedPin,
-            look: trimmedLook,
-            via: effectiveVia,
-            also: draft.also.joined(separator: ",")
+        let existingVia = keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id)) ?? ""
+        let validationDraft = try makeManualNodeValidationDraft(
+            draft: draft,
+            existingNode: config.nodes[idx],
+            effectivePass: trimmedPass.isEmpty ? existingPass : trimmedPass,
+            trimmedVia: trimmedVia
         )
         let validated = try CoreSSOTBridge.validateNode(validationDraft, runtime: coreRuntime)
 
         let normalizedTransport = draft.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let existingVia = keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id)) ?? ""
         let derivedPSK = try await deriveUpdatedPSK(
             transport: normalizedTransport,
             currentPSK: config.nodes[idx].derivedPSK,
@@ -170,16 +153,17 @@ extension AppState {
         }
 
         let oldName = config.nodes[curIdx].name
-        config.nodes[curIdx].name = finalName
-        config.nodes[curIdx].server = normalizedServer
+        config.nodes[curIdx].name = validated.name
+        config.nodes[curIdx].server = validated.server
         config.nodes[curIdx].derivedPSK = derivedPSK
         config.nodes[curIdx].derivedViaPSK = derivedViaPSK
         config.nodes[curIdx].transport = draft.transport
         config.nodes[curIdx].obfs = draft.obfs
-        config.nodes[curIdx].obfsPrefix = draft.obfs ? (draft.obfsPrefix.isEmpty ? "tls" : draft.obfsPrefix) : ""
-        config.nodes[curIdx].sni = trimmedSNI
-        config.nodes[curIdx].pin = normalizedPin
-        config.nodes[curIdx].look = trimmedLook
+        config.nodes[curIdx].obfsPrefix = validated.obfsPrefix
+        config.nodes[curIdx].sni = validated.sni
+        config.nodes[curIdx].pin = validated.pin
+        config.nodes[curIdx].look = validated.look
+        config.nodes[curIdx].hello = validated.hello
         config.nodes[curIdx].also = validated.also
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -192,6 +176,40 @@ extension AppState {
         }
         syncSelectedDefaultMember()
         saveConfig(requiresReconnect: true)
+    }
+
+    private func makeManualNodeValidationDraft(
+        draft: ManualNodeDraft,
+        existingNode: TsubasaNode,
+        effectivePass: String,
+        trimmedVia: String
+    ) throws -> ParsedTsubasaURI {
+        let normalizedServer = try TsubasaURIParser.normalizeHostPortStrict(draft.server)
+        let normalizedPin = try TsubasaURIParser.normalizeTLSPin(draft.pin)
+        let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLook = draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedHello = trimmedLook.isEmpty
+            ? ""
+            : draft.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedPrefix = draft.obfs
+            ? draft.obfsPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            : ""
+        let hasExistingVia = !draft.clearVia && trimmedVia.isEmpty && !existingNode.derivedViaPSK.isEmpty
+        return ParsedTsubasaURI(
+            name: trimmedName.isEmpty ? normalizedServer : trimmedName,
+            server: normalizedServer,
+            password: effectivePass.isEmpty ? "placeholder" : effectivePass,
+            transport: draft.transport,
+            obfs: draft.obfs,
+            obfsPrefix: trimmedPrefix,
+            sni: draft.sni.trimmingCharacters(in: .whitespacesAndNewlines),
+            pin: normalizedPin,
+            look: trimmedLook,
+            hello: trimmedHello,
+            ip: existingNode.ip,
+            via: hasExistingVia ? "placeholder" : trimmedVia,
+            also: draft.also.joined(separator: ",")
+        )
     }
 
     func toggleNodeEnabled(id: UUID) {
@@ -229,6 +247,8 @@ extension AppState {
             sni: node.sni,
             pin: node.pin,
             look: node.look,
+            hello: node.hello,
+            ip: node.ip,
             via: via,
             also: node.also.joined(separator: ",")
         )
@@ -320,7 +340,7 @@ extension AppState {
                     kind: .nodeURI(rawURI: url.absoluteString, summary: "\(parsed.name)（\(parsed.server)）")
                 )
             } catch {
-                lastErrorMessage = "外部链接格式无效：\(error.localizedDescription)"
+                lastErrorMessage = "外部链接格式无效：\(TsubasaXLogging.redactText(error.localizedDescription))"
             }
             return
         }
@@ -358,7 +378,7 @@ extension AppState {
                 showToast("已导入 \(count) 个节点", style: .success)
                 presentPendingVPNAuthorizationIfNeeded()
             } catch {
-                lastErrorMessage = "外部链接导入失败：\(error.localizedDescription)"
+                lastErrorMessage = "外部链接导入失败：\(TsubasaXLogging.redactText(error.localizedDescription))"
             }
         case let .subscription(url, name, _):
             do {
@@ -367,7 +387,7 @@ extension AppState {
                 showToast("已导入订阅链接", style: .success)
                 presentPendingVPNAuthorizationIfNeeded()
             } catch {
-                lastErrorMessage = "外部订阅导入失败：\(error.localizedDescription)"
+                lastErrorMessage = "外部订阅导入失败：\(TsubasaXLogging.redactText(error.localizedDescription))"
             }
         }
     }
@@ -377,7 +397,7 @@ extension AppState {
             let summary = try await importSmartPayload(raw)
             showToast(summary, style: .success)
         } catch {
-            lastErrorMessage = "导入失败：\(error.localizedDescription)"
+            lastErrorMessage = "导入失败：\(TsubasaXLogging.redactText(error.localizedDescription))"
         }
     }
 
