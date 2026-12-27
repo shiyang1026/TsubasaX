@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +26,7 @@ import (
 	"github.com/sagernet/sing/service"
 
 	"github.com/shiyang1026/TsubasaX/core/engine"
+	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
 
@@ -46,23 +46,31 @@ var (
 	_ adapter.Lifecycle               = (*Outbound)(nil)
 	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
 	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ tsubasaxgroup.Prewarmer         = (*Outbound)(nil)
 	_ N.ReaderWithMTU                 = (*trackedConn)(nil)
 	_ N.WriterWithMTU                 = (*trackedConn)(nil)
 )
 
 func Plugin() engine.OutboundPlugin {
 	return engine.OutboundPlugin{
-		Name:          Type,
-		Register:      RegisterOutbound,
-		TelemetryPath: TelemetryPath,
-		ControlRoutes: func(outbounds adapter.OutboundManager) map[string]http.Handler {
+		Name:                 Type,
+		Register:             RegisterOutbound,
+		RegisterEndpoint:     RegisterMeshEndpoint,
+		RegisterDNSTransport: RegisterMeshDNSTransport,
+		TelemetryPath:        TelemetryPath,
+		EndpointTypes:        []string{MeshEndpointType},
+		DNSTransportTypes:    []string{MeshDNSType},
+		ControlRoutesWith: func(deps engine.ControlDeps) map[string]http.Handler {
 			return map[string]http.Handler{
-				TelemetryPath: TelemetryHandler(outbounds),
+				TelemetryPath:     TelemetryHandler(deps.Outbounds),
+				MeshControlPrefix: MeshControlHandler(deps.Endpoints),
 			}
 		},
+		MetricsProvider: WritePrometheusMetrics,
 		OnMemoryPressure: func(level engine.MemoryPressureLevel) {
 			if level >= engine.MemoryPressureWarning {
 				ClearPSKCache()
+				notifyMeshEndpointsMemoryPressure(level)
 			}
 		},
 	}
@@ -70,6 +78,7 @@ func Plugin() engine.OutboundPlugin {
 
 func RegisterOutbound(r *outbound.Registry) {
 	outbound.Register[Options](r, Type, NewOutbound)
+	RegisterMeshExitOutbound(r)
 }
 
 type activeSession struct {
@@ -112,6 +121,10 @@ type Outbound struct {
 	archivedBytesUp uint64
 	archivedBytesDn uint64
 
+	scorecardMu        sync.RWMutex
+	scorecard          string
+	scorecardUpdatedAt time.Time
+
 	quiesceCount        atomic.Uint64
 	http3DowngradeCount atomic.Uint64
 	pacer               *uploadPacer
@@ -145,13 +158,25 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLog
 			memProvider: memProvider,
 		})
 	}
+	configureSharedRelayHellos(ctx, ob.slogLogger)
 	for _, w := range warnings {
-		ob.logWarn("clamped tsubasa option for low-memory mode",
-			logging.KeyEvent, "low_memory_option_clamped",
+		ob.logWarn("clamped tsubasa option",
+			logging.KeyEvent, "option_clamped",
+			"low_memory", rc.lowMemory,
 			"field", w.Field,
 			"requested", w.Requested,
 			"applied", w.Applied,
 			"reason", w.Reason,
+		)
+	}
+	if rc.ip != "" || rc.noTailRepair || rc.autotune > 0 {
+		ob.logInfo("effective tsubasa tuning options applied",
+			logging.KeyEvent, "tsubasa_options_effective",
+			"ip", rc.ip,
+			"tun_addr", rc.tunAddr.String(),
+			"tun_addr6", rc.tunAddr6.String(),
+			"no_tail_repair", rc.noTailRepair,
+			"autotune", rc.autotune.String(),
 		)
 	}
 	ob.referenced.Store(true)
@@ -218,6 +243,12 @@ func (o *Outbound) setSessionLocked(sess *activeSession) {
 	} else {
 		o.activeActivityCh.Store(nil)
 	}
+	if sess != nil && o.idleWakeCh != nil {
+		select {
+		case o.idleWakeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (o *Outbound) SetKeepIdleConnections(keep bool) {
@@ -233,6 +264,80 @@ func (o *Outbound) CloseIdleConnections() {
 
 func (o *Outbound) InterfaceUpdated(_ context.Context) {
 	o.resetSessionOnInterfaceChange()
+}
+
+func (o *Outbound) Prewarm(ctx context.Context) error {
+	startedAt := time.Now()
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return net.ErrClosed
+	}
+	if o.session != nil {
+		o.touchActivity()
+		o.mu.Unlock()
+		o.logInfo("tsubasa prewarm reused active session",
+			logging.KeyEvent, "tsubasa_prewarm_succeeded",
+			"reused", true,
+			"duration_ms", time.Since(startedAt).Milliseconds(),
+		)
+		return nil
+	}
+	o.mu.Unlock()
+
+	_, release, err := o.acquireSession(ctx)
+	if err != nil {
+		if ctx.Err() != nil && o.activeConns.Load() == 0 && o.inFlightDials.Load() == 0 {
+			o.mu.Lock()
+			cancelStart := o.startingCancel
+			o.mu.Unlock()
+			if cancelStart != nil {
+				cancelStart()
+			}
+		}
+		o.logWarn("tsubasa prewarm failed",
+			logging.KeyEvent, "tsubasa_prewarm_failed",
+			"duration_ms", time.Since(startedAt).Milliseconds(),
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		return err
+	}
+	release()
+	o.logInfo("tsubasa prewarm established session",
+		logging.KeyEvent, "tsubasa_prewarm_succeeded",
+		"reused", false,
+		"duration_ms", time.Since(startedAt).Milliseconds(),
+	)
+	return nil
+}
+
+func (o *Outbound) recordScorecard(card string) {
+	trimmed := strings.TrimSpace(card)
+	if trimmed == "" {
+		return
+	}
+	now := time.Now().UTC()
+	o.scorecardMu.Lock()
+	o.scorecard = trimmed
+	o.scorecardUpdatedAt = now
+	o.scorecardMu.Unlock()
+
+	var (
+		scorePoints int
+		scoreOK     bool
+	)
+	o.mu.Lock()
+	sess := o.session
+	o.mu.Unlock()
+	if sess != nil && sess.udpClient != nil {
+		scorePoints, scoreOK = sess.udpClient.Score()
+	}
+	o.logInfo("tsubasa link scorecard updated",
+		logging.KeyEvent, "tsubasa_scorecard_updated",
+		"score_available", scoreOK,
+		"score_points", scorePoints,
+		"card_bytes", len(trimmed),
+	)
 }
 
 func (o *Outbound) resetSessionOnInterfaceChange() {
@@ -263,12 +368,13 @@ func (o *Outbound) touchActivity() {
 		default:
 		}
 	}
-	if o.idleWakeCh != nil {
-		select {
-		case o.idleWakeCh <- struct{}{}:
-		default:
-		}
+}
+
+func (o *Outbound) touchActivityOnIO(ops *atomic.Uint64) {
+	if ops != nil && (ops.Add(1)&63) != 1 {
+		return
 	}
+	o.touchActivity()
 }
 
 func (o *Outbound) startIdleWatcher() {
@@ -703,6 +809,9 @@ func (o *Outbound) buildUDPClient(ctx context.Context, orig *packetOriginator, p
 		return nil, err
 	}
 	relayCfg := o.cfg.buildRelayConfig(psk, o.cfg.relayTransport(), ctrl)
+	if relayCfg.Report > 0 {
+		relayCfg.OnReport = o.recordScorecard
+	}
 	if o.cfg.hasVia() {
 		viaPSK, pskErr := deriveOrUsePSK(o.cfg.rawViaPSK, o.cfg.viaPassword)
 		if pskErr != nil {
@@ -711,6 +820,8 @@ func (o *Outbound) buildUDPClient(ctx context.Context, orig *packetOriginator, p
 		hopCfg := relayCfg
 		hopCfg.PSK = viaPSK
 		hopCfg.Rests = false
+		hopCfg.Report = 0
+		hopCfg.OnReport = nil
 		innerCfg := relayCfg
 		innerCfg.MaxWire, _ = relay.CarriedSizes(relayCfg.MaxWire)
 		return relay.NewCarriedClientVia(orig, servers, hopCfg, innerCfg, o.cfg.keepalive), nil
@@ -872,11 +983,8 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	defer releaseDial()
 
 	if o.cfg.udpOverStream && sess.udpClient != nil && sess.udpClient.DatagramsAvailable() {
-		recvQueue := defaultDatagramRecvQueue
-		if o.cfg.lowMemory {
-			recvQueue = lowMemDatagramRecvQueue
-		}
-		pc := o.maybeWrapHTTP3Downgrade(sess, newDatagramPacketConn(sess.udpClient, recvQueue))
+		recvQueue, maxFlows, flowTimeout := datagramConnLimits(o.cfg.lowMemory)
+		pc := o.maybeWrapHTTP3Downgrade(sess, newDatagramPacketConn(sess.udpClient, recvQueue, maxFlows, flowTimeout))
 		return o.wrapPacketConn(pc), nil
 	}
 
@@ -977,6 +1085,7 @@ type trackedConn struct {
 	dlNotify      chan struct{}
 	deadlineMu    sync.Mutex
 	writeDeadline time.Time
+	ioOps         atomic.Uint64
 	once          sync.Once
 	closeErr      error
 }
@@ -1005,7 +1114,7 @@ func (c *trackedConn) Read(p []byte) (int, error) {
 	}
 	n, err := conn.Read(p)
 	if n > 0 {
-		c.outbound.touchActivity()
+		c.outbound.touchActivityOnIO(&c.ioOps)
 	}
 	return n, err
 }
@@ -1018,7 +1127,7 @@ func (c *trackedConn) Write(p []byte) (int, error) {
 	if c.pacer == nil || len(p) == 0 {
 		n, err := conn.Write(p)
 		if n > 0 {
-			c.outbound.touchActivity()
+			c.outbound.touchActivityOnIO(&c.ioOps)
 		}
 		return n, err
 	}
@@ -1036,7 +1145,7 @@ func (c *trackedConn) Write(p []byte) (int, error) {
 		n, err := conn.Write(chunk)
 		if n > 0 {
 			total += n
-			c.outbound.touchActivity()
+			c.outbound.touchActivityOnIO(&c.ioOps)
 		}
 		if err != nil {
 			return total, err
@@ -1125,6 +1234,7 @@ type trackedPacketConn struct {
 	pc        atomic.Pointer[net.PacketConn]
 	localAddr net.Addr
 	outbound  *Outbound
+	ioOps     atomic.Uint64
 	once      sync.Once
 	closeErr  error
 }
@@ -1146,7 +1256,7 @@ func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 	n, addr, err := pc.ReadFrom(p)
 	if n > 0 {
-		c.outbound.touchActivity()
+		c.outbound.touchActivityOnIO(&c.ioOps)
 	}
 	return n, addr, err
 }
@@ -1158,7 +1268,7 @@ func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	n, err := pc.WriteTo(p, addr)
 	if n > 0 {
-		c.outbound.touchActivity()
+		c.outbound.touchActivityOnIO(&c.ioOps)
 	}
 	return n, err
 }
@@ -1277,242 +1387,3 @@ func (c *datagramConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *datagramConn) SetWriteDeadline(time.Time) error { return nil }
-
-type datagramAddr string
-
-func (a datagramAddr) Network() string { return N.NetworkUDP }
-func (a datagramAddr) String() string  { return string(a) }
-
-type datagramPacket struct {
-	data []byte
-	from net.Addr
-}
-
-type datagramPacketConn struct {
-	client *relay.Client
-
-	mu        sync.Mutex
-	flows     map[string]relay.DatagramFlow
-	deadline  time.Time
-	dlNotify  chan struct{}
-	closed    bool
-	closedCh  chan struct{}
-	recvCh    chan datagramPacket
-	pumpWG    sync.WaitGroup
-	closeOnce sync.Once
-}
-
-func newDatagramPacketConn(client *relay.Client, recvQueue int) *datagramPacketConn {
-	if recvQueue <= 0 {
-		recvQueue = defaultDatagramRecvQueue
-	}
-	return &datagramPacketConn{
-		client:   client,
-		flows:    make(map[string]relay.DatagramFlow),
-		dlNotify: make(chan struct{}, 1),
-		closedCh: make(chan struct{}),
-		recvCh:   make(chan datagramPacket, recvQueue),
-	}
-}
-
-func cloneRemoteAddr(addr net.Addr, dest M.Socksaddr) net.Addr {
-	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
-		cp := *ua
-		cp.IP = append(net.IP(nil), ua.IP...)
-		return &cp
-	}
-	if dest.IsIP() {
-		return &net.UDPAddr{
-			IP:   append(net.IP(nil), dest.Addr.Unmap().AsSlice()...),
-			Port: int(dest.Port),
-		}
-	}
-	return datagramAddr(dest.String())
-}
-
-func (c *datagramPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	dest := M.SocksaddrFromNet(addr)
-	key := dest.String()
-
-	c.mu.Lock()
-	if c.closed || c.client == nil {
-		c.mu.Unlock()
-		return 0, net.ErrClosed
-	}
-	flow, ok := c.flows[key]
-	client := c.client
-	c.mu.Unlock()
-
-	if !ok {
-		opened, err := client.OpenUDP(key)
-		if err != nil {
-			return 0, err
-		}
-		c.mu.Lock()
-		if c.closed {
-			c.mu.Unlock()
-			_ = opened.Close()
-			_ = opened.SetReadDeadline(time.Time{})
-			return 0, net.ErrClosed
-		}
-		if existing, exists := c.flows[key]; exists {
-			c.mu.Unlock()
-			_ = opened.Close()
-			_ = opened.SetReadDeadline(time.Time{})
-			flow = existing
-		} else {
-			c.flows[key] = opened
-			flow = opened
-			c.pumpWG.Add(1)
-			c.mu.Unlock()
-			go c.pumpFlow(key, cloneRemoteAddr(addr, dest), opened)
-		}
-	}
-
-	if err := flow.SendDatagram(p); err != nil && !errors.Is(err, relay.ErrDatagramTooLarge) {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (c *datagramPacketConn) pumpFlow(key string, remote net.Addr, flow relay.DatagramFlow) {
-	defer func() {
-		_ = flow.Close()
-		// Clear the 2-minute deadlineTimer so closed streams cannot pin closed rstream.Conn in Go's timer heap.
-		_ = flow.SetReadDeadline(time.Time{})
-		c.mu.Lock()
-		if c.flows[key] == flow {
-			delete(c.flows, key)
-		}
-		c.mu.Unlock()
-		c.pumpWG.Done()
-	}()
-
-	for {
-		select {
-		case <-c.closedCh:
-			return
-		default:
-		}
-		_ = flow.SetReadDeadline(time.Now().Add(udpDatagramFlowTimeout))
-		data, err := flow.ReadDatagram()
-		if err != nil {
-			return
-		}
-		select {
-		case <-c.closedCh:
-			return
-		default:
-		}
-		select {
-		case c.recvCh <- datagramPacket{data: data, from: remote}:
-		case <-c.closedCh:
-			return
-		}
-	}
-}
-
-func (c *datagramPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	var timer *time.Timer
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
-
-	for {
-		select {
-		case pkt := <-c.recvCh:
-			return copy(p, pkt.data), pkt.from, nil
-		case <-c.closedCh:
-			return 0, nil, net.ErrClosed
-		default:
-		}
-
-		c.mu.Lock()
-		deadline := c.deadline
-		c.mu.Unlock()
-
-		var timeoutCh <-chan time.Time
-		if !deadline.IsZero() {
-			wait := time.Until(deadline)
-			if wait <= 0 {
-				return 0, nil, os.ErrDeadlineExceeded
-			}
-			if timer == nil {
-				timer = time.NewTimer(wait)
-			} else {
-				timer.Reset(wait)
-			}
-			timeoutCh = timer.C
-		} else if timer != nil {
-			timer.Stop()
-		}
-
-		select {
-		case pkt := <-c.recvCh:
-			return copy(p, pkt.data), pkt.from, nil
-		case <-c.closedCh:
-			return 0, nil, net.ErrClosed
-		case <-timeoutCh:
-			return 0, nil, os.ErrDeadlineExceeded
-		case <-c.dlNotify:
-			if timer != nil {
-				timer.Stop()
-			}
-		}
-	}
-}
-
-func (c *datagramPacketConn) Close() error {
-	c.closeOnce.Do(func() {
-		c.mu.Lock()
-		c.closed = true
-		c.client = nil
-		close(c.closedCh)
-		flows := make([]relay.DatagramFlow, 0, len(c.flows))
-		for k, f := range c.flows {
-			flows = append(flows, f)
-			delete(c.flows, k)
-		}
-		c.mu.Unlock()
-
-		for _, f := range flows {
-			_ = f.Close()
-			_ = f.SetReadDeadline(time.Time{})
-		}
-		// Wait for all pumpFlow goroutines to exit and clear their deadline timers before draining recvCh.
-		c.pumpWG.Wait()
-		for {
-			select {
-			case <-c.recvCh:
-			default:
-				return
-			}
-		}
-	})
-	return nil
-}
-
-func (c *datagramPacketConn) LocalAddr() net.Addr {
-	return &net.UDPAddr{IP: net.IPv4zero, Port: 0}
-}
-
-func (c *datagramPacketConn) SetDeadline(t time.Time) error {
-	return c.SetReadDeadline(t)
-}
-
-func (c *datagramPacketConn) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
-	c.deadline = t
-	c.mu.Unlock()
-	select {
-	case c.dlNotify <- struct{}{}:
-	default:
-	}
-	return nil
-}
-
-func (c *datagramPacketConn) SetWriteDeadline(time.Time) error {
-	return nil
-}

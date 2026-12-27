@@ -36,6 +36,31 @@ type FallbackStats interface {
 	FallbackCount() uint64
 }
 
+type Prewarmer interface {
+	Prewarm(ctx context.Context) error
+}
+
+type Selectable interface {
+	SelectOutbound(tag string) bool
+}
+
+type SwitchResult struct {
+	Group      string `json:"group"`
+	Previous   string `json:"previous"`
+	Target     string `json:"target"`
+	Switched   bool   `json:"switched"`
+	Prewarmed  bool   `json:"prewarmed"`
+	Forced     bool   `json:"forced"`
+	DurationMS int64  `json:"duration_ms"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+type PrewarmSelectable interface {
+	Selectable
+	SelectOutboundWithPrewarm(ctx context.Context, tag string, prewarm bool, force bool) (SwitchResult, error)
+	RaceStartup(ctx context.Context) (string, error)
+}
+
 type FallbackOutboundOptions struct {
 	Outbounds                 []string           `json:"outbounds" reference:"outbound"`
 	URL                       string             `json:"url,omitempty"`

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -45,6 +46,7 @@ type GatewayServer struct {
 	transportKind   TransportKind
 	effectiveSecret string
 	extMux          *http.ServeMux
+	metricsHandler  http.Handler
 	runtime         *Runtime
 }
 
@@ -74,12 +76,16 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 	}
 
 	outbounds := service.FromContext[adapter.OutboundManager](ctx)
+	endpoints := service.FromContext[adapter.EndpointManager](ctx)
 	history := service.PtrFromContext[urltest.HistoryStorage](ctx)
 	providers := append([]RouteProvider{CoreGroupsProvider(history)}, RouteProvidersFromContext(ctx)...)
-	extMux, err := BuildExtensionMux(outbounds, providers)
+	depProviders := RouteProvidersWithDepsFromContext(ctx)
+	deps := RouteDeps{Outbounds: outbounds, Endpoints: endpoints}
+	extMux, err := BuildExtensionMuxWithDeps(deps, providers, depProviders)
 	if err != nil {
 		return nil, err
 	}
+	metricsHandler := MetricsHandler(ctx, deps, MetricsProvidersFromContext(ctx))
 
 	srv := &GatewayServer{
 		ctx:             ctx,
@@ -91,6 +97,7 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		transportKind:   kind,
 		effectiveSecret: effectiveSecret,
 		extMux:          extMux,
+		metricsHandler:  metricsHandler,
 		runtime:         RuntimeFromContext(ctx),
 	}
 
@@ -197,8 +204,15 @@ func (s *GatewayServer) buildHandler(apiProxy, uiProxy http.Handler) http.Handle
 	})
 
 	authed := AuthMiddleware(s.effectiveSecret)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == MetricsRoutePath && s.metricsHandler != nil {
+			s.metricsHandler.ServeHTTP(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, ExtensionPrefix) {
 			s.extMux.ServeHTTP(w, r)
+			return
+		}
+		if s.handleCustomSelectorUpdate(w, r) {
 			return
 		}
 		if s.handleCustomGroupRequest(w, r) {
@@ -221,6 +235,47 @@ func (s *GatewayServer) buildHandler(apiProxy, uiProxy http.Handler) http.Handle
 		}
 		authed.ServeHTTP(w, r)
 	}))
+}
+
+func (s *GatewayServer) handleCustomSelectorUpdate(w http.ResponseWriter, r *http.Request) bool {
+	if s.outbounds == nil || r.Method != http.MethodPut || !strings.HasPrefix(r.URL.Path, "/proxies/") {
+		return false
+	}
+	rawName := strings.TrimPrefix(r.URL.Path, "/proxies/")
+	if rawName == "" || strings.Contains(rawName, "/") {
+		return false
+	}
+	name, err := url.PathUnescape(rawName)
+	if err != nil {
+		return false
+	}
+	ob, loaded := s.outbounds.Outbound(name)
+	if !loaded {
+		return false
+	}
+	sel, ok := ob.(tsubasaxgroup.Selectable)
+	if !ok {
+		return false
+	}
+
+	raw, readErr := io.ReadAll(io.LimitReader(r.Body, maxSelectorSwitchBodyBytes+1))
+	if readErr != nil || len(raw) > maxSelectorSwitchBodyBytes {
+		writeControlJSONError(w, http.StatusBadRequest, "Bad Request")
+		return true
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeControlJSONError(w, http.StatusBadRequest, "Bad Request")
+		return true
+	}
+	if !sel.SelectOutbound(req.Name) {
+		writeControlJSONError(w, http.StatusBadRequest, "Selector update error: not found")
+		return true
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return true
 }
 
 func (s *GatewayServer) handleCustomGroupRequest(w http.ResponseWriter, r *http.Request) bool {

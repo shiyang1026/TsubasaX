@@ -37,6 +37,7 @@ var Version = "dev"
 
 type (
 	OutboundPlugin       = registry.OutboundPlugin
+	ControlDeps          = registry.ControlDeps
 	Capabilities         = registry.Capabilities
 	ControlRouteProvider = controlapi.RouteProvider
 	MemoryPressureLevel  = registry.MemoryPressureLevel
@@ -329,13 +330,22 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 	}
 	if controlRuntime.Handler() == nil {
 		providers := append([]controlapi.RouteProvider{controlapi.CoreGroupsProvider(historyStorage)}, controlapi.RouteProvidersFromContext(regCtx)...)
-		extMux, muxErr := controlapi.BuildExtensionMux(b.Outbound(), providers)
+		depProviders := controlapi.RouteProvidersWithDepsFromContext(regCtx)
+		deps := controlapi.RouteDeps{Outbounds: b.Outbound(), Endpoints: b.Endpoint()}
+		extMux, muxErr := controlapi.BuildExtensionMuxWithDeps(deps, providers, depProviders)
 		if muxErr != nil {
 			cancel()
 			_ = b.Close()
 			return nil, fmt.Errorf("build in-process control api routes: %w", muxErr)
 		}
-		controlRuntime.SetHandler(extMux)
+		metricsHandler := controlapi.MetricsHandler(runCtx, deps, controlapi.MetricsProvidersFromContext(regCtx))
+		controlRuntime.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == controlapi.MetricsRoutePath {
+				metricsHandler.ServeHTTP(w, r)
+				return
+			}
+			extMux.ServeHTTP(w, r)
+		}))
 	}
 
 	trafficMgr := service.PtrFromContext[trafficcontrol.Manager](runCtx)
@@ -475,6 +485,17 @@ func (i *Instance) Box() *box.Box {
 		return nil
 	}
 	return i.box
+}
+
+func (i *Instance) DNSRouter() adapter.DNSRouter {
+	i.mu.Lock()
+	if i.state == stateClosing || i.state == stateClosed || i.runCtx == nil {
+		i.mu.Unlock()
+		return nil
+	}
+	runCtx := i.runCtx
+	i.mu.Unlock()
+	return service.FromContext[adapter.DNSRouter](runCtx)
 }
 
 func (i *Instance) ReclaimMemory(level MemoryPressureLevel) []OutboundPlugin {

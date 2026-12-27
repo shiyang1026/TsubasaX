@@ -68,6 +68,10 @@ type OutboundTelemetry struct {
 	FallbackCount       uint64          `json:"fallback_count"`
 	FallbackActive      bool            `json:"fallback_active"`
 	HTTP3DowngradeCount uint64          `json:"http3_downgrade_count"`
+	ScorePoints         int             `json:"score_points,omitempty"`
+	ScoreAvailable      bool            `json:"score_available"`
+	Scorecard           string          `json:"scorecard,omitempty"`
+	ScorecardUpdatedAt  string          `json:"scorecard_updated_at,omitempty"`
 	Paths               []PathTelemetry `json:"paths,omitempty"`
 	Hops                []HopTelemetry  `json:"hops,omitempty"`
 }
@@ -95,6 +99,13 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 		HTTP3DowngradeCount: o.http3DowngradeCount.Load(),
 	}
 
+	o.scorecardMu.RLock()
+	if o.scorecard != "" {
+		snap.Scorecard = o.scorecard
+		snap.ScorecardUpdatedAt = o.scorecardUpdatedAt.Format(time.RFC3339)
+	}
+	o.scorecardMu.RUnlock()
+
 	if sess == nil {
 		o.statsMu.Lock()
 		snap.BytesUp = o.archivedBytesUp
@@ -117,6 +128,10 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 		snap.DatagramsAvailable = sess.udpClient.DatagramsAvailable()
 		snap.OpenStreams = sess.udpClient.StreamsOpen()
 		snap.ChannelMode = o.udpChannelMode(sess.udpClient)
+		if points, ok := sess.udpClient.Score(); ok {
+			snap.ScoreAvailable = true
+			snap.ScorePoints = points
+		}
 
 		rawPaths = sess.udpClient.Paths()
 		if len(rawPaths) > 0 {
@@ -224,6 +239,9 @@ func TelemetryHandler(outbounds adapter.OutboundManager) http.Handler {
 }
 
 func buildTelemetryEntry(ob adapter.Outbound, outbounds adapter.OutboundManager) (OutboundTelemetry, bool) {
+	if exitOb, ok := ob.(*MeshExitOutbound); ok {
+		return exitOb.Telemetry(), true
+	}
 	if tsOb, ok := ob.(*Outbound); ok {
 		if logical, isPrimary := strings.CutSuffix(tsOb.Tag(), "::tsubasa"); isPrimary && logical != "" {
 			if parent, loaded := outbounds.Outbound(logical); loaded && controlapi.IsInternalNodeFallbackGroup(parent) {

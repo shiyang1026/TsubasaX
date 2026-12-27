@@ -1,0 +1,1081 @@
+package tsubasa_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/AFK-in-RL/tsubasa/mesh"
+	"github.com/AFK-in-RL/tsubasa/netstack"
+	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/tsubasa/sizing"
+	mDNS "github.com/miekg/dns"
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/shiyang1026/TsubasaX/core/engine"
+	"github.com/shiyang1026/TsubasaX/core/outbound/tsubasa"
+	"github.com/shiyang1026/TsubasaX/core/profile"
+)
+
+func meshControlRequest(t *testing.T, inst *engine.Instance, method, path string, body any) (int, []byte) {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		require.NoError(t, err)
+		reader = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	inst.ControlAPIHandler().ServeHTTP(rec, req)
+	return rec.Code, rec.Body.Bytes()
+}
+
+func reserveFreeLoopbackUDPPort(t *testing.T) int {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	require.NoError(t, conn.Close())
+	return port
+}
+
+type mockFlowReturn struct {
+	headroom int
+	onPacket func(pkt []byte)
+}
+
+func (r *mockFlowReturn) ReturnHeadroom() int { return r.headroom }
+
+func (r *mockFlowReturn) ReturnPackets(packets [][]byte) [][]byte {
+	for _, raw := range packets {
+		if len(raw) <= r.headroom {
+			continue
+		}
+		pkt := slices.Clone(raw[r.headroom:])
+		r.onPacket(pkt)
+	}
+	return packets[:0]
+}
+
+// attachProviderEchoBridge attaches a simulated host netstack.Engine to a Desktop Provider
+// MeshEndpoint through the exact FlowOutbound (AttachReturn / ReturnPackets / WritePackets)
+// contract so remote Mesh peers can dial local ports over TCP and UDP.
+func attachProviderEchoBridge(t *testing.T, ep *tsubasa.MeshEndpoint) {
+	t.Helper()
+	v4, _ := ep.PortAddresses()
+	require.True(t, v4.IsValid(), "provider endpoint must expose a valid IPv4 port address")
+
+	dialer := providerEchoDialer{}
+	nsEngine, err := netstack.New(ep.PortMTU(), dialer, func(pkt []byte) error {
+		return ep.WritePackets([][]byte{slices.Clone(pkt)})
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go nsEngine.Run(ctx)
+
+	ret := &mockFlowReturn{
+		headroom: 16,
+		onPacket: func(pkt []byte) {
+			nsEngine.Inject(pkt)
+		},
+	}
+	require.NoError(t, ep.AttachReturn(ret))
+	t.Cleanup(func() {
+		_ = ep.DetachReturn(ret)
+		cancel()
+		nsEngine.Close()
+	})
+}
+
+type providerEchoDialer struct{}
+
+func (providerEchoDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	here, there := net.Pipe()
+	src := netstack.Source(ctx).Addr().String()
+	go func() {
+		defer there.Close()
+		buf := make([]byte, 1<<16)
+		for {
+			n, err := there.Read(buf)
+			if err != nil {
+				return
+			}
+			reply := fmt.Sprintf("%s|%s|%s|%s", network, src, addr, string(buf[:n]))
+			if _, werr := there.Write([]byte(reply)); werr != nil {
+				return
+			}
+		}
+	}()
+	return here, nil
+}
+
+func startPureMeshCoreInstance(t *testing.T, stateDir string, exposeLocal bool) *engine.Instance {
+	t.Helper()
+	resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+		Platform:     profile.AppPlatformWindows,
+		InboundMode:  "system_proxy",
+		OutboundMode: "rule",
+		LogDisabled:  true,
+		MixedPort:    uint16(reserveFreeLoopbackTCPPort(t)),
+		Mesh: &profile.AppMeshInput{
+			Enabled:          true,
+			StateDir:         stateDir,
+			Transport:        "udp",
+			EnableDHT:        new(false),
+			ExposeLocalPorts: exposeLocal,
+			AllowMeshOnly:    true,
+		},
+	})
+	require.NoError(t, err)
+
+	inst, err := engine.New(context.Background(), engine.Options{
+		ConfigJSON:           []byte(resp.ConfigJSON),
+		WorkingDir:           t.TempDir(),
+		TempDir:              t.TempDir(),
+		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+	})
+	require.NoError(t, err)
+	require.NoError(t, inst.Start())
+	t.Cleanup(func() { _ = inst.Close() })
+	return inst
+}
+
+func reserveFreeLoopbackTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	return port
+}
+
+func meshStatusNodes(t *testing.T, inst *engine.Instance) (map[string]any, map[string]map[string]any) {
+	t.Helper()
+	code, raw := meshControlRequest(t, inst, http.MethodGet, "/tsubasax/mesh/status", nil)
+	require.Equal(t, http.StatusOK, code, string(raw))
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc))
+
+	byName := make(map[string]map[string]any)
+	if primary, ok := doc["primary"].(map[string]any); ok {
+		if nodes, ok := primary["nodes"].([]any); ok {
+			for _, item := range nodes {
+				if m, ok := item.(map[string]any); ok {
+					if name, _ := m["name"].(string); name != "" {
+						byName[name] = m
+					}
+				}
+			}
+		}
+	}
+	return doc, byName
+}
+
+func TestMeshEndToEndCreateInviteJoinDNSTCPUDPProviderAndShareRevoke(t *testing.T) {
+	if engine.IsLowMemory() {
+		t.Skip("desktop provider FlowOutbound test skipped under with_low_memory build")
+	}
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dirC := t.TempDir()
+
+	instA := startPureMeshCoreInstance(t, dirA, true)
+	instB := startPureMeshCoreInstance(t, dirB, false)
+	instC := startPureMeshCoreInstance(t, dirC, false)
+
+	// Uninitialized mesh endpoints report configured=true, running=false.
+	statusA, _ := meshStatusNodes(t, instA)
+	assert.Equal(t, true, statusA["configured"])
+	assert.Equal(t, false, statusA["running"])
+	assert.Equal(t, true, statusA["provider_mode"])
+
+	// Attach FlowOutbound host netstack echo bridge to Provider Node A.
+	rawEpA, loaded := instA.Box().Endpoint().Get(profile.MeshEndpointTag)
+	require.True(t, loaded)
+	epA := rawEpA.(*tsubasa.MeshEndpoint)
+	assert.Equal(t, adapter.PreMatchFlow, epA.PreMatchFlow(N.NetworkTCP, netip.Addr{}))
+	attachProviderEchoBridge(t, epA)
+
+	// Verify Consumer Node B stays in Consumer mode (PreMatchContinue, zero PortAddresses).
+	rawEpB, loaded := instB.Box().Endpoint().Get(profile.MeshEndpointTag)
+	require.True(t, loaded)
+	epB := rawEpB.(*tsubasa.MeshEndpoint)
+	assert.Equal(t, adapter.PreMatchContinue, epB.PreMatchFlow(N.NetworkTCP, netip.Addr{}))
+	v4B, _ := epB.PortAddresses()
+	assert.False(t, v4B.IsValid())
+
+	// 1. Create primary mesh on Node A; verify one-time owner_key is returned and NEVER persisted.
+	code, rawCreate := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/create", map[string]any{
+		"name": "alpha",
+		"can":  "own,relay,exit",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawCreate))
+	var createResp struct {
+		OwnerKey string `json:"owner_key"`
+		Network  string `json:"network"`
+		Name     string `json:"name"`
+		Self     string `json:"self"`
+	}
+	require.NoError(t, json.Unmarshal(rawCreate, &createResp))
+	assert.True(t, strings.HasPrefix(createResp.OwnerKey, "tsubasa-owner:"))
+	assert.True(t, strings.HasPrefix(createResp.Network, "tsubasa-net:"))
+	assert.Equal(t, "alpha", createResp.Name)
+
+	errWalk := filepath.WalkDir(dirA, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		content, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		assert.NotContains(t, string(content), createResp.OwnerKey, "owner_key must never be written to disk (%s)", path)
+		assert.NotContains(t, string(content), "tsubasa-owner:", "tsubasa-owner prefix must never be written to disk (%s)", path)
+		return nil
+	})
+	require.NoError(t, errWalk)
+
+	// Configure loopback reachable address on Node A so lateDoor opens a UDP listener for peers.
+	portA := reserveFreeLoopbackUDPPort(t)
+	code, rawChange := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/change", map[string]any{
+		"who": "alpha",
+		"at":  []string{fmt.Sprintf("127.0.0.1:%d", portA)},
+	})
+	require.Equal(t, http.StatusOK, code, string(rawChange))
+
+	// 2. Invite Node B and hot-join without restarting sing-box.
+	code, rawInvite := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/invite", map[string]any{
+		"can": "own",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawInvite))
+	var inviteResp struct {
+		Line string `json:"line"`
+	}
+	require.NoError(t, json.Unmarshal(rawInvite, &inviteResp))
+	assert.True(t, strings.HasPrefix(inviteResp.Line, "tsubasa-join:"))
+
+	code, rawJoinB := meshControlRequest(t, instB, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+		"line": inviteResp.Line,
+		"name": "beta",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawJoinB))
+	var joinBResp struct {
+		Kind string `json:"kind"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	require.NoError(t, json.Unmarshal(rawJoinB, &joinBResp))
+	assert.Equal(t, "primary", joinBResp.Kind)
+	assert.Equal(t, "beta", joinBResp.Name)
+
+	// Wait until Node A and Node B exchange maps and know each other.
+	var alphaInsideIP netip.Addr
+	require.Eventually(t, func() bool {
+		_, nodesB := meshStatusNodes(t, instB)
+		alpha, ok := nodesB["alpha"]
+		if !ok {
+			return false
+		}
+		ipStr, _ := alpha["inside"].(string)
+		ip, parseErr := netip.ParseAddr(ipStr)
+		if parseErr != nil || !ip.Is4() {
+			return false
+		}
+		alphaInsideIP = ip
+		return epB.PreferredDomain(nil, "alpha.internal") && epB.PreferredAddress(nil, ip)
+	}, 15*time.Second, 100*time.Millisecond)
+
+	// 3. Verify .internal DNS resolution via sing-box DNSRouter (bypassing FakeIP).
+	dnsRouter := instB.DNSRouter()
+	require.NotNil(t, dnsRouter)
+	queryDNS := func(qname string, qtype uint16) *mDNS.Msg {
+		msg := new(mDNS.Msg)
+		msg.SetQuestion(qname, qtype)
+		resp, qerr := dnsRouter.Exchange(context.Background(), msg, adapter.DNSQueryOptions{})
+		require.NoError(t, qerr)
+		return resp
+	}
+
+	respA := queryDNS("alpha.internal.", mDNS.TypeA)
+	assert.Equal(t, mDNS.RcodeSuccess, respA.Rcode)
+	require.Len(t, respA.Answer, 1)
+	aRec, ok := respA.Answer[0].(*mDNS.A)
+	require.True(t, ok)
+	assert.Equal(t, alphaInsideIP.String(), aRec.A.String())
+	assert.Equal(t, uint32(30), aRec.Hdr.Ttl)
+
+	respAAAA := queryDNS("alpha.internal.", mDNS.TypeAAAA)
+	assert.Equal(t, mDNS.RcodeSuccess, respAAAA.Rcode)
+	assert.Empty(t, respAAAA.Answer)
+
+	respUnknown := queryDNS("does-not-exist.internal.", mDNS.TypeA)
+	assert.Equal(t, mDNS.RcodeNameError, respUnknown.Rcode)
+	assert.Empty(t, respUnknown.Answer)
+
+	// 4. Verify TCP and UDP over Mesh from Consumer Node B -> Provider Node A (FlowOutbound bridge).
+	tcpConn, err := epB.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("alpha.internal:9001"))
+	require.NoError(t, err)
+	defer tcpConn.Close()
+	require.NoError(t, tcpConn.SetDeadline(time.Now().Add(10*time.Second)))
+	_, err = tcpConn.Write([]byte("hello-mesh-tcp"))
+	require.NoError(t, err)
+	buf := make([]byte, 256)
+	n, err := tcpConn.Read(buf)
+	require.NoError(t, err)
+	assert.Contains(t, string(buf[:n]), "tcp|")
+	assert.Contains(t, string(buf[:n]), ":9001|hello-mesh-tcp")
+
+	// UDP via DialContext("udp", ...) and ListenPacket.
+	udpConn, err := epB.DialContext(context.Background(), N.NetworkUDP, M.ParseSocksaddr(fmt.Sprintf("%s:9002", alphaInsideIP.String())))
+	require.NoError(t, err)
+	defer udpConn.Close()
+	var udpReply string
+	for range 5 {
+		require.NoError(t, udpConn.SetDeadline(time.Now().Add(2*time.Second)))
+		_, err = udpConn.Write([]byte("hello-mesh-udp"))
+		require.NoError(t, err)
+		n, err = udpConn.Read(buf)
+		if err == nil {
+			udpReply = string(buf[:n])
+			break
+		}
+	}
+	require.NotEmpty(t, udpReply)
+	assert.Contains(t, udpReply, "udp|")
+	assert.Contains(t, udpReply, ":9002|hello-mesh-udp")
+
+	pc, err := epB.ListenPacket(context.Background(), M.ParseSocksaddr("alpha.internal:9003"))
+	require.NoError(t, err)
+	defer pc.Close()
+	var pktReply string
+	for range 5 {
+		require.NoError(t, pc.SetDeadline(time.Now().Add(2*time.Second)))
+		_, err = pc.WriteTo([]byte("hello-mesh-pkt"), &net.UDPAddr{IP: alphaInsideIP.AsSlice(), Port: 9003})
+		require.NoError(t, err)
+		n, _, err = pc.ReadFrom(buf)
+		if err == nil {
+			pktReply = string(buf[:n])
+			break
+		}
+	}
+	require.NotEmpty(t, pktReply)
+	assert.Contains(t, pktReply, ":9003|hello-mesh-pkt")
+
+	// 5. 24h Temporary Guest Share & Immediate Revoke.
+	code, rawShare := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/share", map[string]any{
+		"targets": []string{"alpha:9001"},
+	})
+	require.Equal(t, http.StatusOK, code, string(rawShare))
+	var shareResp struct {
+		Line string `json:"line"`
+	}
+	require.NoError(t, json.Unmarshal(rawShare, &shareResp))
+	assert.True(t, strings.HasPrefix(shareResp.Line, "tsubasa-share:"))
+
+	code, rawJoinC := meshControlRequest(t, instC, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+		"line": shareResp.Line,
+		"name": "guest-carol",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawJoinC))
+	var joinCResp struct {
+		Kind string `json:"kind"`
+		ID   string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(rawJoinC, &joinCResp))
+	assert.Equal(t, "share", joinCResp.Kind)
+	assert.True(t, strings.HasPrefix(joinCResp.ID, "share-"))
+
+	rawEpC, loaded := instC.Box().Endpoint().Get(profile.MeshEndpointTag)
+	require.True(t, loaded)
+	epC := rawEpC.(*tsubasa.MeshEndpoint)
+
+	// Wait for Guest C to discover alpha and be admitted on Node A.
+	require.Eventually(t, func() bool {
+		_, nodesA := meshStatusNodes(t, instA)
+		_, hasGuest := nodesA["guest-carol"]
+		return hasGuest && epC.PreferredDomain(nil, "alpha.internal")
+	}, 15*time.Second, 100*time.Millisecond)
+
+	// Guest C can reach granted port 9001.
+	guestConn, err := epC.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("alpha.internal:9001"))
+	require.NoError(t, err)
+	require.NoError(t, guestConn.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = guestConn.Write([]byte("guest-ok"))
+	require.NoError(t, err)
+	n, err = guestConn.Read(buf)
+	require.NoError(t, err)
+	assert.Contains(t, string(buf[:n]), ":9001|guest-ok")
+
+	// Guest C is rejected on ungranted port 9002.
+	deniedConn, derr := epC.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("alpha.internal:9002"))
+	if derr == nil {
+		_ = deniedConn.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = deniedConn.Write([]byte("guest-denied"))
+		_, rerr := deniedConn.Read(buf)
+		_ = deniedConn.Close()
+		assert.Error(t, rerr, "ungranted port 9002 must reject guest stream")
+	}
+
+	// Revoke Guest C on Node A: active connection must terminate promptly.
+	code, rawRevoke := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/revoke", map[string]any{
+		"who": "guest-carol",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawRevoke))
+
+	require.NoError(t, guestConn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, err = guestConn.Read(buf)
+	assert.Error(t, err, "revoking guest must immediately cut active stream")
+	_ = guestConn.Close()
+
+	// Guest C leaves share cleanly and state directory is removed.
+	code, rawLeave := meshControlRequest(t, instC, http.MethodPost, "/tsubasax/mesh/leave", map[string]any{
+		"id": joinCResp.ID,
+	})
+	require.Equal(t, http.StatusOK, code, string(rawLeave))
+	assert.NoDirExists(t, filepath.Join(dirC, "shares", joinCResp.ID))
+
+	// 6. Verify error responses never leak invitation/share/owner secrets.
+	const fakeSecret = "SUPERSECRET_MESH_CRED_999"
+	code, badJoin := meshControlRequest(t, instC, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+		"line": "tsubasa-join:" + fakeSecret,
+	})
+	assert.Equal(t, http.StatusBadRequest, code)
+	assert.NotContains(t, string(badJoin), fakeSecret)
+
+	code, badInvite := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/invite", map[string]any{
+		"owner_key": "tsubasa-owner:" + fakeSecret,
+	})
+	assert.Equal(t, http.StatusBadRequest, code)
+	assert.NotContains(t, string(badInvite), fakeSecret)
+}
+
+func TestMeshExitOutboundEndToEndAndTelemetry(t *testing.T) {
+	echoTCPAddr := startTCPEchoServer(t)
+	echoUDPAddr := startUDPEchoServer(t)
+
+	// Start a standalone relay.Mesh exit server with a local dialer pointing at our echo servers.
+	srvDir := mesh.Dir(t.TempDir())
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer srvConn.Close()
+	srvAddr := netip.MustParseAddrPort(srvConn.LocalAddr().String())
+
+	owner, err := srvDir.Found("exit-tokyo", mesh.Own|mesh.Serves, time.Now())
+	require.NoError(t, err)
+	srvMap, err := srvDir.Open(time.Now())
+	require.NoError(t, err)
+
+	_, err = srvMap.Do(mesh.Ask{
+		Do:  "change",
+		Who: "exit-tokyo",
+		At:  []string{srvAddr.String()},
+		Key: owner.String(),
+	}, time.Now())
+	require.NoError(t, err)
+	invAns, err := srvMap.Do(mesh.Ask{
+		Do:  "invite",
+		Can: "own",
+		Key: owner.String(),
+	}, time.Now())
+	require.NoError(t, err)
+	require.NoError(t, srvDir.Keep(srvMap))
+
+	srvCfg := relay.Config{
+		PSK:     relay.NoClients(),
+		MaxWire: 1452,
+		Policy:  sizing.Auto,
+		FEC:     relay.FECConfig{Enabled: true, MaxGen: 8},
+		Measure: true,
+		Users:   relay.NewUsers(),
+		Streams: true,
+		Logger:  log.New(io.Discard, "", 0),
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			if network == "udp" {
+				return d.DialContext(ctx, "udp", echoUDPAddr)
+			}
+			return d.DialContext(ctx, "tcp", echoTCPAddr)
+		},
+	}
+	exitMesh := relay.NewMesh(srvMap, srvDir.Keep, srvCfg)
+	srvCfg.Mesh = exitMesh
+	dummyUpstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer dummyUpstream.Close()
+
+	srv := relay.NewServer(srvConn, dummyUpstream.LocalAddr().(*net.UDPAddr), srvCfg)
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	var srvWG sync.WaitGroup
+	srvWG.Go(func() {
+		_ = srv.Run(srvCtx)
+	})
+	t.Cleanup(func() {
+		srvCancel()
+		_ = srvConn.Close()
+		srvWG.Wait()
+	})
+
+	// Build a client profile with Mesh + tsubasa-mesh-exit outbound and join via Control API.
+	clientStateDir := t.TempDir()
+	resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+		Platform:     profile.AppPlatformWindows,
+		InboundMode:  "system_proxy",
+		OutboundMode: "rule",
+		LogDisabled:  true,
+		MixedPort:    uint16(reserveFreeLoopbackTCPPort(t)),
+		Mesh: &profile.AppMeshInput{
+			Enabled:       true,
+			StateDir:      clientStateDir,
+			EnableDHT:     new(false),
+			AllowMeshOnly: true,
+			Exits: []profile.AppMeshExitInput{
+				{Tag: "Tokyo-Mesh-Exit", ExitNode: "exit-tokyo"},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	inst, err := engine.New(context.Background(), engine.Options{
+		ConfigJSON:           []byte(resp.ConfigJSON),
+		WorkingDir:           t.TempDir(),
+		TempDir:              t.TempDir(),
+		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+	})
+	require.NoError(t, err)
+	require.NoError(t, inst.Start())
+	defer func() { _ = inst.Close() }()
+
+	code, rawJoin := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+		"line": invAns.Line,
+		"name": "client-one",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawJoin))
+
+	require.Eventually(t, func() bool {
+		doc, nodes := meshStatusNodes(t, inst)
+		exits, _ := doc["exits"].([]any)
+		_, hasExit := nodes["exit-tokyo"]
+		return hasExit && len(exits) == 1
+	}, 15*time.Second, 100*time.Millisecond)
+
+	exitOb, loaded := inst.Box().Outbound().Outbound("Tokyo-Mesh-Exit")
+	require.True(t, loaded)
+
+	// TCP echo through tsubasa-mesh-exit.
+	conn, err := exitOb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("198.51.100.77:80"))
+	require.NoError(t, err)
+	defer conn.Close()
+	want := []byte("mesh-exit-tcp-payload")
+	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	_, err = conn.Write(want)
+	require.NoError(t, err)
+	got := make([]byte, len(want))
+	_, err = io.ReadFull(conn, got)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	// UDP echo through tsubasa-mesh-exit ListenPacket.
+	pc, err := exitOb.ListenPacket(context.Background(), M.ParseSocksaddr("198.51.100.77:5353"))
+	require.NoError(t, err)
+	defer pc.Close()
+	buf := make([]byte, 128)
+	var gotUDP string
+	for range 5 {
+		require.NoError(t, pc.SetDeadline(time.Now().Add(2*time.Second)))
+		_, err = pc.WriteTo([]byte("mesh-exit-udp"), &net.UDPAddr{IP: net.IPv4(198, 51, 100, 77), Port: 5353})
+		require.NoError(t, err)
+		n, _, rerr := pc.ReadFrom(buf)
+		if rerr == nil {
+			gotUDP = string(buf[:n])
+			break
+		}
+	}
+	assert.Equal(t, "mesh-exit-udp", gotUDP)
+
+	// Verify /tsubasax/tsubasa/telemetry exposes MeshExitOutbound telemetry.
+	rawTele, err := inst.QueryControlRoute(tsubasa.TelemetryPath + "?tag=Tokyo-Mesh-Exit")
+	require.NoError(t, err)
+	var tele tsubasa.TelemetryResponse
+	require.NoError(t, json.Unmarshal(rawTele, &tele))
+	require.Len(t, tele.Outbounds, 1)
+	assert.Equal(t, "Tokyo-Mesh-Exit", tele.Outbounds[0].Tag)
+	assert.Equal(t, "mesh_exit", tele.Outbounds[0].ChannelMode)
+	assert.Equal(t, "exit-tokyo", tele.Outbounds[0].ActiveServer)
+	assert.False(t, tele.Outbounds[0].Quiesced)
+	assert.Greater(t, tele.Outbounds[0].BytesUp, uint64(0))
+	assert.Greater(t, tele.Outbounds[0].BytesDown, uint64(0))
+}
+
+func TestMeshEndpointCapabilitiesAndLowMemoryGuard(t *testing.T) {
+	caps := engine.BuildCapabilities(tsubasa.Plugin())
+	assert.Contains(t, caps.Endpoints, tsubasa.MeshEndpointType)
+	assert.Contains(t, caps.DNSTransports, tsubasa.MeshDNSType)
+
+	// Verify pure Mesh config on iOS defaults enable_dht=true while forcing expose_local_ports=false,
+	// and honors explicit enable_dht=false.
+	iosDefaultResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+		Platform:    profile.AppPlatformIOS,
+		LogDisabled: true,
+		Mesh: &profile.AppMeshInput{
+			Enabled:          true,
+			StateDir:         t.TempDir(),
+			ExposeLocalPorts: true,
+			AllowMeshOnly:    true,
+		},
+	})
+	require.NoError(t, err)
+
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(iosDefaultResp.ConfigJSON), &doc))
+	endpoints := doc["endpoints"].([]any)
+	require.Len(t, endpoints, 1)
+	epDoc := endpoints[0].(map[string]any)
+	assert.Equal(t, true, epDoc["enable_dht"])
+	assert.Equal(t, false, epDoc["expose_local_ports"])
+
+	require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+		ConfigJSON:           []byte(iosDefaultResp.ConfigJSON),
+		WorkingDir:           t.TempDir(),
+		TempDir:              t.TempDir(),
+		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+	}))
+
+	iosNoDHTResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+		Platform:    profile.AppPlatformIOS,
+		LogDisabled: true,
+		Mesh: &profile.AppMeshInput{
+			Enabled:   true,
+			StateDir:  t.TempDir(),
+			EnableDHT: new(false),
+		},
+	})
+	require.NoError(t, err)
+	var noDHTDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(iosNoDHTResp.ConfigJSON), &noDHTDoc))
+	assert.Equal(t, false, noDHTDoc["endpoints"].([]any)[0].(map[string]any)["enable_dht"])
+
+	// Verify runtime endpoint honors default enable_dht=true and explicit enable_dht=false.
+	instDefaultDHT, err := engine.New(context.Background(), engine.Options{
+		ConfigJSON: []byte(fmt.Sprintf(`{
+			"log": {"disabled": true},
+			"endpoints": [{"type": "tsubasa-mesh", "tag": "mesh", "state_dir": %q}],
+			"outbounds": [{"type": "direct", "tag": "direct"}],
+			"route": {"final": "direct"}
+		}`, t.TempDir())),
+		WorkingDir:           t.TempDir(),
+		TempDir:              t.TempDir(),
+		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+	})
+	require.NoError(t, err)
+	require.NoError(t, instDefaultDHT.Start())
+	defer func() { _ = instDefaultDHT.Close() }()
+	statusDefault, _ := meshStatusNodes(t, instDefaultDHT)
+	assert.Equal(t, true, statusDefault["enable_dht"])
+}
+
+func TestMeshConcurrentPrimaryCreateAndJoinSerializeWithoutLeak(t *testing.T) {
+	inst := startPureMeshCoreInstance(t, t.TempDir(), false)
+
+	const callers = 8
+	var (
+		wg        sync.WaitGroup
+		succeeded atomic.Int32
+		conflicts atomic.Int32
+		startCh   = make(chan struct{})
+	)
+	for i := range callers {
+		wg.Go(func() {
+			<-startCh
+			code, _ := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/create", map[string]any{
+				"name": fmt.Sprintf("node-%d", i),
+			})
+			switch code {
+			case http.StatusOK:
+				succeeded.Add(1)
+			case http.StatusConflict:
+				conflicts.Add(1)
+			default:
+				t.Errorf("unexpected status %d from concurrent create", code)
+			}
+		})
+	}
+	close(startCh)
+	wg.Wait()
+
+	assert.Equal(t, int32(1), succeeded.Load(), "exactly one concurrent create must succeed")
+	assert.Equal(t, int32(callers-1), conflicts.Load(), "all losing concurrent creates must return 409")
+}
+
+// TestMeshProviderEchoHelperProcess runs as a distinct child process (different PID from the
+// test runner) listening on 0.0.0.0 (TCP+UDP) and 127.0.0.1 (TCP) so Desktop Provider's
+// real PID and non-loopback listener enforcement is exercised without test backdoors.
+func TestMeshProviderEchoHelperProcess(t *testing.T) {
+	if os.Getenv("TSUBASAX_MESH_ECHO_HELPER") != "1" {
+		return
+	}
+	openTCP, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		os.Exit(2)
+	}
+	defer openTCP.Close()
+
+	loopTCP, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		os.Exit(3)
+	}
+	defer loopTCP.Close()
+
+	openUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		os.Exit(4)
+	}
+	defer openUDP.Close()
+
+	serveTCP := func(ln net.Listener, tag string) {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				for {
+					n, rerr := conn.Read(buf)
+					if rerr != nil {
+						return
+					}
+					if _, werr := conn.Write(append([]byte(tag+":"), buf[:n]...)); werr != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}
+	go serveTCP(openTCP, "open-tcp")
+	go serveTCP(loopTCP, "loop-tcp")
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, rerr := openUDP.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			_, _ = openUDP.WriteToUDP(append([]byte("open-udp:"), buf[:n]...), from)
+		}
+	}()
+
+	fmt.Printf("%d %d %d\n",
+		openTCP.Addr().(*net.TCPAddr).Port,
+		loopTCP.Addr().(*net.TCPAddr).Port,
+		openUDP.LocalAddr().(*net.UDPAddr).Port,
+	)
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	os.Exit(0)
+}
+
+func startExternalProviderEchoHelper(t *testing.T) (openTCPPort, loopbackTCPPort, openUDPPort int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMeshProviderEchoHelperProcess$")
+	cmd.Env = append(os.Environ(), "TSUBASAX_MESH_ECHO_HELPER=1")
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	var line strings.Builder
+	b := make([]byte, 1)
+	for {
+		n, rerr := stdout.Read(b)
+		require.NoError(t, rerr)
+		if n == 0 || b[0] == '\n' {
+			break
+		}
+		line.WriteByte(b[0])
+	}
+	parts := strings.Fields(line.String())
+	require.Len(t, parts, 3, "unexpected helper port line: %q", line.String())
+	openTCPPort, err = strconv.Atoi(parts[0])
+	require.NoError(t, err)
+	loopbackTCPPort, err = strconv.Atoi(parts[1])
+	require.NoError(t, err)
+	openUDPPort, err = strconv.Atoi(parts[2])
+	require.NoError(t, err)
+	return openTCPPort, loopbackTCPPort, openUDPPort
+}
+
+type passThroughReturn struct {
+	headroom int
+	calls    atomic.Int32
+}
+
+func (r *passThroughReturn) ReturnHeadroom() int { return r.headroom }
+
+func (r *passThroughReturn) ReturnPackets(packets [][]byte) [][]byte {
+	r.calls.Add(1)
+	return packets // Simulate real sing-tun forwardReturn returning returnPass for unsolicited inbound flows.
+}
+
+func TestMeshDesktopProviderInboundFallbackSystemProxyAndSingTunPassThrough(t *testing.T) {
+	if engine.IsLowMemory() {
+		t.Skip("desktop provider inbound bridge test skipped under with_low_memory build")
+	}
+
+	openTCPPort, loopbackTCPPort, openUDPPort := startExternalProviderEchoHelper(t)
+
+	// Start Provider Node A (NO AttachReturn initially -> simulates system_proxy / pre-outbound TUN)
+	// and Consumer Node B.
+	instA := startPureMeshCoreInstance(t, t.TempDir(), true)
+	instB := startPureMeshCoreInstance(t, t.TempDir(), false)
+
+	code, rawCreate := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/create", map[string]any{
+		"name": "provider-a",
+		"can":  "own,relay",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawCreate))
+
+	portA := reserveFreeLoopbackUDPPort(t)
+	code, rawChange := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/change", map[string]any{
+		"who": "provider-a",
+		"at":  []string{fmt.Sprintf("127.0.0.1:%d", portA)},
+	})
+	require.Equal(t, http.StatusOK, code, string(rawChange))
+
+	code, rawInvite := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/invite", map[string]any{
+		"can": "own",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawInvite))
+	var inv struct {
+		Line string `json:"line"`
+	}
+	require.NoError(t, json.Unmarshal(rawInvite, &inv))
+
+	code, rawJoin := meshControlRequest(t, instB, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+		"line": inv.Line,
+		"name": "consumer-b",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawJoin))
+
+	rawEpA, loaded := instA.Box().Endpoint().Get(profile.MeshEndpointTag)
+	require.True(t, loaded)
+	epA := rawEpA.(*tsubasa.MeshEndpoint)
+
+	rawEpB, loaded := instB.Box().Endpoint().Get(profile.MeshEndpointTag)
+	require.True(t, loaded)
+	epB := rawEpB.(*tsubasa.MeshEndpoint)
+
+	require.Eventually(t, func() bool {
+		return epB.PreferredDomain(nil, "provider-a.internal")
+	}, 15*time.Second, 100*time.Millisecond)
+
+	assertOpenAndLoopback := func(label string) {
+		t.Helper()
+		// 0.0.0.0 TCP service in external PID succeeds.
+		c, err := epB.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr(fmt.Sprintf("provider-a.internal:%d", openTCPPort)))
+		require.NoError(t, err, label)
+		require.NoError(t, c.SetDeadline(time.Now().Add(5*time.Second)))
+		_, err = c.Write([]byte("ping-" + label))
+		require.NoError(t, err)
+		buf := make([]byte, 128)
+		n, err := c.Read(buf)
+		require.NoError(t, err, label)
+		_ = c.Close()
+		assert.Equal(t, "open-tcp:ping-"+label, string(buf[:n]))
+
+		// 0.0.0.0 UDP service in external PID succeeds.
+		uc, err := epB.DialContext(context.Background(), N.NetworkUDP, M.ParseSocksaddr(fmt.Sprintf("provider-a.internal:%d", openUDPPort)))
+		require.NoError(t, err, label)
+		var udpGot string
+		for range 5 {
+			require.NoError(t, uc.SetDeadline(time.Now().Add(1500*time.Millisecond)))
+			_, err = uc.Write([]byte("uping-" + label))
+			require.NoError(t, err)
+			n, err = uc.Read(buf)
+			if err == nil {
+				udpGot = string(buf[:n])
+				break
+			}
+		}
+		_ = uc.Close()
+		assert.Equal(t, "open-udp:uping-"+label, udpGot)
+
+		// Pure 127.0.0.1 loopback-only listener must be REJECTED (prevents Control API exposure).
+		lc, lerr := epB.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr(fmt.Sprintf("provider-a.internal:%d", loopbackTCPPort)))
+		if lerr == nil {
+			_ = lc.SetDeadline(time.Now().Add(3 * time.Second))
+			_, _ = lc.Write([]byte("must-reject"))
+			_, rerr := lc.Read(buf)
+			_ = lc.Close()
+			assert.Error(t, rerr, "%s: loopback-only 127.0.0.1 listener must be rejected", label)
+		}
+	}
+
+	// Path 1: No AttachReturn (system_proxy / before first outbound TUN flow).
+	assertOpenAndLoopback("no-return")
+
+	// Path 2: Attached tun.Return that returns unconsumed packets (simulating real sing-tun forwardReturn).
+	passRet := &passThroughReturn{headroom: 16}
+	require.NoError(t, epA.AttachReturn(passRet))
+	defer func() { _ = epA.DetachReturn(passRet) }()
+	assertOpenAndLoopback("sing-tun-pass")
+	assert.Greater(t, passRet.calls.Load(), int32(0), "attached ReturnPackets must be consulted before provider bridge fallback")
+}
+
+func TestMeshInProcessInvokeControlRouteAndErrorRedaction(t *testing.T) {
+	inst := startPureMeshCoreInstance(t, t.TempDir(), false)
+
+	createdRaw, err := inst.InvokeControlRoute(http.MethodPost, "/tsubasax/mesh/create", []byte(`{"name":"mobile-node"}`))
+	require.NoError(t, err)
+	var created struct {
+		OwnerKey string `json:"owner_key"`
+		Network  string `json:"network"`
+		Name     string `json:"name"`
+		Self     string `json:"self"`
+	}
+	require.NoError(t, json.Unmarshal(createdRaw, &created))
+	assert.True(t, strings.HasPrefix(created.OwnerKey, "tsubasa-owner:"))
+	assert.Equal(t, "mobile-node", created.Name)
+	assert.NotEmpty(t, created.Network)
+	assert.NotEmpty(t, created.Self)
+
+	statusRaw, err := inst.InvokeControlRoute(http.MethodGet, "/tsubasax/mesh/status", nil)
+	require.NoError(t, err)
+	assert.Contains(t, string(statusRaw), `"mobile-node"`)
+
+	// Duplicate create must surface the HTTP 409 status and unwrapped JSON message detail.
+	_, err = inst.InvokeControlRoute(http.MethodPost, "/tsubasax/mesh/create", []byte(`{"name":"second-node"}`))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "status 409")
+	assert.Contains(t, err.Error(), "primary mesh network is already initialized")
+	assert.NotContains(t, err.Error(), `{"message"`)
+
+	// Invalid join must redact tsubasa-join secret in the returned error.
+	_, err = inst.InvokeControlRoute(http.MethodPost, "/tsubasax/mesh/join", []byte(`{"line":"tsubasa-join:super-secret-payload","name":"dup"}`))
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "super-secret-payload")
+}
+
+func TestMeshThingsDiscoveryProviderVsConsumer(t *testing.T) {
+	if engine.IsLowMemory() {
+		t.Skip("desktop provider things discovery test skipped under with_low_memory build")
+	}
+
+	openTCPPort, loopbackTCPPort, _ := startExternalProviderEchoHelper(t)
+
+	// Provider A omits adapter_addr intentionally to verify fallback to default valid IPv4;
+	// Consumer B disables expose_local_ports and must return an empty things list.
+	instA := startPureMeshCoreInstance(t, t.TempDir(), true)
+	instB := startPureMeshCoreInstance(t, t.TempDir(), false)
+
+	code, rawCreate := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/create", map[string]any{
+		"name": "provider-a",
+		"can":  "own,relay",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawCreate))
+	var createResp struct {
+		OwnerKey string `json:"owner_key"`
+	}
+	require.NoError(t, json.Unmarshal(rawCreate, &createResp))
+
+	portA := reserveFreeLoopbackUDPPort(t)
+	code, rawChange := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/change", map[string]any{
+		"who":       "provider-a",
+		"owner_key": createResp.OwnerKey,
+		"at":        []string{fmt.Sprintf("127.0.0.1:%d", portA)},
+	})
+	require.Equal(t, http.StatusOK, code, string(rawChange))
+
+	code, rawInv := meshControlRequest(t, instA, http.MethodPost, "/tsubasax/mesh/invite", map[string]any{
+		"owner_key": createResp.OwnerKey,
+		"can":       "open,relay",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawInv))
+	var invResp struct {
+		Line string `json:"line"`
+	}
+	require.NoError(t, json.Unmarshal(rawInv, &invResp))
+
+	code, rawJoin := meshControlRequest(t, instB, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+		"line": invResp.Line,
+		"name": "consumer-b",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawJoin))
+
+	require.Eventually(t, func() bool {
+		_, nodesA := meshStatusNodes(t, instA)
+		_, nodesB := meshStatusNodes(t, instB)
+		_, aSeesB := nodesA["consumer-b"]
+		_, bSeesA := nodesB["provider-a"]
+		return aSeesB && bSeesA
+	}, 15*time.Second, 100*time.Millisecond)
+
+	// Consumer B queries Provider A's exposed local services: 0.0.0.0 port is visible, 127.0.0.1 is hidden.
+	var providerPorts []int
+	require.Eventually(t, func() bool {
+		rawThings, err := instB.InvokeControlRoute(http.MethodGet, "/tsubasax/mesh/nodes/provider-a/things", nil)
+		if err != nil {
+			return false
+		}
+		var resp struct {
+			Node   string `json:"node"`
+			Things []struct {
+				Port uint16 `json:"port"`
+			} `json:"things"`
+		}
+		if err := json.Unmarshal(rawThings, &resp); err != nil {
+			return false
+		}
+		ports := make([]int, 0, len(resp.Things))
+		for _, item := range resp.Things {
+			ports = append(ports, int(item.Port))
+		}
+		providerPorts = ports
+		return slices.Contains(ports, openTCPPort)
+	}, 15*time.Second, 200*time.Millisecond)
+	assert.Contains(t, providerPorts, openTCPPort)
+	assert.NotContains(t, providerPorts, loopbackTCPPort, "loopback-only 127.0.0.1 port must not be advertised")
+
+	// Provider A queries Consumer B's things: Consumer mode must never scan or advertise local ports.
+	rawConsumerThings, err := instA.InvokeControlRoute(http.MethodGet, "/tsubasax/mesh/nodes/consumer-b/things", nil)
+	require.NoError(t, err)
+	var consumerResp struct {
+		Node   string `json:"node"`
+		Things []any  `json:"things"`
+	}
+	require.NoError(t, json.Unmarshal(rawConsumerThings, &consumerResp))
+	assert.Equal(t, "consumer-b", consumerResp.Node)
+	assert.Empty(t, consumerResp.Things, "consumer node must return empty things list")
+}

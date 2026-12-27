@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/relay"
@@ -35,11 +36,15 @@ const (
 	defaultFECMaxGen       = 16
 	defaultFECResidual     = 0.001
 	defaultKeepalive       = 15 * time.Second
+	defaultReportInterval  = 2 * time.Minute
 	defaultFallbackTimeout = 8 * time.Second
-	defaultIdleTimeout     = 2 * time.Minute
-	defaultPaths           = 1
-	defaultDesktopPaths    = 4
-	maxPSKCacheEntries     = 64
+	// Upstream v313.05 negotiates crypto.CapWaits (24h keptFor) so desktop sessions
+	// survive idle periods and OS sleep without cold re-handshakes, while unselected
+	// outbounds still quiesce immediately via SetKeepIdleConnections(false).
+	defaultIdleTimeout  = 24 * time.Hour
+	defaultPaths        = 1
+	defaultDesktopPaths = 4
+	maxPSKCacheEntries  = 64
 
 	TransportUDP         = "udp"
 	TransportTCP         = "tcp"
@@ -67,6 +72,7 @@ const (
 	lowMemDefaultKeepalive        time.Duration = 25 * time.Second
 	lowMemMinKeepalive            time.Duration = 25 * time.Second
 	lowMemMinHop                  time.Duration = 5 * time.Minute
+	lowMemMinAutotune             time.Duration = 5 * time.Minute
 )
 
 var (
@@ -107,58 +113,63 @@ func DerivePSKHex(password string) (string, error) {
 }
 
 type Options struct {
-	Server            string             `json:"server,omitempty"`
-	ServerPort        uint16             `json:"server_port,omitempty"`
-	Servers           []string           `json:"servers,omitempty"`
-	Also              []string           `json:"also,omitempty"`
-	Password          string             `json:"password,omitempty"`
-	PSK               string             `json:"psk,omitempty"`
-	ViaPassword       string             `json:"via_password,omitempty"`
-	ViaPSK            string             `json:"via_psk,omitempty"`
-	Transport         string             `json:"transport,omitempty"`
-	TCPServer         string             `json:"tcp_server,omitempty"`
-	SNI               string             `json:"sni,omitempty"`
-	TLSInsecure       bool               `json:"tls_insecure,omitempty"`
-	TLSPin            string             `json:"tls_pin,omitempty"`
-	FallbackTimeout   badoption.Duration `json:"fallback_timeout,omitempty"`
-	Obfs              *bool              `json:"obfs,omitempty"`
-	ObfsPrefix        string             `json:"obfs_prefix,omitempty"`
-	Look              string             `json:"look,omitempty"`
-	FEC               *bool              `json:"fec,omitempty"`
-	FECMaxGen         int                `json:"fec_max_gen,omitempty"`
-	FECMinRedundancy  int                `json:"fec_min_redundancy,omitempty"`
-	FECMaxRedundancy  int                `json:"fec_max_redundancy,omitempty"`
-	FECResidualTarget float64            `json:"fec_residual_target,omitempty"`
-	FECFlushInterval  badoption.Duration `json:"fec_flush_interval,omitempty"`
-	FECAdaptInterval  badoption.Duration `json:"fec_adapt_interval,omitempty"`
-	HARQ              *bool              `json:"harq,omitempty"`
-	Calibrate         *bool              `json:"calibrate,omitempty"`
-	PMTU              *bool              `json:"pmtu,omitempty"`
-	Window            string             `json:"window,omitempty"`
-	Policy            string             `json:"policy,omitempty"`
-	MTU               int                `json:"mtu,omitempty"`
-	Paths             int                `json:"paths,omitempty"`
-	Hop               badoption.Duration `json:"hop,omitempty"`
-	Rests             *bool              `json:"rests,omitempty"`
-	Reorder           *bool              `json:"reorder,omitempty"`
-	ReorderHold       badoption.Duration `json:"reorder_hold,omitempty"`
-	CC                bool               `json:"cc,omitempty"`
-	Measure           *bool              `json:"measure,omitempty"`
-	Keepalive         badoption.Duration `json:"keepalive,omitempty"`
-	MaxRate           string             `json:"max_rate,omitempty"`
-	StreamsTCP        *bool              `json:"streams_tcp,omitempty"`
-	UDPOverStream     *bool              `json:"udp_over_stream,omitempty"`
-	HTTP3Downgrade    *bool              `json:"http3_downgrade,omitempty"`
-	TunAddr           string             `json:"tun_addr,omitempty"`
-	TunAddr6          string             `json:"tun_addr6,omitempty"`
-	TunMTU            int                `json:"tun_mtu,omitempty"`
-	DNSResolver       string             `json:"dns_resolver,omitempty"`
-	IdleTimeout       badoption.Duration `json:"idle_timeout,omitempty"`
-	DisableIdleQuiesc bool               `json:"disable_idle_quiesce,omitempty"`
-	EagerStart        bool               `json:"eager_start,omitempty"`
-	StreamWindow      uint64             `json:"stream_window,omitempty"`
-	ConnWindow        uint64             `json:"conn_window,omitempty"`
-	StreamSendBuffer  int                `json:"stream_send_buffer,omitempty"`
+	Server            string              `json:"server,omitempty"`
+	ServerPort        uint16              `json:"server_port,omitempty"`
+	Servers           []string            `json:"servers,omitempty"`
+	Also              []string            `json:"also,omitempty"`
+	Password          string              `json:"password,omitempty"`
+	PSK               string              `json:"psk,omitempty"`
+	ViaPassword       string              `json:"via_password,omitempty"`
+	ViaPSK            string              `json:"via_psk,omitempty"`
+	Transport         string              `json:"transport,omitempty"`
+	TCPServer         string              `json:"tcp_server,omitempty"`
+	SNI               string              `json:"sni,omitempty"`
+	TLSInsecure       bool                `json:"tls_insecure,omitempty"`
+	TLSPin            string              `json:"tls_pin,omitempty"`
+	FallbackTimeout   badoption.Duration  `json:"fallback_timeout,omitempty"`
+	Obfs              *bool               `json:"obfs,omitempty"`
+	ObfsPrefix        string              `json:"obfs_prefix,omitempty"`
+	Autotune          badoption.Duration  `json:"autotune,omitempty"`
+	Look              string              `json:"look,omitempty"`
+	Hello             string              `json:"hello,omitempty"`
+	NoTailRepair      *bool               `json:"no_tail_repair,omitempty"`
+	FEC               *bool               `json:"fec,omitempty"`
+	FECMaxGen         int                 `json:"fec_max_gen,omitempty"`
+	FECMinRedundancy  int                 `json:"fec_min_redundancy,omitempty"`
+	FECMaxRedundancy  int                 `json:"fec_max_redundancy,omitempty"`
+	FECResidualTarget float64             `json:"fec_residual_target,omitempty"`
+	FECFlushInterval  badoption.Duration  `json:"fec_flush_interval,omitempty"`
+	FECAdaptInterval  badoption.Duration  `json:"fec_adapt_interval,omitempty"`
+	HARQ              *bool               `json:"harq,omitempty"`
+	Calibrate         *bool               `json:"calibrate,omitempty"`
+	PMTU              *bool               `json:"pmtu,omitempty"`
+	Window            string              `json:"window,omitempty"`
+	Policy            string              `json:"policy,omitempty"`
+	MTU               int                 `json:"mtu,omitempty"`
+	Paths             int                 `json:"paths,omitempty"`
+	Hop               badoption.Duration  `json:"hop,omitempty"`
+	Rests             *bool               `json:"rests,omitempty"`
+	Reorder           *bool               `json:"reorder,omitempty"`
+	ReorderHold       badoption.Duration  `json:"reorder_hold,omitempty"`
+	CC                bool                `json:"cc,omitempty"`
+	Measure           *bool               `json:"measure,omitempty"`
+	Keepalive         badoption.Duration  `json:"keepalive,omitempty"`
+	MaxRate           string              `json:"max_rate,omitempty"`
+	StreamsTCP        *bool               `json:"streams_tcp,omitempty"`
+	UDPOverStream     *bool               `json:"udp_over_stream,omitempty"`
+	HTTP3Downgrade    *bool               `json:"http3_downgrade,omitempty"`
+	IP                string              `json:"ip,omitempty"`
+	TunAddr           string              `json:"tun_addr,omitempty"`
+	TunAddr6          string              `json:"tun_addr6,omitempty"`
+	TunMTU            int                 `json:"tun_mtu,omitempty"`
+	DNSResolver       string              `json:"dns_resolver,omitempty"`
+	IdleTimeout       badoption.Duration  `json:"idle_timeout,omitempty"`
+	ReportInterval    *badoption.Duration `json:"report_interval,omitempty"`
+	DisableIdleQuiesc bool                `json:"disable_idle_quiesce,omitempty"`
+	EagerStart        bool                `json:"eager_start,omitempty"`
+	StreamWindow      uint64              `json:"stream_window,omitempty"`
+	ConnWindow        uint64              `json:"conn_window,omitempty"`
+	StreamSendBuffer  int                 `json:"stream_send_buffer,omitempty"`
 }
 
 type resolvedConfig struct {
@@ -176,7 +187,10 @@ type resolvedConfig struct {
 	fallbackTimeout    time.Duration
 	obfs               bool
 	obfsPrefix         string
+	autotune           time.Duration
 	look               string
+	hello              string
+	noTailRepair       bool
 	fec                relay.FECConfig
 	calibrate          bool
 	pmtu               bool
@@ -196,11 +210,13 @@ type resolvedConfig struct {
 	streamsTCP         bool
 	udpOverStream      bool
 	http3Downgrade     bool
+	ip                 string
 	tunAddr            netip.Addr
 	tunAddr6           netip.Addr
 	tunMTU             int
 	dnsResolver        netip.Addr
 	idleTimeout        time.Duration
+	reportInterval     time.Duration
 	disableIdleQuiesce bool
 	eagerStart         bool
 	lowMemory          bool
@@ -457,8 +473,20 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	} else {
 		rc.obfs = rc.obfsPrefix == "tls"
 	}
+	if !rc.obfs {
+		rc.obfsPrefix = ""
+	}
 
 	rc.look = strings.ToLower(strings.TrimSpace(opts.Look))
+	rc.hello = strings.ToLower(strings.TrimSpace(opts.Hello))
+	switch rc.hello {
+	case "", "browser":
+	default:
+		return rc, nil, fmt.Errorf("invalid hello %q", opts.Hello)
+	}
+	if rc.look == "" {
+		rc.hello = ""
+	}
 	rc.sni = strings.TrimSpace(opts.SNI)
 	rc.tlsInsecure = opts.TLSInsecure
 	if opts.TLSPin != "" {
@@ -550,8 +578,35 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	}
 
 	if opts.Hop < 0 || opts.FallbackTimeout < 0 || opts.Keepalive < 0 ||
-		opts.ReorderHold < 0 || opts.IdleTimeout < 0 || opts.FECFlushInterval < 0 || opts.FECAdaptInterval < 0 {
+		opts.ReorderHold < 0 || opts.IdleTimeout < 0 || opts.FECFlushInterval < 0 || opts.FECAdaptInterval < 0 ||
+		opts.Autotune < 0 || (opts.ReportInterval != nil && *opts.ReportInterval < 0) {
 		return rc, nil, errors.New("durations must not be negative")
+	}
+	if opts.ReportInterval != nil {
+		rc.reportInterval = time.Duration(*opts.ReportInterval)
+	} else if !lowMem {
+		rc.reportInterval = defaultReportInterval
+	}
+	rc.noTailRepair = opts.NoTailRepair != nil && *opts.NoTailRepair
+	rc.autotune = time.Duration(opts.Autotune)
+	if rc.autotune > 0 {
+		if !rc.obfs || rc.look != "" {
+			warnings = append(warnings, clampWarning{
+				Field:     "autotune",
+				Requested: rc.autotune.String(),
+				Applied:   "0s",
+				Reason:    "autotune only takes effect when obfs is enabled and look is empty",
+			})
+			rc.autotune = 0
+		} else if lowMem && rc.autotune < lowMemMinAutotune {
+			warnings = append(warnings, clampWarning{
+				Field:     "autotune",
+				Requested: rc.autotune.String(),
+				Applied:   lowMemMinAutotune.String(),
+				Reason:    "avoid frequent obfuscation prefix probing in low-memory mode",
+			})
+			rc.autotune = lowMemMinAutotune
+		}
 	}
 	rc.hop = time.Duration(opts.Hop)
 	rc.fallbackTimeout = durationOrDefault(opts.FallbackTimeout, defaultFallbackTimeout)
@@ -697,9 +752,24 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	// buildRelayConfig still enables Measure for CC, while OpenPath handles multipath reports.
 	rc.measure = opts.Measure != nil && *opts.Measure
 
+	var ipV4, ipV6 netip.Addr
+	if opts.IP != "" {
+		canonicalIP, parsedV4, parsedV6, ipErr := parseNodeIP(opts.IP)
+		if ipErr != nil {
+			return rc, nil, fmt.Errorf("invalid ip %q: %w", opts.IP, ipErr)
+		}
+		rc.ip = canonicalIP
+		ipV4 = parsedV4
+		ipV6 = parsedV6
+	}
+
 	tunAddrRaw := strings.TrimSpace(opts.TunAddr)
 	if tunAddrRaw == "" {
-		tunAddrRaw = defaultTunAddr
+		if ipV4.IsValid() {
+			tunAddrRaw = ipV4.String()
+		} else {
+			tunAddrRaw = defaultTunAddr
+		}
 	}
 	tunAddr, err := parseIPOrPrefixAddr(tunAddrRaw)
 	if err != nil || !tunAddr.Is4() || tunAddr.IsUnspecified() || tunAddr.IsMulticast() {
@@ -707,7 +777,11 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	}
 	rc.tunAddr = tunAddr
 
-	if raw6 := strings.TrimSpace(opts.TunAddr6); raw6 != "" {
+	raw6 := strings.TrimSpace(opts.TunAddr6)
+	if raw6 == "" && ipV6.IsValid() {
+		raw6 = ipV6.String()
+	}
+	if raw6 != "" {
 		addr6, parseErr := parseIPOrPrefixAddr(raw6)
 		if parseErr != nil || !addr6.Is6() || addr6.IsUnspecified() || addr6.IsMulticast() {
 			return rc, nil, fmt.Errorf("invalid tun_addr6 %q: must be a usable IPv6 address", raw6)
@@ -829,6 +903,58 @@ func parseIPOrPrefixAddr(raw string) (netip.Addr, error) {
 	return addr.Unmap(), nil
 }
 
+func parseNodeIP(raw string) (canonical string, v4 netip.Addr, v6 netip.Addr, err error) {
+	if raw == "" {
+		return "", netip.Addr{}, netip.Addr{}, nil
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return "", netip.Addr{}, netip.Addr{}, errors.New("must not contain whitespace or control characters")
+		}
+	}
+	var p4, p6 netip.Prefix
+	for part := range strings.SplitSeq(raw, ",") {
+		if part == "" {
+			return "", netip.Addr{}, netip.Addr{}, errors.New("empty CIDR entry")
+		}
+		pfx, parseErr := netip.ParsePrefix(part)
+		if parseErr != nil {
+			return "", netip.Addr{}, netip.Addr{}, fmt.Errorf("invalid CIDR %q", part)
+		}
+		addr := pfx.Addr()
+		if addr.Zone() != "" {
+			return "", netip.Addr{}, netip.Addr{}, fmt.Errorf("IPv6 zone is not allowed in %q", part)
+		}
+		addr = addr.Unmap()
+		if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLoopback() {
+			return "", netip.Addr{}, netip.Addr{}, fmt.Errorf("address %q is not a usable tunnel host IP", part)
+		}
+		normalized := netip.PrefixFrom(addr, pfx.Bits())
+		if addr.Is4() {
+			if p4.IsValid() {
+				return "", netip.Addr{}, netip.Addr{}, errors.New("duplicate IPv4 CIDR")
+			}
+			p4 = normalized
+		} else {
+			if p6.IsValid() {
+				return "", netip.Addr{}, netip.Addr{}, errors.New("duplicate IPv6 CIDR")
+			}
+			p6 = normalized
+		}
+	}
+	if !p4.IsValid() && !p6.IsValid() {
+		return "", netip.Addr{}, netip.Addr{}, errors.New("at least one CIDR is required")
+	}
+	switch {
+	case p4.IsValid() && p6.IsValid():
+		return p4.String() + "," + p6.String(), p4.Addr(), p6.Addr(), nil
+	case p4.IsValid():
+		return p4.String(), p4.Addr(), netip.Addr{}, nil
+	default:
+		return p6.String(), netip.Addr{}, p6.Addr(), nil
+	}
+}
+
 func (rc resolvedConfig) hasVia() bool {
 	return rc.viaPassword != "" || len(rc.rawViaPSK) > 0
 }
@@ -852,22 +978,27 @@ func (rc resolvedConfig) buildRelayConfig(psk []byte, transport string, control 
 		Policy:           rc.policy,
 		Calibrate:        rc.calibrate,
 		FEC:              rc.fec,
-		Measure:          rc.measure || rc.cc,
+		Measure:          rc.measure || rc.cc || rc.autotune > 0,
 		CC:               rc.cc,
 		Obfs:             rc.obfs,
 		ObfsPrefix:       rc.obfsPrefix,
+		Autotune:         rc.autotune,
 		Look:             rc.look,
 		LookName:         "",
+		TwoKeys:          rc.look != "" && rc.hello == "browser",
+		Hellos:           sharedRelayHellos,
 		Also:             slices.Clone(rc.also),
 		Transport:        transport,
 		Control:          control,
 		Reorder:          rc.reorder,
 		ReorderDepth:     rc.reorderDepth,
 		ReorderHold:      rc.reorderHold,
+		Report:           rc.reportInterval,
 		Paths:            rc.paths,
 		Hop:              rc.hop,
 		Rests:            rc.rests,
 		MaxRate:          rc.maxRate,
+		NoTailRepair:     rc.noTailRepair,
 		StreamWindow:     rc.streamWindow,
 		ConnWindow:       rc.connWindow,
 		StreamSendBuffer: rc.streamSendBuffer,

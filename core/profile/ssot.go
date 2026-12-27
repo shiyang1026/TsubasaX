@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -32,6 +34,12 @@ const (
 	DefaultOOMSafetyMarginMB         int    = 5
 	DefaultAndroidOOMMemoryLimitMB   int    = 256
 	DefaultAndroidOOMSafetyMarginMB  int    = 32
+
+	MeshEndpointTag      = "mesh"
+	MeshEndpointType     = "tsubasa-mesh"
+	MeshDNSTag           = "mesh-dns"
+	MeshDNSType          = "tsubasa-mesh"
+	MeshExitOutboundType = "tsubasa-mesh-exit"
 )
 
 var (
@@ -82,6 +90,8 @@ type AppProtocolOptions struct {
 	MTU               *int     `json:"mtu,omitempty"`
 	HTTP3Downgrade    *bool    `json:"http3_downgrade,omitempty"`
 	Rests             *bool    `json:"rests,omitempty"`
+	NoTailRepair      *bool    `json:"no_tail_repair,omitempty"`
+	Autotune          string   `json:"autotune,omitempty"`
 	FallbackTimeout   string   `json:"fallback_timeout,omitempty"`
 }
 
@@ -99,6 +109,8 @@ type AppNodeInput struct {
 	SNI         string              `json:"sni,omitempty"`
 	Pin         string              `json:"pin,omitempty"`
 	Look        string              `json:"look,omitempty"`
+	Hello       string              `json:"hello,omitempty"`
+	IP          string              `json:"ip,omitempty"`
 	Also        []string            `json:"also,omitempty"`
 	Protocol    *AppProtocolOptions `json:"protocol,omitempty"`
 	Enabled     *bool               `json:"enabled,omitempty"`
@@ -191,11 +203,63 @@ type AppControlAPIInput struct {
 	AllowedOrigins []string `json:"allowed_origins,omitempty"`
 }
 
+type AppMeshExitInput struct {
+	Tag      string `json:"tag"`
+	ExitNode string `json:"exit_node"`
+	ViaNode  string `json:"via_node,omitempty"`
+	Enabled  *bool  `json:"enabled,omitempty"`
+}
+
+func (e AppMeshExitInput) isEnabled() bool {
+	return e.Enabled == nil || *e.Enabled
+}
+
+const (
+	minLANDeviceKeyLength = 16
+)
+
+var defaultLANPrivateSourceCIDRs = []string{
+	"127.0.0.0/8",
+	"::1/128",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"100.64.0.0/10",
+	"169.254.0.0/16",
+	"fc00::/7",
+	"fe80::/10",
+}
+
+type AppLANDeviceKey struct {
+	ID      string `json:"id,omitempty"`
+	Name    string `json:"name"`
+	Key     string `json:"key"`
+	Enabled *bool  `json:"enabled,omitempty"`
+}
+
+func (d AppLANDeviceKey) isEnabled() bool {
+	return d.Enabled == nil || *d.Enabled
+}
+
+type AppMeshInput struct {
+	Enabled           bool               `json:"enabled,omitempty"`
+	StateDir          string             `json:"state_dir,omitempty"`
+	Transport         string             `json:"transport,omitempty"`
+	EnableDHT         *bool              `json:"enable_dht,omitempty"`
+	ExposeLocalPorts  bool               `json:"expose_local_ports,omitempty"`
+	AllowRemoteManage bool               `json:"allow_remote_manage,omitempty"`
+	AllowMeshOnly     bool               `json:"allow_mesh_only,omitempty"`
+	AdapterAddr       string             `json:"adapter_addr,omitempty"`
+	AdapterMTU        int                `json:"adapter_mtu,omitempty"`
+	Exits             []AppMeshExitInput `json:"exits,omitempty"`
+}
+
 type AppProfileRequest struct {
 	Platform          string              `json:"platform"`
 	InboundMode       string              `json:"inbound_mode,omitempty"`
 	OutboundMode      string              `json:"outbound_mode,omitempty"`
 	Nodes             []AppNodeInput      `json:"nodes"`
+	Mesh              *AppMeshInput       `json:"mesh,omitempty"`
 	SelectedMembers   map[string]string   `json:"selected_members,omitempty"`
 	CustomGroups      []AppCustomGroup    `json:"custom_groups,omitempty"`
 	CustomRuleSets    []AppCustomRuleSet  `json:"custom_rule_sets,omitempty"`
@@ -204,6 +268,9 @@ type AppProfileRequest struct {
 	ProtocolDefaults  *AppProtocolOptions `json:"protocol_defaults,omitempty"`
 	MixedPort         uint16              `json:"mixed_port,omitempty"`
 	AllowLAN          bool                `json:"allow_lan,omitempty"`
+	LANDevices        []AppLANDeviceKey   `json:"lan_devices,omitempty"`
+	LANAllowCIDRs     []string            `json:"lan_allow_cidrs,omitempty"`
+	LANNoKeyCIDRs     []string            `json:"lan_no_key_cidrs,omitempty"`
 	TUN               AppTUNInput         `json:"tun,omitzero"`
 	URLTestURL        string              `json:"url_test_url,omitempty"`
 	LogLevel          string              `json:"log_level,omitempty"`
@@ -257,13 +324,24 @@ func BuildAppProfile(req AppProfileRequest) (AppProfileResponse, error) {
 		return AppProfileResponse{}, err
 	}
 
-	inbounds, err := buildAppInbounds(appPlatform, inboundMode, req)
+	lanUsers, lanAllowedCIDRs, hasControlledLAN, err := validateAndBuildLANConfig(req)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+	endpoints, err := buildAppMeshEndpoints(corePlatform, req.Mesh)
+	if err != nil {
+		return AppProfileResponse{}, err
+	}
+	inbounds, err := buildAppInbounds(appPlatform, inboundMode, req, lanUsers)
 	if err != nil {
 		return AppProfileResponse{}, err
 	}
 	outbounds, outboundTags, serverHosts, err := buildAppOutbounds(corePlatform, req)
 	if err != nil {
 		return AppProfileResponse{}, err
+	}
+	if len(endpoints) > 0 {
+		outboundTags[MeshEndpointTag] = struct{}{}
 	}
 
 	userRules, err := convertAppUserRules(req.UserRules)
@@ -307,12 +385,21 @@ func BuildAppProfile(req AppProfileRequest) (AppProfileResponse, error) {
 	if len(resolvedCustom) > 0 {
 		injectCustomRuleSetDNSRules(dnsSection, resolvedCustom, req.DNS)
 	}
+	if len(endpoints) > 0 {
+		injectMeshDNS(dnsSection)
+	}
 	routeSection, err := buildRoute(corePlatform, coreCfg, outboundTags, ruleSetTags, localDNSTag)
 	if err != nil {
 		return AppProfileResponse{}, err
 	}
 	if len(resolvedCustom) > 0 {
 		injectCustomRuleSetRouteRules(routeSection, resolvedCustom)
+	}
+	if len(endpoints) > 0 {
+		injectMeshRouteRule(routeSection)
+	}
+	if req.AllowLAN && hasControlledLAN && (inboundMode == InboundSystemProxy || inboundMode == InboundBoth) {
+		injectLANSourceProtectionRule(routeSection, lanAllowedCIDRs)
 	}
 	if (corePlatform == PlatformIOS || corePlatform == PlatformAndroid) && !req.DNS.EnableIPv6 {
 		// Prepend IPv6 reject before sniff: iOS always binds a TUN IPv6 address to capture and drop
@@ -334,6 +421,9 @@ func BuildAppProfile(req AppProfileRequest) (AppProfileResponse, error) {
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"route":     routeSection,
+	}
+	if len(endpoints) > 0 {
+		doc["endpoints"] = endpoints
 	}
 	if services := buildAppServices(corePlatform, req); len(services) > 0 {
 		doc["services"] = services
@@ -396,6 +486,12 @@ func BuildDelayProbeProfile(req DelayProbeProfileRequest) (AppProfileResponse, e
 	nodeTags := make([]string, 0, len(req.Nodes))
 	serverHosts := make([]string, 0, len(req.Nodes))
 	seenHosts := make(map[string]struct{}, len(req.Nodes))
+
+	if req.ProtocolDefaults != nil && strings.TrimSpace(req.ProtocolDefaults.Autotune) != "" {
+		if d, durErr := time.ParseDuration(strings.TrimSpace(req.ProtocolDefaults.Autotune)); durErr != nil || d < 0 {
+			return AppProfileResponse{}, fmt.Errorf("protocol_defaults invalid autotune duration %q", req.ProtocolDefaults.Autotune)
+		}
+	}
 
 	for i, node := range req.Nodes {
 		if !node.isEnabled() {
@@ -629,7 +725,7 @@ func buildAppServices(platform Platform, req AppProfileRequest) []map[string]any
 	}
 }
 
-func buildAppInbounds(appPlatform string, mode InboundMode, req AppProfileRequest) ([]map[string]any, error) {
+func buildAppInbounds(appPlatform string, mode InboundMode, req AppProfileRequest, lanUsers []map[string]string) ([]map[string]any, error) {
 	inbounds := make([]map[string]any, 0, 2)
 
 	if mode == InboundSystemProxy || mode == InboundBoth {
@@ -641,13 +737,20 @@ func buildAppInbounds(appPlatform string, mode InboundMode, req AppProfileReques
 		if port == 0 {
 			port = DefaultMixedPort
 		}
-		inbounds = append(inbounds, map[string]any{
+		mixedInbound := map[string]any{
 			"type":             C.TypeMixed,
 			"tag":              "mixed-in",
 			"listen":           listen,
 			"listen_port":      port,
 			"set_system_proxy": false,
-		})
+		}
+		if req.AllowLAN && len(lanUsers) > 0 {
+			// sing-box mixed inbound enforces uniform credential authentication across all
+			// clients on this listener whenever users is populated; LANNoKeyCIDRs is validated
+			// and merged into allowed private source CIDRs while key authentication stays active.
+			mixedInbound["users"] = lanUsers
+		}
+		inbounds = append(inbounds, mixedInbound)
 	}
 
 	if mode == InboundTUN || mode == InboundBoth {
@@ -898,9 +1001,18 @@ func buildAppOutbounds(platform Platform, req AppProfileRequest) ([]any, map[str
 
 	outbounds := make([]any, 0, len(req.Nodes)*3+len(req.CustomGroups)+7)
 	declared := make(map[string]struct{}, len(req.Nodes)*3+len(req.CustomGroups)+7)
+	if req.Mesh != nil && req.Mesh.Enabled {
+		declared[MeshEndpointTag] = struct{}{}
+	}
 	nodeTags := make([]string, 0, len(req.Nodes))
 	serverHosts := make([]string, 0, len(req.Nodes))
 	seenHosts := make(map[string]struct{}, len(req.Nodes))
+
+	if req.ProtocolDefaults != nil && strings.TrimSpace(req.ProtocolDefaults.Autotune) != "" {
+		if d, durErr := time.ParseDuration(strings.TrimSpace(req.ProtocolDefaults.Autotune)); durErr != nil || d < 0 {
+			return nil, nil, nil, fmt.Errorf("protocol_defaults invalid autotune duration %q", req.ProtocolDefaults.Autotune)
+		}
+	}
 
 	for i, node := range req.Nodes {
 		if !node.isEnabled() {
@@ -923,6 +1035,18 @@ func buildAppOutbounds(platform Platform, req AppProfileRequest) ([]any, map[str
 		}
 		if platform == PlatformIOS && transport != "tcp" && strings.TrimSpace(node.PSK) == "" {
 			return nil, nil, nil, fmt.Errorf("missing derived psk for node %q on ios", tag)
+		}
+		if node.IP != "" {
+			canonicalIP, ipErr := normalizeAppNodeIP(node.IP)
+			if ipErr != nil {
+				return nil, nil, nil, fmt.Errorf("node %q invalid ip: %w", tag, ipErr)
+			}
+			node.IP = canonicalIP
+		}
+		if node.Protocol != nil && strings.TrimSpace(node.Protocol.Autotune) != "" {
+			if d, durErr := time.ParseDuration(strings.TrimSpace(node.Protocol.Autotune)); durErr != nil || d < 0 {
+				return nil, nil, nil, fmt.Errorf("node %q invalid autotune duration %q", tag, node.Protocol.Autotune)
+			}
 		}
 
 		rawObj := appNodeToRawMap(tag, node, req.ProtocolDefaults)
@@ -956,6 +1080,40 @@ func buildAppOutbounds(platform Platform, req AppProfileRequest) ([]any, map[str
 				seenHosts[host] = struct{}{}
 				serverHosts = append(serverHosts, host)
 			}
+		}
+	}
+
+	if req.Mesh != nil && req.Mesh.Enabled {
+		for i, exit := range req.Mesh.Exits {
+			if !exit.isEnabled() {
+				continue
+			}
+			tag := strings.TrimSpace(exit.Tag)
+			if tag == "" {
+				return nil, nil, nil, fmt.Errorf("mesh.exits[%d] tag must not be empty", i)
+			}
+			if isReservedTag(tag, reserved) {
+				return nil, nil, nil, fmt.Errorf("mesh.exits[%d] tag %q conflicts with reserved outbound tag", i, tag)
+			}
+			if _, dup := declared[tag]; dup {
+				return nil, nil, nil, fmt.Errorf("duplicate mesh exit tag %q", tag)
+			}
+			exitNode := strings.TrimSpace(exit.ExitNode)
+			if exitNode == "" {
+				return nil, nil, nil, fmt.Errorf("mesh.exits[%d] (%s) exit_node must not be empty", i, tag)
+			}
+			entry := map[string]any{
+				"type":      MeshExitOutboundType,
+				"tag":       tag,
+				"endpoint":  MeshEndpointTag,
+				"exit_node": exitNode,
+			}
+			if via := strings.TrimSpace(exit.ViaNode); via != "" {
+				entry["via_node"] = via
+			}
+			outbounds = append(outbounds, entry)
+			declared[tag] = struct{}{}
+			nodeTags = append(nodeTags, tag)
 		}
 	}
 
@@ -1180,6 +1338,12 @@ func appNodeToRawMap(tag string, node AppNodeInput, defaults *AppProtocolOptions
 	if look := strings.TrimSpace(node.Look); look != "" {
 		obj["look"] = look
 	}
+	if hello := strings.TrimSpace(node.Hello); hello != "" {
+		obj["hello"] = hello
+	}
+	if node.IP != "" {
+		obj["ip"] = node.IP
+	}
 	if also := normalizeAlsoList(node.Also); len(also) > 0 {
 		obj["also"] = also
 	}
@@ -1258,6 +1422,12 @@ func mergeProtocolOptions(defaults, override *AppProtocolOptions) AppProtocolOpt
 	if override.Rests != nil {
 		merged.Rests = override.Rests
 	}
+	if override.NoTailRepair != nil {
+		merged.NoTailRepair = override.NoTailRepair
+	}
+	if strings.TrimSpace(override.Autotune) != "" {
+		merged.Autotune = override.Autotune
+	}
 	if strings.TrimSpace(override.FallbackTimeout) != "" {
 		merged.FallbackTimeout = override.FallbackTimeout
 	}
@@ -1301,8 +1471,66 @@ func applyProtocolOptionsToRawMap(obj map[string]any, opts AppProtocolOptions) {
 	if opts.Rests != nil {
 		obj["rests"] = *opts.Rests
 	}
+	if opts.NoTailRepair != nil {
+		obj["no_tail_repair"] = *opts.NoTailRepair
+	}
+	if autotune := strings.TrimSpace(opts.Autotune); autotune != "" {
+		obj["autotune"] = autotune
+	}
 	if fbTimeout := strings.TrimSpace(opts.FallbackTimeout); fbTimeout != "" {
 		obj["fallback_timeout"] = fbTimeout
+	}
+}
+
+func normalizeAppNodeIP(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return "", fmt.Errorf("must not contain whitespace or control characters")
+		}
+	}
+	var p4, p6 netip.Prefix
+	for part := range strings.SplitSeq(raw, ",") {
+		if part == "" {
+			return "", fmt.Errorf("empty CIDR entry")
+		}
+		pfx, err := netip.ParsePrefix(part)
+		if err != nil {
+			return "", fmt.Errorf("invalid CIDR %q", part)
+		}
+		addr := pfx.Addr()
+		if addr.Zone() != "" {
+			return "", fmt.Errorf("IPv6 zone is not allowed in %q", part)
+		}
+		addr = addr.Unmap()
+		if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLoopback() {
+			return "", fmt.Errorf("address %q is not a usable tunnel host IP", part)
+		}
+		normalized := netip.PrefixFrom(addr, pfx.Bits())
+		if addr.Is4() {
+			if p4.IsValid() {
+				return "", fmt.Errorf("duplicate IPv4 CIDR")
+			}
+			p4 = normalized
+		} else {
+			if p6.IsValid() {
+				return "", fmt.Errorf("duplicate IPv6 CIDR")
+			}
+			p6 = normalized
+		}
+	}
+	if !p4.IsValid() && !p6.IsValid() {
+		return "", fmt.Errorf("at least one CIDR is required")
+	}
+	switch {
+	case p4.IsValid() && p6.IsValid():
+		return p4.String() + "," + p6.String(), nil
+	case p4.IsValid():
+		return p4.String(), nil
+	default:
+		return p6.String(), nil
 	}
 }
 
@@ -1627,6 +1855,194 @@ func injectCustomRuleSetDNSRules(dnsSection map[string]any, customs []resolvedCu
 	merged = append(merged, customDNSRules...)
 	merged = append(merged, existing[insertIdx:]...)
 	dnsSection["rules"] = merged
+}
+
+func buildAppMeshEndpoints(platform Platform, meshCfg *AppMeshInput) ([]map[string]any, error) {
+	if meshCfg == nil || !meshCfg.Enabled {
+		return nil, nil
+	}
+	transport := strings.ToLower(strings.TrimSpace(meshCfg.Transport))
+	if transport == "" {
+		transport = "udp"
+	}
+	switch transport {
+	case "udp", "auto":
+	default:
+		return nil, fmt.Errorf("unsupported mesh transport %q", meshCfg.Transport)
+	}
+
+	isMobile := platform == PlatformIOS || platform == PlatformAndroid
+	enableDHT := meshCfg.EnableDHT == nil || *meshCfg.EnableDHT
+	exposeLocal := meshCfg.ExposeLocalPorts && !isMobile
+
+	ep := map[string]any{
+		"type":                MeshEndpointType,
+		"tag":                 MeshEndpointTag,
+		"transport":           transport,
+		"enable_dht":          enableDHT,
+		"expose_local_ports":  exposeLocal,
+		"allow_remote_manage": meshCfg.AllowRemoteManage,
+	}
+	if stateDir := strings.TrimSpace(meshCfg.StateDir); stateDir != "" {
+		ep["state_dir"] = stateDir
+	}
+	if addr := strings.TrimSpace(meshCfg.AdapterAddr); addr != "" {
+		ep["adapter_addr"] = addr
+	}
+	if meshCfg.AdapterMTU > 0 {
+		ep["adapter_mtu"] = meshCfg.AdapterMTU
+	}
+	return []map[string]any{ep}, nil
+}
+
+func injectMeshDNS(dnsSection map[string]any) {
+	servers, _ := dnsSection["servers"].([]map[string]any)
+	servers = append(servers, map[string]any{
+		"type":     MeshDNSType,
+		"tag":      MeshDNSTag,
+		"endpoint": MeshEndpointTag,
+	})
+	dnsSection["servers"] = servers
+
+	// Prepend .internal -> mesh-dns above clash_mode, user rules, and FakeIP so private mesh
+	// hostnames always resolve deterministically without FakeIP hijacking or public DNS leaks.
+	existing, _ := dnsSection["rules"].([]map[string]any)
+	prefixed := make([]map[string]any, 0, len(existing)+1)
+	prefixed = append(prefixed, map[string]any{
+		"domain_suffix": []string{".internal"},
+		"server":        MeshDNSTag,
+	})
+	prefixed = append(prefixed, existing...)
+	dnsSection["rules"] = prefixed
+}
+
+func injectMeshRouteRule(routeSection map[string]any) {
+	existing, _ := routeSection["rules"].([]map[string]any)
+	insertIdx := 0
+	for i, ruleMap := range existing {
+		action, _ := ruleMap["action"].(string)
+		if action == C.RuleActionTypeSniff || action == C.RuleActionTypeHijackDNS {
+			insertIdx = i + 1
+			continue
+		}
+		break
+	}
+	meshRule := map[string]any{
+		"preferred_by": []string{MeshEndpointTag},
+		"outbound":     MeshEndpointTag,
+	}
+	merged := make([]map[string]any, 0, len(existing)+1)
+	merged = append(merged, existing[:insertIdx]...)
+	merged = append(merged, meshRule)
+	merged = append(merged, existing[insertIdx:]...)
+	routeSection["rules"] = merged
+}
+
+func validateAndBuildLANConfig(req AppProfileRequest) ([]map[string]string, []string, bool, error) {
+	var users []map[string]string
+	seenNames := make(map[string]struct{}, len(req.LANDevices))
+	for i, dev := range req.LANDevices {
+		if !dev.isEnabled() {
+			continue
+		}
+		name := strings.TrimSpace(dev.Name)
+		if name == "" {
+			return nil, nil, false, fmt.Errorf("lan_devices[%d]: name must not be empty", i)
+		}
+		for _, r := range name {
+			if unicode.IsControl(r) {
+				return nil, nil, false, fmt.Errorf("lan_devices[%d]: name must not contain control characters", i)
+			}
+		}
+		lowerName := strings.ToLower(name)
+		if _, dup := seenNames[lowerName]; dup {
+			return nil, nil, false, fmt.Errorf("lan_devices[%d]: duplicate enabled device name %q", i, name)
+		}
+		seenNames[lowerName] = struct{}{}
+
+		key := strings.TrimSpace(dev.Key)
+		if len(key) < minLANDeviceKeyLength {
+			return nil, nil, false, fmt.Errorf("lan_devices[%d] (%s): key must be at least %d characters", i, name, minLANDeviceKeyLength)
+		}
+		for _, r := range key {
+			if unicode.IsControl(r) || unicode.IsSpace(r) {
+				return nil, nil, false, fmt.Errorf("lan_devices[%d] (%s): key must not contain whitespace or control characters", i, name)
+			}
+		}
+		users = append(users, map[string]string{
+			"username": name,
+			"password": key,
+		})
+	}
+
+	allowed := slices.Clone(defaultLANPrivateSourceCIDRs)
+	seenCIDR := make(map[string]struct{}, len(allowed)+len(req.LANAllowCIDRs)+len(req.LANNoKeyCIDRs))
+	for _, c := range allowed {
+		seenCIDR[c] = struct{}{}
+	}
+	appendValidatedCIDRs := func(field string, rawList []string) error {
+		for i, raw := range rawList {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			pfx, err := netip.ParsePrefix(trimmed)
+			if err != nil {
+				return fmt.Errorf("%s[%d]: invalid CIDR %q", field, i, raw)
+			}
+			if pfx.Addr().Zone() != "" {
+				return fmt.Errorf("%s[%d]: IPv6 zone is not allowed in %q", field, i, raw)
+			}
+			canonical := pfx.Masked().String()
+			if _, exists := seenCIDR[canonical]; !exists {
+				seenCIDR[canonical] = struct{}{}
+				allowed = append(allowed, canonical)
+			}
+		}
+		return nil
+	}
+	if err := appendValidatedCIDRs("lan_allow_cidrs", req.LANAllowCIDRs); err != nil {
+		return nil, nil, false, err
+	}
+	hasNoKeyCIDR := false
+	for _, raw := range req.LANNoKeyCIDRs {
+		if strings.TrimSpace(raw) != "" {
+			hasNoKeyCIDR = true
+			break
+		}
+	}
+	if err := appendValidatedCIDRs("lan_no_key_cidrs", req.LANNoKeyCIDRs); err != nil {
+		return nil, nil, false, err
+	}
+	if len(users) > 0 && hasNoKeyCIDR {
+		return nil, nil, false, fmt.Errorf("lan_no_key_cidrs cannot be combined with enabled lan_devices: sing-box mixed-in enforces uniform key authentication on a single listener")
+	}
+
+	hasControlled := len(users) > 0 || len(req.LANAllowCIDRs) > 0 || hasNoKeyCIDR
+	return users, allowed, hasControlled, nil
+}
+
+func injectLANSourceProtectionRule(routeSection map[string]any, allowedCIDRs []string) {
+	existing, _ := routeSection["rules"].([]map[string]any)
+	// Reject non-LAN public sources hitting mixed-in before sniff/hijack-dns to prevent open-proxy abuse.
+	protectRule := map[string]any{
+		"type": C.RuleTypeLogical,
+		"mode": C.LogicalTypeAnd,
+		"rules": []map[string]any{
+			{
+				"inbound": []string{"mixed-in"},
+			},
+			{
+				"source_ip_cidr": allowedCIDRs,
+				"invert":         true,
+			},
+		},
+		"action": C.RuleActionTypeReject,
+	}
+	prefixed := make([]map[string]any, 0, len(existing)+1)
+	prefixed = append(prefixed, protectRule)
+	prefixed = append(prefixed, existing...)
+	routeSection["rules"] = prefixed
 }
 
 func reservedOutboundTagSet() map[string]struct{} {

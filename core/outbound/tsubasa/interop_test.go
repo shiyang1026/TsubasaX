@@ -1334,6 +1334,7 @@ func TestInteropLookQUIC(t *testing.T) {
 				"psk": %q,
 				"transport": "udp",
 				"look": "quic",
+				"hello": "browser",
 				"sni": "www.example.com",
 				"calibrate": false,
 				"window": "none"

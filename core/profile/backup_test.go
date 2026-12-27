@@ -24,9 +24,10 @@ func TestExportAndValidateConfigBackupModes(t *testing.T) {
 				Password:   "super-secret-pw",
 				PSK:        pskHex,
 				Transport:  "udp",
-				Obfs:       true,
-				ObfsPrefix: "tls",
+				Obfs:       false,
+				ObfsPrefix: "",
 				Look:       "quic",
+				Hello:      "browser",
 				SNI:        "edge.example.com",
 				Also:       []string{"2001:db8::1", "198.51.100.11:8443"},
 				Protocol: &profile.AppProtocolOptions{
@@ -243,6 +244,47 @@ func TestValidateConfigBackupRejectsInvalidInputs(t *testing.T) {
 				},
 			},
 			wantErr: "fec_residual_target",
+		},
+		{
+			name: "unsupported node hello",
+			backup: profile.ConfigBackup{
+				SchemaVersion: 1,
+				ManualNodes: []profile.AppNodeInput{
+					{
+						Name:      "BadHello",
+						Server:    "1.2.3.4:443",
+						Transport: "udp",
+						Look:      "quic",
+						SNI:       "edge.example.com",
+						Hello:     "chrome",
+					},
+				},
+			},
+			wantErr: "unsupported hello",
+		},
+		{
+			name: "invalid node ip",
+			backup: profile.ConfigBackup{
+				SchemaVersion: 1,
+				ManualNodes: []profile.AppNodeInput{
+					{
+						Name:   "BadIP",
+						Server: "1.2.3.4:15300",
+						IP:     "10.9.0.5",
+					},
+				},
+			},
+			wantErr: "invalid ip",
+		},
+		{
+			name: "invalid protocol autotune",
+			backup: profile.ConfigBackup{
+				SchemaVersion: 1,
+				Settings: profile.BackupCoreSettings{
+					ProtocolDefaults: &profile.AppProtocolOptions{Autotune: "not-a-duration"},
+				},
+			},
+			wantErr: "invalid autotune",
 		},
 		{
 			name: "custom group with empty outbounds",

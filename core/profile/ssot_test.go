@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	tun "github.com/sagernet/sing-tun"
@@ -85,6 +86,9 @@ func TestBuildAppProfileIOSContract(t *testing.T) {
 				Password:  "faketcp-keychain-secret",
 				PSK:       pskHex,
 				Transport: "faketcp",
+				Look:      "tls",
+				Hello:     "browser",
+				SNI:       "cdn.example.com",
 			},
 			{
 				Name:    "Disabled-Node",
@@ -163,6 +167,7 @@ func TestBuildAppProfileIOSContract(t *testing.T) {
 	assert.Equal(t, pskHex, byTag["Edge-UDP"]["via_psk"])
 	assert.Nil(t, byTag["Edge-FakeTCP"]["password"])
 	assert.Equal(t, pskHex, byTag["Edge-FakeTCP"]["psk"])
+	assert.Equal(t, "browser", byTag["Edge-FakeTCP"]["hello"])
 	assert.Equal(t, float64(0), byTag["Edge-Auto::anytls"]["min_idle_session"])
 	assert.Equal(t, []any{wantPinB64}, byTag["Edge-Auto::anytls"]["tls"].(map[string]any)["certificate_public_key_sha256"])
 	assert.Equal(t, "Edge-Auto", byTag[profile.GroupDefault]["default"])
@@ -682,5 +687,340 @@ func TestBuildAppProfileAndroidContract(t *testing.T) {
 			TempDir:              t.TempDir(),
 			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
 		}))
+	})
+}
+
+func TestBuildAppProfileMeshAndPureMeshMode(t *testing.T) {
+	t.Run("desktop pure mesh without proxy nodes compiles with mesh-dns above fakeip and preferred_by route", func(t *testing.T) {
+		stateDir := t.TempDir()
+		resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:     profile.AppPlatformWindows,
+			InboundMode:  "system_proxy",
+			OutboundMode: "rule",
+			LogDisabled:  true,
+			Mesh: &profile.AppMeshInput{
+				Enabled:          true,
+				StateDir:         stateDir,
+				Transport:        "auto",
+				ExposeLocalPorts: true,
+			},
+		})
+		require.NoError(t, err)
+		assert.Empty(t, resp.ServerHosts)
+
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resp.ConfigJSON), &doc))
+
+		endpoints := doc["endpoints"].([]any)
+		require.Len(t, endpoints, 1)
+		ep := endpoints[0].(map[string]any)
+		assert.Equal(t, profile.MeshEndpointType, ep["type"])
+		assert.Equal(t, profile.MeshEndpointTag, ep["tag"])
+		assert.Equal(t, "auto", ep["transport"])
+		assert.Equal(t, true, ep["enable_dht"])
+		assert.Equal(t, true, ep["expose_local_ports"])
+
+		dnsDoc := doc["dns"].(map[string]any)
+		dnsRules := dnsDoc["rules"].([]any)
+		require.NotEmpty(t, dnsRules)
+		firstDNS := dnsRules[0].(map[string]any)
+		assert.Equal(t, profile.MeshDNSTag, firstDNS["server"])
+		assert.Equal(t, []any{".internal"}, firstDNS["domain_suffix"])
+
+		routeDoc := doc["route"].(map[string]any)
+		routeRules := routeDoc["rules"].([]any)
+		var sawPreferredBy bool
+		for _, item := range routeRules {
+			m := item.(map[string]any)
+			if m["outbound"] == profile.MeshEndpointTag {
+				assert.Equal(t, []any{profile.MeshEndpointTag}, m["preferred_by"])
+				sawPreferredBy = true
+				break
+			}
+		}
+		assert.True(t, sawPreferredBy, "expected preferred_by route rule for mesh endpoint")
+
+		outbounds := doc["outbounds"].([]any)
+		byTag := make(map[string]map[string]any, len(outbounds))
+		for _, item := range outbounds {
+			m := item.(map[string]any)
+			if tag, ok := m["tag"].(string); ok {
+				byTag[tag] = m
+			}
+		}
+		assert.Equal(t, profile.OutboundDirect, byTag[profile.GroupDefault]["default"])
+
+		require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+			ConfigJSON:           []byte(resp.ConfigJSON),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		}))
+	})
+
+	t.Run("mesh exits join policy groups, mobile forces consumer mode, and enable_dht defaults true with explicit false opt-out", func(t *testing.T) {
+		resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:    profile.AppPlatformIOS,
+			LogDisabled: true,
+			Mesh: &profile.AppMeshInput{
+				Enabled:          true,
+				StateDir:         t.TempDir(),
+				EnableDHT:        new(false),
+				ExposeLocalPorts: true,
+				Exits: []profile.AppMeshExitInput{
+					{Tag: "Tokyo-Exit", ExitNode: "tokyo", ViaNode: "hk"},
+					{Tag: "Disabled-Exit", ExitNode: "us", Enabled: new(false)},
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resp.ConfigJSON), &doc))
+
+		ep := doc["endpoints"].([]any)[0].(map[string]any)
+		assert.Equal(t, false, ep["enable_dht"])
+		assert.Equal(t, false, ep["expose_local_ports"])
+
+		// Omitting enable_dht defaults to true on mobile as well.
+		defaultDHTResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:    profile.AppPlatformAndroid,
+			LogDisabled: true,
+			Mesh: &profile.AppMeshInput{
+				Enabled:          true,
+				StateDir:         t.TempDir(),
+				ExposeLocalPorts: true,
+			},
+		})
+		require.NoError(t, err)
+		var androidDoc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(defaultDHTResp.ConfigJSON), &androidDoc))
+		androidEP := androidDoc["endpoints"].([]any)[0].(map[string]any)
+		assert.Equal(t, true, androidEP["enable_dht"])
+		assert.Equal(t, false, androidEP["expose_local_ports"])
+
+		outbounds := doc["outbounds"].([]any)
+		byTag := make(map[string]map[string]any, len(outbounds))
+		for _, item := range outbounds {
+			m := item.(map[string]any)
+			if tag, ok := m["tag"].(string); ok {
+				byTag[tag] = m
+			}
+		}
+		exitOb := byTag["Tokyo-Exit"]
+		require.NotNil(t, exitOb)
+		assert.Equal(t, profile.MeshExitOutboundType, exitOb["type"])
+		assert.Equal(t, profile.MeshEndpointTag, exitOb["endpoint"])
+		assert.Equal(t, "tokyo", exitOb["exit_node"])
+		assert.Equal(t, "hk", exitOb["via_node"])
+		assert.Nil(t, byTag["Disabled-Exit"])
+
+		assert.Contains(t, byTag[profile.GroupDefault]["outbounds"], "Tokyo-Exit")
+		assert.Contains(t, byTag[profile.GroupAuto]["outbounds"], "Tokyo-Exit")
+
+		require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+			ConfigJSON:           []byte(resp.ConfigJSON),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		}))
+	})
+
+	t.Run("passes through ip, no_tail_repair, and autotune and validates malformed inputs", func(t *testing.T) {
+		rulesetDir := t.TempDir()
+		for _, tag := range []string{ruleset.TagGeositeCN, ruleset.TagGeoIPCN, ruleset.TagGeositeAI} {
+			rawSRS, ok, baseErr := ruleset.BuiltinBaseline(tag)
+			require.NoError(t, baseErr)
+			require.True(t, ok)
+			require.NoError(t, os.WriteFile(filepath.Join(rulesetDir, tag+".srs"), rawSRS, 0o600))
+		}
+
+		resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:    profile.AppPlatformMacOS,
+			LogDisabled: true,
+			RulesetDir:  rulesetDir,
+			ProtocolDefaults: &profile.AppProtocolOptions{
+				NoTailRepair: new(true),
+				Autotune:     "30m",
+			},
+			Nodes: []profile.AppNodeInput{
+				{
+					Name:   "Edge-IP",
+					Server: "198.51.100.10:15300",
+					PSK:    strings.Repeat("ab", 32),
+					Obfs:   true,
+					IP:     "10.9.0.5/24,fd09::5/64",
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resp.ConfigJSON), &doc))
+		var edge map[string]any
+		for _, item := range doc["outbounds"].([]any) {
+			m := item.(map[string]any)
+			if m["tag"] == "Edge-IP" {
+				edge = m
+				break
+			}
+		}
+		require.NotNil(t, edge)
+		assert.Equal(t, "10.9.0.5/24,fd09::5/64", edge["ip"])
+		assert.Equal(t, true, edge["no_tail_repair"])
+		assert.Equal(t, "30m", edge["autotune"])
+
+		require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+			ConfigJSON:           []byte(resp.ConfigJSON),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		}))
+
+		// Reject invalid IP (duplicate family / non-CIDR) and invalid autotune duration in SSOT builder.
+		_, err = profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:    profile.AppPlatformMacOS,
+			LogDisabled: true,
+			Nodes: []profile.AppNodeInput{
+				{Name: "Bad-IP", Server: "198.51.100.10:15300", Password: "pw", IP: "fd09::5/64,fd09::6/64"},
+			},
+		})
+		require.Error(t, err)
+
+		_, err = profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:    profile.AppPlatformMacOS,
+			LogDisabled: true,
+			Nodes: []profile.AppNodeInput{
+				{
+					Name:     "Bad-Autotune",
+					Server:   "198.51.100.10:15300",
+					Password: "pw",
+					Protocol: &profile.AppProtocolOptions{Autotune: "-5m"},
+				},
+			},
+		})
+		require.Error(t, err)
+	})
+
+	t.Run("compiles controlled LAN device keys, private-source protection rule, and allow_remote_manage", func(t *testing.T) {
+		rulesetDir := t.TempDir()
+		for _, tag := range []string{ruleset.TagGeositeCN, ruleset.TagGeoIPCN, ruleset.TagGeositeAI} {
+			rawSRS, ok, baseErr := ruleset.BuiltinBaseline(tag)
+			require.NoError(t, baseErr)
+			require.True(t, ok)
+			require.NoError(t, os.WriteFile(filepath.Join(rulesetDir, tag+".srs"), rawSRS, 0o600))
+		}
+
+		resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:      profile.AppPlatformMacOS,
+			InboundMode:   "system_proxy",
+			LogDisabled:   true,
+			RulesetDir:    rulesetDir,
+			AllowLAN:      true,
+			LANAllowCIDRs: []string{"192.0.2.0/24"},
+			LANDevices: []profile.AppLANDeviceKey{
+				{ID: "d1", Name: "AppleTV", Key: "txlan_0123456789abcdef0123456789abcdef"},
+				{ID: "d2", Name: "Disabled", Key: "short", Enabled: new(false)},
+			},
+			Mesh: &profile.AppMeshInput{
+				Enabled:           true,
+				StateDir:          t.TempDir(),
+				AllowRemoteManage: true,
+			},
+		})
+		require.NoError(t, err)
+
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resp.ConfigJSON), &doc))
+
+		ep := doc["endpoints"].([]any)[0].(map[string]any)
+		assert.Equal(t, true, ep["allow_remote_manage"])
+
+		inbounds := doc["inbounds"].([]any)
+		mixed := inbounds[0].(map[string]any)
+		assert.Equal(t, "0.0.0.0", mixed["listen"])
+		users := mixed["users"].([]any)
+		require.Len(t, users, 1)
+		assert.Equal(t, "AppleTV", users[0].(map[string]any)["username"])
+		assert.Equal(t, "txlan_0123456789abcdef0123456789abcdef", users[0].(map[string]any)["password"])
+
+		rules := doc["route"].(map[string]any)["rules"].([]any)
+		first := rules[0].(map[string]any)
+		assert.Equal(t, "logical", first["type"])
+		assert.Equal(t, "and", first["mode"])
+		assert.Equal(t, "reject", first["action"])
+		subRules := first["rules"].([]any)
+		require.Len(t, subRules, 2)
+		assert.Equal(t, []any{"mixed-in"}, subRules[0].(map[string]any)["inbound"])
+		assert.Equal(t, true, subRules[1].(map[string]any)["invert"])
+		assert.Contains(t, subRules[1].(map[string]any)["source_ip_cidr"], "192.168.0.0/16")
+		assert.Contains(t, subRules[1].(map[string]any)["source_ip_cidr"], "192.0.2.0/24")
+
+		require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+			ConfigJSON:           []byte(resp.ConfigJSON),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		}))
+
+		// Fail-fast when enabled lan_devices and non-empty lan_no_key_cidrs are combined.
+		_, err = profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:      profile.AppPlatformMacOS,
+			InboundMode:   "system_proxy",
+			AllowLAN:      true,
+			LANNoKeyCIDRs: []string{"198.51.100.0/24"},
+			LANDevices: []profile.AppLANDeviceKey{
+				{Name: "AppleTV", Key: "txlan_0123456789abcdef"},
+			},
+			Mesh: &profile.AppMeshInput{Enabled: true, StateDir: t.TempDir()},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "lan_no_key_cidrs cannot be combined with enabled lan_devices")
+
+		// LANNoKeyCIDRs without enabled lan_devices is permitted and folded into private-source allowlist.
+		noKeyResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:      profile.AppPlatformMacOS,
+			InboundMode:   "system_proxy",
+			LogDisabled:   true,
+			RulesetDir:    rulesetDir,
+			AllowLAN:      true,
+			LANNoKeyCIDRs: []string{"198.51.100.0/24"},
+			Mesh:          &profile.AppMeshInput{Enabled: true, StateDir: t.TempDir()},
+		})
+		require.NoError(t, err)
+		assert.Contains(t, noKeyResp.ConfigJSON, `"198.51.100.0/24"`)
+
+		// Reject duplicate device names, weak keys (<16 chars), and invalid CIDRs.
+		_, err = profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform: profile.AppPlatformMacOS,
+			AllowLAN: true,
+			LANDevices: []profile.AppLANDeviceKey{
+				{Name: "iPad", Key: "txlan_0123456789abcdef"},
+				{Name: "ipad", Key: "txlan_fedcba9876543210"},
+			},
+			Mesh: &profile.AppMeshInput{Enabled: true, StateDir: t.TempDir()},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "duplicate enabled device name")
+
+		_, err = profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform: profile.AppPlatformMacOS,
+			AllowLAN: true,
+			LANDevices: []profile.AppLANDeviceKey{
+				{Name: "Weak", Key: "too-short"},
+			},
+			Mesh: &profile.AppMeshInput{Enabled: true, StateDir: t.TempDir()},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "at least 16")
+
+		_, err = profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:      profile.AppPlatformMacOS,
+			AllowLAN:      true,
+			LANAllowCIDRs: []string{"not-a-cidr"},
+			Mesh:          &profile.AppMeshInput{Enabled: true, StateDir: t.TempDir()},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid CIDR")
 	})
 }

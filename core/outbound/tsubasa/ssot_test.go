@@ -27,7 +27,7 @@ func TestSSOTURISubscriptionValidateAndFormatJSON(t *testing.T) {
 	assert.Equal(t, "my-secret", node.Password)
 	assert.Equal(t, "auto", node.Transport)
 	assert.True(t, node.Obfs)
-	assert.Equal(t, "tls", node.ObfsPrefix)
+	assert.Equal(t, "", node.ObfsPrefix)
 	assert.Equal(t, "edge.example.com", node.SNI)
 	assert.Equal(t, normPin, node.Pin)
 
@@ -88,6 +88,67 @@ func TestSSOTURISubscriptionValidateAndFormatJSON(t *testing.T) {
 		"transport": "udp",
 		"via": "hop",
 		"also": "198.51.100.2"
+	}`))
+	require.Error(t, err)
+
+	// ValidateNodeJSON preserves auto ("") and explicit ("none", "tls") obfs_prefix overrides.
+	for _, prefix := range []string{"", "none", "tls"} {
+		raw, valErr := tsubasa.ValidateNodeJSON([]byte(`{
+			"name": "obfs-prefix",
+			"server": "198.51.100.1:15300",
+			"password": "secret",
+			"transport": "udp",
+			"obfs": true,
+			"obfs_prefix": "` + prefix + `"
+		}`))
+		require.NoError(t, valErr)
+		var out tsubasa.Node
+		require.NoError(t, json.Unmarshal(raw, &out))
+		assert.True(t, out.Obfs)
+		assert.Equal(t, prefix, out.ObfsPrefix)
+	}
+
+	// ValidateNodeJSON supports hello="browser" with look, clears hello without look, and rejects unknown values.
+	helloJSON, err := tsubasa.ValidateNodeJSON([]byte(`{
+		"name": "quic-browser",
+		"server": "198.51.100.1:443",
+		"password": "secret",
+		"transport": "udp",
+		"look": "quic",
+		"sni": "www.example.com",
+		"hello": "BROWSER"
+	}`))
+	require.NoError(t, err)
+	var helloNode tsubasa.Node
+	require.NoError(t, json.Unmarshal(helloJSON, &helloNode))
+	assert.Equal(t, "browser", helloNode.Hello)
+
+	fmtHelloJSON, err := tsubasa.FormatURIJSON(helloJSON)
+	require.NoError(t, err)
+	var fmtHello tsubasa.FormatURIResponse
+	require.NoError(t, json.Unmarshal(fmtHelloJSON, &fmtHello))
+	assert.Contains(t, fmtHello.URI, "hello=browser")
+
+	noLookHelloJSON, err := tsubasa.ValidateNodeJSON([]byte(`{
+		"name": "no-look",
+		"server": "198.51.100.1:15300",
+		"password": "secret",
+		"transport": "udp",
+		"hello": "browser"
+	}`))
+	require.NoError(t, err)
+	var noLookNode tsubasa.Node
+	require.NoError(t, json.Unmarshal(noLookHelloJSON, &noLookNode))
+	assert.Empty(t, noLookNode.Hello)
+
+	_, err = tsubasa.ValidateNodeJSON([]byte(`{
+		"name": "bad-hello",
+		"server": "198.51.100.1:443",
+		"password": "secret",
+		"transport": "udp",
+		"look": "quic",
+		"sni": "www.example.com",
+		"hello": "firefox"
 	}`))
 	require.Error(t, err)
 }
