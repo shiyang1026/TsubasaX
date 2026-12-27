@@ -24,6 +24,9 @@ var sensitiveKeyTokens = map[string]struct{}{
 	"credentials":   {},
 	"apikey":        {},
 	"privatekey":    {},
+	"ownerkey":      {},
+	"lankey":        {},
+	"sockskey":      {},
 	"passphrase":    {},
 	"cookie":        {},
 	"via":           {},
@@ -33,6 +36,25 @@ func IsSensitiveKey(key string) bool {
 	trimmed := strings.TrimSpace(key)
 	if trimmed == "" {
 		return false
+	}
+
+	// Fast path: pure lowercase ASCII identifier with no separators -> zero allocations.
+	simple := true
+	for i := range len(trimmed) {
+		b := trimmed[i]
+		if (b < 'a' || b > 'z') && (b < '0' || b > '9') {
+			simple = false
+			break
+		}
+	}
+	if simple {
+		_, ok := sensitiveKeyTokens[trimmed]
+		return ok
+	}
+
+	// Stack-allocated ASCII tokenization fast path for keys <= 64 bytes.
+	if len(trimmed) <= 64 && isAllASCII(trimmed) {
+		return isSensitiveASCIIKey(trimmed)
 	}
 
 	tokens := splitIdentifierTokens(trimmed)
@@ -53,6 +75,82 @@ func IsSensitiveKey(key string) bool {
 		joined.WriteString(tok)
 	}
 	_, ok := sensitiveKeyTokens[joined.String()]
+	return ok
+}
+
+func isAllASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func isSensitiveASCIIKey(s string) bool {
+	var (
+		joined [64]byte
+		jLen   int
+		starts [32]int
+		ends   [32]int
+		tCount int
+		tokBeg = -1
+	)
+	flush := func() {
+		if tokBeg < 0 {
+			return
+		}
+		if tCount < len(starts) {
+			starts[tCount] = tokBeg
+			ends[tCount] = jLen
+			tCount++
+		}
+		tokBeg = -1
+	}
+
+	for i := range len(s) {
+		b := s[i]
+		if b == '_' || b == '-' || b == '.' || b <= 0x20 {
+			flush()
+			continue
+		}
+		isUpper := b >= 'A' && b <= 'Z'
+		if tokBeg >= 0 && isUpper {
+			prev := s[i-1]
+			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+			prevUpper := prev >= 'A' && prev <= 'Z'
+			nextLower := i+1 < len(s) && s[i+1] >= 'a' && s[i+1] <= 'z'
+			if prevLowerOrDigit || (prevUpper && nextLower) {
+				flush()
+			}
+		}
+		if tokBeg < 0 {
+			tokBeg = jLen
+		}
+		if isUpper {
+			b += 'a' - 'A'
+		}
+		joined[jLen] = b
+		jLen++
+	}
+	flush()
+	if tCount == 0 {
+		return false
+	}
+	prevStart := 0
+	for i := range tCount {
+		sIdx, eIdx := starts[i], ends[i]
+		if _, ok := sensitiveKeyTokens[string(joined[sIdx:eIdx])]; ok {
+			return true
+		}
+		if i > 0 {
+			if _, ok := sensitiveKeyTokens[string(joined[prevStart:eIdx])]; ok {
+				return true
+			}
+		}
+		prevStart = sIdx
+	}
+	_, ok := sensitiveKeyTokens[string(joined[:jLen])]
 	return ok
 }
 
@@ -87,8 +185,19 @@ func splitIdentifierTokens(raw string) []string {
 	return tokens
 }
 
+var secretTokenPrefixes = [...]string{
+	"tsubasa-owner:",
+	"tsubasa-join:",
+	"tsubasa-share:",
+	"txlan_",
+}
+
+// RedactURI performs a single-pass, zero-allocation (when unchanged) UTF-8-safe ASCII
+// case-insensitive scan covering URI credentials, subscription /sub/ tokens, Mesh
+// credentials (tsubasa-owner:/join:/share:), and LAN device keys (txlan_).
 func RedactURI(raw string) string {
-	if !strings.Contains(raw, "://") {
+	n := len(raw)
+	if n < 4 {
 		return raw
 	}
 
@@ -96,38 +205,64 @@ func RedactURI(raw string) string {
 	changed := false
 	cursor := 0
 
-	for cursor < len(raw) {
-		rel := strings.Index(raw[cursor:], "://")
-		if rel < 0 {
-			break
-		}
-		sepPos := cursor + rel
-		schemeStart := findSchemeStart(raw, sepPos)
-		if schemeStart < cursor || schemeStart == sepPos {
-			cursor = sepPos + 3
-			continue
-		}
+	for i := 0; i < n; {
+		b := raw[i]
 
-		uriEnd := findURIEnd(raw, sepPos+3)
-		candidate := raw[schemeStart:uriEnd]
-		redacted, mod := redactSingleURI(candidate)
-		if mod {
-			if !changed {
-				out.Grow(len(raw) + 16)
-				out.WriteString(raw[:schemeStart])
-				changed = true
-			} else {
-				out.WriteString(raw[cursor:schemeStart])
+		// Check URI scheme separator "://".
+		if b == ':' && i+2 < n && raw[i+1] == '/' && raw[i+2] == '/' {
+			schemeStart := findSchemeStart(raw, i)
+			if schemeStart >= cursor && schemeStart < i {
+				uriEnd := findURIEnd(raw, i+3)
+				candidate := raw[schemeStart:uriEnd]
+				redacted, mod := redactSingleURI(candidate)
+				if mod {
+					if !changed {
+						out.Grow(n + 16)
+						out.WriteString(raw[:schemeStart])
+						changed = true
+					} else {
+						out.WriteString(raw[cursor:schemeStart])
+					}
+					out.WriteString(redacted)
+					cursor = uriEnd
+					i = uriEnd
+					continue
+				}
+				i = uriEnd
+				continue
 			}
-			out.WriteString(redacted)
-			cursor = uriEnd
+			i += 3
 			continue
 		}
 
-		if changed {
-			out.WriteString(raw[cursor:uriEnd])
+		// Check ASCII case-insensitive secret token prefixes (all start with 't'/'T').
+		if b == 't' || b == 'T' {
+			if pfxLen := matchSecretTokenPrefix(raw, i); pfxLen > 0 {
+				valStart := i + pfxLen
+				if strings.HasPrefix(raw[valStart:], RedactedPlaceholder) {
+					i = valStart + len(RedactedPlaceholder)
+					continue
+				}
+				valEnd := findMeshTokenEnd(raw, valStart)
+				if valEnd > valStart {
+					if !changed {
+						out.Grow(n + 16)
+						out.WriteString(raw[:valStart])
+						changed = true
+					} else {
+						out.WriteString(raw[cursor:valStart])
+					}
+					out.WriteString(RedactedPlaceholder)
+					cursor = valEnd
+					i = valEnd
+					continue
+				}
+				i = valStart
+				continue
+			}
 		}
-		cursor = uriEnd
+
+		i++
 	}
 
 	if !changed {
@@ -135,6 +270,92 @@ func RedactURI(raw string) string {
 	}
 	out.WriteString(raw[cursor:])
 	return out.String()
+}
+
+func redactSecretTokens(s string) (string, bool) {
+	n := len(s)
+	if n < len("txlan_")+1 {
+		return s, false
+	}
+
+	var out strings.Builder
+	changed := false
+	cursor := 0
+
+	for i := 0; i < n; {
+		b := s[i]
+		if b == 't' || b == 'T' {
+			if pfxLen := matchSecretTokenPrefix(s, i); pfxLen > 0 {
+				valStart := i + pfxLen
+				if strings.HasPrefix(s[valStart:], RedactedPlaceholder) {
+					i = valStart + len(RedactedPlaceholder)
+					continue
+				}
+				valEnd := findMeshTokenEnd(s, valStart)
+				if valEnd > valStart {
+					if !changed {
+						out.Grow(n + 16)
+						out.WriteString(s[:valStart])
+						changed = true
+					} else {
+						out.WriteString(s[cursor:valStart])
+					}
+					out.WriteString(RedactedPlaceholder)
+					cursor = valEnd
+					i = valEnd
+					continue
+				}
+				i = valStart
+				continue
+			}
+		}
+		i++
+	}
+
+	if !changed {
+		return s, false
+	}
+	out.WriteString(s[cursor:])
+	return out.String(), true
+}
+
+func matchSecretTokenPrefix(s string, pos int) int {
+	for _, pfx := range secretTokenPrefixes {
+		if len(s)-pos >= len(pfx) && asciiEqualFold(s[pos:pos+len(pfx)], pfx) {
+			return len(pfx)
+		}
+	}
+	return 0
+}
+
+func asciiEqualFold(a, lowerASCII string) bool {
+	if len(a) != len(lowerASCII) {
+		return false
+	}
+	for i := range len(a) {
+		c := a[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerASCII[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func findMeshTokenEnd(s string, start int) int {
+	end := start
+	for end < len(s) {
+		b := s[end]
+		if b <= 0x20 || b == 0x7f || b == '"' || b == '\'' || b == '<' || b == '>' || b == '`' ||
+			b == ',' || b == ';' || b == ')' || b == ']' || b == '}' ||
+			b == '&' || b == '#' || b == '?' || b == '/' {
+			break
+		}
+		end++
+	}
+	return end
 }
 
 func findSchemeStart(s string, sepPos int) int {
@@ -159,6 +380,9 @@ func findURIEnd(s string, afterSep int) int {
 	}
 	for end > afterSep {
 		last := s[end-1]
+		if last == ']' && strings.HasSuffix(s[:end], RedactedPlaceholder) {
+			break
+		}
 		if last == ',' || last == '.' || last == ')' || last == ']' || last == '}' || last == ';' || last == ':' {
 			end--
 			continue
@@ -204,6 +428,10 @@ func redactSingleURI(uri string) (string, bool) {
 		authority = RedactedPlaceholder + "@" + authority[atIdx+1:]
 		changed = true
 	}
+	if scrubbedAuth, authChanged := redactSecretTokens(authority); authChanged {
+		authority = scrubbedAuth
+		changed = true
+	}
 
 	if strings.Contains(path, "://") {
 		if scrubbedPath := RedactURI(path); scrubbedPath != path {
@@ -213,6 +441,10 @@ func redactSingleURI(uri string) (string, bool) {
 	}
 	if scrubbedSub, subChanged := redactSubscriptionPath(path); subChanged {
 		path = scrubbedSub
+		changed = true
+	}
+	if scrubbedPath, pathChanged := redactSecretTokens(path); pathChanged {
+		path = scrubbedPath
 		changed = true
 	}
 
@@ -229,6 +461,10 @@ func redactSingleURI(uri string) (string, bool) {
 			frag = scrubbedFrag
 			changed = true
 		}
+	}
+	if scrubbedFrag, fragChanged := redactSecretTokens(frag); fragChanged {
+		frag = scrubbedFrag
+		changed = true
 	}
 
 	if !changed {
@@ -248,12 +484,29 @@ func redactSingleURI(uri string) (string, bool) {
 	return b.String(), true
 }
 
+func indexASCIIFold(s, lowerASCII string) int {
+	m := len(lowerASCII)
+	if m == 0 || len(s) < m {
+		return -1
+	}
+	first := lowerASCII[0]
+	for i := 0; i <= len(s)-m; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c == first && asciiEqualFold(s[i:i+m], lowerASCII) {
+			return i
+		}
+	}
+	return -1
+}
+
 func redactSubscriptionPath(p string) (string, bool) {
 	if p == "" {
 		return p, false
 	}
-	lower := strings.ToLower(p)
-	idx := strings.Index(lower, "/sub/")
+	idx := indexASCIIFold(p, "/sub/")
 	if idx < 0 {
 		return p, false
 	}
@@ -285,33 +538,25 @@ func redactQueryString(query string) (string, bool) {
 				b.WriteString(key)
 				b.WriteByte('=')
 				b.WriteString(RedactedPlaceholder)
-			} else if strings.Contains(val, "://") {
-				if scrubbedVal := RedactURI(val); scrubbedVal != val {
-					if !changed {
-						b.Grow(len(query) + 16)
-						b.WriteString(query[:start])
-						changed = true
-					}
-					b.WriteString(key)
-					b.WriteByte('=')
-					b.WriteString(scrubbedVal)
-				} else if changed {
-					b.WriteString(pair)
-				}
-			} else if changed {
-				b.WriteString(pair)
-			}
-		} else if strings.Contains(pair, "://") {
-			if scrubbedPair := RedactURI(pair); scrubbedPair != pair {
+			} else if scrubbedVal, valChanged := redactEmbeddedValue(val); valChanged {
 				if !changed {
 					b.Grow(len(query) + 16)
 					b.WriteString(query[:start])
 					changed = true
 				}
-				b.WriteString(scrubbedPair)
+				b.WriteString(key)
+				b.WriteByte('=')
+				b.WriteString(scrubbedVal)
 			} else if changed {
 				b.WriteString(pair)
 			}
+		} else if scrubbedPair, pairChanged := redactEmbeddedValue(pair); pairChanged {
+			if !changed {
+				b.Grow(len(query) + 16)
+				b.WriteString(query[:start])
+				changed = true
+			}
+			b.WriteString(scrubbedPair)
 		} else if changed {
 			b.WriteString(pair)
 		}
@@ -329,6 +574,14 @@ func redactQueryString(query string) (string, bool) {
 		return query, false
 	}
 	return b.String(), true
+}
+
+func redactEmbeddedValue(val string) (string, bool) {
+	if strings.Contains(val, "://") {
+		scrubbed := RedactURI(val)
+		return scrubbed, scrubbed != val
+	}
+	return redactSecretTokens(val)
 }
 
 func redactAttr(groups []string, a slog.Attr) slog.Attr {

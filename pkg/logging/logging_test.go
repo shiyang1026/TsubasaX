@@ -139,6 +139,8 @@ func TestIsSensitiveKeyVariants(t *testing.T) {
 		{key: "nodePassword", want: true},
 		{key: "x_api_key", want: true},
 		{key: "tls_private_key", want: true},
+		{key: "owner_key", want: true},
+		{key: "ownerKey", want: true},
 		{key: "clientSecret", want: true},
 		{key: "via", want: true},
 		{key: "node_id", want: false},
@@ -287,13 +289,69 @@ func TestRedactURIEdgeCases(t *testing.T) {
 			input: `Get "https://control.example.com/sub/tsxs_123456_secretvalue?format=base64": dial tcp timeout`,
 			want:  `Get "https://control.example.com/sub/[REDACTED]?format=base64": dial tcp timeout`,
 		},
+		{
+			name:  "mesh owner and join and share credentials redacted",
+			input: `failed with tsubasa-owner:AbCdEf123456_- and "tsubasa-join:XyZ987654321" plus tsubasa-share:ShArE000111; ok`,
+			want:  `failed with tsubasa-owner:[REDACTED] and "tsubasa-join:[REDACTED]" plus tsubasa-share:[REDACTED]; ok`,
+		},
+		{
+			name:  "mesh public net identifier untouched and already redacted idempotent",
+			input: `net=tsubasa-net:PublicNetKey123 key=tsubasa-owner:[REDACTED]`,
+			want:  `net=tsubasa-net:PublicNetKey123 key=tsubasa-owner:[REDACTED]`,
+		},
+		{
+			name:  "mixed case mesh invite prefix redacted",
+			input: `bad invite TSUBASA-JOIN:MixedCaseSecret999`,
+			want:  `bad invite TSUBASA-JOIN:[REDACTED]`,
+		},
+		{
+			name:  "lan device txlan_ keys redacted case-insensitively and idempotently",
+			input: `auth txlan_AbCd1234567890ef and "TXLAN_Secret99999999" already TxLan_[REDACTED] ok`,
+			want:  `auth txlan_[REDACTED] and "TXLAN_[REDACTED]" already TxLan_[REDACTED] ok`,
+		},
+		{
+			name:  "utf8 multi-byte uppercase chars before secrets do not shift redaction offsets",
+			input: `İ İstanbul 节点 tsubasa-owner:Utf8OwnerSecret123 和 TXLAN_Utf8LanKey987654`,
+			want:  `İ İstanbul 节点 tsubasa-owner:[REDACTED] 和 TXLAN_[REDACTED]`,
+		},
+		{
+			name:  "mesh and lan secrets embedded inside http uri path query and fragment are redacted",
+			input: `https://example.com/txlan_PathSecret123/info?line=tsubasa-join:QuerySecret456&x=1#txlan_FragSecret789`,
+			want:  `https://example.com/txlan_[REDACTED]/info?line=tsubasa-join:[REDACTED]&x=1#txlan_[REDACTED]`,
+		},
+		{
+			name:  "mesh owner secret in fragment alongside userinfo credential is redacted",
+			input: `http://tv:txlan_a@192.168.1.5:7890#tsubasa-owner:FragOwnerSecret`,
+			want:  `http://[REDACTED]@192.168.1.5:7890#tsubasa-owner:[REDACTED]`,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, logging.RedactURI(tc.input))
+			got := logging.RedactURI(tc.input)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want, logging.RedactURI(got), "RedactURI must be idempotent")
 		})
 	}
+
+	assert.True(t, logging.IsSensitiveKey("lan_key"))
+	assert.True(t, logging.IsSensitiveKey("lanKey"))
+	assert.True(t, logging.IsSensitiveKey("socks_key"))
+	assert.True(t, logging.IsSensitiveKey("socksKey"))
+
+	// Verify zero-allocation hot path when no secret or sensitive URI is present.
+	plain := "proxy connection established to edge.example.com:443 in 24ms"
+	safeURL := "see https://example.com/docs?page=2#intro ops@example.com"
+	assert.Equal(t, 0.0, testing.AllocsPerRun(50, func() {
+		_ = logging.RedactURI(plain)
+		_ = logging.RedactURI(safeURL)
+	}))
+	assert.Equal(t, 0.0, testing.AllocsPerRun(50, func() {
+		_ = logging.IsSensitiveKey("password")
+		_ = logging.IsSensitiveKey("component")
+		_ = logging.IsSensitiveKey("lan_key")
+		_ = logging.IsSensitiveKey("x_api_key")
+	}))
 }
 
 func TestTypedNilPointersDoNotPanic(t *testing.T) {
