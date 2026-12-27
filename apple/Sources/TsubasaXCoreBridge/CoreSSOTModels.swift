@@ -11,6 +11,8 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
     public let sni: String?
     public let pin: String?
     public let look: String?
+    public let hello: String?
+    public let ip: String?
     public let via: String?
     public let also: String?
 
@@ -24,6 +26,8 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
         case sni
         case pin
         case look
+        case hello
+        case ip
         case via
         case also
     }
@@ -38,6 +42,8 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
         sni: String? = nil,
         pin: String? = nil,
         look: String? = nil,
+        hello: String? = nil,
+        ip: String? = nil,
         via: String? = nil,
         also: String? = nil
     ) {
@@ -50,6 +56,8 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
         self.sni = sni
         self.pin = pin
         self.look = look
+        self.hello = hello
+        self.ip = ip
         self.via = via
         self.also = also
     }
@@ -65,6 +73,8 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
             sni: parsed.sni.isEmpty ? nil : parsed.sni,
             pin: parsed.pin.isEmpty ? nil : parsed.pin,
             look: parsed.look.isEmpty ? nil : parsed.look,
+            hello: parsed.hello.isEmpty ? nil : parsed.hello,
+            ip: parsed.ip.isEmpty ? nil : parsed.ip,
             via: parsed.via.isEmpty ? nil : parsed.via,
             also: parsed.also.isEmpty ? nil : parsed.also
         )
@@ -81,6 +91,8 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
         sni = try container.decodeIfPresent(String.self, forKey: .sni)
         pin = try container.decodeIfPresent(String.self, forKey: .pin)
         look = try container.decodeIfPresent(String.self, forKey: .look)
+        hello = try container.decodeIfPresent(String.self, forKey: .hello)
+        ip = try container.decodeIfPresent(String.self, forKey: .ip)
         via = try container.decodeIfPresent(String.self, forKey: .via)
         also = try container.decodeIfPresent(String.self, forKey: .also)
     }
@@ -96,6 +108,8 @@ public struct CoreSSOTNodeDTO: Codable, Sendable, Equatable {
             sni: sni ?? "",
             pin: pin ?? "",
             look: look ?? "",
+            hello: hello ?? "",
+            ip: ip ?? "",
             via: via ?? "",
             also: also ?? ""
         )
@@ -132,6 +146,8 @@ public struct CoreSSOTAppNodeInput: Codable, Sendable, Equatable {
     public let sni: String?
     public let pin: String?
     public let look: String?
+    public let hello: String?
+    public let ip: String?
     public let also: [String]?
     public let protocolOptions: TsubasaProtocolOptions?
     public let enabled: Bool?
@@ -150,6 +166,8 @@ public struct CoreSSOTAppNodeInput: Codable, Sendable, Equatable {
         case sni
         case pin
         case look
+        case hello
+        case ip
         case also
         case protocolOptions = "protocol"
         case enabled
@@ -169,6 +187,8 @@ public struct CoreSSOTAppNodeInput: Codable, Sendable, Equatable {
         sni: String? = nil,
         pin: String? = nil,
         look: String? = nil,
+        hello: String? = nil,
+        ip: String? = nil,
         also: [String]? = nil,
         protocolOptions: TsubasaProtocolOptions? = nil,
         enabled: Bool? = nil
@@ -186,6 +206,8 @@ public struct CoreSSOTAppNodeInput: Codable, Sendable, Equatable {
         self.sni = sni
         self.pin = pin
         self.look = look
+        self.hello = hello
+        self.ip = ip
         self.also = also
         self.protocolOptions = protocolOptions
         self.enabled = enabled

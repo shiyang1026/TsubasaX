@@ -39,6 +39,10 @@ struct MacAppPaths {
         appSupportRoot.appendingPathComponent("runtime", isDirectory: true)
     }
 
+    var meshStateDirectory: URL {
+        appSupportRoot.appendingPathComponent("mesh", isDirectory: true)
+    }
+
     var coreBaseConfigURL: URL {
         runtimeDirectory.appendingPathComponent("core-base.json")
     }
@@ -85,6 +89,7 @@ struct MacAppPaths {
         let dirs = [
             appSupportRoot,
             runtimeDirectory,
+            meshStateDirectory,
             userWorkDirectory,
             rulesetsDirectory,
             cachesRoot,
@@ -102,6 +107,10 @@ struct MacAppPaths {
         try? fileManager.setAttributes(
             [.posixPermissions: NSNumber(value: 0o700)],
             ofItemAtPath: runtimeDirectory.path
+        )
+        try? fileManager.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o700)],
+            ofItemAtPath: meshStateDirectory.path
         )
     }
 

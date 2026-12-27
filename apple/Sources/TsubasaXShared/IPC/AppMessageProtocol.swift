@@ -17,10 +17,12 @@ public enum AppMessageAction: String, Codable, Sendable {
     case urlTestGroup = "url_test_group"
     case resetNetwork = "reset_network"
     case reclaimMemory = "reclaim_memory"
+    case controlRoute = "control_route"
 }
 
 public struct AppMessageRequest: Codable, Sendable, Equatable {
     public let action: AppMessageAction
+    public let method: String?
     public let mode: String?
     public let group: String?
     public let outbound: String?
@@ -40,6 +42,7 @@ public struct AppMessageRequest: Codable, Sendable, Equatable {
 
     public init(
         action: AppMessageAction,
+        method: String? = nil,
         mode: String? = nil,
         group: String? = nil,
         outbound: String? = nil,
@@ -58,6 +61,7 @@ public struct AppMessageRequest: Codable, Sendable, Equatable {
         port: Int32? = nil
     ) {
         self.action = action
+        self.method = method
         self.mode = mode
         self.group = group
         self.outbound = outbound
@@ -123,6 +127,19 @@ public struct AppMessageRequest: Codable, Sendable, Equatable {
 
     public static func dnsDecisions(limit: Int32 = 64) -> AppMessageRequest {
         AppMessageRequest(action: .dnsDecisions, limit: limit)
+    }
+
+    public static func controlRoute(
+        method: String = "GET",
+        path: String,
+        payloadJSON: String? = nil
+    ) -> AppMessageRequest {
+        AppMessageRequest(
+            action: .controlRoute,
+            method: method,
+            routePath: path,
+            payloadJSON: payloadJSON
+        )
     }
 }
 

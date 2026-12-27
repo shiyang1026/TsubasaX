@@ -39,6 +39,18 @@ struct GeneralSettingsTab: View {
                 }
                 .onChange(of: appState.config.settings.theme) { appState.persistConfig() }
 
+                Picker(
+                    AppStrings.text(.settingsLanguage, language: appState.config.settings.language),
+                    selection: Binding(
+                        get: { appState.config.settings.language },
+                        set: { appState.setAppLanguage($0) }
+                    )
+                ) {
+                    ForEach(AppLanguage.allCases) { item in
+                        Text(item.displayTitle).tag(item)
+                    }
+                }
+
                 Toggle(
                     "登录时自动启动",
                     isOn: Binding(
@@ -149,6 +161,10 @@ struct NetworkSettingsTab: View {
                         showBypassEditor = true
                     }
                 }
+            }
+
+            if appState.config.settings.desktopNetwork.allowLAN {
+                MacLANDeviceKeysSection(appState: appState)
             }
 
             Section("TUN 增强模式") {

@@ -49,17 +49,20 @@ public struct ProfileRenderOptions: Sendable {
     public let isIOS: Bool
     public let cacheFilePath: String?
     public let rulesetDirectory: String?
+    public let meshStateDirectory: String?
     public let nodeSecrets: [UUID: NodeSecretCredentials]
 
     public init(
         isIOS: Bool = true,
         cacheFilePath: String? = nil,
         rulesetDirectory: String? = nil,
+        meshStateDirectory: String? = nil,
         nodeSecrets: [UUID: NodeSecretCredentials] = [:]
     ) {
         self.isIOS = isIOS
         self.cacheFilePath = cacheFilePath
         self.rulesetDirectory = rulesetDirectory
+        self.meshStateDirectory = meshStateDirectory
         self.nodeSecrets = nodeSecrets
     }
 }
@@ -123,6 +126,9 @@ public enum CoreProfileGenerator {
             "route": route,
             "experimental": experimental,
         ]
+        if let endpoints = buildMeshEndpoints(config: config, options: options) {
+            doc["endpoints"] = endpoints
+        }
         if options.isIOS {
             doc["services"] = [
                 [
@@ -155,6 +161,7 @@ public enum CoreProfileGenerator {
         let effectiveURL: String
         let probeInterval: String
         let nodeSecrets: [UUID: NodeSecretCredentials]
+        let protocolDefaults: TsubasaProtocolOptions?
     }
 
     private static func buildOutbounds(
@@ -173,7 +180,8 @@ public enum CoreProfileGenerator {
             isIOS: isIOS,
             effectiveURL: rawTestURL.isEmpty ? TsubasaXConstants.defaultURLTest : rawTestURL,
             probeInterval: isIOS ? "5m" : "3m",
-            nodeSecrets: nodeSecrets
+            nodeSecrets: nodeSecrets,
+            protocolDefaults: config.settings.protocolDefaults?.normalized()
         )
 
         for node in config.activeNodes {
@@ -187,6 +195,31 @@ public enum CoreProfileGenerator {
             let host = extractServerHost(node.server)
             if !host.isEmpty, seenHosts.insert(host).inserted {
                 hosts.append(host)
+            }
+        }
+
+        if config.settings.mesh.enabled {
+            declared.insert(TsubasaXConstants.meshEndpointTag)
+            for exit in config.activeMeshExits {
+                let tag = exit.tag.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tag.isEmpty,
+                      !TsubasaXConstants.reservedOutboundTags.contains(tag),
+                      declared.insert(tag).inserted
+                else {
+                    throw ProfileGeneratorError.invalidNodeTag(exit.tag)
+                }
+                var exitObj: [String: Any] = [
+                    "type": TsubasaXConstants.meshExitOutboundType,
+                    "tag": tag,
+                    "endpoint": TsubasaXConstants.meshEndpointTag,
+                    "exit_node": exit.exitNode.trimmingCharacters(in: .whitespacesAndNewlines),
+                ]
+                let via = exit.viaNode.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !via.isEmpty {
+                    exitObj["via_node"] = via
+                }
+                outbounds.append(exitObj)
+                nodeTags.append(tag)
             }
         }
 
@@ -268,7 +301,8 @@ extension CoreProfileGenerator {
                     viaPassword: viaPassword,
                     isIOS: context.isIOS,
                     transportOverride: transport == "auto" ? "udp" : nil,
-                    stripTLSFallbackFields: transport == "auto"
+                    stripTLSFallbackFields: transport == "auto",
+                    protocolDefaults: context.protocolDefaults
                 )
             )
         )
@@ -306,7 +340,8 @@ extension CoreProfileGenerator {
                 viaPassword: input.viaPassword,
                 isIOS: input.context.isIOS,
                 transportOverride: "udp",
-                stripTLSFallbackFields: true
+                stripTLSFallbackFields: true,
+                protocolDefaults: input.context.protocolDefaults
             )
         )
         let anytls = try buildAnyTLSOutbound(
@@ -336,6 +371,7 @@ extension CoreProfileGenerator {
         let isIOS: Bool
         var transportOverride: String?
         var stripTLSFallbackFields: Bool = false
+        var protocolDefaults: TsubasaProtocolOptions?
     }
 
     private static func buildTsubasaOutbound(_ input: TsubasaOutboundBuildInput) -> [String: Any] {
@@ -356,12 +392,17 @@ extension CoreProfileGenerator {
         if !node.obfsPrefix.isEmpty { obj["obfs_prefix"] = node.obfsPrefix }
         if !node.sni.isEmpty { obj["sni"] = node.sni }
         if !input.stripTLSFallbackFields, !node.pin.isEmpty { obj["tls_pin"] = node.pin }
-        if !node.look.isEmpty { obj["look"] = node.look }
+        if !node.look.isEmpty {
+            obj["look"] = node.look
+            if !node.hello.isEmpty { obj["hello"] = node.hello }
+        }
+        if !node.ip.isEmpty { obj["ip"] = node.ip }
         if !node.derivedViaPSK.isEmpty {
             obj["via_psk"] = node.derivedViaPSK
         } else if !input.isIOS, !input.viaPassword.isEmpty {
             obj["via_password"] = input.viaPassword
         }
+        applyProtocolTuningFields(node: node, defaults: input.protocolDefaults, into: &obj)
         return obj
     }
 

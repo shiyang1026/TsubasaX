@@ -12,6 +12,7 @@ struct ManualNodeDraft {
     let sni: String
     let pin: String
     let look: String
+    var hello = ""
     let via: String
     var also: [String] = []
     var protocolOptions: TsubasaProtocolOptions?
@@ -32,12 +33,15 @@ extension AppState {
             }
         }
 
+        paths.ensureMeshStateDirectory()
+
         // Use relative "cache.db" so sing-box resolves it inside the extension's private working directory
         // instead of the main app's sandbox container (which the extension cannot access).
         let renderOptions = ProfileRenderOptions(
             isIOS: true,
             cacheFilePath: "cache.db",
             rulesetDirectory: paths.sharedRulesetsDirectory.path,
+            meshStateDirectory: paths.sharedMeshStateDirectory.path,
             nodeSecrets: nodeSecrets
         )
         let rendered = try CoreSSOTBridge.generateProfile(
@@ -81,16 +85,22 @@ extension AppState {
         let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = trimmedName.isEmpty ? normalizedServer : trimmedName
 
+        let normalizedPrefix = draft.obfsPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedLook = draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedHello = normalizedLook.isEmpty
+            ? ""
+            : draft.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let parsed = ParsedTsubasaURI(
             name: finalName,
             server: normalizedServer,
             password: trimmedPass,
             transport: draft.transport,
             obfs: draft.obfs,
-            obfsPrefix: draft.obfs ? (draft.obfsPrefix.isEmpty ? "tls" : draft.obfsPrefix) : "",
+            obfsPrefix: draft.obfs ? normalizedPrefix : "",
             sni: draft.sni.trimmingCharacters(in: .whitespacesAndNewlines),
             pin: normalizedPin,
-            look: draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            look: normalizedLook,
+            hello: normalizedHello,
             via: draft.via.trimmingCharacters(in: .whitespacesAndNewlines),
             also: draft.also.joined(separator: ",")
         )
@@ -233,7 +243,7 @@ extension AppState {
             )
         } catch {
             if let curIdx = config.subscriptions.firstIndex(where: { $0.id == id }) {
-                config.subscriptions[curIdx].lastError = error.localizedDescription
+                config.subscriptions[curIdx].lastError = TsubasaXLogging.redactText(error.localizedDescription)
                 saveConfig()
             }
             recordAppLog(level: "error", event: "subscription_failed", message: error.localizedDescription)

@@ -9,6 +9,7 @@ import UIKit
 enum RootTab: String, CaseIterable, Hashable, Identifiable {
     case home
     case nodes
+    case machines
     case observability
     case settings
 
@@ -22,6 +23,8 @@ enum RootTab: String, CaseIterable, Hashable, Identifiable {
             return "首页"
         case .nodes:
             return "策略"
+        case .machines:
+            return "设备"
         case .observability:
             return "活动"
         case .settings:
@@ -35,6 +38,8 @@ enum RootTab: String, CaseIterable, Hashable, Identifiable {
             return "house"
         case .nodes:
             return "square.stack.3d.up"
+        case .machines:
+            return "desktopcomputer.and.iphone"
         case .observability:
             return "waveform.path.ecg"
         case .settings:
@@ -56,18 +61,34 @@ enum ObservabilitySegment: String, CaseIterable, Identifiable {
 @MainActor
 @Observable
 final class AppState {
+    static let shared = AppState()
+
     var selectedTab: RootTab = .home
     var observabilitySegment: ObservabilitySegment = .connections
 
     var config = AppConfig()
-    var lifecycleState: ConnectionLifecycleState = .disconnected
+    var lifecycleState: ConnectionLifecycleState = .disconnected {
+        didSet {
+            if oldValue != lifecycleState {
+                syncWidgetSnapshot()
+            }
+        }
+    }
+
     var connectedSince: Date?
     var vpnPermissionDenied = false
     var showVPNAuthorizationSheet = false
     var pendingVPNAuthorizationPrompt = false
     var hasConfiguredVPNProfile = false
 
-    var selectedDefaultMember = TsubasaXConstants.groupAuto
+    var selectedDefaultMember = TsubasaXConstants.groupAuto {
+        didSet {
+            if oldValue != selectedDefaultMember {
+                syncWidgetSnapshot()
+            }
+        }
+    }
+
     var rulesets: [RulesetRecord] = []
     var rulesetCachedBytes: UInt64 = 0
     var rulesetBackupTags: Set<String> = []
@@ -80,6 +101,7 @@ final class AppState {
     var hasPendingConfigChanges = false
 
     var pendingExternalImport: PendingExternalImport?
+    var pendingForceSwitch: PendingForceSwitch?
     var crashHistory = CrashHistoryRecord()
     var activeToast: TsubasaXToastItem?
     var lastHapticEvent: TunnelHapticEvent?
@@ -88,9 +110,18 @@ final class AppState {
     var diagnosticExportError: String?
     var exportedDiagnosticURL: URL?
 
+    var meshStatus: MeshControlStatus?
+    var meshNodeThings: [String: [MeshNodeThing]] = [:]
+    var loadingMeshThingsNode: String?
+    var meshRemoteSnapshots: [String: MeshRemoteNodeSnapshot] = [:]
+    var loadingMeshRemoteNode: String?
+    var switchingMeshRemoteNode: String?
+    var isRefreshingMesh = false
+
     let telemetry = TunnelTelemetryStore()
     let paths: TsubasaXContainerPaths
     let configStore: AppConfigStore
+    let widgetSnapshotStore: AppGroupWidgetSnapshotStore
     let keychain: TsubasaXKeychainStore
     let rulesetStore: RulesetStore
     let stateCoordinator: TunnelStateCoordinator
@@ -118,6 +149,7 @@ final class AppState {
             configURL: resolvedPaths.appConfigURL,
             lastGoodURL: resolvedPaths.appLastGoodConfigURL
         )
+        widgetSnapshotStore = AppGroupWidgetSnapshotStore(paths: resolvedPaths)
         keychain = TsubasaXKeychainStore()
         rulesetStore = RulesetStore(directory: resolvedPaths.sharedRulesetsDirectory)
         stateCoordinator = TunnelStateCoordinator(paths: resolvedPaths)
@@ -195,7 +227,7 @@ final class AppState {
     func presentPendingVPNAuthorizationIfNeeded() {
         guard pendingVPNAuthorizationPrompt else { return }
         pendingVPNAuthorizationPrompt = false
-        guard config.hasActiveNodes, !hasConfiguredVPNProfile, !isTunnelActive else { return }
+        guard config.canStartCore, !hasConfiguredVPNProfile, !isTunnelActive else { return }
         showVPNAuthorizationSheet = true
     }
 
@@ -292,8 +324,8 @@ extension AppState {
     func connect() async {
         guard !isTransitioning else { return }
         cancelOfflineProbe()
-        guard config.hasActiveNodes else {
-            lastErrorMessage = "请先导入订阅或添加至少一个可用节点"
+        guard config.canStartCore else {
+            lastErrorMessage = "请先导入订阅、添加节点或开启设备组网"
             selectedTab = .nodes
             return
         }
@@ -350,6 +382,8 @@ extension AppState {
         stopPolling()
         await tunnelClient.stopAndWait()
         telemetry.resetForDisconnect()
+        meshStatus = nil
+        meshNodeThings = [:]
         if clearPendingChanges {
             hasPendingConfigChanges = false
         }
@@ -372,6 +406,8 @@ extension AppState {
         if isForeground, isTunnelActive {
             if newTab == .home || newTab == .observability {
                 restartPollingImmediately()
+            } else if newTab == .machines, config.settings.mesh.enabled {
+                Task { await refreshMeshStatus(silent: true) }
             }
             return
         }
@@ -383,25 +419,10 @@ extension AppState {
     func setOutboundMode(_ mode: OutboundMode) async {
         config.settings.outboundMode = mode
         saveConfig()
+        syncWidgetSnapshot()
         guard isTunnelActive else { return }
         do {
             _ = try await tunnelClient.sendMessage(.setMode(mode))
-            await pollStatusOnce()
-        } catch {
-            lastErrorMessage = error.localizedDescription
-        }
-    }
-
-    func selectOutbound(group: String, outbound: String) async {
-        config.selectedMembers[group] = outbound
-        if group == TsubasaXConstants.groupDefault, selectedDefaultMember != outbound {
-            selectedDefaultMember = outbound
-        }
-        saveConfig()
-        guard isTunnelActive else { return }
-        do {
-            _ = try await tunnelClient.sendMessage(.selectOutbound(group: group, outbound: outbound))
-            await refreshGroups()
             await pollStatusOnce()
         } catch {
             lastErrorMessage = error.localizedDescription

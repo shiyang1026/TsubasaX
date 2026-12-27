@@ -130,6 +130,29 @@ struct DNSAndCoreSettingsTab: View {
                         appState.exportDiagnosticBundle()
                     }
                 }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(AppStrings.text(.settingsMetricsEndpoint, language: appState.config.settings.language))
+                        if let endpoint = appState.controlClient?.metricsEndpointURLString, appState.isActive {
+                            Text(endpoint)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        } else {
+                            Text("启动代理后可用，访问需携带当前本地会话 Bearer Token")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button("复制地址") {
+                        if let endpoint = appState.controlClient?.metricsEndpointURLString {
+                            appState.copyText(endpoint, toastMessage: "已复制本地指标端点地址（需携带本地会话 Token）")
+                        }
+                    }
+                    .disabled(!appState.isActive || appState.controlClient == nil)
+                }
             }
         }
         .macSettingsForm()

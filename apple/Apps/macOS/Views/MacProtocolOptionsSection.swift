@@ -66,6 +66,8 @@ struct ProtocolOptionsDraft: Equatable {
     var http3Downgrade: ProtocolBoolOverride = .inherit
     var rests: ProtocolBoolOverride = .inherit
     var fallbackTimeout = ""
+    var noTailRepair: ProtocolBoolOverride = .inherit
+    var autotune = ""
 
     init(options: TsubasaProtocolOptions? = nil) {
         guard let options else { return }
@@ -82,6 +84,8 @@ struct ProtocolOptionsDraft: Equatable {
         http3Downgrade = ProtocolBoolOverride(optionalBool: options.http3Downgrade)
         rests = ProtocolBoolOverride(optionalBool: options.rests)
         fallbackTimeout = options.fallbackTimeout ?? ""
+        noTailRepair = ProtocolBoolOverride(optionalBool: options.noTailRepair)
+        autotune = options.autotune ?? ""
     }
 
     func buildOptions() throws -> TsubasaProtocolOptions? {
@@ -104,7 +108,9 @@ struct ProtocolOptionsDraft: Equatable {
             mtu: parsedMTU,
             http3Downgrade: http3Downgrade.optionalBool,
             rests: rests.optionalBool,
-            fallbackTimeout: trimmedOrNil(fallbackTimeout)
+            fallbackTimeout: trimmedOrNil(fallbackTimeout),
+            noTailRepair: noTailRepair.optionalBool,
+            autotune: trimmedOrNil(autotune)
         )
         return opts.normalized()
     }
@@ -163,6 +169,9 @@ struct MacProtocolOptionsFields: View {
         TextField("FEC 最小冗余包", text: $draft.fecMinRedundancy, prompt: Text("正整数"))
         TextField("FEC 残余丢包目标", text: $draft.fecResidualTarget, prompt: Text("如 0.001"))
         boolPicker("混合自动重传（HARQ）", selection: $draft.harq)
+        Text("注：FEC 最小冗余、残余丢包目标、HARQ 及 fec_max_gen 等传统参数仅在与 <= v312 服务端互通时生效，v313+ 自动使用流式内联 FEC。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
         boolPicker("UDP over Stream", selection: $draft.udpOverStream)
         TextField("上行码率上限（max_rate）", text: $draft.maxRate, prompt: Text("如 30M / 1.5G / none"))
         TextField("流控窗口（conn_window）", text: $draft.connWindow, prompt: Text("字节数"))
@@ -170,6 +179,11 @@ struct MacProtocolOptionsFields: View {
         boolPicker("HTTP/3 主动降级", selection: $draft.http3Downgrade)
         boolPicker("QUIC 空闲休眠（rests）", selection: $draft.rests)
         TextField("回退超时（fallback_timeout）", text: $draft.fallbackTimeout, prompt: Text("如 8s"))
+        boolPicker("禁用尾包修复（no_tail_repair）", selection: $draft.noTailRepair)
+        TextField("混淆自动调优周期（autotune）", text: $draft.autotune, prompt: Text("如 30m，留空关闭"))
+        Text("注：no_tail_repair 与 autotune 仅在启用流量混淆且未开启外层伪装时生效。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
     }
 
     private func boolPicker(_ title: String, selection: Binding<ProtocolBoolOverride>) -> some View {

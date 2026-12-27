@@ -12,6 +12,7 @@ struct TsubasaXMacApp: App {
     var body: some Scene {
         Window("TsubasaX", id: "main") {
             MacRootView(appState: appState, appDelegate: appDelegate)
+                .environment(\.locale, appState.effectiveLocale)
                 .preferredColorScheme(appState.config.settings.theme.preferredColorScheme)
                 .background(
                     MainWindowAccessor { window in
@@ -36,6 +37,7 @@ struct TsubasaXMacApp: App {
                 telemetry: appState.telemetryStore,
                 appDelegate: appDelegate
             )
+            .environment(\.locale, appState.effectiveLocale)
             .preferredColorScheme(appState.config.settings.theme.preferredColorScheme)
         } label: {
             MenuBarStatusLabel(
@@ -47,6 +49,7 @@ struct TsubasaXMacApp: App {
 
         Settings {
             MacSettingsView(appState: appState)
+                .environment(\.locale, appState.effectiveLocale)
                 .preferredColorScheme(appState.config.settings.theme.preferredColorScheme)
         }
     }
@@ -116,12 +119,14 @@ private struct MacAppCommands: Commands {
                 .keyboardShortcut("1", modifiers: .command)
             Button("策略") { appState.activeTab = .policies }
                 .keyboardShortcut("2", modifiers: .command)
-            Button("规则") { appState.activeTab = .rules }
+            Button("设备") { appState.activeTab = .machines }
                 .keyboardShortcut("3", modifiers: .command)
-            Button("连接") { appState.activeTab = .connections }
+            Button("规则") { appState.activeTab = .rules }
                 .keyboardShortcut("4", modifiers: .command)
-            Button("日志") { appState.activeTab = .logs }
+            Button("连接") { appState.activeTab = .connections }
                 .keyboardShortcut("5", modifiers: .command)
+            Button("日志") { appState.activeTab = .logs }
+                .keyboardShortcut("6", modifiers: .command)
 
             Divider()
 

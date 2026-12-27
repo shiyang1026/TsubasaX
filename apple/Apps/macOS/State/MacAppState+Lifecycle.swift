@@ -15,8 +15,8 @@ extension MacAppState {
 
     func startProxy(inboundOverride: DesktopInboundMode? = nil) async {
         guard !isTransitioning else { return }
-        guard config.hasActiveNodes else {
-            showToast("请先导入至少一个节点", style: .warning)
+        guard config.canStartCore else {
+            showToast("请先导入节点或开启设备组网", style: .warning)
             return
         }
 
@@ -129,6 +129,8 @@ extension MacAppState {
         cleanupRenderedCoreBaseConfig()
 
         controlClient = nil
+        meshStatus = nil
+        meshNodeThings = [:]
         lastSession = telemetryStore.resetForDisconnect(startedAt: connectedSince)
         connectionsStore.clear()
         connectedSince = nil
@@ -246,6 +248,14 @@ extension MacAppState {
             startPollingDaemonApproval()
         case .daemonVersionMismatch:
             await updatePrivilegedDaemonVersion()
+        case let .forceSwitchOutbound(groupTag, memberTag):
+            actionBanner = nil
+            recordAppLog(
+                level: "info",
+                message: "用户确认强制切换出口（group=\(groupTag)，target=\(memberTag)）",
+                event: "selector_switch_force_requested"
+            )
+            await selectGroupMember(groupTag: groupTag, memberTag: memberTag, force: true)
         case .generalError:
             actionBanner = nil
         }
@@ -277,7 +287,7 @@ extension MacAppState {
             daemonState = helperManager.queryDaemonState()
             actionBanner = nil
             showToast("已启用后台特权服务", style: .success)
-            if wasRunning || config.hasActiveNodes {
+            if wasRunning || config.canStartCore {
                 isTransitioning = false
                 await startProxy()
             }
@@ -389,6 +399,7 @@ extension MacAppState {
             case .stopped, .failed:
                 lifecycleState = .disconnected
                 controlClient = nil
+                meshStatus = nil
                 stopAllLiveSubscriptions()
                 if let err = status.lastError, !err.isEmpty {
                     recordAppLog(level: "error", message: err)
@@ -441,7 +452,7 @@ extension MacAppState {
                 daemonState = helperManager.queryDaemonState()
                 actionBanner = nil
                 showToast("后台特权服务已获批准", style: .success)
-                if config.hasActiveNodes {
+                if config.canStartCore {
                     await startProxy()
                 }
             } catch {

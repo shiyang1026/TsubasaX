@@ -13,6 +13,8 @@ public struct TsubasaNode: Codable, Sendable, Equatable, Identifiable {
     public var sni: String
     public var pin: String
     public var look: String
+    public var hello: String
+    public var ip: String
     public var also: [String]
     public var protocolOptions: TsubasaProtocolOptions?
     public var subscriptionID: UUID?
@@ -30,6 +32,8 @@ public struct TsubasaNode: Codable, Sendable, Equatable, Identifiable {
         sni: String = "",
         pin: String = "",
         look: String = "",
+        hello: String = "",
+        ip: String = "",
         also: [String] = [],
         protocolOptions: TsubasaProtocolOptions? = nil,
         subscriptionID: UUID? = nil,
@@ -46,6 +50,8 @@ public struct TsubasaNode: Codable, Sendable, Equatable, Identifiable {
         self.sni = sni
         self.pin = pin
         self.look = look
+        self.hello = hello
+        self.ip = ip
         self.also = also
         self.protocolOptions = protocolOptions
         self.subscriptionID = subscriptionID
@@ -65,6 +71,8 @@ public struct TsubasaNode: Codable, Sendable, Equatable, Identifiable {
         sni = try container.decodeIfPresent(String.self, forKey: .sni) ?? ""
         pin = try container.decodeIfPresent(String.self, forKey: .pin) ?? ""
         look = try container.decodeIfPresent(String.self, forKey: .look) ?? ""
+        hello = try container.decodeIfPresent(String.self, forKey: .hello) ?? ""
+        ip = try container.decodeIfPresent(String.self, forKey: .ip) ?? ""
         also = try container.decodeIfPresent([String].self, forKey: .also) ?? []
         protocolOptions = try container.decodeIfPresent(TsubasaProtocolOptions.self, forKey: .protocolOptions)
         subscriptionID = try container.decodeIfPresent(UUID.self, forKey: .subscriptionID)
@@ -283,6 +291,23 @@ public struct AppConfig: Codable, Sendable, Equatable {
         nodes.contains(where: \.enabled)
     }
 
+    public var activeMeshExits: [MeshExitConfig] {
+        guard settings.mesh.enabled else { return [] }
+        return settings.mesh.exits.filter {
+            $0.enabled
+                && !$0.tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.exitNode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    public var canStartCore: Bool {
+        hasActiveNodes || settings.mesh.enabled
+    }
+
+    public var isMeshOnlyMode: Bool {
+        !hasActiveNodes && settings.mesh.enabled
+    }
+
     public mutating func replaceSubscriptionNodes(subscriptionID: UUID, imported: [TsubasaNode]) {
         nodes.removeAll { $0.subscriptionID == subscriptionID }
         var normalized = imported
@@ -325,9 +350,15 @@ public struct AppConfig: Codable, Sendable, Equatable {
         declared.insert(TsubasaXConstants.groupDefault)
         declared.insert(TsubasaXConstants.groupAI)
         declared.insert(TsubasaXConstants.groupDirectCN)
-        if hasActiveNodes {
+        if hasActiveNodes || !activeMeshExits.isEmpty {
             declared.insert(TsubasaXConstants.groupAuto)
             declared.insert(TsubasaXConstants.groupFallback)
+        }
+        if settings.mesh.enabled {
+            declared.insert(TsubasaXConstants.meshEndpointTag)
+            for exit in activeMeshExits {
+                declared.insert(exit.tag.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
         }
         for group in customGroups {
             let tag = group.tag.trimmingCharacters(in: .whitespacesAndNewlines)

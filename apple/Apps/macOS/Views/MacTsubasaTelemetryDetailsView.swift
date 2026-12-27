@@ -4,6 +4,7 @@ import TsubasaXShared
 struct MacTsubasaTelemetryDetailsCard: View {
     @Environment(\.colorScheme) private var scheme
     let telemetry: TsubasaOutboundTelemetry
+    @State private var isScorecardExpanded = false
 
     var body: some View {
         let details = TsubasaLinkDetails(telemetry: telemetry)
@@ -11,6 +12,9 @@ struct MacTsubasaTelemetryDetailsCard: View {
             VStack(alignment: .leading, spacing: 14) {
                 headerRow(details)
                 metricsGrid(details)
+                if details.hasScorecardInfo {
+                    scorecardSection(details)
+                }
                 if !details.paths.isEmpty {
                     pathsSection(details.paths)
                 }
@@ -86,6 +90,38 @@ struct MacTsubasaTelemetryDetailsCard: View {
             return "\(modeTag) \(TsubasaTelemetryFormatter.percent(rate))（\(details.fecRecovered) 包）"
         }
         return "\(modeTag) 待样本"
+    }
+
+    private func scorecardSection(_ details: TsubasaLinkDetails) -> some View {
+        let scoreText = TsubasaTelemetryFormatter.score(details.scorePoints)
+        let updatedText = TsubasaTelemetryFormatter.scorecardUpdatedTime(details.scorecardUpdatedAt)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("链路评分")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(MacPalette.secondaryText(scheme))
+                Text(scoreText)
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(MacPalette.primaryText(scheme))
+                Spacer()
+                if !updatedText.isEmpty {
+                    Text("更新于 \(updatedText)")
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(MacPalette.tertiaryText(scheme))
+                }
+            }
+            if !details.scorecard.isEmpty {
+                DisclosureGroup("评分卡原文", isExpanded: $isScorecardExpanded) {
+                    Text(details.scorecard)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(MacPalette.secondaryText(scheme))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 4)
+                }
+                .font(.system(size: 11))
+            }
+        }
     }
 
     private func pathsSection(_ paths: [TsubasaPathTelemetry]) -> some View {

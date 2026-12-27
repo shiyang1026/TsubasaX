@@ -26,6 +26,13 @@ public enum ControlAPIError: LocalizedError, Sendable {
         }
         return false
     }
+
+    public var isRouteUnavailable: Bool {
+        if case let .httpStatus(code, _) = self {
+            return code == 404 || code == 405
+        }
+        return false
+    }
 }
 
 public struct DesktopConnectionMetadata: Codable, Sendable, Equatable {

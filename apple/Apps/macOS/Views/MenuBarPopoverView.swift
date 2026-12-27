@@ -65,18 +65,28 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(MacPalette.primaryText(scheme))
                 if appState.isActive {
-                    HStack(spacing: 6) {
-                        Text("↓\(DesktopByteFormat.rate(telemetry.downloadRate))")
-                            .foregroundStyle(MacPalette.downloadChart(scheme))
-                        Text("↑\(DesktopByteFormat.rate(telemetry.uploadRate))")
-                            .foregroundStyle(MacPalette.uploadChart(scheme))
+                    if appState.config.isMeshOnlyMode {
+                        Text("仅组网（直连上网）")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(MacPalette.secondaryText(scheme))
+                    } else {
+                        HStack(spacing: 6) {
+                            Text("↓\(DesktopByteFormat.rate(telemetry.downloadRate))")
+                                .foregroundStyle(MacPalette.downloadChart(scheme))
+                            Text("↑\(DesktopByteFormat.rate(telemetry.uploadRate))")
+                                .foregroundStyle(MacPalette.uploadChart(scheme))
+                        }
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .lineLimit(1)
                     }
-                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                    .lineLimit(1)
                 } else {
-                    Text(appState.lifecycleState.displayTitle(isTCPFallback: appState.isTCPFallback))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(MacPalette.secondaryText(scheme))
+                    Text(
+                        appState.config.isMeshOnlyMode
+                            ? "仅组网（直连上网）"
+                            : appState.lifecycleState.displayTitle(isTCPFallback: appState.isTCPFallback)
+                    )
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(MacPalette.secondaryText(scheme))
                 }
             }
             Spacer(minLength: 4)
@@ -94,7 +104,7 @@ struct MenuBarPopoverView: View {
                     }
                 }
             }
-            .disabled(appState.isTransitioning || (!appState.isActive && !appState.config.hasActiveNodes))
+            .disabled(appState.isTransitioning || (!appState.isActive && !appState.config.canStartCore))
         }
     }
 

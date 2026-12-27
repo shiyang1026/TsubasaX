@@ -279,6 +279,9 @@ public enum CoreSSOTBridge {
         do {
             return try buildProfile(request: request, runtime: runtime).toRenderedCoreProfile()
         } catch CoreBridgeError.runtimeUnavailable {
+            TsubasaXLogging.logger(category: "CoreSSOTBridge").warning(
+                "event=ssot_profile_fallback_generator reason=runtime_unavailable"
+            )
             return try CoreProfileGenerator.generate(config: config, options: options)
         }
     }
@@ -395,12 +398,21 @@ public enum CoreSSOTBridge {
         let normalizedTransport = item.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let effectiveTransport = normalizedTransport.isEmpty ? "udp" : normalizedTransport
         let normalizedLook = item.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedHello = normalizedLook.isEmpty
+            ? ""
+            : item.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedIP = try TsubasaURIParser.normalizeAssignedIP(item.ip)
         let normalizedSNI = item.sni.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedObfsPrefix: String
         if item.obfs {
             let prefix = item.obfsPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            normalizedObfsPrefix = prefix == "none" ? "none" : "tls"
+            switch prefix {
+            case "", "none", "tls":
+                normalizedObfsPrefix = prefix
+            default:
+                throw TsubasaURIError.unsupportedObfs(item.obfsPrefix)
+            }
         } else {
             normalizedObfsPrefix = ""
         }
@@ -414,6 +426,8 @@ public enum CoreSSOTBridge {
             sni: normalizedSNI,
             pin: normalizedPin,
             look: normalizedLook,
+            hello: normalizedHello,
+            ip: normalizedIP,
             via: item.via,
             also: item.also
         )

@@ -13,6 +13,11 @@ public enum TsubasaXConstants {
     public static let groupFallback = "故障转移"
     public static let outboundDirect = "direct"
     public static let outboundBlock = "block"
+    public static let meshEndpointTag = "mesh"
+    public static let meshEndpointType = "tsubasa-mesh"
+    public static let meshDNSTag = "mesh-dns"
+    public static let meshDNSType = "tsubasa-mesh"
+    public static let meshExitOutboundType = "tsubasa-mesh-exit"
 
     public static let dnsBootstrap = "dns-bootstrap"
     public static let dnsLocal = "dns-local"
@@ -164,6 +169,10 @@ public struct TsubasaXContainerPaths: Sendable {
         sharedRoot.appendingPathComponent("rulesets", isDirectory: true)
     }
 
+    public var sharedWidgetSnapshotURL: URL {
+        sharedRoot.appendingPathComponent("widget-status.json")
+    }
+
     public var sharedStatusSnapshotURL: URL {
         sharedRoot.appendingPathComponent("status-snapshot.json")
     }
@@ -178,5 +187,17 @@ public struct TsubasaXContainerPaths: Sendable {
 
     public var sharedExtensionLogTailURL: URL {
         sharedRoot.appendingPathComponent("ext-log-tail.jsonl")
+    }
+
+    public var sharedMeshStateDirectory: URL {
+        sharedRoot.appendingPathComponent("mesh", isDirectory: true)
+    }
+
+    public func ensureMeshStateDirectory(fileManager: FileManager = .default) {
+        try? fileManager.createDirectory(at: sharedMeshStateDirectory, withIntermediateDirectories: true)
+        try? fileManager.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o700)],
+            ofItemAtPath: sharedMeshStateDirectory.path
+        )
     }
 }

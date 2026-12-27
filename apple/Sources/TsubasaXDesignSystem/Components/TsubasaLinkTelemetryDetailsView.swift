@@ -6,6 +6,7 @@ import TsubasaXShared
 public struct TsubasaXLinkTelemetryDetailsView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let details: TsubasaLinkDetails
+    @State private var isScorecardExpanded = false
 
     public init(telemetry: TsubasaOutboundTelemetry) {
         details = TsubasaLinkDetails(telemetry: telemetry)
@@ -29,6 +30,9 @@ public struct TsubasaXLinkTelemetryDetailsView: View {
             }
             if details.hasRelayChain {
                 hopsSection
+            }
+            if details.hasScorecardInfo {
+                scorecardSection
             }
         }
     }
@@ -169,6 +173,38 @@ public struct TsubasaXLinkTelemetryDetailsView: View {
                 .minimumScaleFactor(0.75)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private var scorecardSection: some View {
+        let scoreText = TsubasaTelemetryFormatter.score(details.scorePoints)
+        let updatedText = TsubasaTelemetryFormatter.scorecardUpdatedTime(details.scorecardUpdatedAt)
+        return VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
+            HStack {
+                Text("链路评分")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(scoreText)
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+                Spacer()
+                if !updatedText.isEmpty {
+                    Text(updatedText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            if !details.scorecard.isEmpty {
+                DisclosureGroup("评分卡原文", isExpanded: $isScorecardExpanded) {
+                    Text(details.scorecard)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 4)
+                }
+                .font(.caption2)
+            }
+        }
     }
 
     private func metricTile(

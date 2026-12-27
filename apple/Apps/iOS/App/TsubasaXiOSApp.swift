@@ -5,11 +5,11 @@ import TsubasaXShared
 @main
 struct TsubasaXiOSApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var appState = AppState()
+    @State private var appState = AppState.shared
 
     var body: some Scene {
         WindowGroup {
-            RootNavigationView()
+            let root = RootNavigationView()
                 .environment(appState)
                 .preferredColorScheme(appState.config.settings.theme.preferredColorScheme)
                 .task {
@@ -21,6 +21,11 @@ struct TsubasaXiOSApp: App {
                 .onOpenURL { url in
                     appState.requestExternalImport(from: url)
                 }
+            if let localeID = appState.config.settings.language.localeIdentifier {
+                root.environment(\.locale, Locale(identifier: localeID))
+            } else {
+                root
+            }
         }
     }
 }

@@ -125,7 +125,7 @@ struct MacRootView: View {
     @ViewBuilder
     private var detailContent: some View {
         let shouldShowWelcome = !dismissedWelcome
-            && !appState.config.hasActiveNodes
+            && !appState.config.canStartCore
             && appState.config.subscriptions.isEmpty
             && appState.activeTab == .overview
 
@@ -139,6 +139,8 @@ struct MacRootView: View {
                 OverviewView(appState: appState, telemetry: appState.telemetryStore)
             case .policies:
                 PoliciesView(appState: appState)
+            case .machines:
+                MacMachinesView(appState: appState)
             case .rules:
                 RulesView(appState: appState)
             case .connections:

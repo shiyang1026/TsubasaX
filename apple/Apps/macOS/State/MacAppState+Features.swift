@@ -49,6 +49,8 @@ extension MacAppState {
             sni: node.sni,
             pin: node.pin,
             look: node.look,
+            hello: node.hello,
+            ip: node.ip,
             via: via,
             also: node.also.joined(separator: ",")
         )

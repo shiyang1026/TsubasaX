@@ -80,6 +80,25 @@ struct RootNavigationView: View {
         } message: { pending in
             Text(pending.message)
         }
+        .confirmationDialog(
+            "目标节点暂不可达，已保持当前连接",
+            isPresented: pendingForceSwitchBinding,
+            titleVisibility: .visible,
+            presenting: appState.pendingForceSwitch
+        ) { pending in
+            Button("强制切换") {
+                Task { await appState.confirmForceSwitch(pending) }
+            }
+            Button("保持当前", role: .cancel) {
+                appState.pendingForceSwitch = nil
+            }
+        } message: { pending in
+            Text(
+                pending.reason.isEmpty
+                    ? "目标「\(pending.target)」预检未通过，是否仍强制切换？"
+                    : "目标「\(pending.target)」暂不可达（\(pending.reason)），是否仍强制切换？"
+            )
+        }
     }
 
     private var toastTransition: AnyTransition {
@@ -98,6 +117,17 @@ struct RootNavigationView: View {
             set: { presented in
                 if !presented {
                     appState.pendingExternalImport = nil
+                }
+            }
+        )
+    }
+
+    private var pendingForceSwitchBinding: Binding<Bool> {
+        Binding(
+            get: { appState.pendingForceSwitch != nil },
+            set: { presented in
+                if !presented {
+                    appState.pendingForceSwitch = nil
                 }
             }
         )
@@ -139,6 +169,8 @@ private struct RegularSplitNavigationView: View {
             HomeView()
         case .nodes:
             NodesView()
+        case .machines:
+            MachinesView()
         case .observability:
             ObservabilityView()
         case .settings:
@@ -167,6 +199,9 @@ private struct CompactTabNavigationView: View {
             Tab(RootTab.nodes.title, systemImage: RootTab.nodes.symbolName, value: RootTab.nodes) {
                 NodesView()
             }
+            Tab(RootTab.machines.title, systemImage: RootTab.machines.symbolName, value: RootTab.machines) {
+                MachinesView()
+            }
             Tab(
                 RootTab.observability.title,
                 systemImage: RootTab.observability.symbolName,
@@ -189,6 +224,9 @@ private struct CompactTabNavigationView: View {
             NodesView()
                 .tabItem { Label(RootTab.nodes.title, systemImage: RootTab.nodes.symbolName) }
                 .tag(RootTab.nodes)
+            MachinesView()
+                .tabItem { Label(RootTab.machines.title, systemImage: RootTab.machines.symbolName) }
+                .tag(RootTab.machines)
             ObservabilityView()
                 .tabItem {
                     Label(RootTab.observability.title, systemImage: RootTab.observability.symbolName)

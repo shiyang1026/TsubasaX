@@ -18,6 +18,7 @@ struct NodeDetailSheet: View {
     @State private var sni: String
     @State private var pin: String
     @State private var look: String
+    @State private var hello: String
     @State private var via = ""
     @State private var clearVia = false
     @State private var protocolDraft: ProtocolOptionsDraft
@@ -34,10 +35,12 @@ struct NodeDetailSheet: View {
         _server = State(initialValue: node.server)
         _transport = State(initialValue: node.transport)
         _obfs = State(initialValue: node.obfs)
-        _obfsPrefix = State(initialValue: node.obfsPrefix.isEmpty ? "tls" : node.obfsPrefix)
+        let normalizedPrefix = node.obfsPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        _obfsPrefix = State(initialValue: ["", "none", "tls"].contains(normalizedPrefix) ? normalizedPrefix : "")
         _sni = State(initialValue: node.sni)
         _pin = State(initialValue: node.pin)
-        _look = State(initialValue: node.look)
+        _look = State(initialValue: node.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        _hello = State(initialValue: node.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         _protocolDraft = State(initialValue: ProtocolOptionsDraft(options: node.protocolOptions, also: node.also))
     }
 
@@ -177,16 +180,30 @@ extension NodeDetailSheet {
         }
     }
 
+    private var usesUDPTransport: Bool {
+        transport == "udp" || transport == "auto" || transport == "faketcp-auto"
+    }
+
     private var advancedConfigSection: some View {
         Section("高级传输与伪装") {
             Toggle("启用流量混淆", isOn: $obfs)
                 .disabled(!isEditable)
             if obfs {
                 Picker("混淆前缀", selection: $obfsPrefix) {
+                    Text("自动（推荐）").tag("")
+                    Text("无前缀（纯随机）").tag("none")
                     Text("TLS 记录头").tag("tls")
-                    Text("随机负载").tag("none")
                 }
                 .disabled(!isEditable)
+                Text("自动模式：UDP 无前缀，FakeTCP 使用 TLS 记录头。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if obfsPrefix == "tls", usesUDPTransport {
+                    TsubasaXInlineNoticeRow(
+                        style: .warning,
+                        message: "UDP 传输手动选择 TLS 记录头会附加 17 03 03 前缀，易暴露特征，建议改用“自动”。"
+                    )
+                }
             }
             TextField("SNI 域名", text: $sni)
                 .textInputAutocapitalization(.never)
@@ -202,6 +219,13 @@ extension NodeDetailSheet {
                 Text("TLS").tag("tls")
             }
             .disabled(!isEditable)
+            if !look.isEmpty {
+                Picker("握手指纹（hello）", selection: $hello) {
+                    Text("默认").tag("")
+                    Text("浏览器（browser）").tag("browser")
+                }
+                .disabled(!isEditable)
+            }
             if isEditable {
                 SecureField("中继跳密码（留空保持不变）", text: $via)
                     .disabled(clearVia)
@@ -242,6 +266,7 @@ extension NodeDetailSheet {
                     sni: sni,
                     pin: pin,
                     look: look,
+                    hello: look.isEmpty ? "" : hello,
                     via: via,
                     also: parsedAlso,
                     protocolOptions: parsedOptions,
@@ -250,7 +275,7 @@ extension NodeDetailSheet {
             )
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
         }
     }
 }
@@ -341,7 +366,7 @@ struct SubscriptionEditSheet: View {
             )
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
         }
     }
 
@@ -362,7 +387,7 @@ struct SubscriptionEditSheet: View {
             )
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
         }
     }
 }

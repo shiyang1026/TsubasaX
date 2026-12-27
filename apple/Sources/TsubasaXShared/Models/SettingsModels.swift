@@ -11,11 +11,60 @@ public enum ThemePreference: String, Codable, Sendable, CaseIterable, Identifiab
 }
 
 public enum AppLanguage: String, Codable, Sendable, CaseIterable, Identifiable {
+    case system
     case zhCN = "zh-cn"
     case en
+    case ja
 
     public var id: String {
         rawValue
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .zhCN: return "简体中文"
+        case .en: return "English"
+        case .ja: return "日本語"
+        }
+    }
+
+    public var localeIdentifier: String? {
+        switch self {
+        case .system: return nil
+        case .zhCN: return "zh-Hans"
+        case .en: return "en"
+        case .ja: return "ja"
+        }
+    }
+
+    public var resolvedCode: String {
+        switch self {
+        case .zhCN:
+            return "zh-Hans"
+        case .en:
+            return "en"
+        case .ja:
+            return "ja"
+        case .system:
+            let preferred = Locale.preferredLanguages.first?.lowercased() ?? "zh-hans"
+            if preferred.hasPrefix("ja") { return "ja" }
+            if preferred.hasPrefix("en") { return "en" }
+            return "zh-Hans"
+        }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            ?? ""
+        switch raw {
+        case "system": self = .system
+        case "en", "en-us", "en-gb": self = .en
+        case "ja", "ja-jp": self = .ja
+        case "zh-cn", "zh-hans", "zh_cn", "zh": self = .zhCN
+        default: self = .system
+        }
     }
 }
 
@@ -250,6 +299,8 @@ public struct DesktopNetworkSettings: Codable, Sendable, Equatable {
     public var inboundMode: DesktopInboundMode
     public var mixedPort: UInt16
     public var allowLAN: Bool
+    public var lanDevices: [LANDeviceKey]
+    public var lanAllowCIDRs: [String]
     public var systemProxyBypassDomains: [String]
     public var excludeLocalAndContinuityInTUN: Bool
     public var tunStrictRoute: Bool
@@ -260,6 +311,8 @@ public struct DesktopNetworkSettings: Codable, Sendable, Equatable {
         inboundMode: DesktopInboundMode = .systemProxy,
         mixedPort: UInt16 = 7890,
         allowLAN: Bool = false,
+        lanDevices: [LANDeviceKey] = [],
+        lanAllowCIDRs: [String] = [],
         systemProxyBypassDomains: [String] = DesktopNetworkSettings.defaultBypassDomains,
         excludeLocalAndContinuityInTUN: Bool = true,
         tunStrictRoute: Bool = true,
@@ -269,11 +322,29 @@ public struct DesktopNetworkSettings: Codable, Sendable, Equatable {
         self.inboundMode = inboundMode
         self.mixedPort = mixedPort
         self.allowLAN = allowLAN
+        self.lanDevices = lanDevices
+        self.lanAllowCIDRs = lanAllowCIDRs
         self.systemProxyBypassDomains = systemProxyBypassDomains
         self.excludeLocalAndContinuityInTUN = excludeLocalAndContinuityInTUN
         self.tunStrictRoute = tunStrictRoute
         self.tunMTU = tunMTU
         self.tunInterfaceName = tunInterfaceName
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        inboundMode = try c.decodeIfPresent(DesktopInboundMode.self, forKey: .inboundMode) ?? .systemProxy
+        mixedPort = try c.decodeIfPresent(UInt16.self, forKey: .mixedPort) ?? 7890
+        allowLAN = try c.decodeIfPresent(Bool.self, forKey: .allowLAN) ?? false
+        lanDevices = try c.decodeIfPresent([LANDeviceKey].self, forKey: .lanDevices) ?? []
+        lanAllowCIDRs = try c.decodeIfPresent([String].self, forKey: .lanAllowCIDRs) ?? []
+        systemProxyBypassDomains = try c.decodeIfPresent([String].self, forKey: .systemProxyBypassDomains)
+            ?? DesktopNetworkSettings.defaultBypassDomains
+        excludeLocalAndContinuityInTUN = try c.decodeIfPresent(Bool.self, forKey: .excludeLocalAndContinuityInTUN)
+            ?? true
+        tunStrictRoute = try c.decodeIfPresent(Bool.self, forKey: .tunStrictRoute) ?? true
+        tunMTU = try c.decodeIfPresent(UInt16.self, forKey: .tunMTU) ?? 1500
+        tunInterfaceName = try c.decodeIfPresent(String.self, forKey: .tunInterfaceName) ?? "utun"
     }
 }
 
@@ -319,6 +390,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var desktopNetwork: DesktopNetworkSettings
     public var desktopPreferences: DesktopPreferences
     public var protocolDefaults: TsubasaProtocolOptions?
+    public var mesh: MeshSettings
     public var onboardingCompleted: Bool
 
     public init(
@@ -333,6 +405,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         desktopNetwork: DesktopNetworkSettings = DesktopNetworkSettings(),
         desktopPreferences: DesktopPreferences = DesktopPreferences(),
         protocolDefaults: TsubasaProtocolOptions? = nil,
+        mesh: MeshSettings = MeshSettings(),
         onboardingCompleted: Bool = false
     ) {
         self.theme = theme
@@ -346,6 +419,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.desktopNetwork = desktopNetwork
         self.desktopPreferences = desktopPreferences
         self.protocolDefaults = protocolDefaults
+        self.mesh = mesh
         self.onboardingCompleted = onboardingCompleted
     }
 
@@ -365,6 +439,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         desktopPreferences = try container.decodeIfPresent(DesktopPreferences.self, forKey: .desktopPreferences)
             ?? DesktopPreferences()
         protocolDefaults = try container.decodeIfPresent(TsubasaProtocolOptions.self, forKey: .protocolDefaults)
+        mesh = try container.decodeIfPresent(MeshSettings.self, forKey: .mesh) ?? MeshSettings()
         onboardingCompleted = try container.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? false
     }
 }

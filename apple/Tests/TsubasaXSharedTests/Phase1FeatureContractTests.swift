@@ -56,6 +56,7 @@ struct Phase1ProtocolAndRuleSetContractTests {
         """
         let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(legacyJSON.utf8))
         #expect(decoded.nodes.count == 1)
+        #expect(decoded.nodes[0].hello.isEmpty)
         #expect(decoded.nodes[0].also.isEmpty)
         #expect(decoded.nodes[0].protocolOptions == nil)
         #expect(decoded.customRuleSets.isEmpty)
@@ -231,7 +232,10 @@ struct Phase1IPCAndBackupContractTests {
         let existingManual = TsubasaNode(
             name: "KeepMe",
             server: "198.51.100.10:443",
-            derivedPSK: samplePSK
+            derivedPSK: samplePSK,
+            sni: "cdn.example.com",
+            look: "quic",
+            hello: "browser"
         )
         var existing = AppConfig()
         existing.nodes = [existingManual, existingSubNode]
@@ -246,6 +250,7 @@ struct Phase1IPCAndBackupContractTests {
         )
         #expect(built.manualNodes.map(\.name) == ["KeepMe"])
         #expect(built.manualNodes.first?.password == "pw-keep")
+        #expect(built.manualNodes.first?.hello == "browser")
         #expect(built.subscriptions.count == 1)
 
         let incoming = CoreSSOTConfigBackup(

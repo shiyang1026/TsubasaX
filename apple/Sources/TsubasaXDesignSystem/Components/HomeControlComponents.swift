@@ -37,6 +37,7 @@ public struct TsubasaXTunnelStatusBar: View {
     let channelIndicator: TsubasaXChannelIndicator?
     let enableIPv6: Bool
     let hasElevatedLoss: Bool
+    let isMeshOnlyMode: Bool
     let onToggle: @MainActor () -> Void
 
     public init(
@@ -48,6 +49,7 @@ public struct TsubasaXTunnelStatusBar: View {
         channelIndicator: TsubasaXChannelIndicator? = nil,
         enableIPv6: Bool = false,
         hasElevatedLoss: Bool = false,
+        isMeshOnlyMode: Bool = false,
         onToggle: @escaping @MainActor () -> Void
     ) {
         self.state = state
@@ -58,6 +60,7 @@ public struct TsubasaXTunnelStatusBar: View {
         self.channelIndicator = channelIndicator
         self.enableIPv6 = enableIPv6
         self.hasElevatedLoss = hasElevatedLoss
+        self.isMeshOnlyMode = isMeshOnlyMode
         self.onToggle = onToggle
     }
 
@@ -156,7 +159,8 @@ public struct TsubasaXTunnelStatusBar: View {
     }
 
     private var powerButton: some View {
-        let isDisabled = isTransitioning || (!isActive && activeNodeCount == 0)
+        let canStart = activeNodeCount > 0 || isMeshOnlyMode
+        let isDisabled = isTransitioning || (!isActive && !canStart)
         let glow = buttonGlowColor
         let ringColor: Color = visualPhase == .disconnecting
             ? .secondary
@@ -216,7 +220,7 @@ extension TsubasaXTunnelStatusBar {
         if isTransitioning {
             return .transitioning(state)
         }
-        return activeNodeCount == 0 ? .unconfigured : .ready
+        return (activeNodeCount == 0 && !isMeshOnlyMode) ? .unconfigured : .ready
     }
 
     var visualPhase: VisualPhase {
@@ -226,7 +230,7 @@ extension TsubasaXTunnelStatusBar {
         if isTransitioning {
             return state == .disconnecting ? .disconnecting : .connecting
         }
-        return activeNodeCount == 0 ? .unconfigured : .ready
+        return (activeNodeCount == 0 && !isMeshOnlyMode) ? .unconfigured : .ready
     }
 
     var textTransition: AnyTransition {
@@ -241,6 +245,9 @@ extension TsubasaXTunnelStatusBar {
 
     var subtitleText: String {
         if isActive {
+            if isMeshOnlyMode {
+                return "仅组网（直连上网）"
+            }
             return state.displayTitle(isTCPFallback: isTCPFallback)
         }
         switch state {
@@ -253,6 +260,9 @@ extension TsubasaXTunnelStatusBar {
         case .recovering:
             return "正在恢复连接…"
         case .disconnected, .connected, .degraded:
+            if isMeshOnlyMode {
+                return "仅组网（直连上网）"
+            }
             return activeNodeCount == 0 ? "导入节点后即可连接" : "\(activeNodeCount) 个可用节点"
         }
     }

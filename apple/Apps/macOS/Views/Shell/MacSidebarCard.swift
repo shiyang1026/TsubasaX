@@ -121,7 +121,7 @@ struct MacSidebarCard: View {
                     .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(isSelected ? MacPalette.brand(scheme) : MacPalette.secondaryText(scheme))
                     .frame(width: 18)
-                Text(tab.title)
+                Text(localizedTabTitle(tab))
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(MacPalette.primaryText(scheme))
                 Spacer(minLength: 0)
@@ -154,7 +154,7 @@ struct MacSidebarCard: View {
             HStack(spacing: 6) {
                 Image(systemName: "gearshape")
                     .font(.system(size: 11.5))
-                Text("设置…")
+                Text("\(AppStrings.text(.navSettings, language: appState.config.settings.language))…")
                     .font(.system(size: 12))
                 Spacer()
                 Text("⌘,")
@@ -167,5 +167,16 @@ struct MacSidebarCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private func localizedTabTitle(_ tab: MacNavigationTab) -> String {
+        let lang = appState.config.settings.language
+        switch tab {
+        case .overview: return AppStrings.text(.navOverview, language: lang)
+        case .policies: return AppStrings.text(.navNodes, language: lang)
+        case .machines: return AppStrings.text(.navMachines, language: lang)
+        case .connections: return AppStrings.text(.navConnections, language: lang)
+        case .rules, .logs: return tab.title
+        }
     }
 }

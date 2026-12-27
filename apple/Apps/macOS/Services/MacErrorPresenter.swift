@@ -70,7 +70,8 @@ enum MacErrorPresenter {
         } else {
             error.localizedDescription
         }
-        return extractStructuredCoreError(from: raw) ?? raw
+        let message = extractStructuredCoreError(from: raw) ?? raw
+        return TsubasaXLogging.redactText(message)
     }
 
     // tsubasax-core check emits structured slog JSON; surface the inner `err` message instead of raw JSON.

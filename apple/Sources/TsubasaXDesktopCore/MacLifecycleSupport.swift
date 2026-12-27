@@ -66,6 +66,7 @@ public enum MacAppPathValidator {
 public enum MacNavigationTab: String, CaseIterable, Identifiable, Sendable, Hashable {
     case overview
     case policies
+    case machines
     case rules
     case connections
     case logs
@@ -78,6 +79,7 @@ public enum MacNavigationTab: String, CaseIterable, Identifiable, Sendable, Hash
         switch self {
         case .overview: return "概览"
         case .policies: return "策略"
+        case .machines: return "设备"
         case .rules: return "规则"
         case .connections: return "连接"
         case .logs: return "日志"
@@ -88,6 +90,7 @@ public enum MacNavigationTab: String, CaseIterable, Identifiable, Sendable, Hash
         switch self {
         case .overview: return "gauge.with.dots.needle.33percent"
         case .policies: return "square.stack.3d.up"
+        case .machines: return "desktopcomputer.and.iphone"
         case .rules: return "arrow.triangle.branch"
         case .connections: return "point.3.connected.trianglepath.dotted"
         case .logs: return "text.alignleft"
@@ -129,13 +132,15 @@ public struct MacSubscriptionPlan: Sendable, Equatable {
     public let connectionsPollIntervalMS: Int?
     public let telemetryPollIntervalMS: Int?
     public let groupsPollIntervalMS: Int?
+    public let meshPollIntervalMS: Int?
 
     public static let idle = MacSubscriptionPlan(
         connectTrafficStream: false,
         connectLogStream: false,
         connectionsPollIntervalMS: nil,
         telemetryPollIntervalMS: nil,
-        groupsPollIntervalMS: nil
+        groupsPollIntervalMS: nil,
+        meshPollIntervalMS: nil
     )
 
     public var hasAnyLiveWork: Bool {
@@ -144,6 +149,7 @@ public struct MacSubscriptionPlan: Sendable, Equatable {
             || connectionsPollIntervalMS != nil
             || telemetryPollIntervalMS != nil
             || groupsPollIntervalMS != nil
+            || meshPollIntervalMS != nil
     }
 }
 
@@ -180,12 +186,19 @@ public enum MacPollingCoordinator {
             nil
         }
 
+        let meshMS: Int? = if state.isMainWindowVisible, state.activeTab == .machines {
+            state.isLowPowerMode ? 6000 : 3000
+        } else {
+            nil
+        }
+
         return MacSubscriptionPlan(
             connectTrafficStream: needsTraffic,
             connectLogStream: needsLogs,
             connectionsPollIntervalMS: connectionsMS,
             telemetryPollIntervalMS: telemetryMS,
-            groupsPollIntervalMS: groupsMS
+            groupsPollIntervalMS: groupsMS,
+            meshPollIntervalMS: meshMS
         )
     }
 }
@@ -205,8 +218,8 @@ public enum SubscriptionFetchError: LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case let .invalidURL(raw):
-            return "订阅地址无效：\(raw)"
+        case .invalidURL:
+            return "订阅地址无效，请输入有效的 http 或 https 链接"
         case .insecureRedirect:
             return "拒绝从 HTTPS 降级重定向至 HTTP"
         case .tooManyRedirects:
@@ -216,7 +229,7 @@ public enum SubscriptionFetchError: LocalizedError, Sendable {
         case .bodyTooLarge:
             return "订阅响应体超过 4 MiB 上限"
         case let .transport(reason):
-            return "订阅请求失败：\(reason)"
+            return "订阅请求失败：\(TsubasaXLogging.redactText(reason))"
         }
     }
 }
@@ -235,7 +248,7 @@ public enum SubscriptionFetcher {
               let host = url.host,
               !host.isEmpty
         else {
-            throw SubscriptionFetchError.invalidURL(rawURL)
+            throw SubscriptionFetchError.invalidURL("")
         }
 
         let delegate = StrictRedirectDelegate(initialHTTPS: scheme == "https")
@@ -264,7 +277,7 @@ public enum SubscriptionFetcher {
             if let redirectErr = delegate.lastError {
                 throw redirectErr
             }
-            throw SubscriptionFetchError.transport(error.localizedDescription)
+            throw SubscriptionFetchError.transport(TsubasaXLogging.redactText(error.localizedDescription))
         }
 
         guard let http = response as? HTTPURLResponse else {
@@ -327,7 +340,7 @@ private final class StrictRedirectDelegate: NSObject, URLSessionTaskDelegate, @u
         }
         let nextScheme = request.url?.scheme?.lowercased() ?? ""
         if nextScheme != "http", nextScheme != "https" {
-            setError(.invalidURL(request.url?.absoluteString ?? ""))
+            setError(.invalidURL(""))
             completionHandler(nil)
             return
         }

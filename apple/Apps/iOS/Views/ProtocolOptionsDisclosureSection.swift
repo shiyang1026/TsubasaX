@@ -59,6 +59,8 @@ struct ProtocolOptionsDraft: Equatable {
     var http3Downgrade: OptionalBoolChoice = .inherit
     var rests: OptionalBoolChoice = .inherit
     var fallbackTimeoutText = ""
+    var noTailRepair: OptionalBoolChoice = .inherit
+    var autotuneText = ""
     var alsoText = ""
 
     init(options: TsubasaProtocolOptions? = nil, also: [String] = []) {
@@ -76,6 +78,8 @@ struct ProtocolOptionsDraft: Equatable {
             http3Downgrade = OptionalBoolChoice(opt.http3Downgrade)
             rests = OptionalBoolChoice(opt.rests)
             fallbackTimeoutText = opt.fallbackTimeout ?? ""
+            noTailRepair = OptionalBoolChoice(opt.noTailRepair)
+            autotuneText = opt.autotune ?? ""
         }
         alsoText = also.joined(separator: ", ")
     }
@@ -94,6 +98,8 @@ struct ProtocolOptionsDraft: Equatable {
             || http3Downgrade != .inherit
             || rests != .inherit
             || !fallbackTimeoutText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || noTailRepair != .inherit
+            || !autotuneText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !alsoText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -152,7 +158,9 @@ struct ProtocolOptionsDraft: Equatable {
             mtu: mtu,
             http3Downgrade: http3Downgrade.boolValue,
             rests: rests.boolValue,
-            fallbackTimeout: trimmedOrNil(fallbackTimeoutText)
+            fallbackTimeout: trimmedOrNil(fallbackTimeoutText),
+            noTailRepair: noTailRepair.boolValue,
+            autotune: trimmedOrNil(autotuneText)
         )
         return built.normalized()
     }
@@ -265,6 +273,9 @@ struct ProtocolOptionsDisclosureSection: View {
             .keyboardType(.decimalPad)
             .disabled(!isEditable)
         triStatePicker("HARQ 混合重传", selection: $draft.harq)
+        Text("注：FEC 最小冗余、残余丢包目标、HARQ 及 fec_max_gen 等传统参数仅在与 <= v312 服务端互通时生效，v313+ 自动使用流式内联 FEC。")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
     }
 
     @ViewBuilder
@@ -282,6 +293,14 @@ struct ProtocolOptionsDisclosureSection: View {
         TextField("载荷上限 MTU（字节）", text: $draft.mtuText)
             .keyboardType(.numberPad)
             .disabled(!isEditable)
+        triStatePicker("禁用尾包修复（no_tail_repair）", selection: $draft.noTailRepair)
+        TextField("混淆自动调优周期（如 30m，留空关闭）", text: $draft.autotuneText)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .disabled(!isEditable)
+        Text("注：no_tail_repair 与 autotune 仅在启用流量混淆且未开启外层伪装时生效。")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
     }
 
     private func triStatePicker(_ title: String, selection: Binding<OptionalBoolChoice>) -> some View {

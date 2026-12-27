@@ -166,23 +166,88 @@ private struct ObservabilityToolbarControls: View {
     }
 }
 
+private enum IOSConnectionsDisplayMode: String, CaseIterable, Identifiable {
+    case detail = "明细"
+    case byApp = "按应用"
+
+    var id: String {
+        rawValue
+    }
+}
+
 private struct ConnectionsListSection: View {
     @Environment(AppState.self) private var appState
     let searchText: String
     let onSelect: @MainActor (ConnectionItem) -> Void
+    @State private var displayMode: IOSConnectionsDisplayMode = .detail
 
     var body: some View {
         let items = NodeQueryPlanner.filterConnections(
             appState.telemetry.connections.connections,
             searchText: searchText
         )
+        let groups: [ProcessConnectionGroup] = displayMode == .byApp ? aggregateGroups(from: items) : []
+        let lang = appState.config.settings.language
         Section {
+            if appState.isTunnelActive, !items.isEmpty {
+                Picker("连接视图", selection: $displayMode) {
+                    Text(AppStrings.text(.connectionsDetail, language: lang)).tag(IOSConnectionsDisplayMode.detail)
+                    Text(AppStrings.text(.connectionsByApp, language: lang)).tag(IOSConnectionsDisplayMode.byApp)
+                }
+                .pickerStyle(.segmented)
+            }
+
             if !appState.isTunnelActive {
                 ContentUnavailableView("未连接", systemImage: "network.slash")
             } else if items.isEmpty {
                 ContentUnavailableView("暂无活跃连接", systemImage: "tray")
+            } else if displayMode == .byApp {
+                groupedRows(groups: groups, items: items)
             } else {
-                ForEach(items) { conn in
+                detailRows(items: items)
+            }
+        } header: {
+            if appState.isTunnelActive {
+                HStack {
+                    if displayMode == .byApp, !groups.isEmpty {
+                        Text("按应用 · \(groups.count) 组 / \(items.count) 条")
+                    } else {
+                        Text("活跃连接 · \(items.count)")
+                    }
+                    Spacer()
+                    Text(totalTrafficSummary)
+                        .font(.caption2.monospacedDigit())
+                }
+            }
+        }
+    }
+
+    private func detailRows(items: [ConnectionItem]) -> some View {
+        ForEach(items) { conn in
+            Button {
+                onSelect(conn)
+            } label: {
+                SurgeConnectionRow(conn: conn)
+            }
+            .buttonStyle(.plain)
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                Button("断开", role: .destructive) {
+                    Task { await appState.closeConnection(id: conn.id) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func groupedRows(groups: [ProcessConnectionGroup], items: [ConnectionItem]) -> some View {
+        let itemsByID = Dictionary(
+            items.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        ForEach(groups) { group in
+            let children = group.connectionIDs.compactMap { itemsByID[$0] }
+            DisclosureGroup {
+                ForEach(children) { conn in
                     Button {
                         onSelect(conn)
                     } label: {
@@ -195,17 +260,54 @@ private struct ConnectionsListSection: View {
                         }
                     }
                 }
-            }
-        } header: {
-            if appState.isTunnelActive {
-                HStack {
-                    Text("活跃连接 · \(items.count)")
-                    Spacer()
-                    Text(totalTrafficSummary)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(group.processName)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(group.connectionCount) 条")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    let down = ByteRateFormatter.formatDecimalBytes(group.downloadTotal)
+                    let up = ByteRateFormatter.formatDecimalBytes(group.uploadTotal)
+                    Text("\(group.primaryOutboundSummary) · ↓\(down) ↑\(up)")
                         .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                Button("断开全部", role: .destructive) {
+                    Task {
+                        await appState.closeConnections(
+                            ids: group.connectionIDs,
+                            processName: group.processName
+                        )
+                    }
                 }
             }
         }
+    }
+
+    private func aggregateGroups(from items: [ConnectionItem]) -> [ProcessConnectionGroup] {
+        let records = items.map { conn in
+            ConnectionGroupRecord(
+                id: conn.id,
+                processName: conn.process,
+                processPath: conn.processPath,
+                target: conn.displayTarget,
+                outbound: OutboundDisplayName.displayName(for: conn.primaryOutbound),
+                rule: conn.rule,
+                network: conn.network,
+                upload: UInt64(max(0, conn.upload)),
+                download: UInt64(max(0, conn.download)),
+                isDirect: conn.isDirect
+            )
+        }
+        return ConnectionGrouping.aggregate(records: records, sortBy: .totalTraffic, ascending: false)
     }
 
     private var totalTrafficSummary: String {

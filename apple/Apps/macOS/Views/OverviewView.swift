@@ -164,7 +164,7 @@ extension OverviewView {
             } else if appState.isTransitioning {
                 Text(appState.lifecycleState.displayTitle(isTCPFallback: appState.isTCPFallback))
             } else {
-                Text(appState.config.hasActiveNodes ? "就绪" : "未配置")
+                Text(appState.config.canStartCore ? "就绪" : "未配置")
             }
         }
         .font(font)
@@ -188,16 +188,19 @@ extension OverviewView {
 
     private var statusSubtitle: String {
         let count = appState.config.activeNodes.count
+        if appState.config.isMeshOnlyMode {
+            return "仅组网（直连上网）"
+        }
         if appState.isActive {
             let title = appState.lifecycleState.displayTitle(isTCPFallback: appState.isTCPFallback)
             return "\(title) · \(count) 个可用节点"
         }
-        return count == 0 ? "导入节点后即可连接" : "已就绪 · \(count) 个可用节点"
+        return count == 0 ? "导入节点或创建组网后即可连接" : "已就绪 · \(count) 个可用节点"
     }
 
     private var powerButton: some View {
         let isActive = appState.isActive
-        let canStart = appState.config.hasActiveNodes
+        let canStart = appState.config.canStartCore
         let fill: Color = if isActive {
             scheme == .dark ? .white : MacPalette.connected(scheme)
         } else if canStart {
