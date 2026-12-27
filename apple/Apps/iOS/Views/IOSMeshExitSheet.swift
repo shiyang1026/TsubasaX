@@ -31,7 +31,7 @@ struct IOSMeshExitSheet: View {
                     }
                 }
 
-                Section("出口路径") {
+                Section {
                     Picker("路径方式", selection: $selectedVia) {
                         Text("直连").tag("")
                         ForEach(relayCandidates) { candidate in
@@ -40,6 +40,8 @@ struct IOSMeshExitSheet: View {
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
+                } header: {
+                    Text("出口路径")
                 } footer: {
                     Text(routePreview)
                         .font(.caption.monospaced())
