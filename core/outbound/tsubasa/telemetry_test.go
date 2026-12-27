@@ -1,21 +1,26 @@
 package tsubasa
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/shiyang1026/TsubasaX/core/engine"
 	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
@@ -180,4 +185,110 @@ func TestTelemetryHandlerAutoFallbackAndStandaloneAnyTLS(t *testing.T) {
 	recMissing := httptest.NewRecorder()
 	handler.ServeHTTP(recMissing, httptest.NewRequest(http.MethodGet, TelemetryPath+"?tag=does-not-exist", nil))
 	assert.Equal(t, http.StatusNotFound, recMissing.Code)
+}
+
+func TestReportIntervalDefaultsOverridesAndScorecardTelemetry(t *testing.T) {
+	pskHex := strings.Repeat("cd", 32)
+
+	t.Run("desktop defaults report_interval to 2m and low-memory defaults to off", func(t *testing.T) {
+		lowMemoryTestOverride.Store(-1)
+		defer lowMemoryTestOverride.Store(0)
+
+		rcDesktop, _, err := resolveOptions(Options{
+			Server: "198.51.100.10:15300",
+			PSK:    pskHex,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2*time.Minute, rcDesktop.reportInterval)
+
+		zero := badoption.Duration(0)
+		rcDisabled, _, err := resolveOptions(Options{
+			Server:         "198.51.100.10:15300",
+			PSK:            pskHex,
+			ReportInterval: &zero,
+		})
+		require.NoError(t, err)
+		assert.Zero(t, rcDisabled.reportInterval)
+
+		lowMemoryTestOverride.Store(1)
+		rcLowMem, _, err := resolveOptions(Options{
+			Server: "198.51.100.10:15300",
+			PSK:    pskHex,
+		})
+		require.NoError(t, err)
+		assert.Zero(t, rcLowMem.reportInterval)
+
+		explicit := badoption.Duration(30 * time.Second)
+		rcExplicit, _, err := resolveOptions(Options{
+			Server:         "198.51.100.10:15300",
+			PSK:            pskHex,
+			ReportInterval: &explicit,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 30*time.Second, rcExplicit.reportInterval)
+
+		neg := badoption.Duration(-time.Second)
+		_, _, err = resolveOptions(Options{
+			Server:         "198.51.100.10:15300",
+			PSK:            pskHex,
+			ReportInterval: &neg,
+		})
+		require.Error(t, err)
+	})
+
+	t.Run("recordScorecard populates telemetry fields and Prometheus metrics escape labels", func(t *testing.T) {
+		lowMemoryTestOverride.Store(-1)
+		defer lowMemoryTestOverride.Store(0)
+
+		rawOb, err := NewOutbound(context.Background(), nil, nil, `Tokyo "Edge"\1`, Options{
+			Server: "198.51.100.10:15300",
+			PSK:    pskHex,
+		})
+		require.NoError(t, err)
+		ob := rawOb.(*Outbound)
+
+		ob.recordScorecard("score 92/100 rtt 24ms loss 0.1%")
+		snap := ob.Telemetry()
+		assert.Equal(t, "score 92/100 rtt 24ms loss 0.1%", snap.Scorecard)
+		require.NotEmpty(t, snap.ScorecardUpdatedAt)
+		_, parseErr := time.Parse(time.RFC3339, snap.ScorecardUpdatedAt)
+		require.NoError(t, parseErr)
+
+		// Verify WritePrometheusMetrics emits valid 0.0.4 text with properly escaped label values.
+		var buf bytes.Buffer
+		WritePrometheusMetrics(&buf, engine.ControlDeps{
+			Outbounds: &telemetryStubManager{
+				list: []adapter.Outbound{ob},
+				byID: map[string]adapter.Outbound{ob.Tag(): ob},
+			},
+		})
+		metricsText := buf.String()
+		assert.Contains(t, metricsText, `# TYPE tsubasax_tsubasa_rtt_seconds gauge`)
+		assert.Contains(t, metricsText, `tsubasax_tsubasa_rtt_seconds{tag="Tokyo \"Edge\"\\1"}`)
+		assert.Contains(t, metricsText, `tsubasax_tsubasa_loss_ratio{tag="Tokyo \"Edge\"\\1"}`)
+		assert.Contains(t, metricsText, `tsubasax_tsubasa_btlbw_bps{tag="Tokyo \"Edge\"\\1"}`)
+		assert.Contains(t, metricsText, `tsubasax_tsubasa_fec_recovered_total{tag="Tokyo \"Edge\"\\1"}`)
+		assert.Contains(t, metricsText, `tsubasax_tsubasa_fallback_total{tag="Tokyo \"Edge\"\\1"}`)
+	})
+
+	t.Run("Prewarm fails cleanly when closed or unreachable without leaking state", func(t *testing.T) {
+		lowMemoryTestOverride.Store(-1)
+		defer lowMemoryTestOverride.Store(0)
+
+		rawOb, err := NewOutbound(context.Background(), nil, nil, "Unreachable", Options{
+			Server: "127.0.0.1:1",
+			PSK:    pskHex,
+		})
+		require.NoError(t, err)
+		ob := rawOb.(*Outbound)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		err = ob.Prewarm(ctx)
+		require.Error(t, err)
+
+		require.NoError(t, ob.Close())
+		err = ob.Prewarm(context.Background())
+		require.Error(t, err)
+	})
 }

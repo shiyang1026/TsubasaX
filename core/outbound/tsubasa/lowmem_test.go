@@ -1075,13 +1075,14 @@ func TestClosedWrappersReleaseReferencesAndBridgeBoxLogger(t *testing.T) {
 
 	// Verify datagramPacketConn.Close waits for active pumpFlow goroutines, clears their
 	// 2-minute deadline timers, and leaves recvCh completely drained without post-close writes.
-	dpc := newDatagramPacketConn(&relay.Client{}, 4)
+	dpc := newDatagramPacketConn(&relay.Client{}, 4, lowMemMaxDatagramFlows, lowMemDatagramFlowTimeout)
 	pumpedFlow := newStubDatagramFlow([]byte("pkt-1"), []byte("pkt-2"), []byte("pkt-3"))
+	pumpedEntry := &datagramFlowEntry{flow: pumpedFlow}
 	dpc.mu.Lock()
-	dpc.flows["198.51.100.1:53"] = pumpedFlow
+	dpc.flows["198.51.100.1:53"] = pumpedEntry
 	dpc.pumpWG.Add(1)
 	dpc.mu.Unlock()
-	go dpc.pumpFlow("198.51.100.1:53", &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 53}, pumpedFlow)
+	go dpc.pumpFlow("198.51.100.1:53", &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 53}, pumpedEntry)
 	require.Eventually(t, func() bool {
 		pumpedFlow.mu.Lock()
 		defer pumpedFlow.mu.Unlock()
@@ -1096,7 +1097,7 @@ func TestClosedWrappersReleaseReferencesAndBridgeBoxLogger(t *testing.T) {
 	}
 	closeWG.Wait()
 
-	assert.Nil(t, dpc.client)
+	assert.Nil(t, dpc.opener)
 	assert.Empty(t, dpc.recvCh)
 	pumpedFlow.mu.Lock()
 	assert.True(t, pumpedFlow.lastReadDeadline.IsZero(), "pumpFlow teardown must clear deadline timer")

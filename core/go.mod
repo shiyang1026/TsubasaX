@@ -3,10 +3,11 @@ module github.com/shiyang1026/TsubasaX/core
 go 1.27.5
 
 require (
-	github.com/AFK-in-RL/tsubasa v1.312.25
+	github.com/AFK-in-RL/tsubasa v1.313.6-0.20261227161859-3d48354744da
 	github.com/Microsoft/go-winio v0.6.4
 	github.com/anytls/sing-anytls v0.0.11
 	github.com/gofrs/uuid/v5 v5.5.1
+	github.com/miekg/dns v1.1.72
 	github.com/sagernet/cors v1.2.1
 	github.com/sagernet/gomobile v0.1.13
 	github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1
@@ -50,7 +51,6 @@ require (
 	github.com/mdlayher/socket v0.6.0 // indirect
 	github.com/metacubex/utls v1.9.0-alpha.1 // indirect
 	github.com/mholt/acmez/v3 v3.1.6 // indirect
-	github.com/miekg/dns v1.1.72 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/sagernet/bbolt v0.0.0-20261124060517-2ab7bd6d2bff // indirect
 	github.com/sagernet/fswatch v0.1.3-0.20261206004412-0f3da2cc8c36 // indirect

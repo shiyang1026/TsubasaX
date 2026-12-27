@@ -250,6 +250,35 @@ func ValidateConfigBackup(raw ConfigBackup) (BackupValidationResult, error) {
 		}
 		node.Transport = transport
 
+		obfsPrefix := strings.ToLower(strings.TrimSpace(node.ObfsPrefix))
+		switch obfsPrefix {
+		case "", "none", "tls":
+		default:
+			return BackupValidationResult{}, fmt.Errorf("manual_nodes[%d] (%s): unsupported obfs_prefix %q", i, name, node.ObfsPrefix)
+		}
+		if !node.Obfs {
+			obfsPrefix = ""
+		}
+		node.ObfsPrefix = obfsPrefix
+
+		hello := strings.ToLower(strings.TrimSpace(node.Hello))
+		switch hello {
+		case "", "browser":
+		default:
+			return BackupValidationResult{}, fmt.Errorf("manual_nodes[%d] (%s): unsupported hello %q", i, name, node.Hello)
+		}
+		if strings.TrimSpace(node.Look) == "" {
+			hello = ""
+		}
+		node.Hello = hello
+		if node.IP != "" {
+			canonicalIP, ipErr := normalizeAppNodeIP(node.IP)
+			if ipErr != nil {
+				return BackupValidationResult{}, fmt.Errorf("manual_nodes[%d] (%s): invalid ip: %w", i, name, ipErr)
+			}
+			node.IP = canonicalIP
+		}
+
 		hasVia := strings.TrimSpace(node.ViaPassword) != "" || strings.TrimSpace(node.ViaPSK) != ""
 		if also := normalizeAlsoList(node.Also); len(also) > 0 {
 			if transport != "udp" && transport != "faketcp-auto" {
@@ -606,6 +635,11 @@ func validateProtocolOptions(opts *AppProtocolOptions, nodeLook string, hasVia, 
 			return fmt.Errorf("invalid fallback_timeout duration %q", opts.FallbackTimeout)
 		}
 	}
+	if at := strings.TrimSpace(opts.Autotune); at != "" {
+		if d, err := time.ParseDuration(at); err != nil || d < 0 {
+			return fmt.Errorf("invalid autotune duration %q", opts.Autotune)
+		}
+	}
 	if forNode && opts.Rests != nil && *opts.Rests {
 		if nodeLook != "quic" {
 			return errors.New("rests requires look=quic")
@@ -667,14 +701,17 @@ func validateHTTPURL(raw string) (*url.URL, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("invalid url %q: %w", raw, err)
+		return nil, errors.New("invalid url syntax")
+	}
+	if !strings.Contains(raw, "://") {
+		return nil, errors.New("unsupported url scheme")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
 		return nil, fmt.Errorf("unsupported url scheme %q", u.Scheme)
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("url %q missing host", raw)
+		return nil, errors.New("url missing host")
 	}
 	return u, nil
 }

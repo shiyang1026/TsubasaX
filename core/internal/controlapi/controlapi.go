@@ -28,7 +28,14 @@ const (
 	groupsRoutePath  = "/tsubasax/groups"
 )
 
+type RouteDeps struct {
+	Outbounds adapter.OutboundManager
+	Endpoints adapter.EndpointManager
+}
+
 type RouteProvider func(outbounds adapter.OutboundManager) map[string]http.Handler
+
+type RouteProviderWithDeps func(deps RouteDeps) map[string]http.Handler
 
 type Runtime struct {
 	mu        sync.RWMutex
@@ -123,8 +130,9 @@ func GenerateBearerToken() (string, error) {
 }
 
 type (
-	routeProvidersContextKey struct{}
-	runtimeContextKey        struct{}
+	routeProvidersContextKey         struct{}
+	routeProvidersWithDepsContextKey struct{}
+	runtimeContextKey                struct{}
 )
 
 func WithRouteProviders(ctx context.Context, providers []RouteProvider) context.Context {
@@ -140,6 +148,22 @@ func RouteProvidersFromContext(ctx context.Context) []RouteProvider {
 		return nil
 	}
 	providers, _ := ctx.Value(routeProvidersContextKey{}).([]RouteProvider)
+	return providers
+}
+
+func WithRouteProvidersWithDeps(ctx context.Context, providers []RouteProviderWithDeps) context.Context {
+	if len(providers) == 0 {
+		return ctx
+	}
+	copied := append([]RouteProviderWithDeps(nil), providers...)
+	return context.WithValue(ctx, routeProvidersWithDepsContextKey{}, copied)
+}
+
+func RouteProvidersWithDepsFromContext(ctx context.Context) []RouteProviderWithDeps {
+	if ctx == nil {
+		return nil
+	}
+	providers, _ := ctx.Value(routeProvidersWithDepsContextKey{}).([]RouteProviderWithDeps)
 	return providers
 }
 
@@ -159,26 +183,48 @@ func RuntimeFromContext(ctx context.Context) *Runtime {
 }
 
 func BuildExtensionMux(outbounds adapter.OutboundManager, providers []RouteProvider) (*http.ServeMux, error) {
+	return BuildExtensionMuxWithDeps(RouteDeps{Outbounds: outbounds}, providers, nil)
+}
+
+func BuildExtensionMuxWithDeps(
+	deps RouteDeps,
+	providers []RouteProvider,
+	depProviders []RouteProviderWithDeps,
+) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 	registered := make(map[string]struct{})
+
+	registerRoutes := func(routes map[string]http.Handler) error {
+		for pattern, handler := range routes {
+			if !strings.HasPrefix(pattern, ExtensionPrefix) {
+				return fmt.Errorf("%w: %q", ErrExtensionPrefix, pattern)
+			}
+			if handler == nil {
+				return fmt.Errorf("control api extension route %q handler must not be nil", pattern)
+			}
+			if _, exists := registered[pattern]; exists {
+				return fmt.Errorf("duplicate control api extension route %q", pattern)
+			}
+			registered[pattern] = struct{}{}
+			mux.Handle(pattern, handler)
+		}
+		return nil
+	}
 
 	for _, provider := range providers {
 		if provider == nil {
 			continue
 		}
-		routes := provider(outbounds)
-		for pattern, handler := range routes {
-			if !strings.HasPrefix(pattern, ExtensionPrefix) {
-				return nil, fmt.Errorf("%w: %q", ErrExtensionPrefix, pattern)
-			}
-			if handler == nil {
-				return nil, fmt.Errorf("control api extension route %q handler must not be nil", pattern)
-			}
-			if _, exists := registered[pattern]; exists {
-				return nil, fmt.Errorf("duplicate control api extension route %q", pattern)
-			}
-			registered[pattern] = struct{}{}
-			mux.Handle(pattern, handler)
+		if err := registerRoutes(provider(deps.Outbounds)); err != nil {
+			return nil, err
+		}
+	}
+	for _, provider := range depProviders {
+		if provider == nil {
+			continue
+		}
+		if err := registerRoutes(provider(deps)); err != nil {
+			return nil, err
 		}
 	}
 	return mux, nil
@@ -199,7 +245,8 @@ type GroupInfo struct {
 func CoreGroupsProvider(history *urltest.HistoryStorage) RouteProvider {
 	return func(outbounds adapter.OutboundManager) map[string]http.Handler {
 		return map[string]http.Handler{
-			groupsRoutePath: GroupsHandler(outbounds, history),
+			groupsRoutePath:         GroupsHandler(outbounds, history),
+			selectorSwitchRoutePath: SelectorSwitchHandler(outbounds),
 		}
 	}
 }

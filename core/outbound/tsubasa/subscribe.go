@@ -31,8 +31,10 @@ type Node struct {
 	SNI        string `json:"sni,omitempty"`
 	Pin        string `json:"pin,omitempty"`
 	Look       string `json:"look,omitempty"`
+	Hello      string `json:"hello,omitempty"`
 	Also       string `json:"also,omitempty"`
 	Via        string `json:"via,omitempty"`
+	IP         string `json:"ip,omitempty"`
 }
 
 func (n Node) Ways() []netip.AddrPort {
@@ -54,7 +56,10 @@ func ParseURI(raw string) (Node, error) {
 
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return Node{}, fmt.Errorf("parse tsubasa uri: %w", err)
+		return Node{}, errors.New("parse tsubasa uri: invalid uri syntax")
+	}
+	if !strings.Contains(trimmed, "://") {
+		return Node{}, fmt.Errorf("unsupported uri scheme (expected %q)", Type)
 	}
 	if !strings.EqualFold(u.Scheme, Type) {
 		return Node{}, fmt.Errorf("unsupported uri scheme %q (expected %q)", u.Scheme, Type)
@@ -65,7 +70,7 @@ func ParseURI(raw string) (Node, error) {
 
 	normalizedServer, err := parseHostPortStrict(u.Host)
 	if err != nil {
-		return Node{}, fmt.Errorf("tsubasa uri server: %w", err)
+		return Node{}, errors.New("tsubasa uri server must be host:port with valid port")
 	}
 
 	q := u.Query()
@@ -76,8 +81,10 @@ func ParseURI(raw string) (Node, error) {
 		Transport: strings.ToLower(strings.TrimSpace(q.Get("transport"))),
 		SNI:       strings.TrimSpace(q.Get("sni")),
 		Look:      strings.ToLower(strings.TrimSpace(q.Get("look"))),
+		Hello:     strings.ToLower(strings.TrimSpace(q.Get("hello"))),
 		Also:      strings.TrimSpace(q.Get("also")),
 		Via:       q.Get("via"),
+		IP:        q.Get("ip"),
 	}
 	if u.User != nil {
 		node.Password = u.User.Username()
@@ -119,10 +126,10 @@ func ParseURI(raw string) (Node, error) {
 		node.Obfs = false
 		node.ObfsPrefix = ""
 	case "tls", "quic", "dtls":
-		// tsubasa/internal/obfs unwrap strips the 5-byte prefix mode-agnostically, so
-		// yamabiko's quic/dtls egress prefixes interoperate over the wire with tls.
+		// Leave obfs_prefix empty (auto) so UDP uses plain random obfs without a 17 03 03
+		// TLS record prefix while FakeTCP keeps TLS record framing.
 		node.Obfs = true
-		node.ObfsPrefix = "tls"
+		node.ObfsPrefix = ""
 	case "random", "plain", "true", "1":
 		node.Obfs = true
 		node.ObfsPrefix = "none"
@@ -139,8 +146,15 @@ func ParseURI(raw string) (Node, error) {
 		node.Pin = normalizedPin
 	}
 
+	switch node.Hello {
+	case "", "browser":
+	default:
+		return Node{}, fmt.Errorf("unsupported hello %q", node.Hello)
+	}
+
 	switch node.Look {
 	case "":
+		node.Hello = ""
 	case "quic", "tls":
 		allowed := map[string][]string{
 			"quic": {TransportUDP, TransportAuto, TransportFakeTCPAuto},
@@ -160,6 +174,14 @@ func ParseURI(raw string) (Node, error) {
 		}
 	default:
 		return Node{}, fmt.Errorf("unsupported look %q", node.Look)
+	}
+
+	if node.IP != "" {
+		canonicalIP, _, _, ipErr := parseNodeIP(node.IP)
+		if ipErr != nil {
+			return Node{}, fmt.Errorf("invalid ip: %w", ipErr)
+		}
+		node.IP = canonicalIP
 	}
 
 	if node.Name == "" {
@@ -196,12 +218,18 @@ func (n Node) URI() string {
 	}
 	if n.Look != "" {
 		q.Set("look", n.Look)
+		if n.Hello == "browser" {
+			q.Set("hello", n.Hello)
+		}
 	}
 	if n.Also != "" {
 		q.Set("also", n.Also)
 	}
 	if n.Via != "" {
 		q.Set("via", n.Via)
+	}
+	if n.IP != "" {
+		q.Set("ip", n.IP)
 	}
 	u.RawQuery = q.Encode()
 	return u.String()
@@ -218,6 +246,17 @@ func (n Node) ToOutboundOptions() Options {
 			also = strings.Split(n.Also, ",")
 		}
 	}
+	var tunAddr, tunAddr6 string
+	if n.IP != "" {
+		if _, v4, v6, err := parseNodeIP(n.IP); err == nil {
+			if v4.IsValid() {
+				tunAddr = v4.String()
+			}
+			if v6.IsValid() {
+				tunAddr6 = v6.String()
+			}
+		}
+	}
 	return Options{
 		Server:      n.Server,
 		Also:        also,
@@ -229,6 +268,10 @@ func (n Node) ToOutboundOptions() Options {
 		SNI:         n.SNI,
 		TLSPin:      n.Pin,
 		Look:        n.Look,
+		Hello:       n.Hello,
+		IP:          n.IP,
+		TunAddr:     tunAddr,
+		TunAddr6:    tunAddr6,
 	}
 }
 
@@ -274,9 +317,13 @@ func FetchSubscription(ctx context.Context, client *http.Client, rawURL string) 
 	if ctx == nil {
 		return nil, errors.New("context must not be nil")
 	}
-	parsedURL, err := url.Parse(strings.TrimSpace(rawURL))
+	trimmedURL := strings.TrimSpace(rawURL)
+	parsedURL, err := url.Parse(trimmedURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid subscription url: %w", err)
+		return nil, errors.New("invalid subscription url")
+	}
+	if !strings.Contains(trimmedURL, "://") {
+		return nil, errors.New("unsupported subscription url scheme")
 	}
 	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
 		return nil, fmt.Errorf("unsupported subscription url scheme %q", parsedURL.Scheme)
@@ -290,7 +337,7 @@ func FetchSubscription(ctx context.Context, client *http.Client, rawURL string) 
 
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("create subscription request: %w", err)
+		return nil, errors.New("create subscription request: invalid request")
 	}
 	req.Header.Set("User-Agent", "tsubasax-core")
 
@@ -309,7 +356,7 @@ func FetchSubscription(ctx context.Context, client *http.Client, rawURL string) 
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch subscription: %w", err)
+		return nil, fmt.Errorf("fetch subscription: %w", unwrapURLError(err))
 	}
 	defer resp.Body.Close()
 
@@ -318,12 +365,22 @@ func FetchSubscription(ctx context.Context, client *http.Client, rawURL string) 
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxSubscriptionBody+1))
 	if err != nil {
-		return nil, fmt.Errorf("read subscription body: %w", err)
+		return nil, fmt.Errorf("read subscription body: %w", unwrapURLError(err))
 	}
 	if len(body) > MaxSubscriptionBody {
 		return nil, fmt.Errorf("subscription body exceeds %d bytes", MaxSubscriptionBody)
 	}
 	return ParseSubscription(body)
+}
+
+func unwrapURLError(err error) error {
+	for {
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) || urlErr.Err == nil {
+			return err
+		}
+		err = urlErr.Err
+	}
 }
 
 func subscriptionRedirectPolicy(req *http.Request, via []*http.Request) error {

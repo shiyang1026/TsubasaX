@@ -1,0 +1,723 @@
+package tsubasa
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/AFK-in-RL/tsubasa/mesh"
+	"github.com/sagernet/sing-box/adapter"
+
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
+)
+
+const maxMeshControlBodyBytes = 64 << 10
+
+type meshCreateRequest struct {
+	Name string `json:"name,omitempty"`
+	Can  string `json:"can,omitempty"`
+}
+
+type meshJoinRequest struct {
+	Line string `json:"line"`
+	Name string `json:"name,omitempty"`
+}
+
+type meshInviteRequest struct {
+	Can      string   `json:"can,omitempty"`
+	At       []string `json:"at,omitempty"`
+	OwnerKey string   `json:"owner_key,omitempty"`
+}
+
+type meshGivenInput struct {
+	Of   string `json:"of"`
+	What string `json:"what"`
+}
+
+type meshShareRequest struct {
+	Targets  []string         `json:"targets,omitempty"`
+	Only     []meshGivenInput `json:"only,omitempty"`
+	OwnerKey string           `json:"owner_key,omitempty"`
+}
+
+type meshChangeRequest struct {
+	Who      string           `json:"who"`
+	Name     string           `json:"name,omitempty"`
+	Can      string           `json:"can,omitempty"`
+	Behind   []string         `json:"behind,omitempty"`
+	At       []string         `json:"at,omitempty"`
+	Only     []meshGivenInput `json:"only,omitempty"`
+	OwnerKey string           `json:"owner_key,omitempty"`
+}
+
+type meshRevokeRequest struct {
+	Who      string   `json:"who"`
+	Stay     []string `json:"stay,omitempty"`
+	OwnerKey string   `json:"owner_key,omitempty"`
+	DryRun   bool     `json:"dry_run,omitempty"`
+}
+
+type meshLeaveRequest struct {
+	ID string `json:"id,omitempty"`
+}
+
+type meshExitSummary struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Network       string `json:"network"`
+	RelayEligible bool   `json:"relay_eligible"`
+}
+
+func MeshControlHandler(endpoints adapter.EndpointManager) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rel := strings.TrimPrefix(r.URL.Path, MeshControlPrefix)
+		rel = strings.Trim(rel, "/")
+
+		ep := resolveMeshEndpoint(endpoints, r.URL.Query().Get("endpoint"))
+		if rel == "status" {
+			handleMeshStatus(w, r, ep)
+			return
+		}
+		if ep == nil {
+			writeMeshJSONError(w, http.StatusServiceUnavailable, "tsubasa-mesh endpoint is not configured")
+			return
+		}
+
+		switch {
+		case rel == "create":
+			//nolint:contextcheck // mesh instance lifecycle is bound to endpoint lifecycleCtx, not the HTTP request ctx
+			handleMeshCreate(w, r, ep)
+		case rel == "join":
+			//nolint:contextcheck // mesh instance lifecycle is bound to endpoint lifecycleCtx, not the HTTP request ctx
+			handleMeshJoin(w, r, ep)
+		case rel == "invite":
+			handleMeshInvite(w, r, ep)
+		case rel == "share":
+			handleMeshShare(w, r, ep)
+		case rel == "change":
+			handleMeshChange(w, r, ep)
+		case rel == "revoke":
+			handleMeshRevoke(w, r, ep)
+		case rel == "leave":
+			handleMeshLeave(w, r, ep)
+		case strings.HasPrefix(rel, "nodes/") && strings.HasSuffix(rel, "/things"):
+			rawName := strings.TrimSuffix(strings.TrimPrefix(rel, "nodes/"), "/things")
+			nodeName, err := url.PathUnescape(rawName)
+			if err != nil || strings.TrimSpace(nodeName) == "" || strings.Contains(nodeName, "/") {
+				writeMeshJSONError(w, http.StatusBadRequest, "invalid mesh node name")
+				return
+			}
+			handleMeshNodeThings(w, r, ep, nodeName)
+		case strings.HasPrefix(rel, "remote/"):
+			handleMeshRemote(w, r, ep, strings.TrimPrefix(rel, "remote/"))
+		default:
+			writeMeshJSONError(w, http.StatusNotFound, "unknown mesh control endpoint")
+		}
+	})
+}
+
+func resolveMeshEndpoint(endpoints adapter.EndpointManager, requestedTag string) *MeshEndpoint {
+	if endpoints == nil {
+		return nil
+	}
+	if tag := strings.TrimSpace(requestedTag); tag != "" {
+		if raw, loaded := endpoints.Get(tag); loaded {
+			if ep, ok := raw.(*MeshEndpoint); ok {
+				return ep
+			}
+		}
+		return nil
+	}
+	for _, raw := range endpoints.Endpoints() {
+		if ep, ok := raw.(*MeshEndpoint); ok {
+			return ep
+		}
+	}
+	return nil
+}
+
+func handleMeshStatus(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeMeshJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if ep == nil {
+		writeMeshJSONOK(w, map[string]any{
+			"configured":          false,
+			"running":             false,
+			"provider_mode":       false,
+			"allow_remote_manage": false,
+			"low_memory":          isLowMemoryMode(),
+			"enable_dht":          false,
+			"shares":              []any{},
+			"exits":               []meshExitSummary{},
+		})
+		return
+	}
+
+	snap := ep.routeSnap.Load()
+	var (
+		primaryView map[string]any
+		shareViews  = make([]map[string]any, 0)
+		exits       = make([]meshExitSummary, 0)
+	)
+	if snap != nil {
+		for _, inst := range snap.instances {
+			view, instExits := buildMeshInstanceStatusView(inst)
+			exits = append(exits, instExits...)
+			if inst.isShare {
+				shareViews = append(shareViews, view)
+			} else {
+				primaryView = view
+			}
+		}
+	}
+
+	writeMeshJSONOK(w, map[string]any{
+		"configured":          true,
+		"endpoint":            ep.Tag(),
+		"running":             primaryView != nil || len(shareViews) > 0,
+		"provider_mode":       ep.providerEnabled(),
+		"allow_remote_manage": ep.allowRemoteManage,
+		"low_memory":          ep.lowMemory,
+		"enable_dht":          ep.enableDHT,
+		"primary":             primaryView,
+		"shares":              shareViews,
+		"exits":               exits,
+	})
+}
+
+func buildMeshInstanceStatusView(inst *meshInstance) (map[string]any, []meshExitSummary) {
+	st := inst.mesh.State()
+	view := st.View()
+	view["id"] = inst.id
+	view["is_share"] = inst.isShare
+	view["in"] = st.In
+	view["late"] = st.Late
+
+	inside := make([]string, 0, len(st.Inside))
+	for _, pfx := range st.Inside {
+		inside = append(inside, pfx.String())
+	}
+	view["inside"] = inside
+
+	exits := make([]meshExitSummary, 0)
+	for _, n := range st.Nodes {
+		if n.ID == st.Self {
+			view["self_name"] = n.Cert.Name
+			continue
+		}
+		if n.Cert.Can&(mesh.Exit|mesh.Revoked|mesh.Invited) == mesh.Exit && inst.mesh.MayLeaveBy(n.ID) {
+			exits = append(exits, meshExitSummary{
+				ID:            n.ID.String(),
+				Name:          n.Cert.Name,
+				Network:       inst.id,
+				RelayEligible: n.Cert.Can&mesh.Relay != 0,
+			})
+		}
+	}
+	view["exits"] = exits
+	return view, exits
+}
+
+func handleMeshCreate(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeMeshJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req meshCreateRequest
+	if err := decodeMeshJSONBody(r.Body, &req, true); err != nil {
+		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ownerKey, networkID, nodeName, selfID, err := ep.CreateNetwork(req.Name, req.Can)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errMeshAlreadyJoined) {
+			status = http.StatusConflict
+		}
+		ep.logWarn("mesh network create failed",
+			logging.KeyEvent, "mesh_network_create_failed",
+			"status", status,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, status, err.Error())
+		return
+	}
+	ep.logInfo("mesh network created",
+		logging.KeyEvent, "mesh_network_created",
+		"network", networkID,
+		"name", nodeName,
+		"self", selfID,
+	)
+	writeMeshJSONOK(w, map[string]any{
+		"owner_key": ownerKey,
+		"network":   networkID,
+		"name":      nodeName,
+		"self":      selfID,
+	})
+}
+
+func handleMeshJoin(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeMeshJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req meshJoinRequest
+	if err := decodeMeshJSONBody(r.Body, &req, false); err != nil {
+		ep.logWarn("mesh network join rejected: invalid body",
+			logging.KeyEvent, "mesh_network_join_failed",
+			"status", http.StatusBadRequest,
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, "invalid mesh join request")
+		return
+	}
+	kind, id, nodeName, err := ep.Join(req.Line, req.Name)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errMeshAlreadyJoined) {
+			status = http.StatusConflict
+		}
+		ep.logWarn("mesh network join failed",
+			logging.KeyEvent, "mesh_network_join_failed",
+			"status", status,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, status, err.Error())
+		return
+	}
+	ep.logInfo("mesh network joined",
+		logging.KeyEvent, "mesh_network_joined",
+		"kind", kind,
+		"id", id,
+		"name", nodeName,
+	)
+	writeMeshJSONOK(w, map[string]any{
+		"kind": kind,
+		"id":   id,
+		"name": nodeName,
+	})
+}
+
+func handleMeshInvite(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeMeshJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req meshInviteRequest
+	if err := decodeMeshJSONBody(r.Body, &req, true); err != nil {
+		ep.logWarn("mesh invite rejected: invalid body",
+			logging.KeyEvent, "mesh_invite_failed",
+			"status", http.StatusBadRequest,
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, "invalid mesh invite request")
+		return
+	}
+	inst, err := ep.primaryInstance()
+	if err != nil {
+		ep.logWarn("mesh invite failed",
+			logging.KeyEvent, "mesh_invite_failed",
+			"status", http.StatusConflict,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	ans, err := inst.mesh.Do(mesh.Ask{
+		Do:  "invite",
+		Can: strings.TrimSpace(req.Can),
+		At:  req.At,
+		Key: strings.TrimSpace(req.OwnerKey),
+	})
+	if err != nil {
+		ep.logWarn("mesh invite failed",
+			logging.KeyEvent, "mesh_invite_failed",
+			"status", http.StatusBadRequest,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ep.refreshRouteSnapshot()
+	ep.logInfo("mesh invite issued",
+		logging.KeyEvent, "mesh_invite_issued",
+		"can", strings.TrimSpace(req.Can),
+	)
+	writeMeshJSONOK(w, map[string]any{
+		"line": ans.Line,
+	})
+}
+
+func handleMeshShare(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeMeshJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req meshShareRequest
+	if err := decodeMeshJSONBody(r.Body, &req, false); err != nil {
+		ep.logWarn("mesh share rejected: invalid body",
+			logging.KeyEvent, "mesh_share_failed",
+			"status", http.StatusBadRequest,
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, "invalid mesh share request")
+		return
+	}
+	inst, err := ep.primaryInstance()
+	if err != nil {
+		ep.logWarn("mesh share failed",
+			logging.KeyEvent, "mesh_share_failed",
+			"status", http.StatusConflict,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	only, err := buildMeshGivenList(req.Targets, req.Only)
+	if err != nil {
+		ep.logWarn("mesh share failed: invalid targets",
+			logging.KeyEvent, "mesh_share_failed",
+			"status", http.StatusBadRequest,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(only) == 0 {
+		ep.logWarn("mesh share rejected: no targets",
+			logging.KeyEvent, "mesh_share_failed",
+			"status", http.StatusBadRequest,
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, "at least one share target is required")
+		return
+	}
+	ans, err := inst.mesh.Do(mesh.Ask{
+		Do:   "share",
+		Only: only,
+		Key:  strings.TrimSpace(req.OwnerKey),
+	})
+	if err != nil {
+		ep.logWarn("mesh share failed",
+			logging.KeyEvent, "mesh_share_failed",
+			"status", http.StatusBadRequest,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ep.refreshRouteSnapshot()
+	ep.logInfo("mesh share issued",
+		logging.KeyEvent, "mesh_share_issued",
+		"grant_count", len(only),
+	)
+	writeMeshJSONOK(w, map[string]any{
+		"line": ans.Line,
+	})
+}
+
+func handleMeshChange(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeMeshJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req meshChangeRequest
+	if err := decodeMeshJSONBody(r.Body, &req, false); err != nil {
+		ep.logWarn("mesh node change rejected: invalid body",
+			logging.KeyEvent, "mesh_node_change_failed",
+			"status", http.StatusBadRequest,
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, "invalid mesh change request")
+		return
+	}
+	who := strings.TrimSpace(req.Who)
+	if who == "" {
+		writeMeshJSONError(w, http.StatusBadRequest, "who is required")
+		return
+	}
+	inst, err := ep.primaryInstance()
+	if err != nil {
+		ep.logWarn("mesh node change failed",
+			logging.KeyEvent, "mesh_node_change_failed",
+			"who", who,
+			"status", http.StatusConflict,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	var only []mesh.Given
+	if req.Only != nil {
+		only = make([]mesh.Given, 0, len(req.Only))
+		for _, g := range req.Only {
+			only = append(only, mesh.Given{Of: strings.TrimSpace(g.Of), What: strings.TrimSpace(g.What)})
+		}
+	}
+	_, err = inst.mesh.Do(mesh.Ask{
+		Do:     "change",
+		Who:    who,
+		Name:   strings.TrimSpace(req.Name),
+		Can:    strings.TrimSpace(req.Can),
+		Behind: req.Behind,
+		At:     req.At,
+		Only:   only,
+		Key:    strings.TrimSpace(req.OwnerKey),
+	})
+	if err != nil {
+		ep.logWarn("mesh node change failed",
+			logging.KeyEvent, "mesh_node_change_failed",
+			"who", who,
+			"status", http.StatusBadRequest,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ep.refreshRouteSnapshot()
+	ep.logInfo("mesh node changed",
+		logging.KeyEvent, "mesh_node_changed",
+		"who", who,
+		"name", strings.TrimSpace(req.Name),
+		"can", strings.TrimSpace(req.Can),
+	)
+	writeMeshJSONOK(w, map[string]any{"ok": true})
+}
+
+func handleMeshRevoke(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeMeshJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req meshRevokeRequest
+	if err := decodeMeshJSONBody(r.Body, &req, false); err != nil {
+		ep.logWarn("mesh revoke rejected: invalid body",
+			logging.KeyEvent, "mesh_revoke_failed",
+			"status", http.StatusBadRequest,
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, "invalid mesh revoke request")
+		return
+	}
+	who := strings.TrimSpace(req.Who)
+	if who == "" {
+		writeMeshJSONError(w, http.StatusBadRequest, "who is required")
+		return
+	}
+	inst, err := ep.primaryInstance()
+	if err != nil {
+		ep.logWarn("mesh revoke failed",
+			logging.KeyEvent, "mesh_revoke_failed",
+			"who", who,
+			"dry_run", req.DryRun,
+			"status", http.StatusConflict,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	action := "out"
+	if req.DryRun {
+		action = "with"
+	}
+	ans, err := inst.mesh.Do(mesh.Ask{
+		Do:   action,
+		Who:  who,
+		Stay: req.Stay,
+		Key:  strings.TrimSpace(req.OwnerKey),
+	})
+	if err != nil {
+		ep.logWarn("mesh revoke failed",
+			logging.KeyEvent, "mesh_revoke_failed",
+			"who", who,
+			"dry_run", req.DryRun,
+			"status", http.StatusBadRequest,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ep.refreshRouteSnapshot()
+	ep.logInfo("mesh revoke completed",
+		logging.KeyEvent, "mesh_revoked",
+		"who", who,
+		"dry_run", req.DryRun,
+		"affected_count", len(ans.With),
+	)
+	writeMeshJSONOK(w, map[string]any{
+		"ok":   true,
+		"with": ans.With,
+	})
+}
+
+func handleMeshLeave(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeMeshJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req meshLeaveRequest
+	if err := decodeMeshJSONBody(r.Body, &req, true); err != nil {
+		ep.logWarn("mesh leave rejected: invalid body",
+			logging.KeyEvent, "mesh_leave_failed",
+			"status", http.StatusBadRequest,
+		)
+		writeMeshJSONError(w, http.StatusBadRequest, "invalid mesh leave request")
+		return
+	}
+	targetID := strings.TrimSpace(req.ID)
+	if targetID == "" {
+		targetID = meshPrimaryDirName
+	}
+	if err := ep.Leave(targetID); err != nil {
+		ep.logWarn("mesh leave failed",
+			logging.KeyEvent, "mesh_leave_failed",
+			"id", targetID,
+			"status", http.StatusNotFound,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	ep.logInfo("mesh network left",
+		logging.KeyEvent, "mesh_left",
+		"id", targetID,
+	)
+	writeMeshJSONOK(w, map[string]any{
+		"ok": true,
+		"id": targetID,
+	})
+}
+
+func handleMeshNodeThings(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint, nodeName string) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeMeshJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	inst, nodeID, err := ep.findNodeInInstances(nodeName, r.URL.Query().Get("network"))
+	if err != nil {
+		ep.logWarn("mesh node things query failed: node not found",
+			logging.KeyEvent, "mesh_things_query_failed",
+			"node", nodeName,
+			"status", http.StatusNotFound,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	things, err := inst.mesh.ThingsOf(r.Context(), nodeID)
+	if err != nil {
+		ep.logWarn("mesh node things query failed",
+			logging.KeyEvent, "mesh_things_query_failed",
+			"node", nodeName,
+			"status", http.StatusBadGateway,
+			logging.KeyErr, logging.RedactURI(err.Error()),
+		)
+		writeMeshJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	ep.logInfo("mesh node things queried",
+		logging.KeyEvent, "mesh_things_queried",
+		"node", nodeName,
+		"count", len(things),
+	)
+	if things == nil {
+		writeMeshJSONOK(w, map[string]any{
+			"node":   nodeName,
+			"things": []any{},
+		})
+		return
+	}
+	writeMeshJSONOK(w, map[string]any{
+		"node":   nodeName,
+		"things": things,
+	})
+}
+
+func buildMeshGivenList(targets []string, structured []meshGivenInput) ([]mesh.Given, error) {
+	out := make([]mesh.Given, 0, len(targets)+len(structured))
+	for _, raw := range targets {
+		g, err := parseMeshShareTarget(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	for _, s := range structured {
+		of := strings.TrimSpace(s.Of)
+		what := strings.TrimSpace(s.What)
+		if of == "" || what == "" {
+			return nil, errors.New("share grant requires non-empty of and what")
+		}
+		out = append(out, mesh.Given{Of: of, What: what})
+	}
+	return out, nil
+}
+
+func parseMeshShareTarget(raw string) (mesh.Given, error) {
+	trimmed := strings.TrimSpace(raw)
+	of, rest, ok := strings.Cut(trimmed, ":")
+	if !ok || strings.TrimSpace(of) == "" || strings.TrimSpace(rest) == "" {
+		return mesh.Given{}, fmt.Errorf("invalid share target %q (expected node:port or node:*)", raw)
+	}
+	of = strings.TrimSpace(of)
+	rest = strings.TrimSpace(rest)
+	switch {
+	case rest == mesh.Anywhere:
+		return mesh.Given{Of: of, What: mesh.Anywhere}, nil
+	case strings.HasPrefix(rest, "udp:"):
+		afterUDP := strings.TrimPrefix(rest, "udp:")
+		if !strings.Contains(afterUDP, ":") {
+			return mesh.Given{Of: of, What: "udp::" + afterUDP}, nil
+		}
+		return mesh.Given{Of: of, What: rest}, nil
+	case strings.Contains(rest, ":"):
+		return mesh.Given{Of: of, What: rest}, nil
+	default:
+		return mesh.Given{Of: of, What: ":" + rest}, nil
+	}
+}
+
+func decodeMeshJSONBody(body io.Reader, dst any, allowEmpty bool) error {
+	if body == nil {
+		if allowEmpty {
+			return nil
+		}
+		return errors.New("request body is required")
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxMeshControlBodyBytes+1))
+	if err != nil {
+		return errors.New("read request body failed")
+	}
+	if len(raw) > maxMeshControlBodyBytes {
+		return errors.New("request body too large")
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		if allowEmpty {
+			return nil
+		}
+		return errors.New("request body is required")
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return errors.New("invalid JSON request body")
+	}
+	return nil
+}
+
+func writeMeshJSONOK(w http.ResponseWriter, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeMeshJSONError(w http.ResponseWriter, code int, message string) {
+	writeJSONError(w, code, logging.RedactURI(message))
+}

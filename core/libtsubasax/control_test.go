@@ -129,6 +129,28 @@ func TestInProcessControlAndRulesetContracts(t *testing.T) {
 	_, err = svc.QueryControlRoute("relative/invalid")
 	require.Error(t, err)
 
+	invokeRaw, err := svc.InvokeControlRoute("GET", "/tsubasax/tsubasa/telemetry", "")
+	require.NoError(t, err)
+	assert.Contains(t, string(invokeRaw), `"outbounds"`)
+
+	switchRaw, err := svc.InvokeControlRoute("POST", "/tsubasax/selector/switch", `{"group":"默认出口","target":"direct","prewarm":true}`)
+	require.NoError(t, err)
+	assert.Contains(t, string(switchRaw), `"switched":true`)
+
+	metricsRaw, err := svc.InvokeControlRoute("GET", "/metrics", "")
+	require.NoError(t, err)
+	assert.Contains(t, string(metricsRaw), "tsubasax_core_up 1")
+	assert.Contains(t, string(metricsRaw), `tsubasax_selector_switches_total{outcome="committed"}`)
+	_, err = svc.InvokeControlRoute("POST", "/tsubasax/nonexistent", `{"name":"test"}`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "status 404")
+	_, err = svc.InvokeControlRoute("TRACE", "/tsubasax/tsubasa/telemetry", "")
+	require.Error(t, err)
+	_, err = svc.InvokeControlRoute("POST", "//evil.example/path", `{}`)
+	require.Error(t, err)
+	_, err = svc.InvokeControlRoute("POST", "/bad\r\npath", `{}`)
+	require.Error(t, err)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))

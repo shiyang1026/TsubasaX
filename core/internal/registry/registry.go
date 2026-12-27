@@ -26,7 +26,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/anytls"
 	"github.com/sagernet/sing-box/protocol/block"
 	"github.com/sagernet/sing-box/protocol/direct"
-	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-box/protocol/mixed"
 	"github.com/sagernet/sing-box/protocol/tun"
 	"github.com/sagernet/sing-box/service/oomkiller"
@@ -43,12 +42,20 @@ const (
 	MemoryPressureCritical
 )
 
+type ControlDeps = controlapi.RouteDeps
+
 type OutboundPlugin struct {
-	Name             string
-	Register         func(r *outbound.Registry)
-	ControlRoutes    func(outbounds adapter.OutboundManager) map[string]http.Handler
-	TelemetryPath    string
-	OnMemoryPressure func(level MemoryPressureLevel)
+	Name                 string
+	Register             func(r *outbound.Registry)
+	RegisterEndpoint     func(r *endpoint.Registry)
+	RegisterDNSTransport func(r *dns.TransportRegistry)
+	ControlRoutes        func(outbounds adapter.OutboundManager) map[string]http.Handler
+	ControlRoutesWith    func(deps ControlDeps) map[string]http.Handler
+	MetricsProvider      controlapi.MetricsProvider
+	TelemetryPath        string
+	OnMemoryPressure     func(level MemoryPressureLevel)
+	EndpointTypes        []string
+	DNSTransportTypes    []string
 }
 
 type Options struct {
@@ -92,13 +99,7 @@ func RegisterPlugin(plugin OutboundPlugin) error {
 			return fmt.Errorf("outbound plugin %q already registered", name)
 		}
 	}
-	registeredPlugins = append(registeredPlugins, OutboundPlugin{
-		Name:             name,
-		Register:         plugin.Register,
-		ControlRoutes:    plugin.ControlRoutes,
-		TelemetryPath:    strings.TrimSpace(plugin.TelemetryPath),
-		OnMemoryPressure: plugin.OnMemoryPressure,
-	})
+	registeredPlugins = append(registeredPlugins, cloneOutboundPlugin(plugin, name))
 	return nil
 }
 
@@ -152,15 +153,25 @@ func mergePlugins(extra []OutboundPlugin) ([]OutboundPlugin, error) {
 			return nil, fmt.Errorf("duplicate outbound plugin %q", name)
 		}
 		seen[name] = struct{}{}
-		merged = append(merged, OutboundPlugin{
-			Name:             name,
-			Register:         p.Register,
-			ControlRoutes:    p.ControlRoutes,
-			TelemetryPath:    strings.TrimSpace(p.TelemetryPath),
-			OnMemoryPressure: p.OnMemoryPressure,
-		})
+		merged = append(merged, cloneOutboundPlugin(p, name))
 	}
 	return merged, nil
+}
+
+func cloneOutboundPlugin(p OutboundPlugin, name string) OutboundPlugin {
+	return OutboundPlugin{
+		Name:                 name,
+		Register:             p.Register,
+		RegisterEndpoint:     p.RegisterEndpoint,
+		RegisterDNSTransport: p.RegisterDNSTransport,
+		ControlRoutes:        p.ControlRoutes,
+		ControlRoutesWith:    p.ControlRoutesWith,
+		MetricsProvider:      p.MetricsProvider,
+		TelemetryPath:        strings.TrimSpace(p.TelemetryPath),
+		OnMemoryPressure:     p.OnMemoryPressure,
+		EndpointTypes:        slices.Clone(p.EndpointTypes),
+		DNSTransportTypes:    slices.Clone(p.DNSTransportTypes),
+	}
 }
 
 func Context(ctx context.Context, opts Options) (context.Context, error) {
@@ -174,9 +185,17 @@ func Context(ctx context.Context, opts Options) (context.Context, error) {
 	}
 
 	providers := make([]controlapi.RouteProvider, 0, len(plugins)+len(opts.ExtraControlRoutes))
+	depProviders := make([]controlapi.RouteProviderWithDeps, 0, len(plugins))
+	metricsProviders := make([]controlapi.MetricsProvider, 0, len(plugins))
 	for _, plugin := range plugins {
 		if plugin.ControlRoutes != nil {
 			providers = append(providers, plugin.ControlRoutes)
+		}
+		if plugin.ControlRoutesWith != nil {
+			depProviders = append(depProviders, plugin.ControlRoutesWith)
+		}
+		if plugin.MetricsProvider != nil {
+			metricsProviders = append(metricsProviders, plugin.MetricsProvider)
 		}
 	}
 	for _, provider := range opts.ExtraControlRoutes {
@@ -185,13 +204,15 @@ func Context(ctx context.Context, opts Options) (context.Context, error) {
 		}
 	}
 	ctx = controlapi.WithRouteProviders(ctx, providers)
+	ctx = controlapi.WithRouteProvidersWithDeps(ctx, depProviders)
+	ctx = controlapi.WithMetricsProviders(ctx, metricsProviders)
 
 	return box.Context(
 		ctx,
 		InboundRegistry(),
 		OutboundRegistry(plugins...),
-		EndpointRegistry(),
-		wrapDNSTransportRegistry(DNSTransportRegistry(opts.LocalDNSTransport), opts.DNSObserver),
+		EndpointRegistry(plugins...),
+		wrapDNSTransportRegistry(DNSTransportRegistry(opts.LocalDNSTransport, plugins...), opts.DNSObserver),
 		ServiceRegistry(),
 		CertificateProviderRegistry(),
 	), nil
@@ -209,7 +230,7 @@ func OutboundRegistry(plugins ...OutboundPlugin) *outbound.Registry {
 	direct.RegisterOutbound(r)
 	block.RegisterOutbound(r)
 	anytls.RegisterOutbound(r)
-	group.RegisterSelector(r)
+	tsubasaxgroup.RegisterSelector(r)
 	tsubasaxgroup.RegisterURLTest(r)
 	tsubasaxgroup.RegisterFallback(r)
 	tsubasaxgroup.RegisterLoadBalance(r)
@@ -221,13 +242,18 @@ func OutboundRegistry(plugins ...OutboundPlugin) *outbound.Registry {
 	return r
 }
 
-func EndpointRegistry() *endpoint.Registry {
+func EndpointRegistry(plugins ...OutboundPlugin) *endpoint.Registry {
 	r := endpoint.NewRegistry()
 	registerWireGuardEndpoint(r)
+	for _, plugin := range plugins {
+		if plugin.RegisterEndpoint != nil {
+			plugin.RegisterEndpoint(r)
+		}
+	}
 	return r
 }
 
-func DNSTransportRegistry(localOverride dns.TransportConstructorFunc[option.LocalDNSServerOptions]) *dns.TransportRegistry {
+func DNSTransportRegistry(localOverride dns.TransportConstructorFunc[option.LocalDNSServerOptions], plugins ...OutboundPlugin) *dns.TransportRegistry {
 	r := dns.NewTransportRegistry()
 	transport.RegisterTCP(r)
 	transport.RegisterUDP(r)
@@ -241,6 +267,11 @@ func DNSTransportRegistry(localOverride dns.TransportConstructorFunc[option.Loca
 	}
 	fakeip.RegisterTransport(r)
 	registerQUICDNSTransports(r)
+	for _, plugin := range plugins {
+		if plugin.RegisterDNSTransport != nil {
+			plugin.RegisterDNSTransport(r)
+		}
+	}
 	return r
 }
 
@@ -308,13 +339,26 @@ func InspectCapabilities(extraPlugins ...OutboundPlugin) Capabilities {
 
 	base := RegisteredPlugins()
 	pluginNames := make([]string, 0, len(base)+len(extraPlugins))
-	for _, p := range base {
-		pluginNames = append(pluginNames, p.Name)
-	}
-	for _, p := range extraPlugins {
+	appendPluginMeta := func(p OutboundPlugin) {
 		if name := strings.TrimSpace(p.Name); name != "" && !slices.Contains(pluginNames, name) {
 			pluginNames = append(pluginNames, name)
 		}
+		for _, ep := range p.EndpointTypes {
+			if ep = strings.TrimSpace(ep); ep != "" && !slices.Contains(endpoints, ep) {
+				endpoints = append(endpoints, ep)
+			}
+		}
+		for _, dt := range p.DNSTransportTypes {
+			if dt = strings.TrimSpace(dt); dt != "" && !slices.Contains(dnsTransports, dt) {
+				dnsTransports = append(dnsTransports, dt)
+			}
+		}
+	}
+	for _, p := range base {
+		appendPluginMeta(p)
+	}
+	for _, p := range extraPlugins {
+		appendPluginMeta(p)
 	}
 
 	return Capabilities{

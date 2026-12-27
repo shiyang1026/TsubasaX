@@ -72,6 +72,20 @@ func (s *BoxService) QueryControlRoute(pathAndQuery string) ([]byte, error) {
 	return instance.QueryControlRoute(pathAndQuery)
 }
 
+func (s *BoxService) InvokeControlRoute(method, pathAndQuery, bodyJSON string) ([]byte, error) {
+	s.mu.Lock()
+	instance := s.instance
+	s.mu.Unlock()
+	if instance == nil {
+		return nil, errors.New("service not initialized")
+	}
+	var body []byte
+	if bodyJSON != "" {
+		body = []byte(bodyJSON)
+	}
+	return instance.InvokeControlRoute(method, pathAndQuery, body)
+}
+
 func (s *BoxService) SetOutboundMode(mode string) error {
 	s.mu.Lock()
 	instance := s.instance

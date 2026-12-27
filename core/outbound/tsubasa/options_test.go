@@ -74,7 +74,7 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 			}`,
 		},
 		{
-			name:              "look quic over udp",
+			name:              "look quic over udp with hello browser",
 			plaintextPassword: true,
 			config: `{
 				"outbounds": [{
@@ -83,9 +83,24 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 					"server": "198.51.100.10:443",
 					"password": "test-password",
 					"look": "quic",
+					"hello": "browser",
 					"sni": "www.example.com"
 				}],
 				"route": {"final": "ts-look-quic"}
+			}`,
+		},
+		{
+			name: "obfs enabled with empty auto obfs_prefix",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-obfs-auto",
+					"server": "198.51.100.10:15300",
+					"psk": "` + pskHex + `",
+					"obfs": true,
+					"obfs_prefix": ""
+				}],
+				"route": {"final": "ts-obfs-auto"}
 			}`,
 		},
 		{
@@ -253,6 +268,10 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 		{
 			name:   "invalid obfs prefix",
 			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:15300","password":"pw","obfs_prefix":"http"}],"route":{"final":"bad"}}`,
+		},
+		{
+			name:   "invalid hello value",
+			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","psk":"` + pskHex + `","look":"quic","sni":"www.example.com","hello":"safari"}],"route":{"final":"bad"}}`,
 		},
 		{
 			name:   "negative mtu",

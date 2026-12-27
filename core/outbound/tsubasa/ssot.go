@@ -57,10 +57,7 @@ func ValidateNode(node Node) (Node, error) {
 	obfsPrefix := strings.ToLower(strings.TrimSpace(node.ObfsPrefix))
 	if obfs {
 		switch obfsPrefix {
-		case "", "tls":
-			obfsPrefix = "tls"
-		case "none":
-			obfsPrefix = "none"
+		case "", "none", "tls":
 		default:
 			return Node{}, fmt.Errorf("unsupported obfs_prefix %q", node.ObfsPrefix)
 		}
@@ -79,8 +76,15 @@ func ValidateNode(node Node) (Node, error) {
 
 	sni := strings.TrimSpace(node.SNI)
 	look := strings.ToLower(strings.TrimSpace(node.Look))
+	hello := strings.ToLower(strings.TrimSpace(node.Hello))
+	switch hello {
+	case "", "browser":
+	default:
+		return Node{}, fmt.Errorf("unsupported hello %q", node.Hello)
+	}
 	switch look {
 	case "":
+		hello = ""
 	case "quic", "tls":
 		allowed := map[string][]string{
 			"quic": {TransportUDP, TransportAuto, TransportFakeTCPAuto},
@@ -102,6 +106,15 @@ func ValidateNode(node Node) (Node, error) {
 		return Node{}, fmt.Errorf("unsupported look %q", node.Look)
 	}
 
+	var normalizedIP string
+	if node.IP != "" {
+		canonicalIP, _, _, ipErr := parseNodeIP(node.IP)
+		if ipErr != nil {
+			return Node{}, fmt.Errorf("invalid ip: %w", ipErr)
+		}
+		normalizedIP = canonicalIP
+	}
+
 	name := strings.TrimSpace(node.Name)
 	if name == "" {
 		name = normalizedServer
@@ -117,8 +130,10 @@ func ValidateNode(node Node) (Node, error) {
 		SNI:        sni,
 		Pin:        normalizedPin,
 		Look:       look,
+		Hello:      hello,
 		Also:       normalizedAlso,
 		Via:        node.Via,
+		IP:         normalizedIP,
 	}, nil
 }
 

@@ -4,8 +4,10 @@ import (
 	"encoding/hex"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -122,5 +124,121 @@ func TestResolveOptionsWiresV312RelayCapabilities(t *testing.T) {
 			}
 		}
 		assert.True(t, sawAlsoClamp, "expected clampWarning for also in low-memory mode")
+	})
+
+	t.Run("wires hello=browser to TwoKeys, shares Hellos, preserves auto obfs_prefix, and aligns desktop idle timeout", func(t *testing.T) {
+		lowMemoryTestOverride.Store(-1)
+		defer lowMemoryTestOverride.Store(0)
+
+		rcBrowser, _, err := resolveOptions(Options{
+			Server: "198.51.100.10:443",
+			PSK:    pskHex,
+			Look:   "quic",
+			SNI:    "www.example.com",
+			Hello:  "browser",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, defaultIdleTimeout, rcBrowser.idleTimeout)
+		assert.Equal(t, 24*time.Hour, rcBrowser.idleTimeout)
+
+		cfgBrowser := rcBrowser.buildRelayConfig(pskBytes, rcBrowser.relayTransport(), nil)
+		assert.True(t, cfgBrowser.TwoKeys)
+		assert.Same(t, sharedRelayHellos, cfgBrowser.Hellos)
+
+		obfsOn := true
+		rcAutoObfs, _, err := resolveOptions(Options{
+			Server:      "198.51.100.11:15300",
+			PSK:         pskHex,
+			Obfs:        &obfsOn,
+			ObfsPrefix:  "",
+			IdleTimeout: badoption.Duration(90 * time.Second),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 90*time.Second, rcAutoObfs.idleTimeout)
+
+		cfgAutoObfs := rcAutoObfs.buildRelayConfig(pskBytes, rcAutoObfs.relayTransport(), nil)
+		assert.True(t, cfgAutoObfs.Obfs)
+		assert.Empty(t, cfgAutoObfs.ObfsPrefix)
+		assert.False(t, cfgAutoObfs.TwoKeys)
+		assert.Same(t, sharedRelayHellos, cfgAutoObfs.Hellos)
+	})
+
+	t.Run("wires ip, no_tail_repair, and autotune with Measure linkage and low-memory clamps", func(t *testing.T) {
+		lowMemoryTestOverride.Store(-1)
+		defer lowMemoryTestOverride.Store(0)
+
+		obfsOn := true
+		noTailRepair := true
+		rc, warnings, err := resolveOptions(Options{
+			Server:       "198.51.100.12:15300",
+			PSK:          pskHex,
+			Obfs:         &obfsOn,
+			IP:           "10.9.0.5/24,fd09::5/64",
+			NoTailRepair: &noTailRepair,
+			Autotune:     badoption.Duration(30 * time.Minute),
+		})
+		require.NoError(t, err)
+		assert.Empty(t, warnings)
+		assert.Equal(t, "10.9.0.5/24,fd09::5/64", rc.ip)
+		assert.Equal(t, netip.MustParseAddr("10.9.0.5"), rc.tunAddr)
+		assert.Equal(t, netip.MustParseAddr("fd09::5"), rc.tunAddr6)
+		assert.True(t, rc.noTailRepair)
+		assert.Equal(t, 30*time.Minute, rc.autotune)
+
+		cfg := rc.buildRelayConfig(pskBytes, rc.relayTransport(), nil)
+		assert.True(t, cfg.NoTailRepair)
+		assert.Equal(t, 30*time.Minute, cfg.Autotune)
+		assert.True(t, cfg.Measure, "autotune > 0 must enable relay Measure")
+
+		// Explicit TunAddr/TunAddr6 override values extracted from IP.
+		rcOverride, _, err := resolveOptions(Options{
+			Server:   "198.51.100.12:15300",
+			PSK:      pskHex,
+			IP:       "10.9.0.5/24,fd09::5/64",
+			TunAddr:  "10.9.0.9",
+			TunAddr6: "fd09::9",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, netip.MustParseAddr("10.9.0.9"), rcOverride.tunAddr)
+		assert.Equal(t, netip.MustParseAddr("fd09::9"), rcOverride.tunAddr6)
+
+		// Autotune is disabled with clamp warning when obfs is off or look is active.
+		rcNoObfs, noObfsWarnings, err := resolveOptions(Options{
+			Server:   "198.51.100.12:443",
+			PSK:      pskHex,
+			Look:     "quic",
+			SNI:      "www.example.com",
+			Autotune: badoption.Duration(10 * time.Minute),
+		})
+		require.NoError(t, err)
+		assert.Zero(t, rcNoObfs.autotune)
+		require.NotEmpty(t, noObfsWarnings)
+		assert.Equal(t, "autotune", noObfsWarnings[0].Field)
+		assert.Equal(t, "0s", noObfsWarnings[0].Applied)
+
+		// Low-memory mode clamps aggressive autotune intervals to >= 5m.
+		lowMemoryTestOverride.Store(1)
+		rcLowMem, lowMemWarnings, err := resolveOptions(Options{
+			Server:   "198.51.100.12:15300",
+			PSK:      pskHex,
+			Obfs:     &obfsOn,
+			Autotune: badoption.Duration(30 * time.Second),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, lowMemMinAutotune, rcLowMem.autotune)
+		var sawAutotuneClamp bool
+		for _, w := range lowMemWarnings {
+			if w.Field == "autotune" {
+				sawAutotuneClamp = true
+				assert.Equal(t, lowMemMinAutotune.String(), w.Applied)
+			}
+		}
+		assert.True(t, sawAutotuneClamp, "expected clampWarning for autotune in low-memory mode")
+
+		// Invalid IP and negative autotune are rejected.
+		_, _, err = resolveOptions(Options{Server: "198.51.100.12:15300", PSK: pskHex, IP: "10.9.0.5/24 "})
+		require.Error(t, err)
+		_, _, err = resolveOptions(Options{Server: "198.51.100.12:15300", PSK: pskHex, Autotune: badoption.Duration(-time.Second)})
+		require.Error(t, err)
 	})
 }

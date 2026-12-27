@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"runtime"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ import (
 	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
 	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 	"github.com/shiyang1026/TsubasaX/core/internal/registry"
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
 
 const (
@@ -180,7 +183,7 @@ func (i *Instance) SelectOutbound(groupTag, outboundTag string) error {
 	if !loaded {
 		return fmt.Errorf("outbound group %q not found", groupTag)
 	}
-	selector, ok := ob.(*sgroup.Selector)
+	selector, ok := ob.(tsubasaxgroup.Selectable)
 	if !ok {
 		return fmt.Errorf("outbound %q is not a selector group", groupTag)
 	}
@@ -201,17 +204,33 @@ func (i *Instance) StatusSnapshot() (StatusSnapshot, error) {
 	}
 	defer release()
 
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	// Use lock-free runtime/metrics instead of STW runtime.ReadMemStats on the polling path.
+	memSamples := [4]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	metrics.Read(memSamples[:])
+	sampleUint64 := func(s metrics.Sample) uint64 {
+		if s.Value.Kind() == metrics.KindUint64 {
+			return s.Value.Uint64()
+		}
+		return 0
+	}
+	heapObjects := sampleUint64(memSamples[0])
+	heapUnused := sampleUint64(memSamples[1])
+	heapFree := sampleUint64(memSamples[2])
+	heapReleased := sampleUint64(memSamples[3])
 
 	snap := StatusSnapshot{
 		Memory: StatusMemory{
 			ProcessFootprint: memory.Total(),
 			AvailableMemory:  memory.Available(),
-			HeapAlloc:        ms.HeapAlloc,
-			HeapInuse:        ms.HeapInuse,
-			HeapIdle:         ms.HeapIdle,
-			HeapReleased:     ms.HeapReleased,
+			HeapAlloc:        heapObjects,
+			HeapInuse:        heapObjects + heapUnused,
+			HeapIdle:         heapFree + heapReleased,
+			HeapReleased:     heapReleased,
 			NumGoroutine:     runtime.NumGoroutine(),
 		},
 	}
@@ -226,7 +245,7 @@ func (i *Instance) StatusSnapshot() (StatusSnapshot, error) {
 	if defTag := defaultOutboundRealTag(b.Outbound()); defTag != "" {
 		snap.SelectedDefault = defTag
 	}
-	if plugins := i.collectPluginTelemetry(snap.SelectedDefault); len(plugins) > 0 {
+	if plugins := i.collectPluginTelemetry(runCtx, snap.SelectedDefault); len(plugins) > 0 {
 		snap.Plugins = plugins
 	}
 	if i.trafficHistory != nil {
@@ -270,7 +289,7 @@ func normalizeLogicalOutboundTag(mgr adapter.OutboundManager, tag string) string
 	return tag
 }
 
-func (i *Instance) collectPluginTelemetry(selectedTag string) map[string]json.RawMessage {
+func (i *Instance) collectPluginTelemetry(ctx context.Context, selectedTag string) map[string]json.RawMessage {
 	plugins := i.activePlugins()
 	var result map[string]json.RawMessage
 	for _, p := range plugins {
@@ -280,10 +299,10 @@ func (i *Instance) collectPluginTelemetry(selectedTag string) map[string]json.Ra
 		var raw []byte
 		var err error
 		if selectedTag != "" {
-			raw, err = i.queryControlRoute(p.TelemetryPath + "?tag=" + url.QueryEscape(selectedTag))
+			raw, err = i.invokeControlRoute(ctx, http.MethodGet, p.TelemetryPath+"?tag="+url.QueryEscape(selectedTag), nil)
 		}
 		if err != nil || len(raw) == 0 {
-			raw, err = i.queryControlRoute(p.TelemetryPath)
+			raw, err = i.invokeControlRoute(ctx, http.MethodGet, p.TelemetryPath, nil)
 		}
 		if trimmed := bytes.TrimSpace(raw); err == nil && len(trimmed) > 0 && json.Valid(trimmed) {
 			if result == nil {
@@ -447,33 +466,87 @@ func (i *Instance) CloseAllConnections() error {
 }
 
 func (i *Instance) QueryControlRoute(pathAndQuery string) ([]byte, error) {
-	_, _, release, err := i.activeContextAndBox()
+	return i.InvokeControlRoute(http.MethodGet, pathAndQuery, nil)
+}
+
+func (i *Instance) InvokeControlRoute(method, pathAndQuery string, body []byte) ([]byte, error) {
+	runCtx, _, release, err := i.activeContextAndBox()
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	return i.queryControlRoute(pathAndQuery)
+	return i.invokeControlRoute(runCtx, method, pathAndQuery, body)
 }
 
-func (i *Instance) queryControlRoute(pathAndQuery string) ([]byte, error) {
+func (i *Instance) invokeControlRoute(ctx context.Context, method, pathAndQuery string, body []byte) ([]byte, error) {
 	handler := i.ControlAPIHandler()
 	if handler == nil {
 		return nil, errors.New("control api handler not available")
 	}
-	target := strings.TrimSpace(pathAndQuery)
-	if !strings.HasPrefix(target, "/") {
-		return nil, fmt.Errorf("control route path must start with '/': %q", pathAndQuery)
+	normalizedMethod := strings.ToUpper(strings.TrimSpace(method))
+	switch normalizedMethod {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return nil, fmt.Errorf("unsupported control route method %q", method)
 	}
-	req := httptest.NewRequest(http.MethodGet, target, nil)
+	target := strings.TrimSpace(pathAndQuery)
+	if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") || strings.ContainsAny(target, "\r\n") {
+		return nil, fmt.Errorf("control route path must start with '/': %q", logging.RedactURI(pathAndQuery))
+	}
+	var bodyReader io.Reader
+	if len(body) > 0 {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, normalizedMethod, "http://control.local"+target, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("build control route request %s %q: %s", normalizedMethod, logging.RedactURI(target), logging.RedactURI(err.Error()))
+	}
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if secret := i.ControlAPISecret(); secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		return nil, fmt.Errorf("control route %q failed with status %d", target, rec.Code)
+	if rec.Code < http.StatusOK || rec.Code >= http.StatusMultipleChoices {
+		redactedTarget := logging.RedactURI(target)
+		if detail := extractControlRouteErrorDetail(rec.Body.Bytes()); detail != "" {
+			return nil, fmt.Errorf("control route %s %q failed with status %d: %s", normalizedMethod, redactedTarget, rec.Code, detail)
+		}
+		return nil, fmt.Errorf("control route %s %q failed with status %d", normalizedMethod, redactedTarget, rec.Code)
 	}
 	return rec.Body.Bytes(), nil
+}
+
+func extractControlRouteErrorDetail(body []byte) string {
+	const maxDetailLen = 256
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var payload struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err == nil {
+		msg := strings.TrimSpace(payload.Error)
+		if msg == "" {
+			msg = strings.TrimSpace(payload.Message)
+		}
+		if msg != "" {
+			detail := logging.RedactURI(msg)
+			if len(detail) > maxDetailLen {
+				return detail[:maxDetailLen]
+			}
+			return detail
+		}
+	}
+	detail := logging.RedactURI(string(trimmed))
+	if len(detail) > maxDetailLen {
+		return detail[:maxDetailLen]
+	}
+	return detail
 }
 
 func (i *Instance) URLTestOutbound(tag, testURL string, timeout time.Duration) (uint16, error) {

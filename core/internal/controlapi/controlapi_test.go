@@ -3,10 +3,13 @@ package controlapi_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -15,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
+	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
 func TestBuildExtensionMuxValidatesRoutes(t *testing.T) {
@@ -61,6 +65,25 @@ func TestBuildExtensionMuxValidatesRoutes(t *testing.T) {
 			return map[string]http.Handler{"/tsubasax/test/dup": okHandler}
 		}
 		_, err := controlapi.BuildExtensionMux(nil, []controlapi.RouteProvider{provider, provider})
+		require.Error(t, err)
+	})
+
+	t.Run("registers RouteProviderWithDeps and rejects duplicate across legacy and deps", func(t *testing.T) {
+		depProvider := func(controlapi.RouteDeps) map[string]http.Handler {
+			return map[string]http.Handler{"/tsubasax/mesh/": okHandler}
+		}
+		mux, err := controlapi.BuildExtensionMuxWithDeps(controlapi.RouteDeps{}, nil, []controlapi.RouteProviderWithDeps{depProvider})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/tsubasax/mesh/status", nil)
+		mux.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		legacyDup := func(adapter.OutboundManager) map[string]http.Handler {
+			return map[string]http.Handler{"/tsubasax/mesh/": okHandler}
+		}
+		_, err = controlapi.BuildExtensionMuxWithDeps(controlapi.RouteDeps{}, []controlapi.RouteProvider{legacyDup}, []controlapi.RouteProviderWithDeps{depProvider})
 		require.Error(t, err)
 	})
 }
@@ -315,4 +338,122 @@ func TestGroupsHandlerFiltersInternalNodeFallbackWrapper(t *testing.T) {
 	assert.Equal(t, "edge-auto", resp.Groups[0].Now)
 	assert.Equal(t, "默认出口", resp.Groups[1].Tag)
 	assert.Equal(t, "edge-auto", resp.Groups[1].Now)
+}
+
+type stubMBBSelector struct {
+	stubGroupOutbound
+	switchFn func(ctx context.Context, tag string, prewarm, force bool) (tsubasaxgroup.SwitchResult, error)
+}
+
+func (s *stubMBBSelector) SelectOutbound(tag string) bool {
+	res, err := s.SelectOutboundWithPrewarm(context.Background(), tag, false, true)
+	return err == nil && res.Switched
+}
+
+func (s *stubMBBSelector) SelectOutboundWithPrewarm(ctx context.Context, tag string, prewarm, force bool) (tsubasaxgroup.SwitchResult, error) {
+	return s.switchFn(ctx, tag, prewarm, force)
+}
+
+func (s *stubMBBSelector) RaceStartup(context.Context) (string, error) { return "", nil }
+
+func TestSelectorSwitchHandlerContracts(t *testing.T) {
+	sel := &stubMBBSelector{
+		switchFn: func(_ context.Context, tag string, prewarm, force bool) (tsubasaxgroup.SwitchResult, error) {
+			if tag == "missing" {
+				return tsubasaxgroup.SwitchResult{}, errors.New("outbound not found")
+			}
+			if tag == "dead" && prewarm && !force {
+				return tsubasaxgroup.SwitchResult{
+					Group:    "默认出口",
+					Previous: "a",
+					Target:   "dead",
+					Switched: false,
+					Reason:   "handshake timeout",
+				}, nil
+			}
+			return tsubasaxgroup.SwitchResult{
+				Group:     "默认出口",
+				Previous:  "a",
+				Target:    tag,
+				Switched:  true,
+				Prewarmed: prewarm && !force,
+				Forced:    force,
+			}, nil
+		},
+	}
+	sel.obType = "selector"
+	sel.tag = "默认出口"
+	sel.all = []string{"a", "b"}
+	mgr := &stubOutboundManager{
+		list: []adapter.Outbound{sel},
+		byID: map[string]adapter.Outbound{"默认出口": sel},
+	}
+	h := controlapi.SelectorSwitchHandler(mgr)
+
+	// 1. Prewarm failure returns 200 with switched=false and reason.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/tsubasax/selector/switch", strings.NewReader(`{"group":"默认出口","target":"dead"}`))
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var failRes tsubasaxgroup.SwitchResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &failRes))
+	assert.False(t, failRes.Switched)
+	assert.Equal(t, "a", failRes.Previous)
+	assert.Equal(t, "handshake timeout", failRes.Reason)
+
+	// 2. Force=true commits switch.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/tsubasax/selector/switch", strings.NewReader(`{"group":"默认出口","target":"dead","force":true}`))
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var forceRes tsubasaxgroup.SwitchResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &forceRes))
+	assert.True(t, forceRes.Switched)
+	assert.True(t, forceRes.Forced)
+
+	// 3. Unknown group returns 404; non-POST returns 405.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/tsubasax/selector/switch", strings.NewReader(`{"group":"nope","target":"b"}`))
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/tsubasax/selector/switch", nil)
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+}
+
+func TestPrometheusMetricsHandlerFormatAuthAndPluginInjection(t *testing.T) {
+	pluginProvider := func(w io.Writer, _ controlapi.RouteDeps) {
+		_, _ = fmt.Fprintln(w, "# HELP tsubasax_plugin_custom Custom plugin gauge.")
+		_, _ = fmt.Fprintln(w, "# TYPE tsubasax_plugin_custom gauge")
+		_, _ = fmt.Fprintln(w, "tsubasax_plugin_custom 42")
+	}
+
+	rawHandler := controlapi.MetricsHandler(context.Background(), controlapi.RouteDeps{}, []controlapi.MetricsProvider{pluginProvider})
+	authed := controlapi.AuthMiddleware("metrics-secret")(rawHandler)
+
+	// Unauthenticated request must be rejected.
+	recUnauth := httptest.NewRecorder()
+	authed.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, controlapi.MetricsRoutePath, nil))
+	assert.Equal(t, http.StatusUnauthorized, recUnauth.Code)
+
+	// Authenticated request returns Prometheus 0.0.4 text with core and plugin metrics.
+	recOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodGet, controlapi.MetricsRoutePath, nil)
+	reqOK.Header.Set("Authorization", "Bearer metrics-secret")
+	authed.ServeHTTP(recOK, reqOK)
+	require.Equal(t, http.StatusOK, recOK.Code)
+	assert.Equal(t, "text/plain; version=0.0.4; charset=utf-8", recOK.Header().Get("Content-Type"))
+
+	body := recOK.Body.String()
+	assert.Contains(t, body, "tsubasax_core_up 1")
+	assert.Contains(t, body, "tsubasax_active_connections ")
+	assert.Contains(t, body, `tsubasax_traffic_bytes_total{direction="up"} `)
+	assert.Contains(t, body, `tsubasax_traffic_bytes_total{direction="down"} `)
+	assert.Contains(t, body, "tsubasax_go_mem_alloc_bytes ")
+	assert.Contains(t, body, `tsubasax_selector_switches_total{outcome="committed"} `)
+	assert.Contains(t, body, "tsubasax_plugin_custom 42")
+
+	assert.Equal(t, `a\"b\\c\nd`, controlapi.EscapePrometheusLabel("a\"b\\c\nd"))
 }
