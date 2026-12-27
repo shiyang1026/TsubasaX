@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -14,8 +14,11 @@ use uuid::Uuid;
 
 use crate::control_api::{
     ActiveConnection, CloseConnectionsByRuleRequest, ControlApiClient, CustomRulesetSourceInput,
-    DnsDecisionsSnapshot, GroupInfo, OutboundTelemetry, RuleTryResult, RulesetSyncPayload,
-    RulesetUpdateOutcome, RulesetsSnapshot, SubscriptionFetchOutcome, TrafficTick,
+    DnsDecisionsSnapshot, GroupInfo, MeshChangeRequest, MeshCreateRequest, MeshInviteRequest,
+    MeshJoinRequest, MeshLeaveRequest, MeshRemoteServerSummary, MeshRemoteStatusResponse,
+    MeshRemoteSwitchRequest, MeshRevokeRequest, MeshServiceThing, MeshShareRequest,
+    MeshStatusResponse, OutboundTelemetry, RuleTryResult, RulesetSyncPayload, RulesetUpdateOutcome,
+    RulesetsSnapshot, SelectorSwitchRequest, SubscriptionFetchOutcome, TrafficTick,
     fetch_subscription,
 };
 use crate::core_ssot::{
@@ -23,14 +26,15 @@ use crate::core_ssot::{
     build_delay_probe_json_prefer_ssot_async, build_profile_json_prefer_ssot,
 };
 use crate::diagnostics::{
-    LogEntry, LogLevel, LogRingBuffer, enforce_log_retention, export_redacted_bundle,
+    LogEntry, LogLevel, LogRingBuffer, enforce_log_retention, export_redacted_bundle, redact_text,
 };
 use crate::ipc_bridge::{
     UI_CLIENT_NAME, UI_CLIENT_VERSION, UiConnectionState, format_status_summary,
 };
 use crate::model::{
-    AppConfig, AppSettings, CustomGroupConfig, CustomRuleSetConfig, GROUP_DEFAULT,
-    SubscriptionSource, SubscriptionUserInfo, TsubasaNode, UiInboundMode, UiOutboundMode, UserRule,
+    AppConfig, AppSettings, CustomGroupConfig, CustomRuleSetConfig, GROUP_DEFAULT, LanDeviceKey,
+    Language, MeshExitConfig, SubscriptionSource, SubscriptionUserInfo, TsubasaNode, UiInboundMode,
+    UiOutboundMode, UserRule,
 };
 use crate::presentation::{
     LastSessionSummary, LinkHealthEvaluator, LinkHealthStatus, SUB_OUTBOUND_SUFFIX_ANYTLS,
@@ -48,6 +52,25 @@ use crate::storage::{
 use crate::updater::{
     UpdateCheckOutcome, UpdateReleaseInfo, check_for_updates, download_and_extract_update,
 };
+use crate::windivert::{WinDivertStatus, config_uses_faketcp, detect_windivert_status};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingForceSwitch {
+    pub group: String,
+    pub target: String,
+    pub previous: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MeshRemoteNodeSnapshot {
+    pub status: Option<MeshRemoteStatusResponse>,
+    pub server_summary: Option<MeshRemoteServerSummary>,
+    pub groups: Vec<GroupInfo>,
+    pub active_connections: usize,
+    pub forbidden: bool,
+    pub error: Option<String>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub enum UpdateUiState {
@@ -108,6 +131,11 @@ pub struct RuntimeSnapshot {
     pub rule_try_result: Option<Result<RuleTryResult, String>>,
     pub update_state: UpdateUiState,
     pub connections: Vec<ActiveConnection>,
+    pub connection_prev_bytes: HashMap<String, (u64, u64)>,
+    pub connection_poll_elapsed_ms: u64,
+    pub control_api_metrics_url: Option<String>,
+    pub windivert_status: WinDivertStatus,
+    pub pending_force_switch: Option<PendingForceSwitch>,
     pub logs: Vec<LogEntry>,
     pub log_dir_bytes: u64,
     pub ruleset_dir_bytes: u64,
@@ -115,6 +143,13 @@ pub struct RuntimeSnapshot {
     pub last_session: Option<LastSessionSummary>,
     pub link_health: LinkHealthStatus,
     pub display_loss_rate: f64,
+    pub mesh_status: MeshStatusResponse,
+    pub mesh_things: BTreeMap<String, Vec<MeshServiceThing>>,
+    pub mesh_things_loading: Option<String>,
+    pub mesh_remote: BTreeMap<String, MeshRemoteNodeSnapshot>,
+    pub mesh_remote_loading: Option<String>,
+    pub mesh_last_owner_key: Option<(String, String)>,
+    pub mesh_last_generated_line: Option<(String, String)>,
     pub revision: u64,
 }
 
@@ -149,6 +184,11 @@ impl RuntimeSnapshot {
             rule_try_result: None,
             update_state: UpdateUiState::Idle,
             connections: Vec::new(),
+            connection_prev_bytes: HashMap::new(),
+            connection_poll_elapsed_ms: 0,
+            control_api_metrics_url: None,
+            windivert_status: WinDivertStatus::default(),
+            pending_force_switch: None,
             logs: Vec::new(),
             log_dir_bytes: 0,
             ruleset_dir_bytes: 0,
@@ -156,6 +196,13 @@ impl RuntimeSnapshot {
             last_session: None,
             link_health: LinkHealthStatus::Healthy,
             display_loss_rate: 0.0,
+            mesh_status: MeshStatusResponse::default(),
+            mesh_things: BTreeMap::new(),
+            mesh_things_loading: None,
+            mesh_remote: BTreeMap::new(),
+            mesh_remote_loading: None,
+            mesh_last_owner_key: None,
+            mesh_last_generated_line: None,
             revision: 0,
         }
     }
@@ -242,6 +289,11 @@ pub enum UiCommand {
         group: String,
         member: String,
     },
+    SelectGroupMemberForce {
+        group: String,
+        member: String,
+    },
+    DismissPendingForceSwitch,
     AddSubscription {
         source: SubscriptionSource,
         refresh_now: bool,
@@ -302,6 +354,10 @@ pub enum UiCommand {
     ProbeSingleService(String),
     UpdateRulesets(Option<String>),
     DisconnectConnection(String),
+    DisconnectConnectionsBatch {
+        process_name: String,
+        ids: Vec<String>,
+    },
     DisconnectAllConnections,
     RepairNetwork,
     InstallHelperService {
@@ -310,6 +366,75 @@ pub enum UiCommand {
     UninstallHelperService,
     ClearLogs,
     ExportDiagnostics(PathBuf),
+    RefreshMeshStatus,
+    SetMeshConfig {
+        enabled: Option<bool>,
+        enable_dht: Option<bool>,
+        expose_local_ports: Option<bool>,
+        transport: Option<String>,
+    },
+    SetMeshAllowRemoteManage(bool),
+    MeshFetchRemoteState {
+        node_name: String,
+        network: Option<String>,
+    },
+    MeshRemoteSwitchOutbound {
+        node_name: String,
+        network: Option<String>,
+        group: String,
+        target: String,
+    },
+    AddLanDevice {
+        name: String,
+    },
+    ToggleLanDevice {
+        id: Uuid,
+        enabled: bool,
+    },
+    RevokeLanDevice(Uuid),
+    SetLanguage(Language),
+    MeshCreate {
+        name: String,
+    },
+    MeshJoin {
+        line: String,
+        name: String,
+    },
+    MeshInvite {
+        role: String,
+        owner_key: String,
+    },
+    MeshShare {
+        targets: Vec<String>,
+        owner_key: String,
+    },
+    MeshChange {
+        who: String,
+        name: String,
+        can: String,
+        behind: Vec<String>,
+        owner_key: String,
+    },
+    MeshRevoke {
+        who: String,
+        owner_key: String,
+    },
+    MeshLeave {
+        id: Option<String>,
+    },
+    MeshFetchNodeThings {
+        node_name: String,
+        network: Option<String>,
+    },
+    AddMeshExit {
+        tag: String,
+        exit_node: String,
+        via_node: String,
+    },
+    RemoveMeshExit {
+        tag: String,
+    },
+    ClearMeshOneTimeSecret,
     SetUiVisible(bool),
     Shutdown,
 }
@@ -478,6 +603,8 @@ struct ControllerState {
     delay_epoch: watch::Sender<u64>,
     service_running: bool,
     link_health: LinkHealthEvaluator,
+    last_conn_poll_at: Option<Instant>,
+    windivert_warned: bool,
 }
 
 impl ControllerState {
@@ -577,6 +704,7 @@ impl ControllerState {
                     .into_owned(),
             ),
             ruleset_dir: Some(self.paths.ruleset_dir.to_string_lossy().into_owned()),
+            mesh_state_dir: Some(self.paths.mesh_state_dir().to_string_lossy().into_owned()),
         };
         build_profile_json_prefer_ssot(cfg, &render_paths)
     }
@@ -710,6 +838,9 @@ impl ControllerState {
         if let Some(streams) = self.streams.take() {
             streams.stop();
         }
+        self.update_snapshot(|s| {
+            s.control_api_metrics_url = None;
+        });
     }
 
     async fn apply_helper_status(&mut self, status: HelperStatus) {
@@ -744,8 +875,12 @@ impl ControllerState {
                 if let Ok(creds) = self.ipc_get_control_credentials().await
                     && let Ok(client) = ControlApiClient::new(&creds)
                 {
+                    let metrics_url = client.metrics_url();
                     self.control_client = Some(client.clone());
                     self.bound_core_identity = Some(new_identity);
+                    self.update_snapshot(|s| {
+                        s.control_api_metrics_url = Some(metrics_url);
+                    });
                     if self.ui_visible.load(Ordering::Relaxed) {
                         self.start_streams(client);
                     }
@@ -903,6 +1038,7 @@ impl ControllerState {
         self.streams = Some(StreamHandles { cancel_tx });
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn poll_live_state(&mut self) {
         self.reap_exited_local_helper();
 
@@ -930,11 +1066,19 @@ impl ControllerState {
             return;
         };
 
-        let (groups_res, telemetry_res, rulesets_res, conns_res) = tokio::join!(
+        let mesh_enabled = self.snapshot.read().is_ok_and(|s| s.config.mesh.enabled);
+        let (groups_res, telemetry_res, rulesets_res, conns_res, mesh_res) = tokio::join!(
             client.get_groups(),
             client.get_tsubasa_telemetry(None),
             client.get_rulesets(),
             client.get_connections(),
+            async {
+                if mesh_enabled {
+                    Some(client.get_mesh_status().await)
+                } else {
+                    None
+                }
+            },
         );
 
         let any_unauthorized = groups_res
@@ -949,6 +1093,23 @@ impl ControllerState {
         if any_unauthorized {
             self.invalidate_control_client();
             return;
+        }
+
+        if let Err(err) = &telemetry_res {
+            tracing::warn!(
+                component = "windows_ui",
+                event = "telemetry_fetch_failed",
+                err = %redact_text(&err.to_string()),
+                "failed to fetch or decode tsubasa telemetry"
+            );
+        }
+
+        let now_poll = Instant::now();
+        let conn_elapsed_ms = self.last_conn_poll_at.map_or(0, |prev| {
+            u64::try_from(now_poll.saturating_duration_since(prev).as_millis()).unwrap_or(u64::MAX)
+        });
+        if conns_res.is_ok() {
+            self.last_conn_poll_at = Some(now_poll);
         }
 
         self.update_snapshot(|s| {
@@ -980,10 +1141,20 @@ impl ControllerState {
                 s.rulesets = rulesets;
             }
             if let Ok(conns) = conns_res {
+                let prev_bytes: HashMap<String, (u64, u64)> = s
+                    .connections
+                    .iter()
+                    .map(|c| (c.id.clone(), (c.upload, c.download)))
+                    .collect();
+                s.connection_prev_bytes = prev_bytes;
+                s.connection_poll_elapsed_ms = conn_elapsed_ms;
                 s.upload_total = conns.upload_total;
                 s.download_total = conns.download_total;
                 s.connections = conns.connections;
                 s.peak_connections = s.peak_connections.max(s.connections.len());
+            }
+            if let Some(Ok(mesh_status)) = mesh_res {
+                s.mesh_status = mesh_status;
             }
         });
         self.refresh_link_health();
@@ -1082,10 +1253,29 @@ impl ControllerState {
 
         if let Ok((log_b, rs_b, svc_running)) = res {
             self.service_running = svc_running;
+            let wd_status = detect_windivert_status(&self.paths.data_dir, svc_running);
+            let uses_faketcp = config_uses_faketcp(&self.current_config());
+            if uses_faketcp && !wd_status.is_ready_for_faketcp() {
+                if !self.windivert_warned {
+                    self.windivert_warned = true;
+                    tracing::warn!(
+                        component = "windivert",
+                        event = "windivert_missing_for_faketcp",
+                        dll_found = wd_status.dll_found.is_some(),
+                        sys_found = wd_status.sys_found.is_some(),
+                        helper_privileged = wd_status.helper_privileged,
+                        reason = %wd_status.missing_reason().unwrap_or_default(),
+                        "faketcp configured without ready windivert driver or helper service"
+                    );
+                }
+            } else {
+                self.windivert_warned = false;
+            }
             self.update_snapshot(|s| {
                 s.log_dir_bytes = log_b;
                 s.ruleset_dir_bytes = rs_b;
                 s.helper_service_running = svc_running;
+                s.windivert_status = wd_status;
             });
         }
     }
@@ -1106,7 +1296,13 @@ impl ControllerState {
             UiCommand::SetInboundMode(mode) => self.cmd_set_inbound_mode(mode).await,
             UiCommand::SetOutboundMode(mode) => self.cmd_set_outbound_mode(mode).await,
             UiCommand::SelectGroupMember { group, member } => {
-                self.cmd_select_group_member(group, member).await;
+                self.cmd_select_group_member(group, member, false).await;
+            }
+            UiCommand::SelectGroupMemberForce { group, member } => {
+                self.cmd_select_group_member(group, member, true).await;
+            }
+            UiCommand::DismissPendingForceSwitch => {
+                self.update_snapshot(|s| s.pending_force_switch = None);
             }
             UiCommand::AddSubscription {
                 source,
@@ -1315,6 +1511,10 @@ impl ControllerState {
             UiCommand::ProbeSingleService(id) => self.cmd_probe_single_service(&id),
             UiCommand::UpdateRulesets(tag) => self.cmd_update_rulesets(tag).await,
             UiCommand::DisconnectConnection(id) => self.cmd_disconnect_connection(&id).await,
+            UiCommand::DisconnectConnectionsBatch { process_name, ids } => {
+                self.cmd_disconnect_connections_batch(&process_name, &ids)
+                    .await;
+            }
             UiCommand::DisconnectAllConnections => self.cmd_disconnect_all().await,
             UiCommand::RepairNetwork => self.cmd_repair_network().await,
             UiCommand::InstallHelperService { switch_to_tun } => {
@@ -1329,6 +1529,122 @@ impl ControllerState {
             }
             UiCommand::ExportDiagnostics(output_path) => {
                 self.cmd_export_diagnostics(output_path).await;
+            }
+            UiCommand::RefreshMeshStatus => self.cmd_refresh_mesh_status().await,
+            UiCommand::SetMeshConfig {
+                enabled,
+                enable_dht,
+                expose_local_ports,
+                transport,
+            } => {
+                self.mutate_config_and_reload(move |cfg| {
+                    if let Some(v) = enabled {
+                        cfg.mesh.enabled = v;
+                    }
+                    if let Some(v) = enable_dht {
+                        cfg.mesh.enable_dht = v;
+                    }
+                    if let Some(v) = expose_local_ports {
+                        cfg.mesh.expose_local_ports = v;
+                    }
+                    if let Some(t) = transport {
+                        cfg.mesh.transport = t;
+                    }
+                })
+                .await;
+                self.cmd_refresh_mesh_status().await;
+            }
+            UiCommand::MeshCreate { name } => self.cmd_mesh_create(name).await,
+            UiCommand::MeshJoin { line, name } => self.cmd_mesh_join(line, name).await,
+            UiCommand::MeshInvite { role, owner_key } => {
+                self.cmd_mesh_invite(role, owner_key).await;
+            }
+            UiCommand::MeshShare { targets, owner_key } => {
+                self.cmd_mesh_share(targets, owner_key).await;
+            }
+            UiCommand::MeshChange {
+                who,
+                name,
+                can,
+                behind,
+                owner_key,
+            } => {
+                self.cmd_mesh_change(who, name, can, behind, owner_key)
+                    .await;
+            }
+            UiCommand::MeshRevoke { who, owner_key } => {
+                self.cmd_mesh_revoke(who, owner_key).await;
+            }
+            UiCommand::MeshLeave { id } => self.cmd_mesh_leave(id).await,
+            UiCommand::MeshFetchNodeThings { node_name, network } => {
+                self.cmd_mesh_fetch_node_things(node_name, network).await;
+            }
+            UiCommand::AddMeshExit {
+                tag,
+                exit_node,
+                via_node,
+            } => {
+                self.cmd_add_mesh_exit(tag, exit_node, via_node).await;
+            }
+            UiCommand::RemoveMeshExit { tag } => {
+                self.cmd_remove_mesh_exit(tag).await;
+            }
+            UiCommand::SetMeshAllowRemoteManage(allow) => {
+                self.mutate_config_and_reload(move |cfg| {
+                    cfg.mesh.allow_remote_manage = allow;
+                })
+                .await;
+                tracing::info!(
+                    component = "windows_ui",
+                    event = "mesh_allow_remote_manage_changed",
+                    allow_remote_manage = allow,
+                    "updated local mesh allow_remote_manage policy"
+                );
+                self.set_notice(
+                    true,
+                    if allow {
+                        "已开启允许网内管理设备远程控制本机"
+                    } else {
+                        "已关闭允许网内管理设备远程控制本机"
+                    },
+                );
+            }
+            UiCommand::MeshFetchRemoteState { node_name, network } => {
+                self.cmd_mesh_fetch_remote_state(node_name, network).await;
+            }
+            UiCommand::MeshRemoteSwitchOutbound {
+                node_name,
+                network,
+                group,
+                target,
+            } => {
+                self.cmd_mesh_remote_switch_outbound(node_name, network, group, target)
+                    .await;
+            }
+            UiCommand::AddLanDevice { name } => self.cmd_add_lan_device(name).await,
+            UiCommand::ToggleLanDevice { id, enabled } => {
+                self.cmd_toggle_lan_device(id, enabled).await;
+            }
+            UiCommand::RevokeLanDevice(id) => self.cmd_revoke_lan_device(id).await,
+            UiCommand::SetLanguage(lang) => {
+                let mut cfg = self.current_config();
+                if cfg.settings.language != lang {
+                    cfg.settings.language = lang;
+                    let _ = save_config(&self.paths, &cfg);
+                    self.update_snapshot(|s| s.config.settings.language = lang);
+                    tracing::info!(
+                        component = "windows_ui",
+                        event = "language_changed",
+                        language = lang.code(),
+                        "updated desktop ui language preference"
+                    );
+                }
+            }
+            UiCommand::ClearMeshOneTimeSecret => {
+                self.update_snapshot(|s| {
+                    s.mesh_last_owner_key = None;
+                    s.mesh_last_generated_line = None;
+                });
             }
             UiCommand::SetUiVisible(visible) => self.cmd_set_ui_visible(visible).await,
             UiCommand::Shutdown => {
@@ -1691,16 +2007,116 @@ impl ControllerState {
         }
     }
 
-    async fn cmd_select_group_member(&mut self, group: String, member: String) {
-        if let Some(client) = self.control_client.clone()
-            && let Err(err) = client.select_group_member(&group, &member).await
-        {
-            if err.is_unauthorized() {
-                self.invalidate_control_client();
+    #[allow(clippy::too_many_lines)]
+    async fn cmd_select_group_member(&mut self, group: String, member: String, force: bool) {
+        self.update_snapshot(|s| s.pending_force_switch = None);
+        if let Some(client) = self.control_client.clone() {
+            tracing::info!(
+                component = "windows_ui",
+                event = "selector_switch_started",
+                group = %group,
+                target = %member,
+                force = force,
+                "initiating selector outbound switch"
+            );
+            let req = SelectorSwitchRequest {
+                group: group.clone(),
+                target: member.clone(),
+                prewarm: !force,
+                force,
+                timeout_ms: Some(5000),
+            };
+            match client.switch_selector_outbound(&req).await {
+                Ok(resp) if resp.switched => {
+                    tracing::info!(
+                        component = "windows_ui",
+                        event = "selector_switch_committed",
+                        group = %group,
+                        previous = %resp.previous,
+                        target = %member,
+                        force = force,
+                        "selector switch committed via make-before-break"
+                    );
+                }
+                Ok(resp) => {
+                    let safe_reason = redact_text(&resp.reason);
+                    tracing::warn!(
+                        component = "windows_ui",
+                        event = "selector_switch_prewarm_failed",
+                        group = %group,
+                        previous = %resp.previous,
+                        target = %member,
+                        reason = %safe_reason,
+                        "target prewarm failed; keeping existing outbound"
+                    );
+                    self.update_snapshot(|s| {
+                        s.pending_force_switch = Some(PendingForceSwitch {
+                            group: group.clone(),
+                            target: member.clone(),
+                            previous: resp.previous.clone(),
+                            reason: safe_reason.clone(),
+                        });
+                    });
+                    self.push_log(
+                        LogLevel::Warning,
+                        "group",
+                        format!("目标节点 {member} 预检未通过（{safe_reason}），已保持当前连接"),
+                    );
+                    self.set_notice(false, "目标节点暂不可达，已保持当前连接");
+                    return;
+                }
+                Err(err) if err.is_not_found() => {
+                    tracing::info!(
+                        component = "windows_ui",
+                        event = "selector_switch_fallback_legacy",
+                        group = %group,
+                        target = %member,
+                        "running core does not expose /tsubasax/selector/switch; falling back to PUT /proxies"
+                    );
+                    if let Err(legacy_err) = client.select_group_member(&group, &member).await {
+                        if legacy_err.is_unauthorized() {
+                            self.invalidate_control_client();
+                        }
+                        let safe_err = redact_text(&legacy_err.to_string());
+                        tracing::warn!(
+                            component = "windows_ui",
+                            event = "selector_switch_failed",
+                            group = %group,
+                            target = %member,
+                            err = %safe_err,
+                            "legacy selector switch failed"
+                        );
+                        self.push_log(
+                            LogLevel::Error,
+                            "group",
+                            format!("策略组切换失败: {safe_err}"),
+                        );
+                        self.set_notice(false, format!("切换失败: {safe_err}"));
+                        return;
+                    }
+                }
+                Err(err) => {
+                    if err.is_unauthorized() {
+                        self.invalidate_control_client();
+                    }
+                    let safe_err = redact_text(&err.to_string());
+                    tracing::warn!(
+                        component = "windows_ui",
+                        event = "selector_switch_failed",
+                        group = %group,
+                        target = %member,
+                        err = %safe_err,
+                        "selector switch request failed"
+                    );
+                    self.push_log(
+                        LogLevel::Error,
+                        "group",
+                        format!("策略组切换失败: {safe_err}"),
+                    );
+                    self.set_notice(false, format!("切换失败: {safe_err}"));
+                    return;
+                }
             }
-            self.push_log(LogLevel::Error, "group", format!("策略组切换失败: {err}"));
-            self.set_notice(false, format!("切换失败: {err}"));
-            return;
         }
 
         let mut cfg = self.current_config();
@@ -2126,6 +2542,42 @@ impl ControllerState {
         } else {
             self.poll_live_state().await;
         }
+    }
+
+    async fn cmd_disconnect_connections_batch(&mut self, process_name: &str, ids: &[String]) {
+        let Some(client) = self.control_client.clone() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let mut closed = 0usize;
+        let mut failed = 0usize;
+        for id in ids {
+            if client.close_connection(id).await.is_ok() {
+                closed += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        tracing::info!(
+            component = "windows_ui",
+            event = "connections_group_closed",
+            process = %process_name,
+            requested = ids.len(),
+            closed = closed,
+            failed = failed,
+            "closed active connections grouped by process"
+        );
+        if failed == 0 {
+            self.set_notice(true, format!("已断开「{process_name}」的 {closed} 个连接"));
+        } else {
+            self.set_notice(
+                false,
+                format!("「{process_name}」已断开 {closed} 个连接，{failed} 个失败"),
+            );
+        }
+        self.poll_live_state().await;
     }
 
     async fn cmd_disconnect_all(&mut self) {
@@ -2709,6 +3161,733 @@ impl ControllerState {
         self.terminate_local_helper().await;
     }
 
+    async fn ensure_mesh_control_client(&mut self) -> Result<ControlApiClient, String> {
+        let mut cfg = self.current_config();
+        if !cfg.mesh.enabled {
+            cfg.mesh.enabled = true;
+            let _ = std::fs::create_dir_all(self.paths.mesh_state_dir());
+            self.mutate_config_and_reload(|c| c.mesh.enabled = true)
+                .await;
+        }
+        let running = self.snapshot.read().is_ok_and(|s| s.proxy_running);
+        if !running {
+            self.cmd_start_proxy().await;
+        }
+        if let Some(client) = self.control_client.clone() {
+            return Ok(client);
+        }
+        Err("核心服务未运行，请先启动连接后再操作组网".to_string())
+    }
+
+    async fn cmd_refresh_mesh_status(&mut self) {
+        let Some(client) = self.control_client.clone() else {
+            self.update_snapshot(|s| {
+                s.mesh_status = MeshStatusResponse::default();
+            });
+            return;
+        };
+        if let Ok(status) = client.get_mesh_status().await {
+            self.update_snapshot(|s| {
+                s.mesh_status = status;
+            });
+        }
+    }
+
+    async fn cmd_mesh_create(&mut self, name: String) {
+        self.set_busy(Some("正在创建组网..."));
+        let client = match self.ensure_mesh_control_client().await {
+            Ok(c) => c,
+            Err(err) => {
+                self.set_notice(false, err);
+                self.set_busy(None);
+                return;
+            }
+        };
+        let req = MeshCreateRequest {
+            name: name.trim().to_string(),
+            can: String::new(),
+        };
+        match client.mesh_create(&req).await {
+            Ok(resp) => {
+                self.update_snapshot(|s| {
+                    s.mesh_last_owner_key = Some((resp.name.clone(), resp.owner_key.clone()));
+                });
+                tracing::info!(
+                    component = "windows_ui",
+                    event = "mesh_network_created",
+                    node = %resp.name,
+                    network = %resp.network,
+                    "created mesh network"
+                );
+                self.push_log(
+                    LogLevel::Info,
+                    "mesh",
+                    format!("已创建组网，本机名称：{}", resp.name),
+                );
+                self.set_notice(true, format!("已创建网络，本机名称：{}", resp.name));
+                self.cmd_refresh_mesh_status().await;
+            }
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_network_create_failed",
+                    err = %safe,
+                    "failed to create mesh network"
+                );
+                self.push_log(LogLevel::Error, "mesh", format!("创建网络失败: {safe}"));
+                self.set_notice(false, format!("创建网络失败: {safe}"));
+            }
+        }
+        self.set_busy(None);
+    }
+
+    async fn cmd_mesh_join(&mut self, line: String, name: String) {
+        let trimmed_line = line.trim().to_string();
+        if trimmed_line.is_empty() {
+            self.set_notice(false, "请粘贴邀请码或临时分享链接");
+            return;
+        }
+        self.set_busy(Some("正在加入网络..."));
+        let client = match self.ensure_mesh_control_client().await {
+            Ok(c) => c,
+            Err(err) => {
+                self.set_notice(false, err);
+                self.set_busy(None);
+                return;
+            }
+        };
+        let req = MeshJoinRequest {
+            line: trimmed_line,
+            name: name.trim().to_string(),
+        };
+        match client.mesh_join(&req).await {
+            Ok(resp) => {
+                let label = if resp.kind == "share" {
+                    "已接收临时分享"
+                } else {
+                    "已加入组网"
+                };
+                tracing::info!(
+                    component = "windows_ui",
+                    event = "mesh_network_joined",
+                    kind = %resp.kind,
+                    network_id = %resp.id,
+                    node = %resp.name,
+                    "joined mesh network or accepted share"
+                );
+                self.push_log(LogLevel::Info, "mesh", format!("{label}：{}", resp.name));
+                self.set_notice(true, format!("{label}：{}", resp.name));
+                self.cmd_refresh_mesh_status().await;
+            }
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_network_join_failed",
+                    err = %safe,
+                    "failed to join mesh network"
+                );
+                self.push_log(LogLevel::Error, "mesh", format!("加入网络失败: {safe}"));
+                self.set_notice(false, format!("加入网络失败: {safe}"));
+            }
+        }
+        self.set_busy(None);
+    }
+
+    async fn cmd_mesh_invite(&mut self, role: String, owner_key: String) {
+        let Some(client) = self.control_client.clone() else {
+            self.set_notice(false, "请先启动连接后再邀请设备");
+            return;
+        };
+        let req = MeshInviteRequest {
+            can: role.trim().to_string(),
+            at: Vec::new(),
+            owner_key: owner_key.trim().to_string(),
+        };
+        match client.mesh_invite(&req).await {
+            Ok(resp) => {
+                self.update_snapshot(|s| {
+                    s.mesh_last_generated_line =
+                        Some(("邀请新设备（24 小时有效）".to_string(), resp.line));
+                });
+                tracing::info!(
+                    component = "windows_ui",
+                    event = "mesh_invite_issued",
+                    role = %req.can,
+                    "issued mesh device invite"
+                );
+                self.push_log(LogLevel::Info, "mesh", "已生成设备邀请码");
+                self.cmd_refresh_mesh_status().await;
+            }
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_invite_failed",
+                    err = %safe,
+                    "failed to issue mesh invite"
+                );
+                self.push_log(LogLevel::Error, "mesh", format!("生成邀请码失败: {safe}"));
+                self.set_notice(false, format!("生成邀请码失败: {safe}"));
+            }
+        }
+    }
+
+    async fn cmd_mesh_share(&mut self, targets: Vec<String>, owner_key: String) {
+        let Some(client) = self.control_client.clone() else {
+            self.set_notice(false, "请先启动连接后再发起分享");
+            return;
+        };
+        let req = MeshShareRequest {
+            targets,
+            only: Vec::new(),
+            owner_key: owner_key.trim().to_string(),
+        };
+        match client.mesh_share(&req).await {
+            Ok(resp) => {
+                self.update_snapshot(|s| {
+                    s.mesh_last_generated_line = Some(("24 小时临时分享".to_string(), resp.line));
+                });
+                tracing::info!(
+                    component = "windows_ui",
+                    event = "mesh_share_issued",
+                    target_count = req.targets.len(),
+                    "issued mesh temporary share"
+                );
+                self.push_log(LogLevel::Info, "mesh", "已生成 24 小时临时分享链接");
+                self.cmd_refresh_mesh_status().await;
+            }
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_share_failed",
+                    err = %safe,
+                    "failed to issue mesh share"
+                );
+                self.push_log(LogLevel::Error, "mesh", format!("生成临时分享失败: {safe}"));
+                self.set_notice(false, format!("生成临时分享失败: {safe}"));
+            }
+        }
+    }
+
+    async fn cmd_mesh_change(
+        &mut self,
+        who: String,
+        name: String,
+        can: String,
+        behind: Vec<String>,
+        owner_key: String,
+    ) {
+        let Some(client) = self.control_client.clone() else {
+            self.set_notice(false, "请先启动连接后再修改设备设置");
+            return;
+        };
+        let req = MeshChangeRequest {
+            who: who.trim().to_string(),
+            name: name.trim().to_string(),
+            can: can.trim().to_string(),
+            behind,
+            at: Vec::new(),
+            only: Vec::new(),
+            owner_key: owner_key.trim().to_string(),
+        };
+        match client.mesh_change(&req).await {
+            Ok(()) => {
+                tracing::info!(
+                    component = "windows_ui",
+                    event = "mesh_node_changed",
+                    target = %who,
+                    behind_count = req.behind.len(),
+                    "updated mesh node settings"
+                );
+                self.push_log(LogLevel::Info, "mesh", format!("已更新设备设置：{who}"));
+                self.set_notice(true, "已更新设备权限与子网配置");
+                self.cmd_refresh_mesh_status().await;
+            }
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_node_change_failed",
+                    target = %who,
+                    err = %safe,
+                    "failed to update mesh node settings"
+                );
+                self.push_log(LogLevel::Error, "mesh", format!("更新设备设置失败: {safe}"));
+                self.set_notice(false, format!("更新设备设置失败: {safe}"));
+            }
+        }
+    }
+
+    async fn cmd_mesh_revoke(&mut self, who: String, owner_key: String) {
+        let Some(client) = self.control_client.clone() else {
+            self.set_notice(false, "请先启动连接后再执行吊销");
+            return;
+        };
+        let req = MeshRevokeRequest {
+            who: who.trim().to_string(),
+            stay: Vec::new(),
+            owner_key: owner_key.trim().to_string(),
+            dry_run: false,
+        };
+        match client.mesh_revoke(&req).await {
+            Ok(_) => {
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_revoked",
+                    target = %who,
+                    "revoked mesh peer or invitation"
+                );
+                self.push_log(LogLevel::Warning, "mesh", format!("已吊销访问权限：{who}"));
+                self.set_notice(true, format!("已吊销 {who}"));
+                self.cmd_refresh_mesh_status().await;
+            }
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_revoke_failed",
+                    target = %who,
+                    err = %safe,
+                    "failed to revoke mesh peer"
+                );
+                self.push_log(LogLevel::Error, "mesh", format!("吊销失败: {safe}"));
+                self.set_notice(false, format!("吊销失败: {safe}"));
+            }
+        }
+    }
+
+    async fn cmd_mesh_leave(&mut self, id: Option<String>) {
+        let Some(client) = self.control_client.clone() else {
+            self.set_notice(false, "核心服务未运行");
+            return;
+        };
+        let req = MeshLeaveRequest {
+            id: id.unwrap_or_default(),
+        };
+        match client.mesh_leave(&req).await {
+            Ok(resp) => {
+                tracing::info!(
+                    component = "windows_ui",
+                    event = "mesh_left",
+                    network_id = %resp.id,
+                    "left mesh instance"
+                );
+                self.push_log(
+                    LogLevel::Info,
+                    "mesh",
+                    format!("已退出组网实例：{}", resp.id),
+                );
+                self.set_notice(true, "已退出所选网络");
+                self.cmd_refresh_mesh_status().await;
+            }
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_leave_failed",
+                    err = %safe,
+                    "failed to leave mesh instance"
+                );
+                self.push_log(LogLevel::Error, "mesh", format!("退出网络失败: {safe}"));
+                self.set_notice(false, format!("退出网络失败: {safe}"));
+            }
+        }
+    }
+
+    async fn cmd_mesh_fetch_node_things(&mut self, node_name: String, network: Option<String>) {
+        let Some(client) = self.control_client.clone() else {
+            return;
+        };
+        self.update_snapshot(|s| {
+            s.mesh_things_loading = Some(node_name.clone());
+        });
+        match client
+            .get_mesh_node_things(&node_name, network.as_deref())
+            .await
+        {
+            Ok(resp) => {
+                let count = resp.things.len();
+                tracing::info!(
+                    component = "windows_ui",
+                    event = "mesh_things_queried",
+                    node = %node_name,
+                    service_count = count,
+                    "queried remote mesh node services"
+                );
+                self.update_snapshot(|s| {
+                    s.mesh_things.insert(node_name.clone(), resp.things);
+                    s.mesh_things_loading = None;
+                });
+            }
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_things_query_failed",
+                    node = %node_name,
+                    err = %safe,
+                    "failed to query remote mesh node services"
+                );
+                self.update_snapshot(|s| {
+                    s.mesh_things_loading = None;
+                });
+                self.push_log(
+                    LogLevel::Warning,
+                    "mesh",
+                    format!("查询远端服务清单失败 ({node_name}): {safe}"),
+                );
+            }
+        }
+    }
+
+    async fn cmd_add_mesh_exit(&mut self, tag: String, exit_node: String, via_node: String) {
+        let clean_tag = tag.trim().to_string();
+        let clean_exit = exit_node.trim().to_string();
+        let clean_via = via_node.trim().to_string();
+        if clean_tag.is_empty() || clean_exit.is_empty() {
+            self.set_notice(false, "出口名称与目标设备不能为空");
+            return;
+        }
+        let exit_for_log = clean_exit.clone();
+        let via_for_log = clean_via.clone();
+        let tag_for_log = clean_tag.clone();
+        self.mutate_config_and_reload(move |cfg| {
+            cfg.mesh.enabled = true;
+            if let Some(existing) = cfg.mesh.exits.iter_mut().find(|e| e.tag == clean_tag) {
+                existing.exit_node = clean_exit;
+                existing.via_node = clean_via;
+                existing.enabled = true;
+            } else {
+                cfg.mesh.exits.push(MeshExitConfig {
+                    tag: clean_tag.clone(),
+                    exit_node: clean_exit,
+                    via_node: clean_via,
+                    enabled: true,
+                });
+            }
+        })
+        .await;
+        tracing::info!(
+            component = "windows_ui",
+            event = "mesh_exit_added",
+            tag = %tag_for_log,
+            exit_node = %exit_for_log,
+            via_node = %via_for_log,
+            "configured mesh exit outbound"
+        );
+        self.set_notice(true, "已添加组网出口至策略组");
+    }
+
+    async fn cmd_remove_mesh_exit(&mut self, tag: String) {
+        let clean_tag = tag.trim().to_string();
+        let tag_for_log = clean_tag.clone();
+        self.mutate_config_and_reload(move |cfg| {
+            cfg.mesh.exits.retain(|e| e.tag != clean_tag);
+        })
+        .await;
+        tracing::info!(
+            component = "windows_ui",
+            event = "mesh_exit_removed",
+            tag = %tag_for_log,
+            "removed mesh exit outbound"
+        );
+        self.set_notice(true, "已移除组网出口");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn cmd_mesh_fetch_remote_state(&mut self, node_name: String, network: Option<String>) {
+        let Some(client) = self.control_client.clone() else {
+            self.set_notice(false, "请先启动连接后再查看远端状态");
+            return;
+        };
+        let target = node_name.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        self.update_snapshot(|s| {
+            s.mesh_remote_loading = Some(target.clone());
+        });
+        let (status_res, proxies_res, conns_res) = tokio::join!(
+            client.mesh_remote_status(&target, network.as_deref()),
+            client.mesh_remote_proxies(&target, network.as_deref()),
+            client.mesh_remote_connections(&target, network.as_deref()),
+        );
+        match status_res {
+            Ok(status) => {
+                let groups = match proxies_res {
+                    Ok(p) if !p.groups.is_empty() => p.groups,
+                    _ => status.groups.clone(),
+                };
+                let active_connections = match conns_res {
+                    Ok(c) => c.total_count.max(c.connections.len()),
+                    Err(_) => status.active_connections,
+                };
+                tracing::info!(
+                    component = "windows_ui",
+                    event = "mesh_remote_queried",
+                    node = %target,
+                    groups = groups.len(),
+                    active_connections = active_connections,
+                    "fetched remote mesh peer operational status"
+                );
+                self.update_snapshot(|s| {
+                    s.mesh_remote_loading = None;
+                    s.mesh_remote.insert(
+                        target.clone(),
+                        MeshRemoteNodeSnapshot {
+                            status: Some(status),
+                            server_summary: None,
+                            groups,
+                            active_connections,
+                            forbidden: false,
+                            error: None,
+                        },
+                    );
+                });
+            }
+            Err(err) if err.is_not_found() => {
+                match client
+                    .mesh_remote_server_summary(&target, network.as_deref())
+                    .await
+                {
+                    Ok(summary) => {
+                        tracing::info!(
+                            component = "windows_ui",
+                            event = "mesh_remote_server_queried",
+                            node = %target,
+                            users = summary.users_count,
+                            flows = summary.flows_count,
+                            "fetched remote tsubasa-tun server summary via /v1/users and /v1/flows"
+                        );
+                        self.update_snapshot(|s| {
+                            s.mesh_remote_loading = None;
+                            s.mesh_remote.insert(
+                                target.clone(),
+                                MeshRemoteNodeSnapshot {
+                                    status: None,
+                                    server_summary: Some(summary),
+                                    groups: Vec::new(),
+                                    active_connections: 0,
+                                    forbidden: false,
+                                    error: None,
+                                },
+                            );
+                        });
+                    }
+                    Err(srv_err) => {
+                        let forbidden = srv_err.is_forbidden();
+                        let safe = redact_text(&srv_err.to_string());
+                        tracing::warn!(
+                            component = "windows_ui",
+                            event = "mesh_remote_query_failed",
+                            node = %target,
+                            forbidden = forbidden,
+                            err = %safe,
+                            "failed to fetch remote mesh peer or server summary"
+                        );
+                        self.update_snapshot(|s| {
+                            s.mesh_remote_loading = None;
+                            s.mesh_remote.insert(
+                                target.clone(),
+                                MeshRemoteNodeSnapshot {
+                                    status: None,
+                                    server_summary: None,
+                                    groups: Vec::new(),
+                                    active_connections: 0,
+                                    forbidden,
+                                    error: Some(if forbidden {
+                                        "对方未开启远程管理".to_string()
+                                    } else {
+                                        safe.clone()
+                                    }),
+                                },
+                            );
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                let forbidden = err.is_forbidden();
+                let safe = redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_remote_query_failed",
+                    node = %target,
+                    forbidden = forbidden,
+                    err = %safe,
+                    "failed to fetch remote mesh peer status"
+                );
+                self.update_snapshot(|s| {
+                    s.mesh_remote_loading = None;
+                    s.mesh_remote.insert(
+                        target.clone(),
+                        MeshRemoteNodeSnapshot {
+                            status: None,
+                            server_summary: None,
+                            groups: Vec::new(),
+                            active_connections: 0,
+                            forbidden,
+                            error: Some(if forbidden {
+                                "对方未开启远程管理".to_string()
+                            } else {
+                                safe.clone()
+                            }),
+                        },
+                    );
+                });
+            }
+        }
+    }
+
+    async fn cmd_mesh_remote_switch_outbound(
+        &mut self,
+        node_name: String,
+        network: Option<String>,
+        group: String,
+        target: String,
+    ) {
+        let Some(client) = self.control_client.clone() else {
+            self.set_notice(false, "请先启动连接后再执行远端切换");
+            return;
+        };
+        let req = MeshRemoteSwitchRequest {
+            group: group.clone(),
+            target: target.clone(),
+            prewarm: true,
+            force: false,
+            timeout_ms: Some(5000),
+        };
+        match client
+            .mesh_remote_switch(&node_name, network.as_deref(), &req)
+            .await
+        {
+            Ok(resp) if resp.switched => {
+                tracing::info!(
+                    component = "windows_ui",
+                    event = "mesh_remote_switch_succeeded",
+                    node = %node_name,
+                    group = %group,
+                    target = %target,
+                    confirmed = resp.confirmed,
+                    "switched remote mesh peer outbound"
+                );
+                self.set_notice(true, format!("已将「{node_name}」切换至 {target}"));
+                self.cmd_mesh_fetch_remote_state(node_name, network).await;
+            }
+            Ok(resp) => {
+                let reason = redact_text(&resp.reason);
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_remote_switch_failed",
+                    node = %node_name,
+                    group = %group,
+                    target = %target,
+                    err = %reason,
+                    "remote mesh peer outbound switch rejected or rolled back"
+                );
+                self.set_notice(
+                    false,
+                    format!("远端切换未生效（已自动保持/回滚）：{reason}"),
+                );
+            }
+            Err(err) => {
+                let msg = if err.is_forbidden() {
+                    "对方未开启远程管理".to_string()
+                } else {
+                    redact_text(&err.to_string())
+                };
+                tracing::warn!(
+                    component = "windows_ui",
+                    event = "mesh_remote_switch_failed",
+                    node = %node_name,
+                    group = %group,
+                    target = %target,
+                    forbidden = err.is_forbidden(),
+                    err = %msg,
+                    "remote mesh peer switch request failed"
+                );
+                self.set_notice(false, format!("远端切换失败：{msg}"));
+            }
+        }
+    }
+
+    async fn cmd_add_lan_device(&mut self, name: String) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            self.set_notice(false, "设备名称不能为空且不能包含控制字符");
+            return;
+        }
+        let cfg = self.current_config();
+        if cfg
+            .settings
+            .lan_devices
+            .iter()
+            .any(|d| d.name.eq_ignore_ascii_case(&trimmed))
+        {
+            self.set_notice(false, format!("局域网设备名称「{trimmed}」已存在"));
+            return;
+        }
+        let created_at = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_default();
+        let dev = LanDeviceKey::new(&trimmed, created_at);
+        let dev_id = dev.id;
+        self.mutate_config_and_reload(move |c| {
+            c.settings.lan_devices.push(dev);
+        })
+        .await;
+        tracing::info!(
+            component = "windows_ui",
+            event = "lan_device_created",
+            device_id = %dev_id,
+            device_name = %trimmed,
+            "issued new lan device proxy key"
+        );
+        self.set_notice(true, format!("已为「{trimmed}」生成局域网访问密钥"));
+    }
+
+    async fn cmd_toggle_lan_device(&mut self, id: Uuid, enabled: bool) {
+        self.mutate_config_and_reload(move |c| {
+            if let Some(dev) = c.settings.lan_devices.iter_mut().find(|d| d.id == id) {
+                dev.enabled = enabled;
+            }
+        })
+        .await;
+        tracing::info!(
+            component = "windows_ui",
+            event = "lan_device_toggled",
+            device_id = %id,
+            enabled = enabled,
+            "toggled lan device proxy key"
+        );
+    }
+
+    async fn cmd_revoke_lan_device(&mut self, id: Uuid) {
+        let name = self
+            .current_config()
+            .settings
+            .lan_devices
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        self.mutate_config_and_reload(move |c| {
+            c.settings.lan_devices.retain(|d| d.id != id);
+        })
+        .await;
+        tracing::warn!(
+            component = "windows_ui",
+            event = "lan_device_revoked",
+            device_id = %id,
+            device_name = %name,
+            "revoked lan device proxy key"
+        );
+        self.set_notice(true, format!("已吊销局域网设备「{name}」的访问密钥"));
+    }
+
     async fn check_due_subscriptions(&mut self) {
         if self.last_sub_check.elapsed() < Duration::from_secs(300) {
             return;
@@ -2767,6 +3946,8 @@ async fn run_controller_loop(
         delay_epoch: watch::channel(0_u64).0,
         service_running: false,
         link_health: LinkHealthEvaluator::default(),
+        last_conn_poll_at: None,
+        windivert_warned: false,
     };
 
     state.refresh_disk_and_service_state().await;
@@ -2816,12 +3997,21 @@ fn clear_live_session_state(s: &mut RuntimeSnapshot) {
     s.display_loss_rate = 0.0;
     s.current_speed = TrafficTick::default();
     s.peak_up_bps = 0;
+    s.mesh_status = MeshStatusResponse::default();
+    s.mesh_things.clear();
+    s.mesh_things_loading = None;
+    s.mesh_remote.clear();
+    s.mesh_remote_loading = None;
     s.peak_down_bps = 0;
     s.upload_total = 0;
     s.download_total = 0;
     s.connected_since = None;
     s.traffic_history = empty_traffic_history();
     s.connections.clear();
+    s.connection_prev_bytes.clear();
+    s.connection_poll_elapsed_ms = 0;
+    s.control_api_metrics_url = None;
+    s.pending_force_switch = None;
     s.telemetry.clear();
 }
 

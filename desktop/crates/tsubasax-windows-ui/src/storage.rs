@@ -139,6 +139,11 @@ impl AppPaths {
         self.cache_dir.join("diagnostics")
     }
 
+    #[must_use]
+    pub fn mesh_state_dir(&self) -> PathBuf {
+        self.data_dir.join("mesh")
+    }
+
     /// Returns the shared `%PROGRAMDATA%\TsubasaX\profiles` profile path when installed on Windows
     /// and writable by the current user, so `TsubasaXHelper` Service can read profiles regardless of
     /// which admin account performed installation.

@@ -50,6 +50,10 @@ pub enum TsubasaUriError {
     LookIncompatibleObfs(String),
     #[error("look={0} 不能与 pin 同时启用")]
     LookIncompatiblePin(String),
+    #[error("不支持的握手模式 hello={0}")]
+    UnsupportedHello(String),
+    #[error("节点内网段 ip 格式无效: {0}")]
+    InvalidIp(String),
     #[error("订阅响应体积超过 4 MiB 上限")]
     SubscriptionTooLarge,
     #[error("订阅内容为空")]
@@ -125,6 +129,48 @@ pub fn parse_host_port_strict(raw: &str) -> Result<String, TsubasaUriError> {
     }
 }
 
+pub fn normalize_node_ip(raw: &str) -> Result<String, TsubasaUriError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '\r' | '\n' | '\0'))
+    {
+        return Err(TsubasaUriError::InvalidIp(
+            "不能包含空白或控制字符".to_string(),
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split(',').collect();
+    if parts.len() > 2 {
+        return Err(TsubasaUriError::InvalidIp(
+            "最多支持 IPv4 与 IPv6 两段 CIDR".to_string(),
+        ));
+    }
+    let mut saw_v4 = false;
+    let mut saw_v6 = false;
+    let mut canonical = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Some((addr_str, prefix_str)) = part.split_once('/') else {
+            return Err(TsubasaUriError::InvalidIp(part.to_string()));
+        };
+        let addr: IpAddr = addr_str
+            .parse()
+            .map_err(|_| TsubasaUriError::InvalidIp(part.to_string()))?;
+        let prefix: u8 = prefix_str
+            .parse()
+            .map_err(|_| TsubasaUriError::InvalidIp(part.to_string()))?;
+        match addr {
+            IpAddr::V4(_) if prefix <= 32 && !saw_v4 => saw_v4 = true,
+            IpAddr::V6(_) if prefix <= 128 && !saw_v6 => saw_v6 = true,
+            _ => return Err(TsubasaUriError::InvalidIp(part.to_string())),
+        }
+        canonical.push(format!("{addr}/{prefix}"));
+    }
+    Ok(canonical.join(","))
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
     let trimmed = raw.trim();
@@ -169,6 +215,8 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
     let mut sni = String::new();
     let mut raw_pin = String::new();
     let mut look = String::new();
+    let mut hello = String::new();
+    let mut raw_ip = String::new();
     let mut via = String::new();
     let mut raw_also = String::new();
 
@@ -179,6 +227,8 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
             "sni" => sni = v.trim().to_string(),
             "pin" => raw_pin = v.trim().to_string(),
             "look" => look = v.trim().to_ascii_lowercase(),
+            "hello" => hello = v.trim().to_ascii_lowercase(),
+            "ip" => raw_ip = v.trim().to_string(),
             "via" => via = v.into_owned(),
             "also" => raw_also = v.trim().to_string(),
             _ => {}
@@ -202,9 +252,9 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
 
     let (obfs, obfs_prefix) = match raw_obfs.as_str() {
         "" | "none" | "false" | "0" => (false, String::new()),
-        // tsubasa/internal/obfs strips the 5-byte prefix mode-agnostically, so yamabiko's
-        // quic/dtls prefixes interoperate with upstream tls obfuscation over the wire.
-        "tls" | "quic" | "dtls" => (true, "tls".to_string()),
+        // Leave obfs_prefix empty so v313+ auto-selects plain on UDP and TLS header on FakeTCP,
+        // avoiding static 17 03 03 record header exposure over UDP.
+        "tls" | "quic" | "dtls" => (true, String::new()),
         "random" | "plain" | "true" | "1" => (true, "none".to_string()),
         other => return Err(TsubasaUriError::UnsupportedObfs(other.to_string())),
     };
@@ -247,6 +297,15 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
         other => return Err(TsubasaUriError::UnsupportedLook(other.to_string())),
     }
 
+    match hello.as_str() {
+        "" | "browser" => {}
+        other => return Err(TsubasaUriError::UnsupportedHello(other.to_string())),
+    }
+    if look.is_empty() {
+        hello.clear();
+    }
+    let ip = normalize_node_ip(&raw_ip)?;
+
     let name = parsed
         .fragment()
         .map(percent_decode_str)
@@ -274,6 +333,8 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
     node.sni = sni;
     node.pin = pin;
     node.look = look;
+    node.hello = hello;
+    node.ip = ip;
     node.via = via;
     node.also = also;
     Ok(node)
@@ -307,6 +368,12 @@ pub fn format_tsubasa_uri(node: &TsubasaNode) -> String {
         }
         if !node.look.is_empty() {
             pairs.append_pair("look", &node.look);
+            if node.hello == "browser" {
+                pairs.append_pair("hello", "browser");
+            }
+        }
+        if !node.ip.is_empty() {
+            pairs.append_pair("ip", &node.ip);
         }
         if !node.via.is_empty() {
             pairs.append_pair("via", &node.via);

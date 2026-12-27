@@ -33,7 +33,7 @@ use crate::core_ssot::{
     validate_node_prefer_ssot,
 };
 use crate::diagnostics::redact_text;
-use crate::i18n::format_bytes;
+use crate::i18n::{TextKey, format_bytes, t};
 use crate::model::{
     CustomGroupConfig, CustomGroupType, GROUP_AI, GROUP_AUTO, GROUP_DEFAULT, GROUP_DIRECT_CN,
     GROUP_FALLBACK, OUTBOUND_DIRECT, ProtocolTuning, SubscriptionCadence, SubscriptionSource,
@@ -50,7 +50,7 @@ use crate::qr::{
 use crate::runtime::{RuntimeSnapshot, UiCommand};
 use crate::tsubasa_uri::{
     TRANSPORT_AUTO, TRANSPORT_FAKETCP, TRANSPORT_FAKETCP_AUTO, TRANSPORT_TCP, TRANSPORT_UDP,
-    normalize_tls_pin, parse_host_port_strict,
+    normalize_node_ip, normalize_tls_pin, parse_host_port_strict,
 };
 use crate::ui::components::{
     DialogConfirmFn, build_dialog_footer, circular_flag, clickable_latency_badge, empty_state,
@@ -58,6 +58,7 @@ use crate::ui::components::{
 };
 use crate::ui::theme::{self, TextRole, layout, text_size};
 use crate::ui::{PolicySegment, TsubasaXAppView};
+use crate::windivert::node_uses_faketcp;
 
 const LOOK_OPTIONS: [(&str, &str); 3] =
     [("", "关闭"), ("quic", "QUIC (quic)"), ("tls", "TLS (tls)")];
@@ -85,6 +86,7 @@ pub fn render_toolbar(
     cx: &mut Context<TsubasaXAppView>,
 ) -> AnyElement {
     let snap = &view.snapshot;
+    let lang = snap.config.settings.language;
     let seg_idx = match view.policy_segment {
         PolicySegment::Groups => 0,
         PolicySegment::Subscriptions => 1,
@@ -109,8 +111,8 @@ pub fn render_toolbar(
                         cx.notify();
                     }
                 }))
-                .child(Tab::new().label("策略组"))
-                .child(Tab::new().label("订阅与节点")),
+                .child(Tab::new().label(t(lang, TextKey::PoliciesTabGroups)))
+                .child(Tab::new().label(t(lang, TextKey::PoliciesTabSubscriptions))),
         )
         .child(
             h_flex()
@@ -1577,7 +1579,12 @@ impl TsubasaXAppView {
                     return;
                 }
                 Err(err) => {
-                    self.push_toast(false, &format!("导入失败：{err}"), window, cx);
+                    self.push_toast(
+                        false,
+                        &format!("导入失败：{}", redact_text(&err)),
+                        window,
+                        cx,
+                    );
                     return;
                 }
             }
@@ -1607,7 +1614,12 @@ impl TsubasaXAppView {
                 self.push_toast(true, &format!("已导入 {count} 个节点"), window, cx);
             }
             Err(err) => {
-                self.push_toast(false, &format!("导入失败：{err}"), window, cx);
+                self.push_toast(
+                    false,
+                    &format!("导入失败：{}", redact_text(&err)),
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -1650,7 +1662,7 @@ impl TsubasaXAppView {
                     }
                     Err(err) => {
                         window.push_notification(
-                            Notification::error(format!("导入失败：{err}")),
+                            Notification::error(format!("导入失败：{}", redact_text(&err))),
                             cx,
                         );
                         false
@@ -2014,9 +2026,9 @@ impl TsubasaXAppView {
         let initial_obfs = existing.as_ref().is_some_and(|n| n.obfs);
         let initial_obfs_prefix = existing
             .as_ref()
-            .map(|n| n.obfs_prefix.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "tls".to_string());
+            .map(|n| n.obfs_prefix.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "none" | "tls"))
+            .unwrap_or_default();
         let initial_sni = existing
             .as_ref()
             .map_or_else(String::new, |n| n.sni.clone());
@@ -2026,6 +2038,12 @@ impl TsubasaXAppView {
         let initial_look = existing
             .as_ref()
             .map_or_else(String::new, |n| n.look.clone());
+        let initial_hello = existing
+            .as_ref()
+            .map(|n| n.hello.trim().to_ascii_lowercase())
+            .filter(|s| s == "browser")
+            .unwrap_or_default();
+        let initial_ip = existing.as_ref().map_or_else(String::new, |n| n.ip.clone());
         let initial_via = existing
             .as_ref()
             .map_or_else(String::new, |n| n.via.clone());
@@ -2073,6 +2091,7 @@ impl TsubasaXAppView {
         });
         let obfs_state = cx.new(|_| initial_obfs);
         let obfs_prefix_state = cx.new(|_| initial_obfs_prefix);
+        let hello_state = cx.new(|_| initial_hello);
         let sni_in = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("可选")
@@ -2097,6 +2116,11 @@ impl TsubasaXAppView {
             InputState::new(window, cx)
                 .placeholder("可选")
                 .default_value(initial_via)
+        });
+        let ip_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("可选，如 10.9.0.5/24")
+                .default_value(initial_ip)
         });
 
         // Collapsible advanced protocol parameters (#25), collapsed by default.
@@ -2166,14 +2190,21 @@ impl TsubasaXAppView {
                 .placeholder("如 8s")
                 .default_value(initial_proto.fallback_timeout.clone())
         });
+        let autotune_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 30m（仅混淆模式生效）")
+                .default_value(initial_proto.autotune.clone())
+        });
         let fec_tri = cx.new(|_| initial_proto.fec);
         let harq_tri = cx.new(|_| initial_proto.harq);
+        let no_tail_repair_tri = cx.new(|_| initial_proto.no_tail_repair);
         let uos_tri = cx.new(|_| initial_proto.udp_over_stream);
         let h3_tri = cx.new(|_| initial_proto.http3_downgrade);
         let rests_tri = cx.new(|_| initial_proto.rests);
 
         let focus_once = Cell::new(true);
         let ctrl = self.controller.clone();
+        let windivert_status = self.snapshot.windivert_status.clone();
         let existing_rc = Rc::new(existing);
         let title = if is_edit {
             "编辑节点"
@@ -2188,11 +2219,58 @@ impl TsubasaXAppView {
             let pal = theme::palette(cx);
             let obfs_checked = *obfs_state.read(cx);
             let obfs_prefix_val = obfs_prefix_state.read(cx).clone();
-            let obfs_prefix_idx = usize::from(obfs_prefix_val == "none");
+            let obfs_prefix_idx = match obfs_prefix_val.as_str() {
+                "none" => 1,
+                "tls" => 2,
+                _ => 0,
+            };
+            let current_transport_label = transport_select
+                .read(cx)
+                .selected_value()
+                .map_or(TRANSPORT_AUTO, SharedString::as_ref);
+            let current_transport = TRANSPORT_OPTIONS
+                .iter()
+                .find(|(_, label)| label.eq_ignore_ascii_case(current_transport_label))
+                .map_or(TRANSPORT_AUTO, |(val, _)| *val);
+            let warn_tls_on_udp =
+                obfs_prefix_val == "tls" && current_transport != TRANSPORT_FAKETCP;
+            let warn_faketcp_windivert =
+                node_uses_faketcp(current_transport) && !windivert_status.is_ready_for_faketcp();
+            let faketcp_warning_banner = warn_faketcp_windivert.then(|| {
+                let reason = windivert_status
+                    .missing_reason()
+                    .unwrap_or_else(|| "WinDivert 驱动或特权服务未就绪".to_string());
+                let guidance = windivert_status.guidance_summary();
+                v_flex()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .gap(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(pal.warning.opacity(0.08))
+                    .border_1()
+                    .border_color(pal.warning.opacity(0.30))
+                    .child(
+                        div()
+                            .text_size(text_size(TextRole::Caption))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.warning)
+                            .child(format!("FakeTCP 环境未就绪：{reason}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_size(TextRole::Micro))
+                            .text_color(pal.text_secondary)
+                            .child(guidance),
+                    )
+            });
+            let hello_val = hello_state.read(cx).clone();
+            let hello_idx = usize::from(hello_val == "browser");
             let is_adv_open = *adv_open.read(cx);
 
             let obfs_toggle = obfs_state.clone();
             let obfs_prefix_tab = obfs_prefix_state.clone();
+            let hello_tab = hello_state.clone();
             let adv_toggle = adv_open.clone();
 
             let n_ok = name_in.clone();
@@ -2204,6 +2282,8 @@ impl TsubasaXAppView {
             let sni_ok = sni_in.clone();
             let pin_ok = pin_in.clone();
             let look_ok = look_select.clone();
+            let hello_ok = hello_state.clone();
+            let ip_ok = ip_in.clone();
             let via_ok = via_in.clone();
             let also_ok = also_in.clone();
             let paths_ok = paths_in.clone();
@@ -2214,8 +2294,10 @@ impl TsubasaXAppView {
             let fec_min_ok = fec_min_in.clone();
             let fec_target_ok = fec_target_in.clone();
             let fb_timeout_ok = fb_timeout_in.clone();
+            let autotune_ok = autotune_in.clone();
             let fec_tri_ok = fec_tri.clone();
             let harq_tri_ok = harq_tri.clone();
+            let no_tail_repair_ok = no_tail_repair_tri.clone();
             let uos_tri_ok = uos_tri.clone();
             let h3_tri_ok = h3_tri.clone();
             let rests_tri_ok = rests_tri.clone();
@@ -2247,6 +2329,8 @@ impl TsubasaXAppView {
                     &fec_min_ok.read(cx).value(),
                     &fec_target_ok.read(cx).value(),
                     *harq_tri_ok.read(cx),
+                    *no_tail_repair_ok.read(cx),
+                    &autotune_ok.read(cx).value(),
                     *uos_tri_ok.read(cx),
                     &max_rate_ok.read(cx).value(),
                     &conn_window_ok.read(cx).value(),
@@ -2272,6 +2356,8 @@ impl TsubasaXAppView {
                     sni: sni_ok.read(cx).value().to_string(),
                     pin: pin_ok.read(cx).value().to_string(),
                     look: look.to_string(),
+                    hello: hello_ok.read(cx).clone(),
+                    ip: ip_ok.read(cx).value().to_string(),
                     via: via_ok.read(cx).value().to_string(),
                     also: split_also_list(&also_ok.read(cx).value()),
                     protocol,
@@ -2295,29 +2381,89 @@ impl TsubasaXAppView {
             let on_key = Rc::clone(&on_confirm);
 
             let obfs_prefix_row = obfs_checked.then(|| {
-                h_flex()
+                let helper_text = if warn_tls_on_udp {
+                    "警告：在 UDP 路径手动指定 tls 前缀会暴露固定 TLS 记录头特征，建议改为自动。"
+                } else {
+                    "默认自动：UDP 无前缀，FakeTCP 自动附加 TLS 头。"
+                };
+                let helper_color = if warn_tls_on_udp {
+                    pal.warning
+                } else {
+                    pal.text_secondary
+                };
+                v_flex()
                     .w_full()
-                    .items_center()
-                    .justify_between()
+                    .gap_1()
                     .py_0p5()
-                    .child(Label::new("混淆前缀（obfs_prefix）").text_xs())
                     .child(
-                        TabBar::new("node-editor-obfs-prefix")
-                            .segmented()
-                            .small()
-                            .selected_index(obfs_prefix_idx)
-                            .on_click(move |idx: &usize, window, cx| {
-                                let next = if *idx == 1 { "none" } else { "tls" };
-                                obfs_prefix_tab.update(cx, |v, cx| {
-                                    *v = next.to_string();
-                                    cx.notify();
-                                });
-                                window.refresh();
-                            })
-                            .child(Tab::new().label("TLS (tls)"))
-                            .child(Tab::new().label("无前缀 (none)")),
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(Label::new("混淆前缀（obfs_prefix）").text_xs())
+                            .child(
+                                TabBar::new("node-editor-obfs-prefix")
+                                    .segmented()
+                                    .small()
+                                    .selected_index(obfs_prefix_idx)
+                                    .on_click(move |idx: &usize, window, cx| {
+                                        let next = match *idx {
+                                            1 => "none",
+                                            2 => "tls",
+                                            _ => "",
+                                        };
+                                        obfs_prefix_tab.update(cx, |v, cx| {
+                                            *v = next.to_string();
+                                            cx.notify();
+                                        });
+                                        window.refresh();
+                                    })
+                                    .child(Tab::new().label("自动"))
+                                    .child(Tab::new().label("无前缀 (none)"))
+                                    .child(Tab::new().label("TLS (tls)")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_size(TextRole::Caption))
+                            .text_color(helper_color)
+                            .child(helper_text),
                     )
             });
+
+            let hello_row = v_flex()
+                .w_full()
+                .gap_1()
+                .py_0p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(Label::new("握手模拟（hello）").text_xs())
+                        .child(
+                            TabBar::new("node-editor-hello")
+                                .segmented()
+                                .small()
+                                .selected_index(hello_idx)
+                                .on_click(move |idx: &usize, window, cx| {
+                                    let next = if *idx == 1 { "browser" } else { "" };
+                                    hello_tab.update(cx, |v, cx| {
+                                        *v = next.to_string();
+                                        cx.notify();
+                                    });
+                                    window.refresh();
+                                })
+                                .child(Tab::new().label("默认"))
+                                .child(Tab::new().label("浏览器 (browser)")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_secondary)
+                        .child("配合 look 伪装与 v313+ 服务端启用浏览器握手模拟，未启用 look 时自动忽略。"),
+                );
 
             let adv_section = is_adv_open.then(|| {
                 v_flex()
@@ -2397,6 +2543,12 @@ impl TsubasaXAppView {
                             ),
                     )
                     .child(
+                        div()
+                            .text_size(text_size(TextRole::Caption))
+                            .text_color(pal.text_secondary)
+                            .child("传统 FEC / HARQ 参数（fec_max_gen、fec_min_redundancy、fec_residual_target、harq）仅适用于 <= v312 服务端；v313+ 自动启用流式内联 FEC。"),
+                    )
+                    .child(
                         h_flex()
                             .w_full()
                             .gap_2()
@@ -2429,6 +2581,21 @@ impl TsubasaXAppView {
                         &harq_tri,
                         cx,
                     ))
+                    .child(tristate_bool_row(
+                        "node-adv-no-tail-repair",
+                        "禁用尾包修复（no_tail_repair）",
+                        &no_tail_repair_tri,
+                        cx,
+                    ))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                Label::new("混淆前缀自动寻优（autotune，仅混淆模式生效）")
+                                    .text_xs(),
+                            )
+                            .child(Input::new(&autotune_in).small()),
+                    )
                     .child(tristate_bool_row(
                         "node-adv-uos",
                         "UDP over Stream",
@@ -2514,7 +2681,8 @@ impl TsubasaXAppView {
                                                             Select::new(&transport_select).small(),
                                                         ),
                                                 ),
-                                        ),
+                                        )
+                                        .children(faketcp_warning_banner),
                                 )
                                 .child(div().h(px(1.0)).w_full().bg(pal.separator))
                                 .child(
@@ -2588,6 +2756,13 @@ impl TsubasaXAppView {
                                                         )
                                                         .child(Input::new(&via_in).small()),
                                                 ),
+                                        )
+                                        .child(hello_row)
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(Label::new("隧道内网段（ip）").text_xs())
+                                                .child(Input::new(&ip_in).small()),
                                         ),
                                 )
                                 .child(div().h(px(1.0)).w_full().bg(pal.separator))
@@ -2636,6 +2811,8 @@ struct NodeEditorDraft {
     sni: String,
     pin: String,
     look: String,
+    hello: String,
+    ip: String,
     via: String,
     also: Vec<String>,
     protocol: ProtocolTuning,
@@ -2649,6 +2826,8 @@ pub fn parse_protocol_tuning_fields(
     fec_min_raw: &str,
     fec_target_raw: &str,
     harq: Option<bool>,
+    no_tail_repair: Option<bool>,
+    autotune_raw: &str,
     udp_over_stream: Option<bool>,
     max_rate_raw: &str,
     conn_window_raw: &str,
@@ -2708,6 +2887,8 @@ pub fn parse_protocol_tuning_fields(
         fec_min_redundancy,
         fec_residual_target,
         harq,
+        no_tail_repair,
+        autotune: autotune_raw.trim().to_string(),
         udp_over_stream,
         max_rate: max_rate_raw.trim().to_string(),
         conn_window,
@@ -2770,6 +2951,7 @@ fn validate_and_build_node(
         return Err("新建节点必须填写密码".to_string());
     }
     let pin = normalize_tls_pin(&draft.pin).map_err(|err| err.to_string())?;
+    let ip = normalize_node_ip(&draft.ip).map_err(|err| err.to_string())?;
     let sni = draft.sni.trim().to_string();
     let look = draft.look.trim().to_ascii_lowercase();
     let via = draft.via.trim().to_string();
@@ -2835,13 +3017,22 @@ fn validate_and_build_node(
         draft.name.trim().to_string()
     };
     let effective_obfs_prefix = if draft.obfs {
-        if draft.obfs_prefix.eq_ignore_ascii_case("none") {
-            "none".to_string()
-        } else {
-            "tls".to_string()
+        match draft.obfs_prefix.trim().to_ascii_lowercase().as_str() {
+            "none" => "none".to_string(),
+            "tls" => "tls".to_string(),
+            _ => String::new(),
         }
     } else {
         String::new()
+    };
+    let effective_hello = match draft.hello.trim().to_ascii_lowercase().as_str() {
+        "browser" if !look.is_empty() => "browser".to_string(),
+        "" | "browser" => String::new(),
+        other => {
+            return Err(format!(
+                "不支持的握手模式 hello={other}（仅支持留空或 browser）"
+            ));
+        }
     };
 
     if let Some(prev) = existing {
@@ -2857,6 +3048,8 @@ fn validate_and_build_node(
         updated.sni = sni;
         updated.pin = pin;
         updated.look = look;
+        updated.hello = effective_hello;
+        updated.ip = ip;
         updated.via = via;
         updated.also.clone_from(&draft.also);
         updated.protocol = draft.protocol.clone();
@@ -2870,6 +3063,8 @@ fn validate_and_build_node(
         node.sni = sni;
         node.pin = pin;
         node.look = look;
+        node.hello = effective_hello;
+        node.ip = ip;
         node.via = via;
         node.also.clone_from(&draft.also);
         node.protocol = draft.protocol.clone();

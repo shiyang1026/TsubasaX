@@ -2,6 +2,7 @@ pub mod components;
 pub mod connections;
 pub mod dashboard;
 pub mod logs;
+pub mod machines;
 pub mod nodes;
 pub mod rules;
 pub mod settings;
@@ -10,6 +11,7 @@ pub mod shell;
 pub mod theme;
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -33,12 +35,13 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowVisibility, div, px,
 };
 
+use crate::connections_group::ConnectionOrderFreeze;
 use crate::diagnostics::redact_text;
 use crate::model::{GROUP_DEFAULT, SubscriptionCadence, SubscriptionSource, UiInboundMode};
 use crate::platform_win::{self, TrayAction, WindowsTray};
 use crate::presentation::is_valid_http_url;
 use crate::qr::{DeepLinkPayload, parse_deep_link_url};
-use crate::runtime::{AppController, RuntimeSnapshot, UiCommand};
+use crate::runtime::{AppController, PendingForceSwitch, RuntimeSnapshot, UiCommand};
 use crate::service_probe::ServiceProbeStatus;
 use crate::ui::components::{
     DialogConfirmFn, build_dialog_footer, circular_flag, grouped_card, status_dot,
@@ -49,6 +52,7 @@ pub use crate::ui::theme::{apply_font_size, apply_theme_preference};
 pub enum NavPage {
     Overview,
     Policies,
+    Machines,
     Rules,
     Connections,
     Logs,
@@ -73,6 +77,12 @@ pub enum ConnectionScope {
     All,
     Proxied,
     Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionViewMode {
+    Detail,
+    ByProcess,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,9 +131,16 @@ pub struct TsubasaXAppView {
     pub settings_advanced_proto_open: bool,
     pub pending_deep_link: Option<String>,
     pub connection_scope: ConnectionScope,
+    pub connection_view_mode: ConnectionViewMode,
     pub connection_sort: (ConnectionSortColumn, bool),
+    pub connection_hover_freeze: ConnectionOrderFreeze,
+    pub expanded_process_groups: BTreeSet<String>,
     pub selected_connection: Option<String>,
     pub inspector_open: bool,
+    pub selected_machine: Option<(String, String)>,
+    pub machine_inspector_open: bool,
+    mesh_secret_shown: Option<String>,
+    force_switch_dialog_shown: Option<(String, String)>,
     pub paused_logs: Option<Vec<crate::diagnostics::LogEntry>>,
     pub settings_section: SettingsSection,
     pub welcome_dismissed: bool,
@@ -283,9 +300,16 @@ impl TsubasaXAppView {
             settings_advanced_proto_open: false,
             pending_deep_link: initial_open_url,
             connection_scope: ConnectionScope::All,
+            connection_view_mode: ConnectionViewMode::Detail,
             connection_sort: (ConnectionSortColumn::Download, false),
+            connection_hover_freeze: ConnectionOrderFreeze::default(),
+            expanded_process_groups: BTreeSet::new(),
             selected_connection: None,
             inspector_open: true,
+            selected_machine: None,
+            machine_inspector_open: true,
+            mesh_secret_shown: None,
+            force_switch_dialog_shown: None,
             paused_logs: None,
             settings_section: SettingsSection::General,
             welcome_dismissed: false,
@@ -408,6 +432,28 @@ impl TsubasaXAppView {
             }
             if !self.window_minimized {
                 self.flush_pending_notice(window, cx);
+                if let Some((node_name, owner_key)) = self.snapshot.mesh_last_owner_key.clone() {
+                    if self.mesh_secret_shown.as_deref() != Some(owner_key.as_str()) {
+                        self.mesh_secret_shown = Some(owner_key.clone());
+                        self.open_mesh_owner_key_dialog(node_name, owner_key, window, cx);
+                    }
+                } else if let Some((title, line)) = self.snapshot.mesh_last_generated_line.clone() {
+                    if self.mesh_secret_shown.as_deref() != Some(line.as_str()) {
+                        self.mesh_secret_shown = Some(line.clone());
+                        self.open_mesh_share_line_dialog(title, line, window, cx);
+                    }
+                } else {
+                    self.mesh_secret_shown = None;
+                }
+                if let Some(pending) = self.snapshot.pending_force_switch.clone() {
+                    let key = (pending.group.clone(), pending.target.clone());
+                    if self.force_switch_dialog_shown.as_ref() != Some(&key) {
+                        self.force_switch_dialog_shown = Some(key);
+                        self.open_force_switch_dialog(pending, window, cx);
+                    }
+                } else {
+                    self.force_switch_dialog_shown = None;
+                }
                 needs_notify = true;
             }
         }
@@ -441,6 +487,65 @@ impl TsubasaXAppView {
         if needs_notify && !self.window_minimized {
             cx.notify();
         }
+    }
+
+    fn open_force_switch_dialog(
+        &self,
+        pending: PendingForceSwitch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ctrl_ok = self.controller.clone();
+        let ctrl_cancel = self.controller.clone();
+        let group = pending.group.clone();
+        let target = pending.target.clone();
+        let prev_label = if pending.previous.is_empty() {
+            "当前节点".to_string()
+        } else {
+            format!("「{}」", pending.previous)
+        };
+        let reason_line = if pending.reason.is_empty() {
+            String::new()
+        } else {
+            format!("原因：{}", pending.reason)
+        };
+        let detail = format!(
+            "目标节点「{target}」预检未通过，已保持{prev_label}连接不中断。{reason_line}\n是否跳过预检强制切换？"
+        );
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let pal = theme::palette(cx);
+            let c_ok = ctrl_ok.clone();
+            let c_cancel = ctrl_cancel.clone();
+            let g_ok = group.clone();
+            let t_ok = target.clone();
+            let on_confirm: DialogConfirmFn = Rc::new(move |_, _| {
+                c_ok.send(UiCommand::SelectGroupMemberForce {
+                    group: g_ok.clone(),
+                    member: t_ok.clone(),
+                });
+                true
+            });
+            let on_key = Rc::clone(&on_confirm);
+            dialog
+                .w(px(420.0))
+                .title("目标节点暂不可达")
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Body))
+                        .text_color(pal.text_secondary)
+                        .child(detail.clone()),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .on_cancel(move |_, _, _| {
+                            c_cancel.send(UiCommand::DismissPendingForceSwitch);
+                            true
+                        })
+                        .on_ok(move |_, window, cx| on_key(window, cx)),
+                )
+                .footer(build_dialog_footer("保持当前", "强制切换", on_confirm))
+        });
     }
 
     fn handle_tray_action(
@@ -835,7 +940,12 @@ impl TsubasaXAppView {
                 );
             }
             Err(err) => {
-                self.push_toast(false, &format!("外部链接无效：{err}"), window, cx);
+                self.push_toast(
+                    false,
+                    &format!("外部链接无效：{}", redact_text(&err)),
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -1096,6 +1206,11 @@ impl Render for TsubasaXAppView {
                 Some(nodes::render_toolbar(self, window, cx)),
                 nodes::render_nodes(self, window, cx).into_any_element(),
                 false,
+            ),
+            NavPage::Machines => (
+                Some(machines::render_toolbar(self, window, cx)),
+                machines::render_machines(self, window, cx).into_any_element(),
+                true,
             ),
             NavPage::Rules => (
                 Some(rules::render_toolbar(self, window, cx)),

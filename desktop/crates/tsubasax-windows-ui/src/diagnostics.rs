@@ -183,6 +183,11 @@ pub fn redact_config(config: &AppConfig) -> AppConfig {
     for sub in &mut copy.subscriptions {
         sub.url = redact_text(&sub.url);
     }
+    for dev in &mut copy.settings.lan_devices {
+        if !dev.key.is_empty() {
+            dev.key = "<redacted>".to_string();
+        }
+    }
     copy
 }
 
@@ -297,6 +302,11 @@ pub fn export_redacted_bundle(
         if let Ok(entries) = fs::read_dir(&paths.log_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
+                if p.components()
+                    .any(|c| c.as_os_str().eq_ignore_ascii_case("mesh"))
+                {
+                    continue;
+                }
                 if p.extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
                 {

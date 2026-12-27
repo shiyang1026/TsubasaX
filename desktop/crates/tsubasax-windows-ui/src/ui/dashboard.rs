@@ -12,15 +12,16 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    Anchor, AnyElement, Background, BoxShadow, ClipboardItem, Context, Div, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, img, linear_color_stop,
-    linear_gradient, point, prelude::FluentBuilder as _, px, relative,
+    Anchor, AnyElement, AppContext as _, Background, BoxShadow, ClipboardItem, Context, Div,
+    Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    img, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, relative,
 };
 use url::Url;
 
 use crate::control_api::{HopTelemetry, OutboundTelemetry, PathTelemetry};
 use crate::core_ssot::parse_subscription_prefer_ssot;
+use crate::diagnostics::redact_text;
 use crate::i18n::{TextKey, t};
 use crate::ipc_bridge::UiConnectionState;
 use crate::model::{
@@ -40,6 +41,7 @@ use crate::ui::components::{
 };
 use crate::ui::theme::{self, Palette, TextRole, layout, text_size};
 use crate::ui::{NavPage, TsubasaXAppView};
+use crate::windivert::{WinDivertStatus, config_uses_faketcp};
 
 const OSCILLOSCOPE_SLOTS: usize = 60;
 const OSCILLOSCOPE_HEIGHT: f32 = 98.0;
@@ -164,9 +166,14 @@ pub fn render_dashboard(
                 .child(render_local_access_card(view, cx)),
         );
 
+    let windivert_banner = (config_uses_faketcp(&snap.config)
+        && !snap.windivert_status.is_ready_for_faketcp())
+    .then(|| render_windivert_guidance_banner(&snap.windivert_status, cx));
+
     v_flex()
         .w_full()
         .gap(layout::SECTION_GAP)
+        .children(windivert_banner)
         .child(top_row)
         .child(activity_row)
         .child(bottom_row)
@@ -174,9 +181,52 @@ pub fn render_dashboard(
         .into_any_element()
 }
 
+fn render_windivert_guidance_banner(status: &WinDivertStatus, cx: &gpui_kit::App) -> Div {
+    let pal = theme::palette(cx);
+    let reason = status
+        .missing_reason()
+        .unwrap_or_else(|| "FakeTCP 所需 WinDivert 环境未就绪".to_string());
+    let guidance = status.guidance_summary();
+    h_flex()
+        .w_full()
+        .px(px(14.0))
+        .py(px(10.0))
+        .gap(px(10.0))
+        .items_start()
+        .rounded(px(8.0))
+        .bg(pal.warning.opacity(0.08))
+        .border_1()
+        .border_color(pal.warning.opacity(0.32))
+        .child(
+            div()
+                .pt(px(2.0))
+                .text_color(pal.warning)
+                .child(Icon::new(LucideIcon::TriangleAlert).with_size(Size::Small)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Body))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .child(format!("FakeTCP 驱动检测提示：{reason}")),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_secondary)
+                        .child(guidance),
+                ),
+        )
+}
+
 fn should_show_welcome(view: &TsubasaXAppView) -> bool {
     !view.welcome_dismissed
-        && !view.snapshot.config.has_nodes()
+        && !view.snapshot.config.can_start_core()
         && view.snapshot.config.subscriptions.is_empty()
 }
 
@@ -238,7 +288,12 @@ impl TsubasaXAppView {
                 cx.notify();
             }
             Err(err) => {
-                self.push_toast(false, &format!("导入失败：{err}"), window, cx);
+                self.push_toast(
+                    false,
+                    &format!("导入失败：{}", redact_text(&err)),
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -391,7 +446,7 @@ fn render_status_control_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXA
     let snap = &view.snapshot;
     let running = snap.proxy_running;
     let is_transitioning = snap.busy_message.is_some();
-    let has_nodes = snap.config.has_nodes();
+    let can_start = snap.config.can_start_core();
 
     let top = h_flex()
         .w_full()
@@ -402,7 +457,7 @@ fn render_status_control_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXA
         .child(render_power_button(
             running,
             is_transitioning,
-            has_nodes,
+            can_start,
             cx,
         ));
 
@@ -420,9 +475,10 @@ fn render_status_control_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXA
 
 fn render_status_summary(snap: &RuntimeSnapshot, cx: &mut Context<TsubasaXAppView>) -> Div {
     let pal = theme::palette(cx);
+    let lang = snap.config.settings.language;
     let running = snap.proxy_running;
     let is_transitioning = snap.busy_message.is_some();
-    let has_nodes = snap.config.has_nodes();
+    let can_start = snap.config.can_start_core();
     let is_error = matches!(snap.helper_state, UiConnectionState::Error(_));
     let channel = snap
         .active_telemetry()
@@ -435,11 +491,11 @@ fn render_status_summary(snap: &RuntimeSnapshot, cx: &mut Context<TsubasaXAppVie
                 .map_or(Duration::ZERO, |since| since.elapsed()),
         )
     } else if is_transitioning {
-        "连接中".to_string()
-    } else if has_nodes {
-        "就绪".to_string()
+        t(lang, TextKey::StatusConnecting).to_string()
+    } else if can_start {
+        t(lang, TextKey::StatusReady).to_string()
     } else {
-        "未配置".to_string()
+        t(lang, TextKey::StatusUnconfigured).to_string()
     };
 
     let channel_badge = running.then_some(channel).flatten().map(|indicator| {
@@ -534,6 +590,9 @@ fn status_subtitle_text(
     active_count: usize,
 ) -> String {
     if snap.proxy_running {
+        if snap.config.is_mesh_only_mode() {
+            return "仅组网（直连上网）".to_string();
+        }
         let state_label = if is_tcp_fallback {
             "兼容模式"
         } else if snap.link_health.is_degraded() {
@@ -546,6 +605,8 @@ fn status_subtitle_text(
         format!("异常 · {active_count} 个可用节点")
     } else if snap.busy_message.is_some() {
         format!("连接中 · {active_count} 个可用节点")
+    } else if snap.config.is_mesh_only_mode() {
+        "仅组网（直连上网） · 已就绪".to_string()
     } else if active_count == 0 {
         "导入节点后即可连接".to_string()
     } else {
@@ -1907,6 +1968,7 @@ impl TsubasaXAppView {
     #[allow(clippy::too_many_lines)]
     pub fn open_telemetry_detail_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
         let entity = cx.entity().downgrade();
+        let scorecard_open = cx.new(|_| false);
         window.open_sheet(cx, move |sheet, _window, cx| {
             let pal = theme::palette(cx);
             let tele = entity
@@ -1933,7 +1995,9 @@ impl TsubasaXAppView {
                             .child("启动代理并产生流量后，将在此实时展示多路径、中继与纠错指标。"),
                     )
                     .into_any_element(),
-                Some(t) => render_telemetry_sheet_body(&t, &pal, cx).into_any_element(),
+                Some(t) => {
+                    render_telemetry_sheet_body(&t, &scorecard_open, &pal, cx).into_any_element()
+                }
             };
 
             sheet
@@ -1953,7 +2017,12 @@ impl TsubasaXAppView {
 }
 
 #[allow(clippy::too_many_lines)]
-fn render_telemetry_sheet_body(tele: &OutboundTelemetry, pal: &Palette, cx: &gpui_kit::App) -> Div {
+fn render_telemetry_sheet_body(
+    tele: &OutboundTelemetry,
+    scorecard_open: &Entity<bool>,
+    pal: &Palette,
+    cx: &gpui_kit::App,
+) -> Div {
     let channel_text = if tele.channel_mode.is_empty() {
         "-".to_string()
     } else {
@@ -2091,6 +2160,7 @@ fn render_telemetry_sheet_body(tele: &OutboundTelemetry, pal: &Palette, cx: &gpu
             cx,
         ));
 
+    let scorecard_section = render_scorecard_section(tele, scorecard_open, pal, cx);
     let mut body = v_flex()
         .w_full()
         .gap(px(14.0))
@@ -2101,6 +2171,7 @@ fn render_telemetry_sheet_body(tele: &OutboundTelemetry, pal: &Palette, cx: &gpu
                 .child(section_label("链路核心指标", cx))
                 .child(overview_card),
         )
+        .child(scorecard_section)
         .child(
             v_flex()
                 .w_full()
@@ -2141,6 +2212,96 @@ fn render_telemetry_sheet_body(tele: &OutboundTelemetry, pal: &Palette, cx: &gpu
     }
 
     body
+}
+
+fn render_scorecard_section(
+    tele: &OutboundTelemetry,
+    scorecard_open: &Entity<bool>,
+    pal: &Palette,
+    cx: &gpui_kit::App,
+) -> Div {
+    let score_text = if tele.score_available {
+        format!("{}/100", tele.score_points)
+    } else {
+        "暂未生成".to_string()
+    };
+    let has_raw = !tele.scorecard.trim().is_empty();
+    let expanded = *scorecard_open.read(cx);
+    let toggle_state = scorecard_open.clone();
+
+    let mut card = grouped_card(cx).child(telemetry_kv_row(
+        "链路评分",
+        score_text,
+        pal,
+        has_raw || !tele.scorecard_updated_at.is_empty(),
+        cx,
+    ));
+
+    if !tele.scorecard_updated_at.is_empty() {
+        card = card.child(telemetry_kv_row(
+            "评分更新时间",
+            tele.scorecard_updated_at.clone(),
+            pal,
+            has_raw,
+            cx,
+        ));
+    }
+
+    if has_raw {
+        card = card.child(
+            h_flex()
+                .w_full()
+                .px(px(14.0))
+                .py(px(8.0))
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Body))
+                        .text_color(pal.text_secondary)
+                        .child("评分卡原文"),
+                )
+                .child(
+                    Button::new("telemetry-toggle-scorecard")
+                        .ghost()
+                        .xsmall()
+                        .icon(if expanded {
+                            LucideIcon::ChevronUp
+                        } else {
+                            LucideIcon::ChevronDown
+                        })
+                        .label(if expanded { "收起" } else { "展开" })
+                        .on_click(move |_, window, cx| {
+                            toggle_state.update(cx, |open, cx| {
+                                *open = !*open;
+                                cx.notify();
+                            });
+                            window.refresh();
+                        }),
+                ),
+        );
+        if expanded {
+            card = card.child(
+                div().w_full().px(px(14.0)).pb(px(10.0)).child(
+                    div()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(pal.inset_fill)
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_primary)
+                        .child(tele.scorecard.clone()),
+                ),
+            );
+        }
+    }
+
+    v_flex()
+        .w_full()
+        .gap(px(6.0))
+        .child(section_label("周期链路评分卡", cx))
+        .child(card)
 }
 
 fn telemetry_kv_row(

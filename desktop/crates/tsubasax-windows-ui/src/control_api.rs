@@ -59,6 +59,11 @@ impl ControlApiError {
     }
 
     #[must_use]
+    pub const fn is_forbidden(&self) -> bool {
+        matches!(self, Self::Status { status: 403, .. })
+    }
+
+    #[must_use]
     pub const fn is_not_found(&self) -> bool {
         matches!(self, Self::Status { status: 404, .. })
     }
@@ -67,7 +72,11 @@ impl ControlApiError {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct GroupInfo {
     pub tag: String,
-    #[serde(rename = "type")]
+    #[serde(
+        default,
+        rename = "type",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub group_type: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub display_type: String,
@@ -190,6 +199,42 @@ pub struct OutboundTelemetry {
     pub paths: Vec<PathTelemetry>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub hops: Vec<HopTelemetry>,
+    #[serde(default)]
+    pub score_points: i32,
+    #[serde(default)]
+    pub score_available: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub scorecard: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub scorecard_updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelectorSwitchRequest {
+    pub group: String,
+    pub target: String,
+    #[serde(default = "default_true")]
+    pub prewarm: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SelectorSwitchResponse {
+    #[serde(default)]
+    pub switched: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub previous: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub target: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -573,6 +618,11 @@ impl ControlApiClient {
         format!("Bearer {}", self.bearer_token)
     }
 
+    #[must_use]
+    pub fn metrics_url(&self) -> String {
+        format!("{}/metrics", self.base_url)
+    }
+
     pub async fn patch_outbound_mode(&self, mode: UiOutboundMode) -> Result<(), ControlApiError> {
         let url = format!("{}/configs", self.base_url);
         let resp = self
@@ -612,6 +662,21 @@ impl ControlApiClient {
             .send()
             .await?;
         check_empty_status(resp).await
+    }
+
+    pub async fn switch_selector_outbound(
+        &self,
+        req: &SelectorSwitchRequest,
+    ) -> Result<SelectorSwitchResponse, ControlApiError> {
+        let url = format!("{}/tsubasax/selector/switch", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
     }
 
     pub async fn test_proxy_delay(
@@ -909,6 +974,261 @@ impl ControlApiClient {
         check_empty_status(resp).await
     }
 
+    pub async fn get_mesh_status(&self) -> Result<MeshStatusResponse, ControlApiError> {
+        let resp = self
+            .http
+            .get(format!("{}/tsubasax/mesh/status", self.base_url))
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn mesh_create(
+        &self,
+        req: &MeshCreateRequest,
+    ) -> Result<MeshCreateResponse, ControlApiError> {
+        let resp = self
+            .http
+            .post(format!("{}/tsubasax/mesh/create", self.base_url))
+            .header(AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn mesh_join(
+        &self,
+        req: &MeshJoinRequest,
+    ) -> Result<MeshJoinResponse, ControlApiError> {
+        let resp = self
+            .http
+            .post(format!("{}/tsubasax/mesh/join", self.base_url))
+            .header(AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn mesh_invite(
+        &self,
+        req: &MeshInviteRequest,
+    ) -> Result<MeshLineResponse, ControlApiError> {
+        let resp = self
+            .http
+            .post(format!("{}/tsubasax/mesh/invite", self.base_url))
+            .header(AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn mesh_share(
+        &self,
+        req: &MeshShareRequest,
+    ) -> Result<MeshLineResponse, ControlApiError> {
+        let resp = self
+            .http
+            .post(format!("{}/tsubasax/mesh/share", self.base_url))
+            .header(AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn mesh_change(&self, req: &MeshChangeRequest) -> Result<(), ControlApiError> {
+        let resp = self
+            .http
+            .post(format!("{}/tsubasax/mesh/change", self.base_url))
+            .header(AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        check_empty_status_redacted(resp).await
+    }
+
+    pub async fn mesh_revoke(
+        &self,
+        req: &MeshRevokeRequest,
+    ) -> Result<MeshRevokeResponse, ControlApiError> {
+        let resp = self
+            .http
+            .post(format!("{}/tsubasax/mesh/revoke", self.base_url))
+            .header(AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn mesh_leave(
+        &self,
+        req: &MeshLeaveRequest,
+    ) -> Result<MeshLeaveResponse, ControlApiError> {
+        let resp = self
+            .http
+            .post(format!("{}/tsubasax/mesh/leave", self.base_url))
+            .header(AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn get_mesh_node_things(
+        &self,
+        node_name: &str,
+        network: Option<&str>,
+    ) -> Result<MeshNodeThingsResponse, ControlApiError> {
+        let mut url = Url::parse(&format!("{}/tsubasax/mesh/nodes", self.base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.push(node_name.trim());
+            segments.push("things");
+        }
+        if let Some(net) = network.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("network", net);
+        }
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    fn build_mesh_remote_url(
+        &self,
+        node_name: &str,
+        action: &str,
+        network: Option<&str>,
+    ) -> Result<Url, ControlApiError> {
+        let mut url = Url::parse(&format!("{}/tsubasax/mesh/remote", self.base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.push(node_name.trim());
+            segments.push(action);
+        }
+        if let Some(net) = network.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("network", net);
+        }
+        Ok(url)
+    }
+
+    pub async fn mesh_remote_status(
+        &self,
+        node_name: &str,
+        network: Option<&str>,
+    ) -> Result<MeshRemoteStatusResponse, ControlApiError> {
+        let url = self.build_mesh_remote_url(node_name, "status", network)?;
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn mesh_remote_proxies(
+        &self,
+        node_name: &str,
+        network: Option<&str>,
+    ) -> Result<MeshRemoteProxiesResponse, ControlApiError> {
+        let url = self.build_mesh_remote_url(node_name, "proxies", network)?;
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn mesh_remote_connections(
+        &self,
+        node_name: &str,
+        network: Option<&str>,
+    ) -> Result<MeshRemoteConnectionsResponse, ControlApiError> {
+        let url = self.build_mesh_remote_url(node_name, "connections", network)?;
+        let resp = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn mesh_remote_switch(
+        &self,
+        node_name: &str,
+        network: Option<&str>,
+        req: &MeshRemoteSwitchRequest,
+    ) -> Result<MeshRemoteSwitchResponse, ControlApiError> {
+        let url = self.build_mesh_remote_url(node_name, "switch", network)?;
+        let resp = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, self.auth_header())
+            .json(req)
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
+    }
+
+    pub async fn mesh_remote_server_summary(
+        &self,
+        node_name: &str,
+        network: Option<&str>,
+    ) -> Result<MeshRemoteServerSummary, ControlApiError> {
+        let mut users_url = Url::parse(&format!("{}/tsubasax/mesh/remote", self.base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        if let Ok(mut segments) = users_url.path_segments_mut() {
+            segments.push(node_name.trim());
+            segments.push("v1");
+            segments.push("users");
+        }
+        let mut flows_url = Url::parse(&format!("{}/tsubasax/mesh/remote", self.base_url))
+            .map_err(|err| ControlApiError::InvalidUrl(err.to_string()))?;
+        if let Ok(mut segments) = flows_url.path_segments_mut() {
+            segments.push(node_name.trim());
+            segments.push("v1");
+            segments.push("flows");
+        }
+        if let Some(net) = network.map(str::trim).filter(|s| !s.is_empty()) {
+            users_url.query_pairs_mut().append_pair("network", net);
+            flows_url.query_pairs_mut().append_pair("network", net);
+        }
+
+        let (users_res, flows_res) = tokio::join!(
+            self.http
+                .get(users_url)
+                .header(AUTHORIZATION, self.auth_header())
+                .send(),
+            self.http
+                .get(flows_url)
+                .header(AUTHORIZATION, self.auth_header())
+                .send(),
+        );
+        let users_val: serde_json::Value = decode_json_status_redacted(users_res?).await?;
+        let flows_val: serde_json::Value = match flows_res {
+            Ok(resp) => decode_json_status_redacted(resp)
+                .await
+                .unwrap_or(serde_json::Value::Null),
+            Err(_) => serde_json::Value::Null,
+        };
+        Ok(MeshRemoteServerSummary {
+            users_count: count_json_items(&users_val, &["users", "items"]),
+            flows_count: count_json_items(&flows_val, &["flows", "items"]),
+        })
+    }
+
     pub async fn stream_traffic(
         &self,
         tx: mpsc::Sender<TrafficTick>,
@@ -980,6 +1300,393 @@ impl ControlApiClient {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+pub struct MeshShareGrant {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub of: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub what: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+pub struct MeshPeerLink {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub to: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default)]
+    pub rtt_ms: f64,
+    #[serde(default)]
+    pub loss: f64,
+    #[serde(default)]
+    pub rate_mbps: f64,
+    #[serde(default)]
+    pub via: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub by: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+pub struct MeshPeerNode {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub can: String,
+    #[serde(default)]
+    pub rank: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub by: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub inside: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub behind: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub signed_at: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub at: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub runs: String,
+    #[serde(default)]
+    pub said: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub links: Vec<MeshPeerLink>,
+    #[serde(default)]
+    pub guest: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub only: Vec<MeshShareGrant>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+pub struct MeshInvitation {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub can: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub until: String,
+    #[serde(default)]
+    pub guest: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub only: Vec<MeshShareGrant>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct MeshExitSummary {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub network: String,
+    #[serde(default)]
+    pub relay_eligible: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+pub struct MeshNetworkView {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub is_share: bool,
+    #[serde(
+        rename = "self",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub self_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub self_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub digest: String,
+    #[serde(default)]
+    pub sent: u64,
+    #[serde(default)]
+    pub handed_on_bytes: u64,
+    #[serde(rename = "in", default)]
+    pub is_in: bool,
+    #[serde(default)]
+    pub late: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub inside: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub nodes: Vec<MeshPeerNode>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub invitations: Vec<MeshInvitation>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub exits: Vec<MeshExitSummary>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct MeshStatusResponse {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub endpoint: String,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub provider_mode: bool,
+    #[serde(default)]
+    pub low_memory: bool,
+    #[serde(default)]
+    pub enable_dht: bool,
+    #[serde(default)]
+    pub primary: Option<MeshNetworkView>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub shares: Vec<MeshNetworkView>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub exits: Vec<MeshExitSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MeshCreateRequest {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub can: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct MeshCreateResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub owner_key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub network: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(
+        rename = "self",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub self_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MeshJoinRequest {
+    pub line: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct MeshJoinResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MeshInviteRequest {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub can: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub owner_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct MeshLineResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MeshShareRequest {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<MeshShareGrant>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub owner_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MeshChangeRequest {
+    pub who: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub can: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub behind: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<MeshShareGrant>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub owner_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MeshRevokeRequest {
+    pub who: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stay: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub owner_key: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct MeshRevokedMachine {
+    #[serde(rename = "ID", default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(
+        rename = "Name",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct MeshRevokeResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub with: Vec<MeshRevokedMachine>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MeshLeaveRequest {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct MeshLeaveResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct MeshServiceThing {
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub program: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub speaks: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct MeshNodeThingsResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub node: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub things: Vec<MeshServiceThing>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MeshRemoteStatusResponse {
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub self_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub version: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub mode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub selected_default: String,
+    #[serde(default)]
+    pub active_connections: usize,
+    #[serde(default)]
+    pub upload_total: u64,
+    #[serde(default)]
+    pub download_total: u64,
+    #[serde(default)]
+    pub allow_remote_manage: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub pending_commit_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub groups: Vec<GroupInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MeshRemoteProxiesResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub groups: Vec<GroupInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MeshRemoteConnectionsResponse {
+    #[serde(default, alias = "totalCount")]
+    pub total_count: usize,
+    #[serde(default, alias = "uploadTotal")]
+    pub upload_total: u64,
+    #[serde(default, alias = "downloadTotal")]
+    pub download_total: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub connections: Vec<ActiveConnection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshRemoteSwitchRequest {
+    pub group: String,
+    pub target: String,
+    #[serde(default = "default_true")]
+    pub prewarm: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct MeshRemoteSwitchResponse {
+    #[serde(default)]
+    pub switched: bool,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub rolled_back: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub commit_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub previous: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub target: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct MeshRemoteServerSummary {
+    pub users_count: usize,
+    pub flows_count: usize,
+}
+
+fn count_json_items(val: &serde_json::Value, keys: &[&str]) -> usize {
+    if let Some(arr) = val.as_array() {
+        return arr.len();
+    }
+    if let Some(obj) = val.as_object() {
+        for key in keys {
+            if let Some(arr) = obj.get(*key).and_then(serde_json::Value::as_array) {
+                return arr.len();
+            }
+            if let Some(n) = obj.get(*key).and_then(serde_json::Value::as_u64) {
+                return usize::try_from(n).unwrap_or(usize::MAX);
+            }
+        }
+    }
+    0
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SubscriptionFetchOutcome {
     NotModified {
@@ -1046,7 +1753,9 @@ pub async fn fetch_subscription(
         req = req.header(IF_NONE_MATCH, tag);
     }
 
-    let mut resp = req.send().await?;
+    // Strip the subscription URL from reqwest transport errors so tokens or private paths
+    // never leak into logs or UI error notifications.
+    let mut resp = req.send().await.map_err(reqwest::Error::without_url)?;
     let status = resp.status();
     let user_info = resp
         .headers()
@@ -1070,7 +1779,7 @@ pub async fn fetch_subscription(
         .map(ToString::to_string);
 
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
         if body.len().saturating_add(chunk.len()) > MAX_SUBSCRIPTION_BODY {
             return Err(ControlApiError::SubscriptionParse(
                 TsubasaUriError::SubscriptionTooLarge,
@@ -1083,7 +1792,11 @@ pub async fn fetch_subscription(
         match ssot.parse_subscription_async(&body).await {
             Ok(nodes) => nodes,
             Err(err) if err.should_fallback_to_local() => parse_subscription_body(&body)?,
-            Err(err) => return Err(ControlApiError::CoreSsot(err.to_string())),
+            Err(err) => {
+                return Err(ControlApiError::CoreSsot(crate::diagnostics::redact_text(
+                    &err.to_string(),
+                )));
+            }
         }
     } else {
         parse_subscription_body(&body)?
@@ -1116,6 +1829,47 @@ async fn decode_json_status<T: serde::de::DeserializeOwned>(
         return Err(ControlApiError::Status {
             status: status.as_u16(),
             body: text,
+        });
+    }
+    Ok(serde_json::from_str(&text)?)
+}
+
+async fn check_empty_status_redacted(resp: reqwest::Response) -> Result<(), ControlApiError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = crate::diagnostics::redact_text(&resp.text().await.unwrap_or_default());
+    tracing::warn!(
+        component = "control_api",
+        event = "mesh_api_error_status",
+        status = status.as_u16(),
+        err = %body,
+        "mesh control api returned non-success status"
+    );
+    Err(ControlApiError::Status {
+        status: status.as_u16(),
+        body,
+    })
+}
+
+async fn decode_json_status_redacted<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, ControlApiError> {
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        let safe = crate::diagnostics::redact_text(&text);
+        tracing::warn!(
+            component = "control_api",
+            event = "mesh_api_error_status",
+            status = status.as_u16(),
+            err = %safe,
+            "mesh control api returned non-success status"
+        );
+        return Err(ControlApiError::Status {
+            status: status.as_u16(),
+            body: safe,
         });
     }
     Ok(serde_json::from_str(&text)?)

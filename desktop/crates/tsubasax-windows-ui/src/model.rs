@@ -44,6 +44,114 @@ pub enum Language {
     #[default]
     ZhCn,
     En,
+    Ja,
+}
+
+impl Language {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ZhCn => "简体中文",
+            Self::En => "English",
+            Self::Ja => "日本語",
+        }
+    }
+
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::En => "en",
+            Self::Ja => "ja",
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::ZhCn, Self::En, Self::Ja]
+    }
+}
+
+pub const LAN_DEVICE_KEY_PREFIX: &str = "txlan_";
+pub const MIN_LAN_DEVICE_KEY_LEN: usize = 16;
+
+#[must_use]
+pub fn generate_lan_device_key() -> String {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    format!("{LAN_DEVICE_KEY_PREFIX}{}", hex::encode(bytes))
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanDeviceKey {
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
+    pub name: String,
+    pub key: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at_rfc3339: String,
+}
+
+impl std::fmt::Debug for LanDeviceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanDeviceKey")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("key", &"[REDACTED]")
+            .field("enabled", &self.enabled)
+            .field("created_at_rfc3339", &self.created_at_rfc3339)
+            .finish()
+    }
+}
+
+impl LanDeviceKey {
+    #[must_use]
+    pub fn new(name: &str, created_at_rfc3339: String) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.trim().to_string(),
+            key: generate_lan_device_key(),
+            enabled: true,
+            created_at_rfc3339,
+        }
+    }
+
+    #[must_use]
+    pub fn http_proxy_uri(&self, host: &str, port: u16) -> String {
+        format_lan_proxy_uri("http", host, port, &self.name, &self.key)
+    }
+
+    #[must_use]
+    pub fn socks5_proxy_uri(&self, host: &str, port: u16) -> String {
+        format_lan_proxy_uri("socks5", host, port, &self.name, &self.key)
+    }
+}
+
+fn format_lan_proxy_uri(scheme: &str, host: &str, port: u16, name: &str, key: &str) -> String {
+    let encoded_name = percent_encode_userinfo(name.trim());
+    let encoded_key = percent_encode_userinfo(key.trim());
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    format!("{scheme}://{encoded_name}:{encoded_key}@{host_part}:{port}")
+}
+
+fn percent_encode_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -213,6 +321,10 @@ pub struct ProtocolTuning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harq: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_tail_repair: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub autotune: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_over_stream: Option<bool>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub max_rate: String,
@@ -237,6 +349,8 @@ impl ProtocolTuning {
             && self.fec_min_redundancy.is_none()
             && self.fec_residual_target.is_none()
             && self.harq.is_none()
+            && self.no_tail_repair.is_none()
+            && self.autotune.trim().is_empty()
             && self.udp_over_stream.is_none()
             && self.max_rate.trim().is_empty()
             && self.conn_window.is_none()
@@ -346,6 +460,10 @@ pub struct TsubasaNode {
     pub pin: String,
     #[serde(default)]
     pub look: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hello: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ip: String,
     #[serde(default)]
     pub via: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -376,6 +494,8 @@ impl TsubasaNode {
             sni: String::new(),
             pin: String::new(),
             look: String::new(),
+            hello: String::new(),
+            ip: String::new(),
             via: String::new(),
             also: Vec::new(),
             protocol: ProtocolTuning::default(),
@@ -754,6 +874,12 @@ pub struct AppSettings {
     pub mixed_port: u16,
     #[serde(default)]
     pub allow_lan: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_devices: Vec<LanDeviceKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_allow_cidrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_no_key_cidrs: Vec<String>,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default)]
@@ -834,6 +960,9 @@ impl Default for AppSettings {
             outbound_mode: UiOutboundMode::Rule,
             mixed_port: DEFAULT_MIXED_PORT,
             allow_lan: false,
+            lan_devices: Vec::new(),
+            lan_allow_cidrs: Vec::new(),
+            lan_no_key_cidrs: Vec::new(),
             close_to_tray: true,
             launch_at_startup: false,
             silent_start: false,
@@ -851,12 +980,58 @@ impl Default for AppSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshExitConfig {
+    pub tag: String,
+    pub exit_node: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub via_node: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_mesh_transport() -> String {
+    "udp".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct MeshConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mesh_transport")]
+    pub transport: String,
+    #[serde(default = "default_true")]
+    pub enable_dht: bool,
+    #[serde(default)]
+    pub expose_local_ports: bool,
+    #[serde(default)]
+    pub allow_remote_manage: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exits: Vec<MeshExitConfig>,
+}
+
+impl Default for MeshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            transport: default_mesh_transport(),
+            enable_dht: true,
+            expose_local_ports: false,
+            allow_remote_manage: false,
+            exits: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "legacy_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub nodes: Vec<TsubasaNode>,
+    #[serde(default)]
+    pub mesh: MeshConfig,
     #[serde(default)]
     pub subscriptions: Vec<SubscriptionSource>,
     #[serde(default)]
@@ -880,6 +1055,7 @@ impl Default for AppConfig {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             nodes: Vec::new(),
+            mesh: MeshConfig::default(),
             subscriptions: Vec::new(),
             custom_groups: Vec::new(),
             custom_rule_sets: Vec::new(),
@@ -909,6 +1085,16 @@ impl AppConfig {
     #[must_use]
     pub fn has_nodes(&self) -> bool {
         self.nodes.iter().any(|n| n.enabled)
+    }
+
+    #[must_use]
+    pub fn can_start_core(&self) -> bool {
+        self.has_nodes() || self.mesh.enabled
+    }
+
+    #[must_use]
+    pub fn is_mesh_only_mode(&self) -> bool {
+        !self.has_nodes() && self.mesh.enabled
     }
 
     #[must_use]
@@ -966,6 +1152,12 @@ impl AppConfig {
     pub fn is_valid_rule_outbound(&self, outbound: &str) -> bool {
         is_reserved_tag(outbound)
             || self.active_nodes().iter().any(|node| node.name == outbound)
+            || (self.mesh.enabled
+                && self
+                    .mesh
+                    .exits
+                    .iter()
+                    .any(|exit| exit.enabled && exit.tag == outbound))
             || self.custom_groups.iter().any(|group| group.tag == outbound)
     }
 
@@ -975,6 +1167,13 @@ impl AppConfig {
             .into_iter()
             .map(|n| n.name.clone())
             .collect();
+        if self.mesh.enabled {
+            for exit in &self.mesh.exits {
+                if exit.enabled {
+                    active_names.insert(exit.tag.clone());
+                }
+            }
+        }
         for group in &self.custom_groups {
             active_names.insert(group.tag.clone());
         }

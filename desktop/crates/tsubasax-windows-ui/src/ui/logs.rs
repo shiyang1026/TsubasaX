@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::diagnostics::{LogEntry, LogLevel};
+use crate::i18n::{TextKey, t};
 use crate::runtime::UiCommand;
 use crate::ui::components::{empty_state, grouped_card, status_dot};
 use crate::ui::theme::{self, TextRole, text_size};
@@ -31,6 +32,7 @@ pub fn render_toolbar(
     cx: &mut Context<TsubasaXAppView>,
 ) -> AnyElement {
     let pal = theme::palette(cx);
+    let lang = view.snapshot.config.settings.language;
     let level_idx = match view.log_filter {
         LogFilter::All => 0,
         LogFilter::Info => 1,
@@ -93,10 +95,10 @@ pub fn render_toolbar(
                     };
                     cx.notify();
                 }))
-                .child(Tab::new().label("全部"))
-                .child(Tab::new().label("信息"))
-                .child(Tab::new().label("警告"))
-                .child(Tab::new().label("错误")),
+                .child(Tab::new().label(t(lang, TextKey::LogsFilterAll)))
+                .child(Tab::new().label(t(lang, TextKey::LogsFilterInfo)))
+                .child(Tab::new().label(t(lang, TextKey::LogsFilterWarning)))
+                .child(Tab::new().label(t(lang, TextKey::LogsFilterError))),
         )
         .child(
             div()

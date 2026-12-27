@@ -12,7 +12,7 @@ use crate::model::{
     GROUP_FALLBACK, OUTBOUND_BLOCK, OUTBOUND_DIRECT, RemoteDnsProtocol, RuleMatcherKind,
     TsubasaNode, UiInboundMode, UserRule, is_reserved_tag,
 };
-use crate::tsubasa_uri::{TRANSPORT_AUTO, TRANSPORT_TCP, normalize_tls_pin};
+use crate::tsubasa_uri::{TRANSPORT_AUTO, TRANSPORT_TCP, normalize_node_ip, normalize_tls_pin};
 
 pub const DNS_SERVER_BOOTSTRAP: &str = "dns-bootstrap";
 pub const DNS_SERVER_LOCAL: &str = "dns-local";
@@ -36,6 +36,11 @@ pub const LOCAL_DOMAIN_SUFFIXES: &[&str] = &[
 pub const RULESET_GEOSITE_CN: &str = "geosite-cn";
 pub const RULESET_GEOIP_CN: &str = "geoip-cn";
 pub const RULESET_GEOSITE_AI: &str = "geosite-ai";
+pub const MESH_ENDPOINT_TAG: &str = "mesh";
+pub const MESH_ENDPOINT_TYPE: &str = "tsubasa-mesh";
+pub const MESH_DNS_TAG: &str = "mesh-dns";
+pub const MESH_DNS_TYPE: &str = "tsubasa-mesh";
+pub const MESH_EXIT_OUTBOUND_TYPE: &str = "tsubasa-mesh-exit";
 
 #[derive(Debug, Error)]
 pub enum ProfileGenError {
@@ -51,14 +56,17 @@ pub enum ProfileGenError {
     InvalidUserRule(String),
     #[error("DNS 配置无效: {0}")]
     InvalidDns(String),
+    #[error("局域网代理配置无效: {0}")]
+    InvalidLanConfig(String),
     #[error("JSON 序列化失败: {0}")]
     Serialize(#[from] serde_json::Error),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProfileRenderPaths {
     pub cache_file_path: Option<String>,
     pub ruleset_dir: Option<String>,
+    pub mesh_state_dir: Option<String>,
 }
 
 /// Generates a desktop `tsubasax-core` JSON configuration compatible with `core/profile/profile.go`
@@ -174,17 +182,28 @@ pub fn build_core_profile_value(
     cfg: &AppConfig,
     paths: &ProfileRenderPaths,
 ) -> Result<Value, ProfileGenError> {
-    let (outbounds, declared_tags) = build_outbounds(cfg)?;
+    let endpoints = build_mesh_endpoints(cfg, paths.mesh_state_dir.as_deref());
+    let has_mesh = !endpoints.is_empty();
+    let (outbounds, mut declared_tags) = build_outbounds(cfg)?;
+    if has_mesh {
+        declared_tags.insert(MESH_ENDPOINT_TAG.to_string());
+    }
     let (rule_sets, rule_set_tags) = build_local_rulesets(cfg, paths.ruleset_dir.as_deref());
     let inbounds = build_inbounds(cfg);
-    let (dns, local_dns_tag) = build_dns(cfg, &rule_set_tags)?;
-    let route = build_route(
+    let (mut dns, local_dns_tag) = build_dns(cfg, &rule_set_tags)?;
+    if has_mesh {
+        inject_mesh_dns(&mut dns);
+    }
+    let mut route = build_route(
         cfg,
         &declared_tags,
         &rule_sets,
         &rule_set_tags,
         local_dns_tag,
     )?;
+    if has_mesh {
+        inject_mesh_route(&mut route);
+    }
     let experimental = build_experimental(cfg, paths.cache_file_path.as_deref());
 
     let log_level = if cfg.settings.log_level.trim().is_empty() {
@@ -193,17 +212,89 @@ pub fn build_core_profile_value(
         cfg.settings.log_level.trim()
     };
 
-    Ok(json!({
-        "log": {
+    let mut doc = Map::new();
+    doc.insert(
+        "log".to_string(),
+        json!({
             "level": log_level,
             "timestamp": true
-        },
-        "dns": dns,
-        "inbounds": inbounds,
-        "outbounds": outbounds,
-        "route": route,
-        "experimental": experimental
-    }))
+        }),
+    );
+    doc.insert("dns".to_string(), dns);
+    doc.insert("inbounds".to_string(), Value::Array(inbounds));
+    doc.insert("outbounds".to_string(), Value::Array(outbounds));
+    if has_mesh {
+        doc.insert("endpoints".to_string(), Value::Array(endpoints));
+    }
+    doc.insert("route".to_string(), route);
+    doc.insert("experimental".to_string(), experimental);
+    Ok(Value::Object(doc))
+}
+
+fn build_mesh_endpoints(cfg: &AppConfig, state_dir: Option<&str>) -> Vec<Value> {
+    if !cfg.mesh.enabled {
+        return Vec::new();
+    }
+    let transport = match cfg.mesh.transport.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto",
+        _ => "udp",
+    };
+    let mut ep = Map::new();
+    ep.insert("type".to_string(), json!(MESH_ENDPOINT_TYPE));
+    ep.insert("tag".to_string(), json!(MESH_ENDPOINT_TAG));
+    ep.insert("transport".to_string(), json!(transport));
+    ep.insert("enable_dht".to_string(), json!(cfg.mesh.enable_dht));
+    ep.insert(
+        "expose_local_ports".to_string(),
+        json!(cfg.mesh.expose_local_ports),
+    );
+    if cfg.mesh.allow_remote_manage {
+        ep.insert("allow_remote_manage".to_string(), json!(true));
+    }
+    if let Some(dir) = state_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        ep.insert("state_dir".to_string(), json!(dir));
+    }
+    vec![Value::Object(ep)]
+}
+
+fn inject_mesh_dns(dns: &mut Value) {
+    if let Some(servers) = dns.get_mut("servers").and_then(Value::as_array_mut) {
+        servers.push(json!({
+            "type": MESH_DNS_TYPE,
+            "tag": MESH_DNS_TAG,
+            "endpoint": MESH_ENDPOINT_TAG
+        }));
+    }
+    if let Some(rules) = dns.get_mut("rules").and_then(Value::as_array_mut) {
+        rules.insert(
+            0,
+            json!({
+                "domain_suffix": [".internal"],
+                "server": MESH_DNS_TAG
+            }),
+        );
+    }
+}
+
+fn inject_mesh_route(route: &mut Value) {
+    if let Some(rules) = route.get_mut("rules").and_then(Value::as_array_mut) {
+        let mut insert_idx = 0;
+        for (idx, rule) in rules.iter().enumerate() {
+            let action = rule.get("action").and_then(Value::as_str).unwrap_or("");
+            if matches!(action, "sniff" | "hijack-dns") {
+                insert_idx = idx + 1;
+            } else {
+                break;
+            }
+        }
+        rules.insert(
+            insert_idx,
+            json!({
+                "preferred_by": [MESH_ENDPOINT_TAG],
+                "outbound": MESH_ENDPOINT_TAG
+            }),
+        );
+    }
 }
 
 fn build_inbounds(cfg: &AppConfig) -> Vec<Value> {
@@ -214,13 +305,30 @@ fn build_inbounds(cfg: &AppConfig) -> Vec<Value> {
     } else {
         "127.0.0.1"
     };
-    inbounds.push(json!({
-        "type": "mixed",
-        "tag": "mixed-in",
-        "listen": mixed_listen,
-        "listen_port": cfg.settings.mixed_port,
-        "set_system_proxy": false
-    }));
+    let mut mixed = Map::new();
+    mixed.insert("type".to_string(), json!("mixed"));
+    mixed.insert("tag".to_string(), json!("mixed-in"));
+    mixed.insert("listen".to_string(), json!(mixed_listen));
+    mixed.insert("listen_port".to_string(), json!(cfg.settings.mixed_port));
+    mixed.insert("set_system_proxy".to_string(), json!(false));
+    if cfg.settings.allow_lan {
+        let users: Vec<Value> = cfg
+            .settings
+            .lan_devices
+            .iter()
+            .filter(|d| d.enabled && !d.name.trim().is_empty() && !d.key.trim().is_empty())
+            .map(|d| {
+                json!({
+                    "username": d.name.trim(),
+                    "password": d.key.trim()
+                })
+            })
+            .collect();
+        if !users.is_empty() {
+            mixed.insert("users".to_string(), json!(users));
+        }
+    }
+    inbounds.push(Value::Object(mixed));
 
     if cfg.settings.inbound_mode == UiInboundMode::Tun {
         let mut addrs = vec![cfg.settings.tun.ipv4_address.clone()];
@@ -283,6 +391,33 @@ fn build_outbounds(cfg: &AppConfig) -> Result<(Vec<Value>, BTreeSet<String>), Pr
             }
         }
         outbounds.extend(expanded);
+    }
+
+    if cfg.mesh.enabled {
+        for exit in cfg.mesh.exits.iter().filter(|e| e.enabled) {
+            let tag = exit.tag.trim();
+            let exit_node = exit.exit_node.trim();
+            if tag.is_empty() || is_reserved_tag(tag) || exit_node.is_empty() {
+                return Err(ProfileGenError::InvalidNodeTag(format!(
+                    "无效 Mesh 出口配置: {tag}"
+                )));
+            }
+            if !declared.insert(tag.to_string()) {
+                return Err(ProfileGenError::InvalidNodeTag(format!(
+                    "重复 Mesh 出口标签: {tag}"
+                )));
+            }
+            let mut obj = Map::new();
+            obj.insert("type".to_string(), json!(MESH_EXIT_OUTBOUND_TYPE));
+            obj.insert("tag".to_string(), json!(tag));
+            obj.insert("endpoint".to_string(), json!(MESH_ENDPOINT_TAG));
+            obj.insert("exit_node".to_string(), json!(exit_node));
+            if !exit.via_node.trim().is_empty() {
+                obj.insert("via_node".to_string(), json!(exit.via_node.trim()));
+            }
+            outbounds.push(Value::Object(obj));
+            node_tags.push(tag.to_string());
+        }
     }
 
     outbounds.push(json!({"type": "direct", "tag": OUTBOUND_DIRECT}));
@@ -551,6 +686,15 @@ fn build_tsubasa_outbound(
     }
     if !node.look.is_empty() {
         obj.insert("look".to_string(), json!(node.look));
+        if !node.hello.is_empty() {
+            obj.insert("hello".to_string(), json!(node.hello));
+        }
+    }
+    if !node.ip.is_empty()
+        && let Ok(canonical_ip) = normalize_node_ip(&node.ip)
+        && !canonical_ip.is_empty()
+    {
+        obj.insert("ip".to_string(), json!(canonical_ip));
     }
     if !node.via.is_empty() {
         obj.insert("via_password".to_string(), json!(node.via));
@@ -597,6 +741,17 @@ fn apply_protocol_tuning(
     }
     if let Some(v) = node.harq.or(global.harq) {
         obj.insert("harq".to_string(), json!(v));
+    }
+    if let Some(v) = node.no_tail_repair.or(global.no_tail_repair) {
+        obj.insert("no_tail_repair".to_string(), json!(v));
+    }
+    let autotune = if node.autotune.trim().is_empty() {
+        global.autotune.trim()
+    } else {
+        node.autotune.trim()
+    };
+    if !autotune.is_empty() {
+        obj.insert("autotune".to_string(), json!(autotune));
     }
     if let Some(v) = node.udp_over_stream.or(global.udp_over_stream) {
         obj.insert("udp_over_stream".to_string(), json!(v));
@@ -1030,6 +1185,7 @@ fn build_base_route_rules(local_dns_tag: &'static str) -> Vec<Value> {
     ]
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_route(
     cfg: &AppConfig,
     declared_outbounds: &BTreeSet<String>,
@@ -1037,7 +1193,54 @@ fn build_route(
     rule_set_tags: &BTreeSet<String>,
     local_dns_tag: &'static str,
 ) -> Result<Value, ProfileGenError> {
-    let mut rules = build_base_route_rules(local_dns_tag);
+    let mut rules = Vec::new();
+    let has_enabled_lan_devices = cfg.settings.allow_lan
+        && cfg
+            .settings
+            .lan_devices
+            .iter()
+            .any(|d| d.enabled && !d.name.trim().is_empty() && !d.key.trim().is_empty());
+    if has_enabled_lan_devices
+        && cfg
+            .settings
+            .lan_no_key_cidrs
+            .iter()
+            .any(|c| !c.trim().is_empty())
+    {
+        return Err(ProfileGenError::InvalidLanConfig(
+            "启用局域网设备密钥后不能同时配置免密网段 lan_no_key_cidrs（单 mixed-in 端口无法对部分来源豁免鉴权）"
+                .to_string(),
+        ));
+    }
+    if has_enabled_lan_devices {
+        let mut allowed_cidrs = vec![
+            "127.0.0.0/8".to_string(),
+            "::1/128".to_string(),
+            "10.0.0.0/8".to_string(),
+            "172.16.0.0/12".to_string(),
+            "192.168.0.0/16".to_string(),
+            "100.64.0.0/10".to_string(),
+            "169.254.0.0/16".to_string(),
+            "fc00::/7".to_string(),
+            "fe80::/10".to_string(),
+        ];
+        for cidr in &cfg.settings.lan_allow_cidrs {
+            let trimmed = cidr.trim();
+            if !trimmed.is_empty() && !allowed_cidrs.iter().any(|c| c == trimmed) {
+                allowed_cidrs.push(trimmed.to_string());
+            }
+        }
+        rules.push(json!({
+            "type": "logical",
+            "mode": "and",
+            "rules": [
+                { "inbound": ["mixed-in"] },
+                { "source_ip_cidr": allowed_cidrs, "invert": true }
+            ],
+            "action": "reject"
+        }));
+    }
+    rules.extend(build_base_route_rules(local_dns_tag));
 
     // User rules precede ip_is_private and community .srs rule-sets.
     for rule in cfg.user_rules.iter().filter(|r| r.enabled) {

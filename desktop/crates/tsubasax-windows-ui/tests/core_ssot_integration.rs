@@ -153,6 +153,9 @@ fn build_rich_test_config() -> AppConfig {
     udp_node.obfs = true;
     udp_node.obfs_prefix = "tls".to_string();
     udp_node.via = "hop-secret".to_string();
+    udp_node.ip = "10.9.0.5/24,fd09::5/64".to_string();
+    udp_node.protocol.no_tail_repair = Some(true);
+    udp_node.protocol.autotune = "30m".to_string();
     cfg.nodes.push(udp_node);
 
     let mut disabled_node = TsubasaNode::new(
@@ -214,6 +217,7 @@ async fn ssot_build_profile_matches_windows_contract_and_passes_core_check() {
     let paths = ProfileRenderPaths {
         cache_file_path: None,
         ruleset_dir: None,
+        mesh_state_dir: None,
     };
     let req = AppProfileRequest::from_app_config(&cfg, &paths);
 
@@ -300,6 +304,9 @@ async fn ssot_build_profile_matches_windows_contract_and_passes_core_check() {
     assert_eq!(udp_ob["obfs"], true);
     assert_eq!(udp_ob["obfs_prefix"], "tls");
     assert_eq!(udp_ob["via_password"], "hop-secret");
+    assert_eq!(udp_ob["ip"], "10.9.0.5/24,fd09::5/64");
+    assert_eq!(udp_ob["no_tail_repair"], true);
+    assert_eq!(udp_ob["autotune"], "30m");
 
     assert_eq!(find_ob(GROUP_DEFAULT)["default"], "Edge-Auto");
     let custom_lb = find_ob("Custom-LB");
@@ -385,6 +392,7 @@ fn ssot_build_profile_propagates_tag_collision_errors() {
         &ProfileRenderPaths {
             cache_file_path: None,
             ruleset_dir: None,
+            mesh_state_dir: None,
         },
     );
     let err = client.build_profile(&req);
@@ -477,9 +485,28 @@ async fn ssot_uri_subscription_validate_and_format_roundtrip() {
     assert_eq!(node.password, "my-secret");
     assert_eq!(node.transport, "auto");
     assert!(node.obfs);
-    assert_eq!(node.obfs_prefix, "tls");
+    assert_eq!(node.obfs_prefix, "");
     assert_eq!(node.sni, "cdn.example.com");
     assert_eq!(node.pin, SAMPLE_PIN);
+
+    let Ok(hello_node) = client.parse_uri(
+        "tsubasa://my-secret@edge.example.com:443?look=quic&sni=cdn.example.com&hello=browser&ip=10.9.0.5/24,fd09::5/64#HelloBrowser",
+    ) else {
+        panic!("parse_uri with hello=browser and ip failed");
+    };
+    assert_eq!(hello_node.look, "quic");
+    assert_eq!(hello_node.hello, "browser");
+    assert_eq!(hello_node.ip, "10.9.0.5/24,fd09::5/64");
+    let Ok(hello_formatted) = client.format_uri(&hello_node) else {
+        panic!("format_uri with hello=browser and ip failed");
+    };
+    assert!(hello_formatted.contains("hello=browser"));
+    assert!(hello_formatted.contains("ip=10.9.0.5%2F24%2Cfd09%3A%3A5%2F64"));
+    let Ok(hello_validated) = client.validate_node(&hello_node) else {
+        panic!("validate_node with hello=browser and ip failed");
+    };
+    assert_eq!(hello_validated.hello, "browser");
+    assert_eq!(hello_validated.ip, "10.9.0.5/24,fd09::5/64");
 
     let Ok(formatted) = client.format_uri(&node) else {
         panic!("format_uri failed");
@@ -633,4 +660,226 @@ async fn real_core_control_api_delay_probe_returns_promptly_for_fallback_group()
         "delay probe took too long: {elapsed:?}, results={results:?}"
     );
     assert_eq!(results.get("Edge"), Some(&None));
+}
+
+#[test]
+fn ssot_build_profile_supports_pure_mesh_and_passes_core_check() {
+    use tsubasax_windows_ui::model::MeshExitConfig;
+
+    let core_bin = build_real_tsubasax_core_binary();
+    let client = CoreSsotClient::new(core_bin.to_path_buf());
+    let Ok(temp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let mesh_dir = temp.path().join("mesh");
+
+    let mut cfg = AppConfig::default();
+    cfg.mesh.enabled = true;
+    cfg.mesh.enable_dht = false;
+    cfg.mesh.expose_local_ports = true;
+    cfg.mesh.exits.push(MeshExitConfig {
+        tag: "Mesh-Exit-JP".to_string(),
+        exit_node: "tokyo".to_string(),
+        via_node: "hk".to_string(),
+        enabled: true,
+    });
+
+    let paths = ProfileRenderPaths {
+        cache_file_path: None,
+        ruleset_dir: None,
+        mesh_state_dir: Some(mesh_dir.to_string_lossy().into_owned()),
+    };
+    let req = AppProfileRequest::from_app_config(&cfg, &paths);
+    let Ok(resp) = client.build_profile(&req) else {
+        panic!("SSOT pure-mesh build_profile failed");
+    };
+
+    let Ok(doc) = serde_json::from_str::<Value>(&resp.config_json) else {
+        panic!("SSOT pure-mesh returned invalid JSON");
+    };
+    assert_eq!(doc["endpoints"][0]["type"], "tsubasa-mesh");
+    assert_eq!(doc["endpoints"][0]["tag"], "mesh");
+    assert_eq!(doc["endpoints"][0]["enable_dht"], false);
+    assert_eq!(doc["endpoints"][0]["expose_local_ports"], true);
+    assert_eq!(doc["dns"]["rules"][0]["server"], "mesh-dns");
+    assert_eq!(doc["dns"]["rules"][0]["domain_suffix"][0], ".internal");
+    let Some(outbounds) = doc["outbounds"].as_array() else {
+        panic!("outbounds missing");
+    };
+    assert!(outbounds.iter().any(|o| {
+        o["type"] == "tsubasa-mesh-exit"
+            && o["tag"] == "Mesh-Exit-JP"
+            && o["exit_node"] == "tokyo"
+            && o["via_node"] == "hk"
+    }));
+    let Some(route_rules) = doc["route"]["rules"].as_array() else {
+        panic!("route.rules missing");
+    };
+    assert!(
+        route_rules.iter().any(|r| {
+            r["outbound"] == "mesh" && r["preferred_by"] == serde_json::json!(["mesh"])
+        })
+    );
+
+    assert_core_check_passes(core_bin, &resp.config_json);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn real_core_selector_switch_and_authenticated_metrics_work_end_to_end() {
+    use tsubasax_windows_ui::control_api::{ControlApiClient, SelectorSwitchRequest};
+
+    let core_bin = build_real_tsubasax_core_binary();
+    let Ok(ctrl_listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+        panic!("bind control port failed");
+    };
+    let Ok(ctrl_addr) = ctrl_listener.local_addr() else {
+        panic!("read control addr failed");
+    };
+    drop(ctrl_listener);
+
+    let secret = "e2e-mbb-metrics-secret";
+    let cfg = serde_json::json!({
+        "log": { "level": "warn" },
+        "experimental": {
+            "clash_api": {
+                "external_controller": ctrl_addr.to_string(),
+                "secret": secret,
+                "default_mode": "Rule"
+            }
+        },
+        "outbounds": [
+            { "type": "direct", "tag": "direct" },
+            { "type": "block", "tag": "block" },
+            {
+                "type": "selector",
+                "tag": "Proxy",
+                "outbounds": ["direct", "block"],
+                "default": "direct"
+            }
+        ]
+    });
+
+    let Ok(temp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let cfg_path = temp.path().join("mbb-metrics-e2e.json");
+    assert!(std::fs::write(&cfg_path, cfg.to_string()).is_ok());
+
+    let mut child = match tokio::process::Command::new(core_bin)
+        .arg("run")
+        .arg("-c")
+        .arg(&cfg_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => panic!("spawn tsubasax-core failed: {err}"),
+    };
+
+    let Ok(client) = ControlApiClient::from_addr_and_token(&ctrl_addr.to_string(), secret) else {
+        panic!("ControlApiClient init failed");
+    };
+
+    let ready_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut ready = false;
+    while tokio::time::Instant::now() < ready_deadline {
+        if client.get_groups().await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    assert!(ready, "tsubasax-core control api did not become ready");
+
+    let switch_req = SelectorSwitchRequest {
+        group: "Proxy".to_string(),
+        target: "block".to_string(),
+        prewarm: true,
+        force: false,
+        timeout_ms: Some(3000),
+    };
+    let Ok(switch_resp) = client.switch_selector_outbound(&switch_req).await else {
+        panic!("real core switch_selector_outbound failed");
+    };
+    assert!(switch_resp.switched);
+    assert_eq!(switch_resp.previous, "direct");
+    assert_eq!(switch_resp.target, "block");
+
+    let Ok(http) = reqwest::Client::builder().no_proxy().build() else {
+        panic!("reqwest client init failed");
+    };
+    let metrics_url = client.metrics_url();
+    let Ok(unauth_resp) = http.get(&metrics_url).send().await else {
+        panic!("unauthenticated /metrics request failed");
+    };
+    assert_eq!(unauth_resp.status().as_u16(), 401);
+
+    let Ok(auth_resp) = http
+        .get(&metrics_url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {secret}"))
+        .send()
+        .await
+    else {
+        panic!("authenticated /metrics request failed");
+    };
+    assert_eq!(auth_resp.status().as_u16(), 200);
+    let Ok(metrics_body) = auth_resp.text().await else {
+        panic!("failed to read /metrics body");
+    };
+    assert!(metrics_body.contains("tsubasax_core_up 1"));
+    assert!(metrics_body.contains("tsubasax_selector_switches_total"));
+
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+#[test]
+fn ssot_build_profile_compiles_lan_devices_and_allow_remote_manage_and_passes_core_check() {
+    use tsubasax_windows_ui::model::LanDeviceKey;
+
+    let core_bin = build_real_tsubasax_core_binary();
+    let client = CoreSsotClient::new(core_bin.to_path_buf());
+    let Ok(temp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let mesh_dir = temp.path().join("mesh");
+
+    let mut cfg = AppConfig::default();
+    cfg.settings.allow_lan = true;
+    let dev = LanDeviceKey::new("LivingRoomTV", "2026-12-28T00:00:00Z".to_string());
+    let dev_key = dev.key.clone();
+    cfg.settings.lan_devices.push(dev);
+    cfg.mesh.enabled = true;
+    cfg.mesh.allow_remote_manage = true;
+
+    let paths = ProfileRenderPaths {
+        cache_file_path: None,
+        ruleset_dir: None,
+        mesh_state_dir: Some(mesh_dir.to_string_lossy().into_owned()),
+    };
+    let req = AppProfileRequest::from_app_config(&cfg, &paths);
+    let Ok(resp) = client.build_profile(&req) else {
+        panic!("SSOT build_profile with lan_devices and allow_remote_manage failed");
+    };
+
+    let Ok(doc) = serde_json::from_str::<Value>(&resp.config_json) else {
+        panic!("SSOT returned invalid JSON");
+    };
+    assert_eq!(doc["inbounds"][0]["users"][0]["username"], "LivingRoomTV");
+    assert_eq!(doc["inbounds"][0]["users"][0]["password"], dev_key);
+    assert_eq!(doc["endpoints"][0]["allow_remote_manage"], true);
+    let Some(rules) = doc["route"]["rules"].as_array() else {
+        panic!("route.rules missing");
+    };
+    assert!(
+        rules
+            .iter()
+            .any(|r| { r["type"] == "logical" && r["mode"] == "and" && r["action"] == "reject" })
+    );
+
+    assert_core_check_passes(core_bin, &resp.config_json);
 }
