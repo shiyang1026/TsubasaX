@@ -8,9 +8,10 @@ import (
 
 // RenderServerTOML emits a configuration file strictly compatible with upstream
 // tsubasa/conf (flat key = value, double-quoted strings, no nested tables).
-// gateway is intentionally false because tsubasax-node manages NAT masquerading and
-// UDP port hopping in an isolated nftables table (table inet tsubasax_node), enabling
-// strict systemd ProtectKernelTunables and non-privileged Docker execution.
+// gateway and firewall are intentionally false because tsubasa-tun v313.05 defaults
+// -firewall=true (invoking relay.SetupHost even when gateway = false), which conflicts
+// with tsubasax-node's isolated nftables table (table inet tsubasax_node) and strict
+// systemd sandboxing.
 func RenderServerTOML(cfg NodeConfig, paths Paths) (string, error) {
 	if err := cfg.Validate(); err != nil {
 		return "", fmt.Errorf("validate config for server.toml: %w", err)
@@ -31,6 +32,7 @@ func RenderServerTOML(cfg NodeConfig, paths Paths) (string, error) {
 	writeKV(&b, "tun-addr", strconv.Quote(tunAddr))
 	writeKV(&b, "tun-mtu", strconv.Itoa(cfg.TunMTU))
 	writeKV(&b, "gateway", "false")
+	writeKV(&b, "firewall", "false")
 	writeKV(&b, "streams", strconv.FormatBool(cfg.Streams))
 	if cfg.NoTailRepair {
 		writeKV(&b, "tail-repair", "false")
@@ -40,12 +42,8 @@ func RenderServerTOML(cfg NodeConfig, paths Paths) (string, error) {
 	writeKV(&b, "fec", strconv.FormatBool(cfg.FEC))
 	writeKV(&b, "harq", strconv.FormatBool(cfg.HARQ))
 	writeKV(&b, "obfs", strconv.FormatBool(cfg.Obfs))
-	if cfg.Obfs {
-		prefix := cfg.ObfsPrefix
-		if prefix == "" {
-			prefix = DefaultObfsPrefix
-		}
-		writeKV(&b, "obfs-prefix", strconv.Quote(prefix))
+	if cfg.Obfs && strings.TrimSpace(cfg.ObfsPrefix) != "" {
+		writeKV(&b, "obfs-prefix", strconv.Quote(strings.TrimSpace(cfg.ObfsPrefix)))
 	}
 	if cfg.Look != "" {
 		writeKV(&b, "look", strconv.Quote(cfg.Look))
@@ -71,6 +69,12 @@ func RenderServerTOML(cfg NodeConfig, paths Paths) (string, error) {
 	}
 	if strings.TrimSpace(cfg.ControlSocket) != "" {
 		writeKV(&b, "control", strconv.Quote("unix:"+strings.TrimSpace(cfg.ControlSocket)))
+	}
+	if meshDir := strings.TrimSpace(cfg.MeshDir); meshDir != "" {
+		writeKV(&b, "mesh", strconv.Quote(meshDir))
+		if meshOut := strings.TrimSpace(cfg.MeshOut); meshOut != "" {
+			writeKV(&b, "out", strconv.Quote(meshOut))
+		}
 	}
 	return b.String(), nil
 }

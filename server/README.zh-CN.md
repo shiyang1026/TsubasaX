@@ -63,6 +63,14 @@ tsubasax-node install --name "US-Edge" --domain edge.example.com --acme-email op
 - 推荐使用自有域名的自建静态 HTTPS 站点并开启严格 SNI 拒收（例如 Nginx 默认 `server` 块配置 `ssl_reject_handshake on;`），或使用单租户独立源站。
 - 避免将 `--look-site` 指向 Cloudflare 或其他共享多租户 CDN（如 Fastly、CloudFront）域名。`tsubasax-node install` 内置 Cloudflare 官方公网网段自动拦截（仅在明确接受风险时可通过 `--allow-shared-cdn-look-site` 或环境变量 `TSUBASAX_ALLOW_SHARED_CDN_LOOK_SITE=true` 放行），`tsubasax-node doctor` 通过 `look_site_cdn` 检查项持续报告共享 CDN 风险，`table inet tsubasax_node` 同时对 FakeTCP 监听端口施加按源 IP 的 TCP SYN 速率限制（存量节点执行 `tsubasax-node upgrade` 时自动刷新规则集）。
 
+### Mesh 远端管理安全边界
+
+启用 `-mesh`（`--mesh-dir`）时，上游 `tsubasa-tun` 会将控制接口挂载至 `relay.Mesh.Keeper`，并依据节点证书的 `manage` 权限鉴权（未授权对端一律返回 `403 Forbidden`）。
+
+- 在 `systemd` 模式（`tsubasax-node.service`）下，`ProtectSystem=strict` 与 `ReadWritePaths=<MeshDir>` 将进程可写目录严格限定在 `<MeshDir>` 内：持有 `manage` 权限的远端管理节点可安全执行只读状态、活跃流与拓扑观测（`GET /v1/users`、`/v1/flows`、`/v1/map`、`/v1/about`、`/v1/settings`、`/v1/logs`）以及 `<MeshDir>` 内的拓扑同步（`POST /v1/map`）；针对 `/etc/tsubasax-node/server.toml`（`POST /v1/settings`、`POST /v1/out` 持久化）与 `/usr/local/bin/tsubasa-tun`（`POST /v1/update`）的远端写入操作会被只读文件系统沙箱拦截，节点配置与二进制升级仍由 `tsubasax-node` 本地受控编排。
+- 通过 `tsubasax-node doctor` 可同时核验 `mesh_dir`（`0700` 权限与 `ReadWritePaths=<MeshDir>`）和 `mesh_remote_boundary`（`control.sock` 观测就绪态、`ProtectSystem=strict` 完整性，以及 `server.toml` 与 `tsubasa-tun` 未被放开写权限）。
+- 在 Docker 模式（`read_only: true`）下，`/usr/local/bin/tsubasa-tun` 为只读不可远程替换，且容器重启时会按环境变量重新渲染 `server.toml`；仍应将 `manage` 证书权限严格限定在受信任的管理节点范围内。
+
 ### 日常节点运维
 
 所有子命令均支持 `--json`、`--log-level (debug|info|warn|error)` 与 `--log-format (auto|json|pretty)`。

@@ -192,6 +192,99 @@ func TestNodeConfigRejectsInvalidFields(t *testing.T) {
 				c.Also = []string{"2001:db8::1", "2001:0db8::1"}
 			},
 		},
+		{
+			name: "relative mesh_dir rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.MeshDir = "var/lib/tsubasax-node/mesh"
+			},
+		},
+		{
+			name: "traversal mesh_dir rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.MeshDir = "/var/lib/tsubasax-node/../mesh"
+			},
+		},
+		{
+			name: "root mesh_dir rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.MeshDir = "/"
+			},
+		},
+		{
+			name: "whitespace in mesh_dir rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.MeshDir = "/var/lib/tsubasax node/mesh"
+			},
+		},
+		{
+			name: "mesh_out without mesh_dir rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.MeshOut = "tokyo"
+			},
+		},
+		{
+			name: "mesh_out uppercase node name rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.MeshDir = "/var/lib/tsubasax-node/mesh"
+				c.MeshOut = "Tokyo"
+			},
+		},
+		{
+			name: "mesh_out self-relay rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.MeshDir = "/var/lib/tsubasax-node/mesh"
+				c.MeshOut = "tokyo>tokyo"
+			},
+		},
+		{
+			name: "mesh_out triple chain rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.MeshDir = "/var/lib/tsubasax-node/mesh"
+				c.MeshOut = "sg>hk>tokyo"
+			},
+		},
+		{
+			name: "free_port_fallback rejected on faketcp",
+			mutate: func(c *config.NodeConfig) {
+				c.WireTransport = config.WireTransportFakeTCP
+				c.TCPPort = 0
+				c.TLSMode = config.TLSModeNone
+				c.FreePortFallback = true
+			},
+		},
+		{
+			name: "free_port_fallback rejected on auto transport",
+			mutate: func(c *config.NodeConfig) {
+				c.WireTransport = config.WireTransportAuto
+				c.TCPPort = 0
+				c.TLSMode = config.TLSModeNone
+				c.FreePortFallback = true
+			},
+		},
+		{
+			name: "free_port_fallback rejected on udp port range",
+			mutate: func(c *config.NodeConfig) {
+				c.UDPPort = 15300
+				c.UDPPortEnd = 15305
+				c.FreePortFallback = true
+			},
+		},
+		{
+			name: "free_port_fallback rejected with look",
+			mutate: func(c *config.NodeConfig) {
+				c.Obfs = false
+				c.Look = config.LookQUIC
+				c.SNI = "edge.example.com"
+				c.FreePortFallback = true
+			},
+		},
+		{
+			name: "free_port_fallback rejected with hop_range",
+			mutate: func(c *config.NodeConfig) {
+				c.HopRange = config.HopRange{Start: 20000, End: 21000}
+				c.FreePortFallback = true
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -223,12 +316,13 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 	assert.Contains(t, rendered, `transport = "udp"`)
 	assert.Contains(t, rendered, `tun-addr = "10.9.0.1/24,fd09::1/64"`)
 	assert.Contains(t, rendered, `gateway = false`)
+	assert.Contains(t, rendered, `firewall = false`)
 	assert.Contains(t, rendered, `streams = true`)
 	assert.Contains(t, rendered, `tail-repair = true`)
 	assert.Contains(t, rendered, `fec = true`)
 	assert.Contains(t, rendered, `harq = true`)
 	assert.Contains(t, rendered, `obfs = true`)
-	assert.Contains(t, rendered, `obfs-prefix = "tls"`)
+	assert.NotContains(t, rendered, `obfs-prefix`)
 	assert.Contains(t, rendered, `multi = true`)
 	assert.NotContains(t, rendered, `client-to-client`)
 	assert.NotContains(t, rendered, `carry-listen`)
@@ -238,6 +332,21 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 	assert.Contains(t, rendered, `max-rate = "200M"`)
 	assert.Contains(t, rendered, `conn-window = "16M"`)
 	assert.Contains(t, rendered, `control = "unix:/run/tsubasax-node/control.sock"`)
+	assert.NotContains(t, rendered, `mesh = `)
+	assert.NotContains(t, rendered, `out = `)
+
+	// Explicit obfs_prefix overrides ("tls" and "none") are still emitted when requested.
+	cfgTLS := cfg
+	cfgTLS.ObfsPrefix = "tls"
+	renderedTLS, err := config.RenderServerTOML(cfgTLS, paths)
+	require.NoError(t, err)
+	assert.Contains(t, renderedTLS, `obfs-prefix = "tls"`)
+
+	cfgNone := cfg
+	cfgNone.ObfsPrefix = "none"
+	renderedNone, err := config.RenderServerTOML(cfgNone, paths)
+	require.NoError(t, err)
+	assert.Contains(t, renderedNone, `obfs-prefix = "none"`)
 
 	// Native multi-port PortSet range renders listen = ":FIRST-LAST" and default HopRange is off.
 	assert.False(t, cfg.HopRange.Enabled())
@@ -264,6 +373,7 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 
 	renderedAdv, err := config.RenderServerTOML(adv, paths)
 	require.NoError(t, err)
+	assert.Contains(t, renderedAdv, `firewall = false`)
 	assert.Contains(t, renderedAdv, `transport = "auto"`)
 	assert.Contains(t, renderedAdv, `look = "quic"`)
 	assert.Contains(t, renderedAdv, `look-site = "www.cloudflare.com:443"`)
@@ -273,6 +383,22 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 	assert.Contains(t, renderedAdv, `tail-repair = false`)
 	assert.Contains(t, renderedAdv, `obfs = false`)
 	assert.NotContains(t, renderedAdv, `obfs-prefix`)
+
+	// Mesh self-networking fields emit mesh and optional out (NAME or BY>NAME).
+	meshCfg := cfg
+	meshCfg.MeshDir = "/var/lib/tsubasax-node/mesh"
+	meshCfg.MeshOut = "hk>tokyo"
+	renderedMesh, err := config.RenderServerTOML(meshCfg, paths)
+	require.NoError(t, err)
+	assert.Contains(t, renderedMesh, `mesh = "/var/lib/tsubasax-node/mesh"`)
+	assert.Contains(t, renderedMesh, `out = "hk>tokyo"`)
+
+	meshDirectCfg := cfg
+	meshDirectCfg.MeshDir = "/var/lib/tsubasax-node/mesh"
+	renderedMeshDirect, err := config.RenderServerTOML(meshDirectCfg, paths)
+	require.NoError(t, err)
+	assert.Contains(t, renderedMeshDirect, `mesh = "/var/lib/tsubasax-node/mesh"`)
+	assert.NotContains(t, renderedMeshDirect, "\nout = ")
 }
 
 func TestParseHopRange(t *testing.T) {

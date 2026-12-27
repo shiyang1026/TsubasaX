@@ -324,9 +324,6 @@ func (n *Node) NormalizeAndValidate() error {
 	default:
 		return fmt.Errorf("%w: unsupported obfs_prefix %q", ErrInvalidInput, n.ObfsPrefix)
 	}
-	if n.Obfs && n.ObfsPrefix == "" {
-		n.ObfsPrefix = nodeconfig.DefaultObfsPrefix
-	}
 	n.Transport = strings.ToLower(strings.TrimSpace(n.Transport))
 	if err := ValidateTransport(n.Transport, true); err != nil {
 		return err

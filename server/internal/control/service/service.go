@@ -505,6 +505,7 @@ func (s *Service) UserLinks(name, transportOverride string) ([]sub.RenderedLink,
 	}
 	rendered, err := sub.Render(v.State.Nodes, u, sub.RenderOptions{
 		TransportOverride: transportOverride,
+		Logger:            s.logger,
 	})
 	if err != nil {
 		return nil, err
@@ -1082,6 +1083,7 @@ func (s *Service) ResolveSubscription(rawToken string, asBase64 bool) (sub.Rende
 		TransportOverride: t.TransportOverride,
 		Base64:            asBase64,
 		DisableUserInfo:   s.disableSubUserInfo,
+		Logger:            s.logger,
 	})
 	if err != nil {
 		return sub.RenderedSubscription{}, t.ID, err

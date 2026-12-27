@@ -55,12 +55,18 @@ func runCLIWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 		return cmdProbe(args[1:], stdout, stderr)
 	case "usage":
 		return cmdUsage(args[1:], stdout, stderr)
+	case "flows":
+		return cmdFlows(args[1:], stdout, stderr)
+	case "mesh-map":
+		return cmdMeshMap(args[1:], stdout, stderr)
 	case "reload":
 		return cmdReload(args[1:], stdout, stderr)
 	case "peers":
 		return cmdPeers(args[1:], stdout, stderr)
 	case "link":
 		return cmdLink(args[1:], stdout, stderr)
+	case "mesh":
+		return cmdMesh(args[1:], stdout, stderr)
 	case "cert":
 		return cmdCert(args[1:], stdout, stderr)
 	case "serve":
@@ -82,7 +88,7 @@ func runCLIWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: tsubasax-node <install|upgrade|status|doctor|probe|usage|reload|peers|link|cert|serve|fallback|uninstall|version> [flags]")
+	fmt.Fprintln(w, "Usage: tsubasax-node <install|upgrade|status|doctor|probe|usage|flows|mesh-map|reload|peers|link|mesh|cert|serve|fallback|uninstall|version> [flags]")
 }
 
 type commonFlags struct {
@@ -182,6 +188,7 @@ func cmdInstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		udpPort, udpPortEnd, tcpPort uint
 		carryPasswordStdin           bool
 		tailRepair                   bool
+		udpFloodGuard                bool
 		alsoFlag                     string
 	)
 	fs.StringVar(&opts.NodeName, "name", opts.NodeName, "node display name for share links")
@@ -198,7 +205,7 @@ func cmdInstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.TunCIDR6, "tun-cidr6", "", "optional IPv6 TUN interface CIDR")
 	fs.IntVar(&opts.TunMTU, "tun-mtu", opts.TunMTU, "TUN interface MTU")
 	fs.BoolVar(&opts.Obfs, "obfs", true, "enable wire obfuscation")
-	fs.StringVar(&opts.ObfsPrefix, "obfs-prefix", opts.ObfsPrefix, "obfs prefix (tls|none)")
+	fs.StringVar(&opts.ObfsPrefix, "obfs-prefix", opts.ObfsPrefix, "obfs prefix (auto when empty, or tls|none)")
 	fs.StringVar(&opts.Transport, "transport", opts.Transport, "server wire transport (udp|faketcp|auto)")
 	fs.StringVar(&opts.Look, "look", "", "wire handshake look (quic|tls)")
 	fs.StringVar(&opts.LookSite, "look-site", "", "real site host:port for unauthenticated probe forwarding (avoid Cloudflare/shared multi-tenant CDN domains)")
@@ -219,6 +226,11 @@ func cmdInstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.ACMEDirectory, "acme-directory", "", "optional custom ACME directory URL")
 	fs.StringVar(&opts.ExternalInterface, "iface", "", "external WAN network interface (auto-detected if empty)")
 	fs.StringVar(&opts.TsubasaBin, "tsubasa-bin", opts.TsubasaBin, "path to precompiled tsubasa-tun binary")
+	fs.StringVar(&opts.MeshDir, "mesh-dir", "", "optional Mesh self-networking state directory (e.g. /var/lib/tsubasax-node/mesh)")
+	fs.StringVar(&opts.MeshOut, "mesh-out", "", "optional Mesh exit route for server clients (NAME or BY>NAME; requires --mesh-dir)")
+	fs.BoolVar(&udpFloodGuard, "udp-flood-guard", true, "enable kernel nftables anti-stranger UDP flood rate limiting")
+	fs.BoolVar(&opts.FreePortFallback, "free-port-fallback", false, "redirect unoccupied host UDP ports to the single UDP listen port (requires transport=udp, single port, no look, no hop-range)")
+	fs.BoolVar(&opts.OpenNAT, "open-nat", false, "enable Endpoint-Independent (Full-Cone) UDP NAT mapping for P2P games and calls")
 	fs.StringVar(&opts.InitialPeerName, "peer", opts.InitialPeerName, "initial peer name")
 	fs.StringVar(&opts.InitialPassword, "password", "", "optional initial peer password (random if empty)")
 	fs.BoolVar(&opts.PreserveExistingPeers, "preserve-peers", false, "keep existing peers.toml untouched during reinstall")
@@ -245,8 +257,22 @@ func cmdInstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			obfsExplicit = true
 		case "tcp-port":
 			tcpPortExplicit = true
+		case "mesh-dir":
+			opts.MeshDirSet = true
+		case "mesh-out":
+			opts.MeshOutSet = true
+		case "udp-flood-guard":
+			opts.UDPFloodGuardSet = true
+		case "free-port-fallback":
+			opts.FreePortFallbackSet = true
+		case "open-nat":
+			opts.OpenNATSet = true
 		}
 	})
+	if opts.UDPFloodGuardSet {
+		v := udpFloodGuard
+		opts.UDPFloodGuard = &v
+	}
 	if strings.TrimSpace(opts.Look) != "" && !obfsExplicit {
 		opts.Obfs = false
 	}
@@ -482,6 +508,97 @@ func cmdUsage(args []string, stdout, stderr io.Writer) int {
 	for _, u := range usage {
 		fmt.Fprintf(stdout, "%-16s up=%d down=%d sessions=%d flows=%d\n",
 			u.Name, u.BytesFromClient, u.BytesToClient, u.Sessions, u.Flows)
+	}
+	return 0
+}
+
+func cmdFlows(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("flows", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+	flows, err := a.Flows(context.Background())
+	if err != nil {
+		logger.Error("query control socket flows failed", logging.KeyEvent, "flows_failed", logging.KeyErr, app.RedactMeshSecrets(err.Error()))
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, flows)
+	}
+	if len(flows) == 0 {
+		fmt.Fprintln(stdout, "(no active flows)")
+		return 0
+	}
+	fmt.Fprintf(stdout, "%-16s %-6s %-28s %12s %12s %s\n", "USER", "KIND", "TO", "UP_BYTES", "DOWN_BYTES", "OPENED")
+	for _, f := range flows {
+		opened := "-"
+		if !f.Opened.IsZero() {
+			opened = f.Opened.Format("2006-01-02T15:04:05Z")
+		}
+		fmt.Fprintf(stdout, "%-16s %-6s %-28s %12d %12d %s\n",
+			f.User, f.Kind, f.To, f.BytesFromClient, f.BytesToClient, opened)
+	}
+	return 0
+}
+
+func cmdMeshMap(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("mesh-map", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cf commonFlags
+	registerCommonFlags(fs, &cf)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if rejectExtraArgs(fs, stderr, 0) {
+		return 2
+	}
+
+	a, logger, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+	m, err := a.MeshMap(context.Background())
+	if err != nil {
+		logger.Error("query control socket mesh map failed", logging.KeyEvent, "mesh_map_failed", logging.KeyErr, app.RedactMeshSecrets(err.Error()))
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, m)
+	}
+	fmt.Fprintf(stdout, "Self: %s  Digest: %s  Nodes: %d  Invitations: %d\n",
+		m.Self, m.Digest, len(m.Nodes), len(m.Invitations))
+	if len(m.Nodes) == 0 {
+		return 0
+	}
+	fmt.Fprintf(stdout, "%-16s %-16s %-20s %-18s %s\n", "NAME", "INSIDE", "CAN", "RUNS", "LINKS")
+	for _, n := range m.Nodes {
+		links := make([]string, 0, len(n.Links))
+		for _, l := range n.Links {
+			hop := l.Name
+			if hop == "" {
+				hop = l.To
+			}
+			if l.By != "" {
+				links = append(links, fmt.Sprintf("%s(via %s %.1fms)", hop, l.By, l.RTTMS))
+			} else {
+				links = append(links, fmt.Sprintf("%s(%.1fms)", hop, l.RTTMS))
+			}
+		}
+		fmt.Fprintf(stdout, "%-16s %-16s %-20s %-18s %s\n",
+			n.Name, n.Inside, n.Can, n.Runs, strings.Join(links, ", "))
 	}
 	return 0
 }
@@ -734,6 +851,162 @@ func cmdLink(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, sh.URI)
 	}
 	return 0
+}
+
+func cmdMesh(args []string, stdout, stderr io.Writer) int {
+	cf := commonFlags{
+		configDir: config.DefaultConfigDir,
+		stateDir:  config.DefaultStateDir,
+		logLevel:  "info",
+		logFormat: "auto",
+	}
+	var (
+		meshDir    string
+		tsubasaBin string
+		subcommand string
+		forward    []string
+	)
+
+	parseWrapperFlag := func(idx int) (next int, handled bool, code int) {
+		arg := args[idx]
+		name, val, hasVal := strings.Cut(arg, "=")
+		consumeVal := func() (string, int, bool) {
+			if hasVal {
+				return val, idx + 1, true
+			}
+			if idx+1 >= len(args) {
+				fmt.Fprintf(stderr, "flag %s requires a value\n", name)
+				return "", idx + 1, false
+			}
+			return args[idx+1], idx + 2, true
+		}
+		switch name {
+		case "--config-dir", "-config-dir":
+			v, n, ok := consumeVal()
+			if !ok {
+				return n, true, 2
+			}
+			cf.configDir = v
+			return n, true, 0
+		case "--state-dir", "-state-dir":
+			v, n, ok := consumeVal()
+			if !ok {
+				return n, true, 2
+			}
+			cf.stateDir = v
+			return n, true, 0
+		case "--mesh-dir", "-mesh-dir":
+			v, n, ok := consumeVal()
+			if !ok {
+				return n, true, 2
+			}
+			meshDir = v
+			return n, true, 0
+		case "--tsubasa-bin", "-tsubasa-bin":
+			v, n, ok := consumeVal()
+			if !ok {
+				return n, true, 2
+			}
+			tsubasaBin = v
+			return n, true, 0
+		case "--log-level", "-log-level":
+			v, n, ok := consumeVal()
+			if !ok {
+				return n, true, 2
+			}
+			cf.logLevel = v
+			return n, true, 0
+		case "--log-format", "-log-format":
+			v, n, ok := consumeVal()
+			if !ok {
+				return n, true, 2
+			}
+			cf.logFormat = v
+			return n, true, 0
+		default:
+			return idx, false, 0
+		}
+	}
+
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" || (subcommand == "" && arg == "help") {
+			printMeshUsage(stdout)
+			return 0
+		}
+		if arg == "--" {
+			forward = append(forward, args[i+1:]...)
+			break
+		}
+		next, handled, code := parseWrapperFlag(i)
+		if handled {
+			if code != 0 {
+				return code
+			}
+			i = next
+			continue
+		}
+		if subcommand == "" {
+			if strings.HasPrefix(arg, "-") {
+				fmt.Fprintf(stderr, "unknown flag %q before mesh subcommand\n", arg)
+				printMeshUsage(stderr)
+				return 2
+			}
+			subcommand = arg
+			i++
+			continue
+		}
+		forward = append(forward, arg)
+		i++
+	}
+
+	if subcommand == "" {
+		printMeshUsage(stderr)
+		return 2
+	}
+	if !app.IsValidMeshSubcommand(subcommand) {
+		fmt.Fprintf(stderr, "unknown mesh subcommand %q\n", subcommand)
+		printMeshUsage(stderr)
+		return 2
+	}
+
+	a, _, err := newApp(cf, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "init logging: %v\n", err)
+		return 1
+	}
+	if err := a.Mesh(context.Background(), app.MeshOptions{
+		Subcommand: subcommand,
+		MeshDir:    meshDir,
+		TsubasaBin: tsubasaBin,
+		Args:       forward,
+	}, stdout, stderr); err != nil {
+		fmt.Fprintln(stderr, app.RedactMeshSecrets(err.Error()))
+		return 1
+	}
+	return 0
+}
+
+func printMeshUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: tsubasax-node mesh [wrapper flags] <new|join|invite|share|show|change|out> [tsubasa-tun mesh args...]")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Wrapper flags (auto-injects node.json mesh_dir or <state-dir>/mesh as DIR):")
+	fmt.Fprintln(w, "  --config-dir <dir>    directory for node configuration (default /etc/tsubasax-node)")
+	fmt.Fprintln(w, "  --state-dir <dir>     directory for persistent node state (default /var/lib/tsubasax-node)")
+	fmt.Fprintln(w, "  --mesh-dir <dir>      override Mesh state directory passed to tsubasa-tun")
+	fmt.Fprintln(w, "  --tsubasa-bin <path>  override tsubasa-tun binary path")
+	fmt.Fprintln(w, "  --log-level <level>   log level (debug|info|warn|error)")
+	fmt.Fprintln(w, "  --log-format <fmt>    log format (auto|json|pretty)")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Subcommands (forwarded to `tsubasa-tun mesh <cmd> <DIR> ...`):")
+	fmt.Fprintln(w, "  new NAME [-can RIGHTS]                                     create a new Mesh network and print owner key")
+	fmt.Fprintln(w, "  join LINE [-name NAME]                                     join a Mesh network by invitation/share line")
+	fmt.Fprintln(w, "  invite [-can RIGHTS] [-at ADDR:PORT] [-key KEY]            issue a 24h one-time invitation line")
+	fmt.Fprintln(w, "  share THING,... [-key KEY]                                 issue a 24h scoped share line")
+	fmt.Fprintln(w, "  show                                                       list nodes in the Mesh network")
+	fmt.Fprintln(w, "  change MACHINE [-name ...] [-can ...] [-behind ...] ...    update node name, rights, subnets, or endpoints")
+	fmt.Fprintln(w, "  out MACHINE [-stay MACHINE,...] [-key KEY]                 remove/revoke a node from the Mesh network")
 }
 
 func cmdCert(args []string, stdout, stderr io.Writer) int {
@@ -999,6 +1272,23 @@ func installOptsFromEnv() (app.InstallOptions, error) {
 	if err != nil {
 		return app.InstallOptions{}, err
 	}
+	udpFloodGuard, err := parseEnvBoolDefault("TSUBASAX_UDP_FLOOD_GUARD", true)
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	freePortFallback, err := parseEnvBoolDefault("TSUBASAX_FREE_PORT_FALLBACK", false)
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	openNAT, err := parseEnvBoolDefault("TSUBASAX_OPEN_NAT", false)
+	if err != nil {
+		return app.InstallOptions{}, err
+	}
+	var udpFloodGuardPtr *bool
+	if strings.TrimSpace(os.Getenv("TSUBASAX_UDP_FLOOD_GUARD")) != "" {
+		v := udpFloodGuard
+		udpFloodGuardPtr = &v
+	}
 	look := strings.TrimSpace(os.Getenv("TSUBASAX_LOOK"))
 	if look != "" && strings.TrimSpace(os.Getenv("TSUBASAX_OBFS")) == "" {
 		obfs = false
@@ -1043,6 +1333,11 @@ func installOptsFromEnv() (app.InstallOptions, error) {
 		ACMEDirectory:          strings.TrimSpace(os.Getenv("TSUBASAX_ACME_DIRECTORY")),
 		ExternalInterface:      strings.TrimSpace(os.Getenv("TSUBASAX_IFACE")),
 		TsubasaBin:             envOr("TSUBASAX_TSUBASA_BIN", config.DefaultTsubasaBin),
+		MeshDir:                strings.TrimSpace(os.Getenv("TSUBASAX_MESH_DIR")),
+		MeshOut:                strings.TrimSpace(os.Getenv("TSUBASAX_MESH_OUT")),
+		UDPFloodGuard:          udpFloodGuardPtr,
+		FreePortFallback:       freePortFallback,
+		OpenNAT:                openNAT,
 		InitialPeerName:        envOr("TSUBASAX_INITIAL_PEER", config.DefaultPeerName),
 		InitialPassword:        strings.TrimSpace(os.Getenv("TSUBASAX_INITIAL_PASSWORD")),
 	}

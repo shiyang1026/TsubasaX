@@ -28,35 +28,42 @@ import (
 )
 
 const (
-	DefaultLicenseDir         = "/usr/share/licenses/tsubasax-node"
-	DefaultReleaseRepo        = "shiyang1026/TsubasaX"
-	defaultRestartVerifyDelay = 1500 * time.Millisecond
+	DefaultLicenseDir            = "/usr/share/licenses/tsubasax-node"
+	DefaultReleaseRepo           = "shiyang1026/TsubasaX"
+	defaultRestartVerifyDelay    = 1500 * time.Millisecond
+	defaultHotReloadVerifyWindow = 12 * time.Second
+	defaultHotReloadPollInterval = 200 * time.Millisecond
+	minRecommendedRmemMax        = 4 * 1024 * 1024
+	recommendedRmemMax           = 8 * 1024 * 1024
 )
 
 type App struct {
-	Paths              config.Paths
-	SystemdDir         string
-	SysctlPath         string
-	ModulesLoadPath    string
-	LicenseDir         string
-	NodeBin            string
-	Runner             system.Runner
-	HTTPClient         *http.Client
-	Logger             *slog.Logger
-	Now                func() time.Time
-	TotalRAMBytes      func() uint64
-	BBRAvailable       func() bool
-	TryLoadBBR         func(context.Context) bool
-	CurrentSysctl      func() netops.SysctlSnapshot
-	TunDevicePath      string
-	ACMEHTTPAddr       string
-	ACMETLSAddr        string
-	RestartVerifyDelay time.Duration
-	SkipBinaryVerify   bool
-	CheckPortAvailable func(ctx context.Context, proto string, port uint16, allowedPID int) error
-	CheckLookSite      func(ctx context.Context, target string) error
-	ResolveLookSiteIPs func(ctx context.Context, host string) ([]netip.Addr, error)
-	CheckFakeTCPCap    func(pid int) (hasCap bool, supported bool, err error)
+	Paths                 config.Paths
+	SystemdDir            string
+	SysctlPath            string
+	ModulesLoadPath       string
+	LicenseDir            string
+	NodeBin               string
+	Runner                system.Runner
+	HTTPClient            *http.Client
+	Logger                *slog.Logger
+	Now                   func() time.Time
+	TotalRAMBytes         func() uint64
+	BBRAvailable          func() bool
+	TryLoadBBR            func(context.Context) bool
+	CurrentSysctl         func() netops.SysctlSnapshot
+	ReadRmemMax           func() (int, error)
+	TunDevicePath         string
+	ACMEHTTPAddr          string
+	ACMETLSAddr           string
+	RestartVerifyDelay    time.Duration
+	HotReloadVerifyWindow time.Duration
+	HotReloadPollInterval time.Duration
+	SkipBinaryVerify      bool
+	CheckPortAvailable    func(ctx context.Context, proto string, port uint16, allowedPID int) error
+	CheckLookSite         func(ctx context.Context, target string) error
+	ResolveLookSiteIPs    func(ctx context.Context, host string) ([]netip.Addr, error)
+	CheckFakeTCPCap       func(pid int) (hasCap bool, supported bool, err error)
 }
 
 func New(paths config.Paths, logger *slog.Logger) *App {
@@ -64,21 +71,24 @@ func New(paths config.Paths, logger *slog.Logger) *App {
 		logger = slog.Default()
 	}
 	a := &App{
-		Paths:              paths.Normalized(),
-		SystemdDir:         system.DefaultSystemdDir,
-		SysctlPath:         netops.DefaultSysctlPath,
-		ModulesLoadPath:    netops.DefaultModulesLoadPath,
-		LicenseDir:         DefaultLicenseDir,
-		NodeBin:            config.DefaultNodeBin,
-		Runner:             system.OSRunner{},
-		HTTPClient:         &http.Client{Timeout: 60 * time.Second},
-		Logger:             logger,
-		Now:                func() time.Time { return time.Now().UTC() },
-		TotalRAMBytes:      netops.ReadHostTotalMemoryBytes,
-		BBRAvailable:       netops.DetectBBRAvailable,
-		CurrentSysctl:      netops.ReadCurrentSysctl,
-		TunDevicePath:      "/dev/net/tun",
-		RestartVerifyDelay: defaultRestartVerifyDelay,
+		Paths:                 paths.Normalized(),
+		SystemdDir:            system.DefaultSystemdDir,
+		SysctlPath:            netops.DefaultSysctlPath,
+		ModulesLoadPath:       netops.DefaultModulesLoadPath,
+		LicenseDir:            DefaultLicenseDir,
+		NodeBin:               config.DefaultNodeBin,
+		Runner:                system.OSRunner{},
+		HTTPClient:            &http.Client{Timeout: 60 * time.Second},
+		Logger:                logger,
+		Now:                   func() time.Time { return time.Now().UTC() },
+		TotalRAMBytes:         netops.ReadHostTotalMemoryBytes,
+		BBRAvailable:          netops.DetectBBRAvailable,
+		CurrentSysctl:         netops.ReadCurrentSysctl,
+		ReadRmemMax:           netops.ReadRmemMax,
+		TunDevicePath:         "/dev/net/tun",
+		RestartVerifyDelay:    defaultRestartVerifyDelay,
+		HotReloadVerifyWindow: defaultHotReloadVerifyWindow,
+		HotReloadPollInterval: defaultHotReloadPollInterval,
 	}
 	a.TryLoadBBR = func(ctx context.Context) bool {
 		return netops.LoadBBRModule(ctx, a.Runner)
@@ -159,6 +169,16 @@ type InstallOptions struct {
 	ACMEDirectory          string
 	ExternalInterface      string
 	TsubasaBin             string
+	MeshDir                string
+	MeshOut                string
+	MeshDirSet             bool
+	MeshOutSet             bool
+	UDPFloodGuard          *bool
+	FreePortFallback       bool
+	OpenNAT                bool
+	UDPFloodGuardSet       bool
+	FreePortFallbackSet    bool
+	OpenNATSet             bool
 	InitialPeerName        string
 	InitialPassword        string
 	PreserveExistingPeers  bool
@@ -229,7 +249,7 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 		if cfg.TLSMode == config.TLSModeSelfSigned && cfg.TLSPin == "" {
 			cfg.TLSPin = strings.Repeat("0", 64)
 		}
-		sh, berr := link.Build(cfg, peers.Peer{Name: peerName, Password: pw}, "")
+		sh, berr := link.BuildWithOptions(cfg, peers.Peer{Name: peerName, Password: pw}, link.BuildOptions{Logger: a.logger()})
 		if berr != nil {
 			return InstallResult{}, berr
 		}
@@ -242,6 +262,31 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 	if prevCfgErr == nil {
 		if !prevCfg.CreatedAt.IsZero() {
 			cfg.CreatedAt = prevCfg.CreatedAt
+		}
+		if opts.PreserveExistingPeers {
+			// Preserve node-local Mesh settings across control-plane config reconciliation
+			// unless the caller explicitly passed --mesh-dir / --mesh-out.
+			if !opts.MeshDirSet && opts.MeshDir == "" && prevCfg.MeshDir != "" {
+				cfg.MeshDir = prevCfg.MeshDir
+				if !opts.MeshOutSet && opts.MeshOut == "" {
+					cfg.MeshOut = prevCfg.MeshOut
+				}
+			} else if cfg.MeshDir != "" && !opts.MeshOutSet && opts.MeshOut == "" && prevCfg.MeshDir == cfg.MeshDir {
+				cfg.MeshOut = prevCfg.MeshOut
+			}
+			if !opts.UDPFloodGuardSet && opts.UDPFloodGuard == nil && prevCfg.UDPFloodGuard != nil {
+				v := *prevCfg.UDPFloodGuard
+				cfg.UDPFloodGuard = &v
+			}
+			if !opts.FreePortFallbackSet && !opts.FreePortFallback && prevCfg.FreePortFallback {
+				cfg.FreePortFallback = prevCfg.FreePortFallback
+			}
+			if !opts.OpenNATSet && !opts.OpenNAT && prevCfg.OpenNAT {
+				cfg.OpenNAT = prevCfg.OpenNAT
+			}
+			if verr := cfg.Validate(); verr != nil {
+				return InstallResult{}, verr
+			}
 		}
 		if opts.SkipFirewall {
 			// Preserve existing firewall ownership records when reinstalling with --skip-firewall.
@@ -347,6 +392,19 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 	if derr := system.EnsureDir(p.StateDir, 0o700); derr != nil {
 		return InstallResult{}, derr
 	}
+	if cfg.MeshDir != "" {
+		hadMeshDir := fileExists(cfg.MeshDir)
+		if derr := system.EnsureDir(cfg.MeshDir, 0o700); derr != nil {
+			return InstallResult{}, derr
+		}
+		if !hadMeshDir {
+			meshDir := cfg.MeshDir
+			tx.AddRollback("remove_mesh_dir", func() error {
+				_ = os.Remove(meshDir)
+				return nil
+			})
+		}
+	}
 
 	// Step 2: Provision or reuse TLS certificate when TCP/TLS fallback is enabled.
 	var certInfo *tlsutil.CertInfo
@@ -384,7 +442,7 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 		return InstallResult{}, werr
 	}
 
-	nftRules, err := netops.RenderNFTables(cfg)
+	nftRules, err := netops.RenderNFTablesWithOptions(cfg, netops.NFTablesRenderOptions{Logger: a.logger()})
 	if err != nil {
 		return InstallResult{}, err
 	}
@@ -426,7 +484,7 @@ func (a *App) Install(ctx context.Context, opts InstallOptions) (InstallResult, 
 		}
 	}
 
-	sh, err := link.Build(cfg, initialPeer, "")
+	sh, err := link.BuildWithOptions(cfg, initialPeer, link.BuildOptions{Logger: a.logger()})
 	if err != nil {
 		return InstallResult{}, err
 	}
@@ -543,6 +601,14 @@ func (a *App) buildInstallConfig(ctx context.Context, opts InstallOptions) (conf
 	if opts.TsubasaBin != "" {
 		cfg.TsubasaBin = strings.TrimSpace(opts.TsubasaBin)
 	}
+	cfg.MeshDir = strings.TrimSpace(opts.MeshDir)
+	cfg.MeshOut = strings.TrimSpace(opts.MeshOut)
+	if opts.UDPFloodGuard != nil {
+		v := *opts.UDPFloodGuard
+		cfg.UDPFloodGuard = &v
+	}
+	cfg.FreePortFallback = opts.FreePortFallback
+	cfg.OpenNAT = opts.OpenNAT
 
 	extIface := strings.TrimSpace(opts.ExternalInterface)
 	if extIface == "" && a.Runner != nil {
@@ -917,7 +983,7 @@ func (a *App) applySystemdHostSetup(
 	}
 
 	if !opts.SkipNFTables {
-		if err := netops.ApplyNFTables(ctx, a.Runner, p.NFTablesPath()); err != nil {
+		if _, err := netops.ApplyNFTablesWithFallback(ctx, a.Runner, p.NFTablesPath(), *cfg, a.logger()); err != nil {
 			return err
 		}
 		if !hadNFTTable {
@@ -978,6 +1044,7 @@ func (a *App) applySystemdHostSetup(
 		GoGC:           cfg.GoGC,
 		GoMemLimit:     cfg.GoMemLimit,
 		EnableFakeTCP:  cfg.WireUsesFakeTCP(),
+		MeshDir:        cfg.MeshDir,
 	})
 	if err := a.writeManagedFile(mainUnitPath, []byte(mainUnitContent), 0o644, tx); err != nil {
 		return err
@@ -1100,12 +1167,13 @@ type UpgradeOptions struct {
 }
 
 type UpgradeResult struct {
-	Version    string `json:"version"`
-	Arch       string `json:"arch"`
-	Archive    string `json:"archive"`
-	NodeBin    string `json:"tsubasax_node_bin"`
-	TsubasaBin string `json:"tsubasa_bin"`
-	DryRun     bool   `json:"dry_run"`
+	Version      string `json:"version"`
+	Arch         string `json:"arch"`
+	Archive      string `json:"archive"`
+	NodeBin      string `json:"tsubasax_node_bin"`
+	TsubasaBin   string `json:"tsubasa_bin"`
+	ReloadMethod string `json:"reload_method,omitempty"`
+	DryRun       bool   `json:"dry_run"`
 }
 
 func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
@@ -1215,6 +1283,19 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 		}
 	}
 
+	var (
+		prevAbout   controlAbout
+		prevAboutOK bool
+	)
+	if cfg.DeployMode == config.DeployModeSystemd {
+		if sock := strings.TrimSpace(cfg.ControlSocket); sock != "" && fileExists(sock) {
+			if about, aerr := fetchAboutViaControlSocket(ctx, sock); aerr == nil && about.Began != "" {
+				prevAbout = about
+				prevAboutOK = true
+			}
+		}
+	}
+
 	tx := system.NewTransaction(a.logger())
 	committed := false
 	defer func() {
@@ -1258,10 +1339,62 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 		}
 	}
 
+	var reloadMethod string
+	if cfg.MeshDir != "" {
+		if derr := system.EnsureDir(cfg.MeshDir, 0o700); derr != nil {
+			return UpgradeResult{}, fmt.Errorf("ensure mesh directory %s during upgrade: %w", cfg.MeshDir, derr)
+		}
+	}
 	if cfg.DeployMode == config.DeployModeSystemd {
 		p := a.paths()
+		if fileExists(p.ServerTOMLPath()) {
+			if renderedTOML, rerr := config.RenderServerTOML(cfg, p); rerr == nil {
+				existingTOML, readErr := os.ReadFile(p.ServerTOMLPath())
+				if readErr == nil && string(existingTOML) != renderedTOML {
+					if werr := a.writeManagedFile(p.ServerTOMLPath(), []byte(renderedTOML), 0o600, tx); werr != nil {
+						return UpgradeResult{}, werr
+					}
+					a.logger().Info("refreshed server.toml during upgrade",
+						logging.KeyEvent, "upgrade_server_toml_refreshed",
+						"path", p.ServerTOMLPath(),
+					)
+				}
+			}
+		}
+		restartReason := "control_socket_unavailable_or_legacy"
+		if cfg.MeshDir != "" && a.Runner != nil {
+			mainUnitPath := system.UnitPath(a.SystemdDir, system.UnitMainService)
+			if existingUnit, readErr := os.ReadFile(mainUnitPath); readErr == nil && !strings.Contains(string(existingUnit), "ReadWritePaths="+cfg.MeshDir) {
+				renderedUnit := system.RenderMainService(system.MainUnitOptions{
+					TsubasaBin:     cfg.TsubasaBin,
+					ServerTOMLPath: p.ServerTOMLPath(),
+					GoGC:           cfg.GoGC,
+					GoMemLimit:     cfg.GoMemLimit,
+					EnableFakeTCP:  cfg.WireUsesFakeTCP(),
+					MeshDir:        cfg.MeshDir,
+				})
+				tx.AddRollback("systemctl_daemon_reload", func() error {
+					return system.SystemctlDaemonReload(context.WithoutCancel(ctx), a.Runner)
+				})
+				if werr := a.writeManagedFile(mainUnitPath, []byte(renderedUnit), 0o644, tx); werr != nil {
+					return UpgradeResult{}, werr
+				}
+				if derr := system.SystemctlDaemonReload(ctx, a.Runner); derr != nil {
+					return UpgradeResult{}, fmt.Errorf("systemctl daemon-reload during upgrade: %w", derr)
+				}
+				a.logger().Info("refreshed systemd unit for Mesh ReadWritePaths during upgrade",
+					logging.KeyEvent, "upgrade_unit_refreshed",
+					"unit", system.UnitMainService,
+					"mesh_dir", cfg.MeshDir,
+				)
+				// A systemd unit mount-namespace change (ReadWritePaths=) requires a full restart,
+				// because in-place SIGHUP exec retains the previous mount namespace.
+				prevAboutOK = false
+				restartReason = "systemd_unit_changed"
+			}
+		}
 		if a.Runner != nil && fileExists(p.NFTablesPath()) {
-			if renderedNFT, rerr := netops.RenderNFTables(cfg); rerr == nil {
+			if renderedNFT, rerr := netops.RenderNFTablesWithOptions(cfg, netops.NFTablesRenderOptions{Logger: a.logger()}); rerr == nil {
 				existingNFT, readErr := os.ReadFile(p.NFTablesPath())
 				if readErr == nil && string(existingNFT) != renderedNFT {
 					_, nftActive := system.SystemctlIsActive(ctx, a.Runner, system.UnitNFTService)
@@ -1276,15 +1409,16 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 						return UpgradeResult{}, werr
 					}
 					if shouldApplyNFT {
-						if aerr := netops.ApplyNFTables(ctx, a.Runner, p.NFTablesPath()); aerr != nil {
+						if _, aerr := netops.ApplyNFTablesWithFallback(ctx, a.Runner, p.NFTablesPath(), cfg, a.logger()); aerr != nil {
 							return UpgradeResult{}, fmt.Errorf("apply updated nftables ruleset during upgrade: %w", aerr)
 						}
 					}
 				}
 			}
 		}
+		hasFallback := fallbackEnabled(cfg) && fileExists(system.UnitPath(a.SystemdDir, system.UnitFallbackService))
 		restartUnits := []string{system.UnitMainService}
-		if fallbackEnabled(cfg) && fileExists(system.UnitPath(a.SystemdDir, system.UnitFallbackService)) {
+		if hasFallback {
 			restartUnits = append(restartUnits, system.UnitFallbackService)
 		}
 		rollbackRestart := func() {
@@ -1294,13 +1428,62 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 				_ = system.SystemctlRestart(cleanCtx, a.Runner, u)
 			}
 		}
-		for _, u := range restartUnits {
-			if rerr := system.SystemctlRestart(ctx, a.Runner, u); rerr != nil {
+
+		// Under tsubasax-node.service (ProtectSystem=strict, PrivateTmp=yes, NoNewPrivileges=yes,
+		// AmbientCapabilities), tsubasa-tun v313.05 anew SIGHUP hot-upgrade works cleanly:
+		// binaries/config are updated externally by tsubasax-node, anew uses memfd_create + F_SETFD
+		// fd handoff and in-place syscall.Exec preserving ambient capabilities, and /run/tsubasax-node
+		// stays writable via RuntimeDirectory. Pre-v313 binaries lack GET /v1/about and only reload
+		// peers on SIGHUP, so hot reload is attempted only when /v1/about reports a baseline `began`
+		// timestamp and verified by observing `began` advance; otherwise we fall back to restart.
+		mainHotReloaded := false
+		if prevAboutOK {
+			sock := strings.TrimSpace(cfg.ControlSocket)
+			if rerr := system.SystemctlReload(ctx, a.Runner, system.UnitMainService); rerr != nil {
+				restartReason = "sighup_reload_failed"
+				a.logger().Warn("systemctl reload failed during upgrade; falling back to restart",
+					logging.KeyEvent, "upgrade_hot_reload_fallback",
+					logging.KeyErr, rerr,
+				)
+			} else if newBegan, advanced, werr := a.waitForHotReloadBeganAdvance(ctx, sock, prevAbout.Began); werr != nil {
 				rollbackRestart()
-				return UpgradeResult{}, fmt.Errorf("restart %s after upgrade: %w", u, rerr)
+				return UpgradeResult{}, werr
+			} else if advanced {
+				mainHotReloaded = true
+				reloadMethod = "sighup_hot_reload"
+				a.logger().Info("tsubasa-tun hot-upgraded via SIGHUP without dropping active sessions",
+					logging.KeyEvent, "upgrade_hot_reload_succeeded",
+					"control_socket", sock,
+					"prev_began", prevAbout.Began,
+					"new_began", newBegan,
+				)
+			} else {
+				restartReason = "sighup_began_timeout"
+				a.logger().Warn("tsubasa-tun SIGHUP hot-upgrade did not advance process epoch; falling back to restart",
+					logging.KeyEvent, "upgrade_hot_reload_timeout",
+					"control_socket", sock,
+				)
 			}
 		}
-		if a.RestartVerifyDelay > 0 {
+		if !mainHotReloaded {
+			reloadMethod = "systemd_restart"
+			a.logger().Info("restarting main service for upgrade",
+				logging.KeyEvent, "upgrade_restart_selected",
+				"unit", system.UnitMainService,
+				"reason", restartReason,
+			)
+			if rerr := system.SystemctlRestart(ctx, a.Runner, system.UnitMainService); rerr != nil {
+				rollbackRestart()
+				return UpgradeResult{}, fmt.Errorf("restart %s after upgrade: %w", system.UnitMainService, rerr)
+			}
+		}
+		if hasFallback {
+			if rerr := system.SystemctlRestart(ctx, a.Runner, system.UnitFallbackService); rerr != nil {
+				rollbackRestart()
+				return UpgradeResult{}, fmt.Errorf("restart %s after upgrade: %w", system.UnitFallbackService, rerr)
+			}
+		}
+		if (!mainHotReloaded || hasFallback) && a.RestartVerifyDelay > 0 {
 			timer := time.NewTimer(a.RestartVerifyDelay)
 			select {
 			case <-timer.C:
@@ -1328,13 +1511,15 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 		logging.KeyEvent, "upgrade_succeeded",
 		"version", version,
 		"arch", arch,
+		"reload_method", reloadMethod,
 	)
 	return UpgradeResult{
-		Version:    version,
-		Arch:       arch,
-		Archive:    archiveName,
-		NodeBin:    a.NodeBin,
-		TsubasaBin: cfg.TsubasaBin,
+		Version:      version,
+		Arch:         arch,
+		Archive:      archiveName,
+		NodeBin:      a.NodeBin,
+		TsubasaBin:   cfg.TsubasaBin,
+		ReloadMethod: reloadMethod,
 	}, nil
 }
 
@@ -1357,6 +1542,11 @@ type StatusReport struct {
 	HopRange             string            `json:"hop_range"`
 	TLSMode              string            `json:"tls_mode"`
 	ControlSocket        string            `json:"control_socket,omitempty"`
+	MeshDir              string            `json:"mesh_dir,omitempty"`
+	MeshOut              string            `json:"mesh_out,omitempty"`
+	UDPFloodGuard        bool              `json:"udp_flood_guard"`
+	FreePortFallback     bool              `json:"free_port_fallback,omitempty"`
+	OpenNAT              bool              `json:"open_nat,omitempty"`
 	CertInfo             *tlsutil.CertInfo `json:"cert_info,omitempty"`
 	PeerCount            int               `json:"peer_count"`
 	RevokedCount         int               `json:"revoked_count"`
@@ -1406,21 +1596,26 @@ func (a *App) Status(ctx context.Context) (StatusReport, error) {
 
 func (a *App) collectStatus(ctx context.Context, cfg config.NodeConfig, p config.Paths) StatusReport {
 	report := StatusReport{
-		DeployMode:     cfg.DeployMode,
-		ServiceState:   "not-managed",
-		PublicHost:     cfg.PublicHost,
-		UDPPort:        cfg.UDPPort,
-		UDPPortEnd:     cfg.UDPPortEnd,
-		TCPPort:        cfg.TCPPort,
-		WireTransport:  cfg.EffectiveWireTransport(),
-		Look:           cfg.Look,
-		LookSite:       cfg.LookSite,
-		CarryListen:    cfg.CarryListen,
-		ClientToClient: cfg.ClientToClient,
-		TailRepair:     !cfg.NoTailRepair,
-		HopRange:       cfg.HopRange.String(),
-		TLSMode:        cfg.TLSMode,
-		ControlSocket:  cfg.ControlSocket,
+		DeployMode:       cfg.DeployMode,
+		ServiceState:     "not-managed",
+		PublicHost:       cfg.PublicHost,
+		UDPPort:          cfg.UDPPort,
+		UDPPortEnd:       cfg.UDPPortEnd,
+		TCPPort:          cfg.TCPPort,
+		WireTransport:    cfg.EffectiveWireTransport(),
+		Look:             cfg.Look,
+		LookSite:         cfg.LookSite,
+		CarryListen:      cfg.CarryListen,
+		ClientToClient:   cfg.ClientToClient,
+		TailRepair:       !cfg.NoTailRepair,
+		HopRange:         cfg.HopRange.String(),
+		TLSMode:          cfg.TLSMode,
+		ControlSocket:    cfg.ControlSocket,
+		MeshDir:          cfg.MeshDir,
+		MeshOut:          cfg.MeshOut,
+		UDPFloodGuard:    cfg.EffectiveUDPFloodGuard(),
+		FreePortFallback: cfg.FreePortFallback,
+		OpenNAT:          cfg.OpenNAT,
 	}
 
 	if cfg.DeployMode == config.DeployModeSystemd {
@@ -1469,21 +1664,26 @@ func (a *App) Probe(ctx context.Context) ProbeReport {
 	add("node_config", true, p.NodeJSONPath())
 
 	st := StatusReport{
-		DeployMode:     cfg.DeployMode,
-		ServiceState:   "not-managed",
-		PublicHost:     cfg.PublicHost,
-		UDPPort:        cfg.UDPPort,
-		UDPPortEnd:     cfg.UDPPortEnd,
-		TCPPort:        cfg.TCPPort,
-		WireTransport:  cfg.EffectiveWireTransport(),
-		Look:           cfg.Look,
-		LookSite:       cfg.LookSite,
-		CarryListen:    cfg.CarryListen,
-		ClientToClient: cfg.ClientToClient,
-		TailRepair:     !cfg.NoTailRepair,
-		HopRange:       cfg.HopRange.String(),
-		TLSMode:        cfg.TLSMode,
-		ControlSocket:  cfg.ControlSocket,
+		DeployMode:       cfg.DeployMode,
+		ServiceState:     "not-managed",
+		PublicHost:       cfg.PublicHost,
+		UDPPort:          cfg.UDPPort,
+		UDPPortEnd:       cfg.UDPPortEnd,
+		TCPPort:          cfg.TCPPort,
+		WireTransport:    cfg.EffectiveWireTransport(),
+		Look:             cfg.Look,
+		LookSite:         cfg.LookSite,
+		CarryListen:      cfg.CarryListen,
+		ClientToClient:   cfg.ClientToClient,
+		TailRepair:       !cfg.NoTailRepair,
+		HopRange:         cfg.HopRange.String(),
+		TLSMode:          cfg.TLSMode,
+		ControlSocket:    cfg.ControlSocket,
+		MeshDir:          cfg.MeshDir,
+		MeshOut:          cfg.MeshOut,
+		UDPFloodGuard:    cfg.EffectiveUDPFloodGuard(),
+		FreePortFallback: cfg.FreePortFallback,
+		OpenNAT:          cfg.OpenNAT,
 	}
 
 	if info, statErr := os.Stat(cfg.TsubasaBin); statErr != nil || info.IsDir() {
@@ -1528,6 +1728,18 @@ func (a *App) Probe(ctx context.Context) ProbeReport {
 		}
 	}
 
+	readRmemMax := a.ReadRmemMax
+	if readRmemMax == nil {
+		readRmemMax = netops.ReadRmemMax
+	}
+	if rmemMax, rerr := readRmemMax(); rerr == nil {
+		if rmemMax < minRecommendedRmemMax {
+			add("udp_rmem_max", true, fmt.Sprintf("warning: net.core.rmem_max=%d (< %d); raise on host with `sysctl -w net.core.rmem_max=%d` to avoid UDP packet drops under load", rmemMax, minRecommendedRmemMax, recommendedRmemMax))
+		} else {
+			add("udp_rmem_max", true, fmt.Sprintf("net.core.rmem_max = %d", rmemMax))
+		}
+	}
+
 	if active, nerr := netops.HasNFTablesTable(ctx, a.Runner); nerr != nil {
 		add("nftables", false, nerr.Error())
 	} else {
@@ -1536,6 +1748,7 @@ func (a *App) Probe(ctx context.Context) ProbeReport {
 			add("nftables", false, fmt.Sprintf("table inet %s is not loaded", netops.NFTTableName))
 		} else {
 			add("nftables", true, fmt.Sprintf("table inet %s loaded", netops.NFTTableName))
+			a.appendNFTablesFeaturesDoctorCheck(ctx, cfg, add)
 		}
 	}
 
@@ -1584,6 +1797,31 @@ func (a *App) Probe(ctx context.Context) ProbeReport {
 	}
 
 	a.appendOrchestrationDoctorChecks(ctx, cfg, peerList, mainActive, mainPID, add)
+
+	failedChecks := 0
+	for _, chk := range doc.Checks {
+		if !chk.OK {
+			failedChecks++
+			a.logger().Warn("doctor check failed",
+				logging.KeyEvent, "doctor_check_failed",
+				"check", chk.Name,
+				"detail", chk.Detail,
+			)
+		} else if strings.HasPrefix(chk.Detail, "warning:") {
+			a.logger().Warn("doctor check reported warning",
+				logging.KeyEvent, "doctor_check_warning",
+				"check", chk.Name,
+				"detail", chk.Detail,
+			)
+		}
+	}
+	if !doc.Healthy {
+		a.logger().Warn("node doctor reported unhealthy state",
+			logging.KeyEvent, "doctor_unhealthy",
+			"failed_count", failedChecks,
+			"total_checks", len(doc.Checks),
+		)
+	}
 
 	var userUsage []ControlUserUsage
 	if sock := strings.TrimSpace(cfg.ControlSocket); sock != "" && fileExists(sock) {
@@ -1738,7 +1976,102 @@ func (a *App) appendOrchestrationDoctorChecks(
 			}
 			add("faketcp", true, detail)
 		}
+		a.appendFakeTCPPortDoctorCheck(ctx, cfg, mainActive, mainPID, add)
 	}
+
+	a.appendMeshDoctorCheck(cfg, add)
+}
+
+func (a *App) appendNFTablesFeaturesDoctorCheck(
+	ctx context.Context,
+	cfg config.NodeConfig,
+	add func(name string, ok bool, detail string),
+) {
+	wantFlood := cfg.EffectiveUDPFloodGuard() && (cfg.WireUsesUDP() || strings.TrimSpace(cfg.CarryListen) != "")
+	wantFreePort := cfg.FreePortFallback
+	wantOpenNAT := cfg.OpenNAT
+	if !wantFlood && !wantFreePort && !wantOpenNAT {
+		return
+	}
+	status, ok, err := netops.InspectNFTablesFeatures(ctx, a.Runner)
+	if err != nil || !ok {
+		return
+	}
+	var active, missing []string
+	if wantFlood {
+		if status.HasUDPFloodGuard {
+			active = append(active, "udp_flood_guard")
+		} else {
+			missing = append(missing, "udp_flood_guard")
+		}
+	}
+	if wantFreePort {
+		if status.HasFreePortFallback {
+			active = append(active, "free_port_fallback")
+		} else {
+			missing = append(missing, "free_port_fallback")
+		}
+	}
+	if wantOpenNAT {
+		if status.HasOpenNAT {
+			active = append(active, "open_nat")
+		} else {
+			missing = append(missing, "open_nat")
+		}
+	}
+	if len(missing) > 0 {
+		add("nftables_features", true, fmt.Sprintf("warning: configured nftables feature(s) [%s] not active in table inet %s (host kernel/nftables may lack nft_socket or dynamic maps, or ruleset needs reload)", strings.Join(missing, ", "), netops.NFTTableName))
+		return
+	}
+	add("nftables_features", true, fmt.Sprintf("active features: %s", strings.Join(active, ", ")))
+}
+
+func (a *App) appendFakeTCPPortDoctorCheck(
+	ctx context.Context,
+	cfg config.NodeConfig,
+	mainActive bool,
+	mainPID int,
+	add func(name string, ok bool, detail string),
+) {
+	if a.Runner == nil {
+		return
+	}
+	udpEnd := cfg.EffectiveUDPPortEnd()
+	ownersByPort, supported, serr := netops.InspectListeningOwnersRange(ctx, a.Runner, "tcp", cfg.UDPPort, udpEnd)
+	if !supported {
+		add("faketcp_tcp_ports", true, "ss unavailable; skipped FakeTCP TCP port ownership check")
+		return
+	}
+	if serr != nil {
+		add("faketcp_tcp_ports", false, fmt.Sprintf("tcp/%s inspect failed: %v; tsubasa-tun v313.05 FakeTCP requires exclusive TCP port ownership or silently falls back to UDP", cfg.UDPPortDisplay(), serr))
+		return
+	}
+	var conflicts []string
+	for port := cfg.UDPPort; ; port++ {
+		for _, owner := range ownersByPort[port] {
+			if isExternalFakeTCPOwner(owner, mainActive, mainPID) {
+				conflicts = append(conflicts, fmt.Sprintf("tcp/%d occupied by %s", port, owner.String()))
+			}
+		}
+		if port == udpEnd {
+			break
+		}
+	}
+	if len(conflicts) > 0 {
+		add("faketcp_tcp_ports", false, fmt.Sprintf("%s; tsubasa-tun v313.05 FakeTCP requires exclusive TCP port ownership or silently falls back to UDP", strings.Join(conflicts, "; ")))
+		return
+	}
+	add("faketcp_tcp_ports", true, fmt.Sprintf("tcp/%s clear for FakeTCP", cfg.UDPPortDisplay()))
+}
+
+func isExternalFakeTCPOwner(owner netops.PortOwner, mainActive bool, mainPID int) bool {
+	if mainPID > 0 && owner.PID > 0 {
+		return owner.PID != mainPID
+	}
+	if owner.Process != "" {
+		return owner.Process != "tsubasa-tun"
+	}
+	return !mainActive
 }
 
 func ownersContainPID(owners []netops.PortOwner, pid int) bool {
@@ -1838,7 +2171,7 @@ func (a *App) PeersAdd(ctx context.Context, opts peers.AddOptions, noReload bool
 	if rerr := a.maybeReloadService(ctx, cfg, noReload); rerr != nil {
 		return created, link.ShareLink{}, rerr
 	}
-	sh, err := link.Build(cfg, created, "")
+	sh, err := link.BuildWithOptions(cfg, created, link.BuildOptions{Logger: a.logger()})
 	return created, sh, err
 }
 
@@ -1887,7 +2220,7 @@ func (a *App) PeersRotate(ctx context.Context, name, newPassword string, noReloa
 	if rerr := a.maybeReloadService(ctx, cfg, noReload); rerr != nil {
 		return updated, link.ShareLink{}, rerr
 	}
-	sh, err := link.Build(cfg, updated, "")
+	sh, err := link.BuildWithOptions(cfg, updated, link.BuildOptions{Logger: a.logger()})
 	return updated, sh, err
 }
 
@@ -1896,6 +2229,9 @@ func (a *App) Link(peerName string, all bool, transport string) ([]link.ShareLin
 }
 
 func (a *App) LinkWithOptions(peerName string, all bool, opts link.BuildOptions) ([]link.ShareLink, error) {
+	if opts.Logger == nil {
+		opts.Logger = a.logger()
+	}
 	cfg, err := config.Load(a.paths().NodeJSONPath())
 	if err != nil {
 		return nil, err
@@ -2242,6 +2578,81 @@ func reloadViaControlSocket(ctx context.Context, socketPath string) error {
 		}
 	}
 	return nil
+}
+
+type controlAbout struct {
+	Program string `json:"program"`
+	Version string `json:"version"`
+	Began   string `json:"began"`
+}
+
+func fetchAboutViaControlSocket(ctx context.Context, socketPath string) (controlAbout, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "unix", socketPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://unix/v1/about", nil)
+	if err != nil {
+		return controlAbout{}, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return controlAbout{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	if err != nil {
+		return controlAbout{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return controlAbout{}, &controlReloadHTTPError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(body)),
+		}
+	}
+	var about controlAbout
+	if err := json.Unmarshal(body, &about); err != nil {
+		return controlAbout{}, fmt.Errorf("decode control /v1/about: %w", err)
+	}
+	return about, nil
+}
+
+func (a *App) waitForHotReloadBeganAdvance(ctx context.Context, socketPath, prevBegan string) (string, bool, error) {
+	window := a.HotReloadVerifyWindow
+	if window <= 0 {
+		window = defaultHotReloadVerifyWindow
+	}
+	poll := a.HotReloadPollInterval
+	if poll <= 0 {
+		poll = defaultHotReloadPollInterval
+	}
+	deadline := time.NewTimer(window)
+	defer deadline.Stop()
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for {
+		if about, err := fetchAboutViaControlSocket(ctx, socketPath); err == nil && about.Began != "" && about.Began != prevBegan {
+			return about.Began, true, nil
+		}
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		case <-deadline.C:
+			return "", false, nil
+		case <-ticker.C:
+		}
+	}
 }
 
 func fetchUsersViaControlSocket(ctx context.Context, socketPath string) ([]ControlUserUsage, error) {

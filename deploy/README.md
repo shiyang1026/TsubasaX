@@ -2,9 +2,13 @@
 
 本目录存放服务端与桌面端部署资产：
 
-- `systemd/`：`tsubasax-node.service`（加固版 `tsubasa-tun` 守护单元）、`tsubasax-node-nft.service`（独立 `table inet tsubasax_node` 持久化规则单元）、`tsubasax-node-renew.{service,timer}`（ACME 证书自动续签单元）与 `tsubasax-control.service`（非特权多节点集中控制面单元）。
+- `systemd/`：`tsubasax-node.service`（加固版 `tsubasa-tun` 守护单元；启用 Mesh 时由 `tsubasax-node install` 自动注入 `ReadWritePaths=<MeshDir>` 保持 `ProtectSystem=strict` 最小权限）、`tsubasax-node-nft.service`（独立 `table inet tsubasax_node` 持久化规则单元）、`tsubasax-node-renew.{service,timer}`（ACME 证书自动续签单元）与 `tsubasax-control.service`（非特权多节点集中控制面单元）。
+  - Mesh 远端管理安全边界：上游 `tsubasa-tun` 在 `-mesh` 模式下通过 `relay.Mesh.Keeper` 暴露控制面路由，并由节点证书的 `manage` 权限校验访问（无权限返回 `403 Forbidden`）。在 `tsubasax-node.service` 的 `ProtectSystem=strict` + `ReadWritePaths=<MeshDir>` 沙箱约束下，持有 `manage` 权限的远端管理节点可安全执行只读观测（`GET /v1/users`、`/v1/flows`、`/v1/map`、`/v1/about`、`/v1/settings`、`/v1/logs`）及 `<MeshDir>` 内的拓扑同步（`POST /v1/map`），但针对 `/etc/tsubasax-node/server.toml`（`POST /v1/settings`、`POST /v1/out` 持久化）与 `/usr/local/bin/tsubasa-tun`（`POST /v1/update`）的远端写入操作会被只读文件系统拦截；二进制升级与配置变更仍由 `tsubasax-node` 本地事务性编排，可通过 `tsubasax-node doctor` 的 `mesh_remote_boundary` 检查项核验该边界。
 - `docker/`：
   - 单机节点：`Dockerfile`、`docker-compose.yml`（`network_mode: host` + `cap_drop: ALL` + `cap_add: [NET_ADMIN, NET_BIND_SERVICE]` + `/dev/net/tun` + `read_only: true`）与 `.env.example`。
+    - 宿主机内核调优（Linux < 6.18 容器/非特权环境）：未持有 `CAP_NET_ADMIN` 的进程默认仅能获得 208 KiB UDP 接收缓冲，高吞吐下载易丢包；建议在宿主机执行 `sysctl -w net.core.rmem_max=8388608` 并持久化至 `/etc/sysctl.d/`（对应上游 `tsubasa` v313.05 建议）。
+    - Mesh 自组网状态目录：默认随 `/var/lib/tsubasax-node` 卷持久化于 `/var/lib/tsubasax-node/mesh`（通过 `TSUBASAX_MESH_DIR` 与可选 `TSUBASAX_MESH_OUT` 启用）；目录权限须保持严格 `0700`，供 `tsubasa-tun` 持久化私钥、证书拓扑与 `control.sock`。
+    - nftables 防护与 OpenNAT 特性：容器内通过 `CAP_NET_ADMIN` 操作独立 `table inet tsubasax_node`（支持 `TSUBASAX_UDP_FLOOD_GUARD` 默认开启、`TSUBASAX_FREE_PORT_FALLBACK` 单端口空闲回退及 `TSUBASAX_OPEN_NAT` Full-Cone NAT）；`TSUBASAX_FREE_PORT_FALLBACK` 与 `TSUBASAX_OPEN_NAT` 需宿主机内核启用 `nf_tables` 与 `nft_socket` 模块，旧内核不支持时自动平滑降级。
   - 集中控制面：`Dockerfile.control`（不含 `tsubasa`，非 root 最小镜像）、`docker-compose.control.yml` 与 `.env.control.example`。
 - `scripts/`：
   - `install.sh`：Linux VPS 一键安装与卸载脚本（支持公开仓库、私有仓库 `GITHUB_TOKEN` 鉴权及 `--base-url` 自定义镜像如 R2，精确解析 `server-v*` 版本、校验 `SHA256SUMS`、零现场编译）。

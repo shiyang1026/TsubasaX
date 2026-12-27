@@ -18,6 +18,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -46,8 +47,12 @@ type fakeRunner struct {
 	calls        []string
 	failOnMatch  string
 	nftActive    bool
+	nftTableOut  string
 	svcActive    bool
 	svcCrashLoop bool
+	mainPID      int
+	ssTCPOutput  map[uint16]string
+	onReload     func(unit string)
 	journalOut   string
 	ufwActive    bool
 	ufwAdded     string
@@ -77,14 +82,23 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (system
 		return system.CommandResult{ExitCode: 1}, errors.New("not running")
 	case name == "nft" && len(args) >= 2 && args[0] == "-f":
 		f.nftActive = true
+		if raw, rerr := os.ReadFile(args[1]); rerr == nil {
+			f.nftTableOut = string(raw)
+		}
 		return system.CommandResult{}, nil
 	case line == "nft list tables":
 		if f.nftActive {
 			return system.CommandResult{Stdout: "table inet tsubasax_node\n"}, nil
 		}
 		return system.CommandResult{}, nil
+	case line == "nft list table inet tsubasax_node":
+		if f.nftActive {
+			return system.CommandResult{Stdout: f.nftTableOut}, nil
+		}
+		return system.CommandResult{ExitCode: 1}, errors.New("table does not exist")
 	case line == "nft delete table inet tsubasax_node":
 		f.nftActive = false
+		f.nftTableOut = ""
 		return system.CommandResult{}, nil
 	case name == "systemctl" && len(args) >= 3 && args[0] == "enable" && args[2] == system.UnitMainService:
 		if !f.svcCrashLoop {
@@ -102,6 +116,38 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (system
 			return system.CommandResult{Stdout: "activating\n", ExitCode: 3}, errors.New("activating")
 		}
 		return system.CommandResult{Stdout: "inactive\n", ExitCode: 3}, errors.New("inactive")
+	case name == "systemctl" && len(args) >= 4 && args[0] == "show" && args[2] == "MainPID":
+		if f.mainPID > 0 {
+			return system.CommandResult{Stdout: fmt.Sprintf("%d\n", f.mainPID)}, nil
+		}
+		return system.CommandResult{Stdout: "0\n"}, nil
+	case name == "systemctl" && len(args) >= 2 && args[0] == "reload":
+		if f.onReload != nil {
+			f.onReload(args[1])
+		}
+		return system.CommandResult{}, nil
+	case name == "ss" && len(args) >= 3 && args[1] == "-tlnp":
+		if f.ssTCPOutput != nil {
+			var startPort, endPort uint16
+			if n, err := fmt.Sscanf(args[2], "sport >= :%d and sport <= :%d", &startPort, &endPort); err == nil && n == 2 {
+				var lines []string
+				for port := startPort; ; port++ {
+					if out, ok := f.ssTCPOutput[port]; ok && strings.TrimSpace(out) != "" {
+						lines = append(lines, out)
+					}
+					if port == endPort {
+						break
+					}
+				}
+				return system.CommandResult{Stdout: strings.Join(lines, "\n")}, nil
+			}
+			for port, out := range f.ssTCPOutput {
+				if args[2] == fmt.Sprintf("sport = :%d", port) {
+					return system.CommandResult{Stdout: out}, nil
+				}
+			}
+		}
+		return system.CommandResult{}, nil
 	case name == "journalctl":
 		return system.CommandResult{Stdout: f.journalOut}, nil
 	default:
@@ -141,9 +187,18 @@ func newTestApp(t *testing.T, runner *fakeRunner) (*app.App, string) {
 	a.BBRAvailable = func() bool { return true }
 	a.TunDevicePath = tunDev
 	a.RestartVerifyDelay = 0
+	a.HotReloadVerifyWindow = 100 * time.Millisecond
+	a.HotReloadPollInterval = 10 * time.Millisecond
 	a.SkipBinaryVerify = true
+	a.ReadRmemMax = func() (int, error) { return 0, os.ErrNotExist }
 	a.CheckPortAvailable = func(context.Context, string, uint16, int) error { return nil }
 	return a, tsBin
+}
+
+func tempUnixSocketPath(t *testing.T, name string) string {
+	t.Helper()
+	t.Setenv("TMPDIR", "/tmp")
+	return filepath.Join(t.TempDir(), name)
 }
 
 func buildTestBundleTarGz(t *testing.T, files map[string][]byte) []byte {
@@ -752,6 +807,7 @@ func TestBBRAndHotReload(t *testing.T) {
 }
 
 func TestInstallMultiPortRangeProbeAndReload(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
 	runner := &fakeRunner{ufwActive: true}
 	a, tsBin := newTestApp(t, runner)
 	a.TotalRAMBytes = func() uint64 { return 4 * 1024 * 1024 * 1024 }
@@ -798,7 +854,7 @@ func TestInstallMultiPortRangeProbeAndReload(t *testing.T) {
 	assert.True(t, probe.Doctor.Healthy, "checks: %+v", probe.Doctor.Checks)
 
 	// App.Reload prefers control socket and reports control_socket method.
-	sockPath := filepath.Join(t.TempDir(), "c.sock")
+	sockPath := tempUnixSocketPath(t, "c.sock")
 	ln, err := net.Listen("unix", sockPath)
 	require.NoError(t, err)
 	var hits atomic.Int32
@@ -1138,10 +1194,12 @@ func TestInstallAndDoctorV312Orchestration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "faketcp-auto", res.ShareLink.Transport)
 	assert.Contains(t, res.ShareLink.URI, "look=quic")
+	assert.Contains(t, res.ShareLink.URI, "hello=browser")
 	assert.Contains(t, res.ShareLink.URI, "also=2001%3Adb8%3A%3A1")
 
 	serverTOML, err := os.ReadFile(a.Paths.ServerTOMLPath())
 	require.NoError(t, err)
+	assert.Contains(t, string(serverTOML), `firewall = false`)
 	assert.Contains(t, string(serverTOML), `transport = "auto"`)
 	assert.Contains(t, string(serverTOML), `look = "quic"`)
 	assert.Contains(t, string(serverTOML), `carry-listen = ":16000-16002"`)
@@ -1465,4 +1523,257 @@ func TestLookSiteSharedCDNGuardInstallDoctorAndUpgrade(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(refreshedNFT), "faketcp_syn_limit_v4")
 	assert.Contains(t, string(refreshedNFT), "faketcp_syn_limit_v6")
+}
+
+func TestDoctorFakeTCPPortOwnershipAndRmemMax(t *testing.T) {
+	runner := &fakeRunner{
+		svcActive: true,
+		nftActive: true,
+		mainPID:   5555,
+		ssTCPOutput: map[uint16]string{
+			15300: `LISTEN 0 4096 *:15300 *:* users:(("tsubasa-tun",pid=5555,fd=7))`,
+			15301: `LISTEN 0 511 0.0.0.0:15301 0.0.0.0:* users:(("nginx",pid=2222,fd=6))`,
+		},
+	}
+	a, tsBin := newTestApp(t, runner)
+	var docLogBuf bytes.Buffer
+	a.Logger = slog.New(slog.NewJSONHandler(&docLogBuf, nil))
+	a.CheckFakeTCPCap = func(_ int) (bool, bool, error) { return true, true, nil }
+	a.ReadRmemMax = func() (int, error) { return 212992, nil }
+
+	cfg := config.DefaultNodeConfig()
+	cfg.DeployMode = config.DeployModeSystemd
+	cfg.PublicHost = "203.0.113.10"
+	cfg.UDPPort = 15300
+	cfg.UDPPortEnd = 15301
+	cfg.TCPPort = 0
+	cfg.TLSMode = config.TLSModeNone
+	cfg.WireTransport = config.WireTransportAuto
+	cfg.TsubasaBin = tsBin
+	cfg.CreatedAt = time.Now().UTC()
+	cfg.UpdatedAt = cfg.CreatedAt
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+	serverTOML, err := config.RenderServerTOML(cfg, a.Paths)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(a.Paths.ServerTOMLPath(), []byte(serverTOML), 0o600))
+	require.NoError(t, os.WriteFile(a.Paths.PeersTOMLPath(), []byte(""), 0o600))
+
+	runner.calls = nil
+	doc := a.Doctor(context.Background())
+	var ssCalls []string
+	for _, call := range runner.calls {
+		if strings.HasPrefix(call, "ss -H -tlnp ") {
+			ssCalls = append(ssCalls, call)
+		}
+	}
+	assert.Equal(t, []string{"ss -H -tlnp sport >= :15300 and sport <= :15301"}, ssCalls)
+	checks := make(map[string]app.DoctorCheck, len(doc.Checks))
+	for _, c := range doc.Checks {
+		checks[c.Name] = c
+	}
+	assert.False(t, checks["faketcp_tcp_ports"].OK)
+	assert.Contains(t, checks["faketcp_tcp_ports"].Detail, "tcp/15301 occupied by nginx (pid 2222)")
+	assert.Contains(t, checks["faketcp_tcp_ports"].Detail, "silently falls back to UDP")
+	assert.NotContains(t, checks["faketcp_tcp_ports"].Detail, "15300")
+
+	assert.True(t, checks["udp_rmem_max"].OK, "low rmem_max should warn without failing doctor health")
+	assert.Contains(t, checks["udp_rmem_max"].Detail, "warning:")
+	assert.Contains(t, checks["udp_rmem_max"].Detail, "sysctl -w net.core.rmem_max=8388608")
+	assert.Contains(t, docLogBuf.String(), `"event":"doctor_check_failed"`)
+	assert.Contains(t, docLogBuf.String(), `"event":"doctor_check_warning"`)
+	assert.Contains(t, docLogBuf.String(), `"event":"doctor_unhealthy"`)
+
+	// Clearing the external listener and raising rmem_max makes both checks clean.
+	runner.ssTCPOutput[15301] = `LISTEN 0 4096 *:15301 *:* users:(("tsubasa-tun",pid=5555,fd=8))`
+	a.ReadRmemMax = func() (int, error) { return 8388608, nil }
+
+	docOK := a.Doctor(context.Background())
+	okChecks := make(map[string]app.DoctorCheck, len(docOK.Checks))
+	for _, c := range docOK.Checks {
+		okChecks[c.Name] = c
+	}
+	assert.True(t, okChecks["faketcp_tcp_ports"].OK, "%+v", okChecks["faketcp_tcp_ports"])
+	assert.True(t, okChecks["udp_rmem_max"].OK)
+	assert.NotContains(t, okChecks["udp_rmem_max"].Detail, "warning:")
+}
+
+func TestUpgradeSIGHUPHotReloadAndFallbackToRestart(t *testing.T) {
+	newUpgradeServer := func(t *testing.T, version string) *httptest.Server {
+		t.Helper()
+		bundleBytes := buildTestBundleTarGz(t, map[string][]byte{
+			"tsubasax-node": []byte("node-" + version),
+			"tsubasa-tun":   []byte("tsubasa-" + version),
+			"LICENSE":       []byte("PolyForm-Noncommercial-1.0.0"),
+			"NOTICE":        []byte("Required Notice"),
+		})
+		bundleSum := sha256.Sum256(bundleBytes)
+		bundleName := fmt.Sprintf("tsubasax-node-tsubasa-noncommercial-%s-linux-amd64.tar.gz", version)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/SHA256SUMS":
+				fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(bundleSum[:]), bundleName)
+			case "/" + bundleName:
+				_, _ = w.Write(bundleBytes)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	t.Run("hot_reload_succeeds", func(t *testing.T) {
+		var began atomic.Value
+		began.Store("2026-12-27T10:00:00Z")
+
+		sockPath := tempUnixSocketPath(t, "hot.sock")
+		ln, err := net.Listen("unix", sockPath)
+		require.NoError(t, err)
+		ctlSrv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/v1/about" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"program": "tsubasa-tun",
+						"version": "v1.313.6",
+						"began":   began.Load().(string),
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}),
+		}
+		go func() { _ = ctlSrv.Serve(ln) }()
+		defer func() { _ = ctlSrv.Close() }()
+
+		runner := &fakeRunner{
+			svcActive: true,
+			nftActive: true,
+			onReload: func(unit string) {
+				if unit == system.UnitMainService {
+					began.Store("2026-12-27T10:05:00Z")
+				}
+			},
+		}
+		a, tsBin := newTestApp(t, runner)
+		var hotLogBuf bytes.Buffer
+		a.Logger = slog.New(slog.NewJSONHandler(&hotLogBuf, nil))
+		dlSrv := newUpgradeServer(t, "v0.4.0")
+		a.HTTPClient = dlSrv.Client()
+
+		cfg := config.DefaultNodeConfig()
+		cfg.DeployMode = config.DeployModeSystemd
+		cfg.PublicHost = "203.0.113.10"
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.ControlSocket = sockPath
+		cfg.TsubasaBin = tsBin
+		cfg.CreatedAt = time.Now().UTC()
+		cfg.UpdatedAt = cfg.CreatedAt
+		require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+		// Write legacy server.toml missing firewall = false.
+		require.NoError(t, os.WriteFile(a.Paths.ServerTOMLPath(), []byte("mode = \"server\"\ngateway = false\n"), 0o600))
+
+		res, err := a.Upgrade(context.Background(), app.UpgradeOptions{
+			Version:        "v0.4.0",
+			ReleaseBaseURL: dlSrv.URL,
+			Arch:           "amd64",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "sighup_hot_reload", res.ReloadMethod)
+		assert.Contains(t, runner.calls, "systemctl reload tsubasax-node.service")
+		assert.NotContains(t, runner.calls, "systemctl restart tsubasax-node.service")
+		assert.Contains(t, hotLogBuf.String(), `"event":"upgrade_hot_reload_succeeded"`)
+		assert.Contains(t, hotLogBuf.String(), `"event":"upgrade_server_toml_refreshed"`)
+
+		updatedTOML, err := os.ReadFile(a.Paths.ServerTOMLPath())
+		require.NoError(t, err)
+		assert.Contains(t, string(updatedTOML), "firewall = false")
+		assert.NotContains(t, string(updatedTOML), "obfs-prefix")
+	})
+
+	t.Run("stalled_reload_falls_back", func(t *testing.T) {
+		sockPath := tempUnixSocketPath(t, "stall.sock")
+		ln, err := net.Listen("unix", sockPath)
+		require.NoError(t, err)
+		ctlSrv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/v1/about" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"program": "tsubasa-tun",
+						"version": "v1.313.6",
+						"began":   "2026-12-27T10:00:00Z",
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}),
+		}
+		go func() { _ = ctlSrv.Serve(ln) }()
+		defer func() { _ = ctlSrv.Close() }()
+
+		runner := &fakeRunner{svcActive: true, nftActive: true}
+		a, tsBin := newTestApp(t, runner)
+		dlSrv := newUpgradeServer(t, "v0.4.1")
+		a.HTTPClient = dlSrv.Client()
+
+		cfg := config.DefaultNodeConfig()
+		cfg.DeployMode = config.DeployModeSystemd
+		cfg.PublicHost = "203.0.113.10"
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.ControlSocket = sockPath
+		cfg.TsubasaBin = tsBin
+		cfg.CreatedAt = time.Now().UTC()
+		cfg.UpdatedAt = cfg.CreatedAt
+		require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+
+		res, err := a.Upgrade(context.Background(), app.UpgradeOptions{
+			Version:        "v0.4.1",
+			ReleaseBaseURL: dlSrv.URL,
+			Arch:           "amd64",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "systemd_restart", res.ReloadMethod)
+		assert.Contains(t, runner.calls, "systemctl reload tsubasax-node.service")
+		assert.Contains(t, runner.calls, "systemctl restart tsubasax-node.service")
+	})
+
+	t.Run("legacy_404_restarts", func(t *testing.T) {
+		sockPath := tempUnixSocketPath(t, "legacy.sock")
+		ln, err := net.Listen("unix", sockPath)
+		require.NoError(t, err)
+		ctlSrv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNotFound)
+			}),
+		}
+		go func() { _ = ctlSrv.Serve(ln) }()
+		defer func() { _ = ctlSrv.Close() }()
+
+		runner := &fakeRunner{svcActive: true, nftActive: true}
+		a, tsBin := newTestApp(t, runner)
+		dlSrv := newUpgradeServer(t, "v0.4.2")
+		a.HTTPClient = dlSrv.Client()
+
+		cfg := config.DefaultNodeConfig()
+		cfg.DeployMode = config.DeployModeSystemd
+		cfg.PublicHost = "203.0.113.10"
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.ControlSocket = sockPath
+		cfg.TsubasaBin = tsBin
+		cfg.CreatedAt = time.Now().UTC()
+		cfg.UpdatedAt = cfg.CreatedAt
+		require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+
+		res, err := a.Upgrade(context.Background(), app.UpgradeOptions{
+			Version:        "v0.4.2",
+			ReleaseBaseURL: dlSrv.URL,
+			Arch:           "amd64",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "systemd_restart", res.ReloadMethod)
+		assert.NotContains(t, runner.calls, "systemctl reload tsubasax-node.service")
+		assert.Contains(t, runner.calls, "systemctl restart tsubasax-node.service")
+	})
 }

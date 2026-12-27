@@ -120,6 +120,15 @@ func TestRenderSystemdUnitsIncludeHardeningDirectives(t *testing.T) {
 	assert.Contains(t, mainUnit, "DeviceAllow=/dev/net/tun rw")
 	assert.Contains(t, mainUnit, "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE")
 	assert.NotContains(t, mainUnit, "CAP_NET_RAW")
+	assert.NotContains(t, mainUnit, "ReadWritePaths=")
+
+	meshUnit := system.RenderMainService(system.MainUnitOptions{
+		TsubasaBin:     "/usr/local/bin/tsubasa-tun",
+		ServerTOMLPath: "/etc/tsubasax-node/server.toml",
+		MeshDir:        "/var/lib/tsubasax-node/mesh",
+	})
+	assert.Contains(t, meshUnit, "ProtectSystem=strict")
+	assert.Contains(t, meshUnit, "ReadWritePaths=/var/lib/tsubasax-node/mesh")
 
 	fakeTCPUnit := system.RenderMainService(system.MainUnitOptions{
 		TsubasaBin:     "/usr/local/bin/tsubasa-tun",

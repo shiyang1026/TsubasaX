@@ -2,12 +2,14 @@ package link
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 )
@@ -21,6 +23,8 @@ type ShareLink struct {
 	TLSMode   string   `json:"tls_mode"`
 	TLSPin    string   `json:"tls_pin,omitempty"`
 	Look      string   `json:"look,omitempty"`
+	Hello     string   `json:"hello,omitempty"`
+	IP        string   `json:"ip,omitempty"`
 	Via       string   `json:"via,omitempty"`
 	Also      []string `json:"also,omitempty"`
 	HopRange  string   `json:"hop_range,omitempty"`
@@ -30,6 +34,8 @@ type BuildOptions struct {
 	Transport string
 	Via       string
 	Also      []string
+	PeerIPs   []string
+	Logger    *slog.Logger
 }
 
 func Build(cfg config.NodeConfig, peer peers.Peer, transportOverride string) (ShareLink, error) {
@@ -151,13 +157,15 @@ func BuildWithOptions(cfg config.NodeConfig, peer peers.Peer, opts BuildOptions)
 		q.Set("transport", transport)
 	}
 
-	var sni, pin string
+	var sni, pin, hello string
 	if look != "" {
 		sni = cfg.LookServerName()
 		if sni == "" {
 			return ShareLink{}, fmt.Errorf("look=%s requires sni", look)
 		}
+		hello = "browser"
 		q.Set("look", look)
+		q.Set("hello", hello)
 		q.Set("sni", sni)
 	} else {
 		if cfg.Obfs {
@@ -180,6 +188,20 @@ func BuildWithOptions(cfg config.NodeConfig, peer peers.Peer, opts BuildOptions)
 		}
 	}
 
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	rawPeerIPs := opts.PeerIPs
+	if len(rawPeerIPs) == 0 {
+		rawPeerIPs = peer.IPs
+	}
+	ipParam := resolvePeerIPParam(cfg, peer.Name, rawPeerIPs, logger)
+	if ipParam != "" {
+		q.Set("ip", ipParam)
+	}
+
 	if via != "" {
 		q.Set("via", via)
 	}
@@ -195,6 +217,18 @@ func BuildWithOptions(cfg config.NodeConfig, peer peers.Peer, opts BuildOptions)
 		Fragment: frag,
 	}
 
+	logger.Info("share link built",
+		logging.KeyEvent, "share_link_built",
+		"node", cfg.NodeName,
+		"peer", peer.Name,
+		"transport", transport,
+		"look", look,
+		"hello", hello,
+		"ip", ipParam,
+		"has_via", via != "",
+		"also_count", len(also),
+	)
+
 	return ShareLink{
 		PeerName:  peer.Name,
 		NodeName:  cfg.NodeName,
@@ -204,10 +238,107 @@ func BuildWithOptions(cfg config.NodeConfig, peer peers.Peer, opts BuildOptions)
 		TLSMode:   cfg.TLSMode,
 		TLSPin:    pin,
 		Look:      look,
+		Hello:     hello,
+		IP:        ipParam,
 		Via:       via,
 		Also:      also,
 		HopRange:  cfg.HopRange.String(),
 	}, nil
+}
+
+// resolvePeerIPParam formats up to one IPv4 and one IPv6 peer tunnel address
+// (matching upstream cmd/tsubasa-tun/link.go) using the server's TUN subnet masks.
+func resolvePeerIPParam(cfg config.NodeConfig, peerName string, rawIPs []string, logger *slog.Logger) string {
+	if len(rawIPs) == 0 {
+		return ""
+	}
+	srvV4, _ := netip.ParsePrefix(strings.TrimSpace(cfg.TunCIDR))
+	var srvV6 netip.Prefix
+	if strings.TrimSpace(cfg.TunCIDR6) != "" {
+		srvV6, _ = netip.ParsePrefix(strings.TrimSpace(cfg.TunCIDR6))
+	}
+
+	var picked [2]string
+	for _, raw := range rawIPs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		var (
+			addr          netip.Addr
+			networkSubnet bool
+		)
+		if pfx, err := netip.ParsePrefix(trimmed); err == nil {
+			addr = pfx.Addr()
+			networkSubnet = !pfx.IsSingleIP() && pfx == pfx.Masked()
+		} else if parsedAddr, aerr := netip.ParseAddr(trimmed); aerr == nil {
+			addr = parsedAddr
+		} else {
+			logger.Warn("skipped invalid peer IP while building share link",
+				logging.KeyEvent, "peer_ip_skipped",
+				"node", cfg.NodeName,
+				"peer", peerName,
+				"raw_ip", trimmed,
+				"reason", "invalid_ip_or_cidr",
+			)
+			continue
+		}
+		if addr.Zone() != "" {
+			logger.Warn("skipped zoned peer IP while building share link",
+				logging.KeyEvent, "peer_ip_skipped",
+				"node", cfg.NodeName,
+				"peer", peerName,
+				"raw_ip", trimmed,
+				"reason", "zoned_address",
+			)
+			continue
+		}
+		addr = addr.Unmap()
+
+		slot := 0
+		srvPfx := srvV4
+		if addr.Is6() {
+			slot = 1
+			srvPfx = srvV6
+		}
+		if picked[slot] != "" {
+			continue
+		}
+		if !srvPfx.IsValid() {
+			logger.Warn("skipped peer IPv6 address because server tun_cidr6 is disabled",
+				logging.KeyEvent, "peer_ip_skipped",
+				"node", cfg.NodeName,
+				"peer", peerName,
+				"raw_ip", trimmed,
+				"reason", "server_tun_cidr6_disabled",
+			)
+			continue
+		}
+		hostAddr := addr
+		if networkSubnet {
+			hostAddr = hostAddr.Next()
+		}
+		if !hostAddr.IsValid() {
+			logger.Warn("skipped unusable peer IP while building share link",
+				logging.KeyEvent, "peer_ip_skipped",
+				"node", cfg.NodeName,
+				"peer", peerName,
+				"raw_ip", trimmed,
+				"reason", "unusable_host_address",
+			)
+			continue
+		}
+		picked[slot] = netip.PrefixFrom(hostAddr, srvPfx.Bits()).String()
+	}
+
+	switch {
+	case picked[0] != "" && picked[1] != "":
+		return picked[0] + "," + picked[1]
+	case picked[0] != "":
+		return picked[0]
+	default:
+		return picked[1]
+	}
 }
 
 func canonicalizeAlso(entries []string) ([]string, error) {

@@ -248,20 +248,25 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	if !opts.SkipNFTables {
-		rules, rerr := netops.RenderNFTables(cfg)
+		rules, rerr := netops.RenderNFTablesWithOptions(cfg, netops.NFTablesRenderOptions{Logger: logger})
 		if rerr != nil {
 			return rerr
 		}
 		if werr := system.WriteFileAtomic(paths.NFTablesPath(), []byte(rules), 0o644); werr != nil {
 			return werr
 		}
-		if aerr := netops.ApplyNFTables(ctx, runner, paths.NFTablesPath()); aerr != nil {
+		applyRes, aerr := netops.ApplyNFTablesWithFallback(ctx, runner, paths.NFTablesPath(), cfg, logger)
+		if aerr != nil {
 			return aerr
 		}
 		logger.Info("applied isolated nftables table for container supervisor",
 			logging.KeyEvent, "nftables_applied",
 			"table", netops.NFTTableName,
 			"hop_range", cfg.HopRange.String(),
+			"udp_flood_guard", applyRes.UDPFloodGuardActive,
+			"free_port_fallback", applyRes.FreePortFallbackActive,
+			"open_nat", applyRes.OpenNATActive,
+			"degraded_features", applyRes.DegradedFeatures,
 		)
 		defer func() {
 			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -344,6 +349,7 @@ func Run(ctx context.Context, opts Options) error {
 		udpPortEnd := cfg.EffectiveUDPPortEnd()
 		tcpPort := cfg.TCPPort
 		controlSocket := strings.TrimSpace(cfg.ControlSocket)
+		meshDir := strings.TrimSpace(cfg.MeshDir)
 		cfgMu.Unlock()
 
 		if controlSocket != "" {
@@ -353,6 +359,11 @@ func Run(ctx context.Context, opts Options) error {
 					"dir", filepath.Dir(controlSocket),
 					logging.KeyErr, mkErr,
 				)
+			}
+		}
+		if meshDir != "" {
+			if mkErr := system.EnsureDir(meshDir, 0o700); mkErr != nil {
+				return fmt.Errorf("prepare mesh directory %s: %w", meshDir, mkErr)
 			}
 		}
 
