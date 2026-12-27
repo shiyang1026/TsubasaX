@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::net::IpAddr;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -19,8 +20,9 @@ use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Focusable as _,
+    FontWeight, Image as GpuiImage, ImageFormat as GpuiImageFormat, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, img, prelude::FluentBuilder as _,
     px, relative,
 };
@@ -29,15 +31,16 @@ use crate::core_ssot::{
     BackupExportMode, BackupImportMode, ValidateBackupResponse, export_backup_prefer_ssot,
     validate_backup_prefer_ssot,
 };
-use crate::i18n::format_bytes;
+use crate::i18n::{TextKey, format_bytes, t};
 use crate::ipc_bridge::UiConnectionState;
 use crate::model::{
     AppSettings, DEFAULT_LOG_RETENTION_BYTES, DEFAULT_RULESET_CACHE_BUDGET_BYTES, DEFAULT_URL_TEST,
-    DirectDnsProtocol, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, ProtocolTuning, RemoteDnsProtocol,
-    RulesetCadence, ShellExportFormat, ThemePreference, clamp_ui_font_size,
+    DirectDnsProtocol, LanDeviceKey, Language, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, ProtocolTuning,
+    RemoteDnsProtocol, RulesetCadence, ShellExportFormat, ThemePreference, clamp_ui_font_size,
 };
 use crate::platform_win;
 use crate::presentation::is_valid_http_url;
+use crate::qr::generate_qr_png;
 use crate::runtime::{UiCommand, UpdateUiState};
 use crate::ui::components::{
     DialogConfirmFn, build_dialog_footer, grouped_card, mono_pill, section_label, status_dot,
@@ -56,7 +59,7 @@ const DEFAULT_DIRECT_DNS: &str = "223.5.5.5";
 struct SectionNavItem {
     section: SettingsSection,
     icon: LucideIcon,
-    label: &'static str,
+    label_key: TextKey,
     id: &'static str,
 }
 
@@ -64,31 +67,31 @@ const SECTION_NAV_ITEMS: [SectionNavItem; 5] = [
     SectionNavItem {
         section: SettingsSection::General,
         icon: LucideIcon::SlidersHorizontal,
-        label: "常规",
+        label_key: TextKey::SettingsSectionGeneral,
         id: "settings-nav-general",
     },
     SectionNavItem {
         section: SettingsSection::ProxyNetwork,
         icon: LucideIcon::Network,
-        label: "代理与网络",
+        label_key: TextKey::SettingsSectionProxyNetwork,
         id: "settings-nav-proxy-network",
     },
     SectionNavItem {
         section: SettingsSection::DnsRules,
         icon: LucideIcon::Globe,
-        label: "DNS 与规则",
+        label_key: TextKey::SettingsSectionDnsRules,
         id: "settings-nav-dns-rules",
     },
     SectionNavItem {
         section: SettingsSection::HelperRepair,
         icon: LucideIcon::ShieldCheck,
-        label: "特权服务与修复",
+        label_key: TextKey::SettingsSectionHelperRepair,
         id: "settings-nav-helper-repair",
     },
     SectionNavItem {
         section: SettingsSection::AboutUpdate,
         icon: LucideIcon::Info,
-        label: "关于与更新",
+        label_key: TextKey::SettingsSectionAboutUpdate,
         id: "settings-nav-about-update",
     },
 ];
@@ -131,6 +134,7 @@ fn render_section_nav(
     cx: &mut Context<TsubasaXAppView>,
 ) -> impl IntoElement + use<> {
     let pal = theme::palette(cx);
+    let lang = view.snapshot.config.settings.language;
     let mut nav = v_flex().w_full().p(px(6.0)).gap(px(3.0));
 
     for item in SECTION_NAV_ITEMS {
@@ -183,7 +187,7 @@ fn render_section_nav(
                             FontWeight::NORMAL
                         })
                         .text_color(pal.text_primary)
-                        .child(item.label),
+                        .child(t(lang, item.label_key)),
                 ),
         );
     }
@@ -227,9 +231,9 @@ fn render_general_section(
                     s.theme = pref;
                 })));
         }))
-        .child(Tab::new().label("跟随系统"))
-        .child(Tab::new().label("浅色"))
-        .child(Tab::new().label("深色"))
+        .child(Tab::new().label(t(settings.language, TextKey::SettingsThemeSystem)))
+        .child(Tab::new().label(t(settings.language, TextKey::SettingsThemeLight)))
+        .child(Tab::new().label(t(settings.language, TextKey::SettingsThemeDark)))
         .into_any_element();
 
     let font_control = h_flex()
@@ -364,6 +368,31 @@ fn render_general_section(
         .child(Tab::new().label(ShellExportFormat::Bash.label()))
         .into_any_element();
 
+    let lang = settings.language;
+    let lang_idx = match lang {
+        Language::ZhCn => 0,
+        Language::En => 1,
+        Language::Ja => 2,
+    };
+    let language_control = TabBar::new("set-language")
+        .segmented()
+        .small()
+        .selected_index(lang_idx)
+        .on_click(cx.listener(|this, idx: &usize, _, cx| {
+            let next = match *idx {
+                1 => Language::En,
+                2 => Language::Ja,
+                _ => Language::ZhCn,
+            };
+            this.snapshot.config.settings.language = next;
+            cx.notify();
+            this.controller.send(UiCommand::SetLanguage(next));
+        }))
+        .child(Tab::new().label(Language::ZhCn.label()))
+        .child(Tab::new().label(Language::En.label()))
+        .child(Tab::new().label(Language::Ja.label()))
+        .into_any_element();
+
     v_flex()
         .w_full()
         .gap(layout::SECTION_GAP)
@@ -371,20 +400,31 @@ fn render_general_section(
             v_flex()
                 .w_full()
                 .gap(px(6.0))
-                .child(section_label("外观与显示", cx))
+                .child(section_label(
+                    t(lang, TextKey::SettingsAppearanceHeader),
+                    cx,
+                ))
                 .child(
                     grouped_card(cx)
                         .child(setting_row(
                             "set-row-theme",
-                            "外观主题",
+                            t(lang, TextKey::SettingsThemeTitle),
                             None,
                             theme_control,
                             true,
                             cx,
                         ))
                         .child(setting_row(
+                            "set-row-language",
+                            t(lang, TextKey::SettingsLanguageTitle),
+                            Some(t(lang, TextKey::SettingsLanguageSubtitle)),
+                            language_control,
+                            true,
+                            cx,
+                        ))
+                        .child(setting_row(
                             "set-row-font-size",
-                            "字体大小",
+                            t(lang, TextKey::SettingsFontSizeTitle),
                             Some("支持 12–20 px 比例缩放"),
                             font_control,
                             false,
@@ -396,7 +436,7 @@ fn render_general_section(
             v_flex()
                 .w_full()
                 .gap(px(6.0))
-                .child(section_label("启动与窗口行为", cx))
+                .child(section_label(t(lang, TextKey::SettingsStartupHeader), cx))
                 .child(
                     grouped_card(cx)
                         .child(setting_row(
@@ -614,7 +654,7 @@ fn render_proxy_network_section(
                         ))
                         .child(setting_row(
                             "set-row-allow-lan",
-                            "允许局域网连接（Allow LAN）",
+                            t(settings.language, TextKey::SettingsAllowLanTitle),
                             Some("监听 0.0.0.0，允许同一局域网设备通过混合端口接入代理"),
                             allow_lan_switch,
                             true,
@@ -629,6 +669,11 @@ fn render_proxy_network_section(
                             cx,
                         )),
                 ),
+        )
+        .children(
+            settings
+                .allow_lan
+                .then(|| render_lan_devices_section(view, cx)),
         )
         .child(
             v_flex()
@@ -1337,6 +1382,57 @@ fn render_helper_repair_section(
         }))
         .into_any_element();
 
+    let metrics_url = snap.control_api_metrics_url.clone();
+    let metrics_trailing = match metrics_url {
+        Some(url) => {
+            let url_copy = url.clone();
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(mono_pill(url, cx))
+                .child(
+                    Button::new("set-copy-metrics-url")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Copy)
+                        .tooltip("复制本地 Prometheus 指标端点地址")
+                        .accessibility_label("复制本地指标端点地址")
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
+                            window.push_notification(
+                                Notification::success(
+                                    "已复制 /metrics 端点地址（访问时需携带本地会话 Token）",
+                                ),
+                                cx,
+                            );
+                        }),
+                )
+                .into_any_element()
+        }
+        None => div()
+            .text_size(text_size(TextRole::Caption))
+            .text_color(pal.text_tertiary)
+            .child("代理运行后可用")
+            .into_any_element(),
+    };
+
+    let windivert_badge = if snap.windivert_status.is_ready_for_faketcp() {
+        "已就绪（驱动与特权服务正常）".to_string()
+    } else {
+        snap.windivert_status
+            .missing_reason()
+            .unwrap_or_else(|| "未检测到 WinDivert 驱动".to_string())
+    };
+    let windivert_trailing = div()
+        .text_size(text_size(TextRole::Caption))
+        .text_color(if snap.windivert_status.is_ready_for_faketcp() {
+            pal.connected
+        } else {
+            pal.text_tertiary
+        })
+        .child(windivert_badge)
+        .into_any_element();
+
     let log_dir = paths.log_dir.clone();
     let log_storage_trailing = h_flex()
         .gap_2()
@@ -1429,6 +1525,22 @@ fn render_helper_repair_section(
                             "导出脱敏诊断包",
                             Some("包含脱敏配置与滚动运行日志（上限 20 MiB）"),
                             export_btn,
+                            true,
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "set-row-metrics",
+                            t(snap.config.settings.language, TextKey::MetricsEndpointTitle),
+                            Some("Prometheus 文本格式，仅监听回环地址且需携带本地会话 Bearer Token 鉴权"),
+                            metrics_trailing,
+                            true,
+                            cx,
+                        ))
+                        .child(setting_row(
+                            "set-row-windivert",
+                            "FakeTCP 驱动状态 (WinDivert)",
+                            Some("仅使用 FakeTCP 传输时需要 WinDivert.dll 与 WinDivert64.sys 及特权服务"),
+                            windivert_trailing,
                             false,
                             cx,
                         )),
@@ -2227,14 +2339,21 @@ impl TsubasaXAppView {
                 .placeholder("如 8s")
                 .default_value(initial.fallback_timeout.clone())
         });
+        let autotune_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 30m（仅混淆模式生效）")
+                .default_value(initial.autotune.clone())
+        });
         let fec_tri = cx.new(|_| initial.fec);
         let harq_tri = cx.new(|_| initial.harq);
+        let no_tail_repair_tri = cx.new(|_| initial.no_tail_repair);
         let uos_tri = cx.new(|_| initial.udp_over_stream);
         let h3_tri = cx.new(|_| initial.http3_downgrade);
         let rests_tri = cx.new(|_| initial.rests);
 
         let ctrl = self.controller.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let pal = theme::palette(cx);
             let paths_ok = paths_in.clone();
             let hop_ok = hop_in.clone();
             let max_rate_ok = max_rate_in.clone();
@@ -2243,8 +2362,10 @@ impl TsubasaXAppView {
             let fec_min_ok = fec_min_in.clone();
             let fec_target_ok = fec_target_in.clone();
             let fb_timeout_ok = fb_timeout_in.clone();
+            let autotune_ok = autotune_in.clone();
             let fec_ok = fec_tri.clone();
             let harq_ok = harq_tri.clone();
+            let no_tail_repair_ok = no_tail_repair_tri.clone();
             let uos_ok = uos_tri.clone();
             let h3_ok = h3_tri.clone();
             let rests_ok = rests_tri.clone();
@@ -2258,6 +2379,8 @@ impl TsubasaXAppView {
                     &fec_min_ok.read(cx).value(),
                     &fec_target_ok.read(cx).value(),
                     *harq_ok.read(cx),
+                    *no_tail_repair_ok.read(cx),
+                    &autotune_ok.read(cx).value(),
                     *uos_ok.read(cx),
                     &max_rate_ok.read(cx).value(),
                     &conn_window_ok.read(cx).value(),
@@ -2395,6 +2518,12 @@ impl TsubasaXAppView {
                                         ),
                                 )
                                 .child(
+                                    div()
+                                        .text_size(text_size(TextRole::Caption))
+                                        .text_color(pal.text_secondary)
+                                        .child("传统 FEC / HARQ 参数（fec_max_gen、fec_min_redundancy、fec_residual_target、harq）仅适用于 <= v312 服务端；v313+ 自动启用流式内联 FEC。"),
+                                )
+                                .child(
                                     h_flex()
                                         .w_full()
                                         .gap_2()
@@ -2427,6 +2556,23 @@ impl TsubasaXAppView {
                                     &harq_tri,
                                     cx,
                                 ))
+                                .child(settings_tristate_row(
+                                    "set-proto-no-tail-repair",
+                                    "禁用尾包修复（no_tail_repair）",
+                                    &no_tail_repair_tri,
+                                    cx,
+                                ))
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            Label::new(
+                                                "混淆前缀自动寻优（autotune，仅混淆模式生效）",
+                                            )
+                                            .text_xs(),
+                                        )
+                                        .child(Input::new(&autotune_in).small()),
+                                )
                                 .child(settings_tristate_row(
                                     "set-proto-uos",
                                     "UDP over Stream",
@@ -3209,4 +3355,302 @@ fn apply_staged_update(
         let _ = (payload_dir, target_dir, new_version);
         view.push_toast(false, "仅 Windows 平台支持应用内原地更新", window, cx);
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_lan_devices_section(
+    view: &TsubasaXAppView,
+    cx: &mut Context<TsubasaXAppView>,
+) -> impl IntoElement + use<> {
+    let pal = theme::palette(cx);
+    let lang = view.snapshot.config.settings.language;
+    let devices = &view.snapshot.config.settings.lan_devices;
+    let port = view.snapshot.config.settings.mixed_port;
+
+    let mut card = grouped_card(cx);
+    if devices.is_empty() {
+        card = card.child(
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(12.0))
+                .text_size(text_size(TextRole::Caption))
+                .text_color(pal.text_tertiary)
+                .child(t(lang, TextKey::LanDevicesEmpty)),
+        );
+    } else {
+        for (idx, dev) in devices.iter().enumerate() {
+            let dev_id = dev.id;
+            let dev_clone = dev.clone();
+            let dev_name_revoke = dev.name.clone();
+            let is_last = idx + 1 == devices.len();
+            let key_hint = if dev.enabled {
+                "txlan_•••• · 已启用"
+            } else {
+                "txlan_•••• · 已停用"
+            };
+            let mut row = h_flex()
+                .id(SharedString::from(format!("set-lan-dev-{idx}")))
+                .w_full()
+                .min_h(px(48.0))
+                .px(px(16.0))
+                .py(px(8.0))
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(text_size(TextRole::Body))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text_primary)
+                                .truncate()
+                                .child(dev.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font(theme::mono_font(cx))
+                                .text_size(text_size(TextRole::Caption))
+                                .text_color(pal.text_tertiary)
+                                .child(key_hint),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Switch::new(SharedString::from(format!("set-lan-dev-en-{idx}")))
+                                .small()
+                                .checked(dev.enabled)
+                                .accessibility_label("启用设备密钥")
+                                .on_change(cx.listener(move |this, checked: &bool, _, _| {
+                                    this.controller.send(UiCommand::ToggleLanDevice {
+                                        id: dev_id,
+                                        enabled: *checked,
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("set-lan-dev-qr-{idx}")))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::QrCode)
+                                .label(t(lang, TextKey::LanDevicesShowQr))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_lan_device_qr_dialog(
+                                        dev_clone.clone(),
+                                        port,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("set-lan-dev-del-{idx}")))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::Trash)
+                                .tooltip(t(lang, TextKey::LanDevicesRevoke))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let ctrl = this.controller.clone();
+                                    this.confirm_action(
+                                        &format!("吊销设备「{dev_name_revoke}」的访问密钥？"),
+                                        "吊销后该设备将立即无法通过局域网代理接入并自动重载配置。",
+                                        "确认吊销",
+                                        true,
+                                        window,
+                                        cx,
+                                        move || {
+                                            ctrl.send(UiCommand::RevokeLanDevice(dev_id));
+                                        },
+                                    );
+                                })),
+                        ),
+                );
+            if !is_last {
+                row = row.border_b_1().border_color(pal.separator);
+            }
+            card = card.child(row);
+        }
+    }
+
+    v_flex()
+        .w_full()
+        .gap(px(6.0))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(section_label(t(lang, TextKey::LanDevicesTitle), cx))
+                .child(
+                    Button::new("set-add-lan-device")
+                        .outline()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Plus)
+                        .label(t(lang, TextKey::LanDevicesAdd))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_add_lan_device_dialog(window, cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_size(text_size(TextRole::Caption))
+                .text_color(pal.text_tertiary)
+                .child(t(lang, TextKey::LanDevicesSubtitle)),
+        )
+        .child(card)
+}
+
+impl TsubasaXAppView {
+    pub fn open_add_lan_device_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 AppleTV / Switch"));
+        let focus_once = Cell::new(true);
+        let ctrl = self.controller.clone();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus_once.replace(false) {
+                name_in.focus_handle(cx).focus(window, cx);
+            }
+            let n_ok = name_in.clone();
+            let c_ok = ctrl.clone();
+            let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
+                let name = n_ok.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    window.push_notification(Notification::warning("请输入设备名称"), cx);
+                    return false;
+                }
+                c_ok.send(UiCommand::AddLanDevice { name });
+                true
+            });
+            let on_key = Rc::clone(&on_confirm);
+            dialog
+                .w(px(400.0))
+                .title("添加局域网设备密钥")
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(Label::new("设备名称（将作为代理用户名）").text_xs())
+                        .child(Input::new(&name_in).small())
+                        .child(
+                            Label::new("将自动生成 256-bit 随机访问密钥（txlan_ 前缀），仅允许私有局域网源 IP 接入。")
+                                .text_xs(),
+                        ),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .on_ok(move |_, window, cx| on_key(window, cx)),
+                )
+                .footer(build_dialog_footer("取消", "生成密钥", on_confirm))
+        });
+    }
+
+    pub fn open_lan_device_qr_dialog(
+        &self,
+        device: LanDeviceKey,
+        port: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = local_lan_host_hint();
+        let http_uri = device.http_proxy_uri(&host, port);
+        let socks_uri = device.socks5_proxy_uri(&host, port);
+        let qr_image = generate_qr_png(&http_uri, 8)
+            .ok()
+            .map(|bytes| Arc::new(GpuiImage::from_bytes(GpuiImageFormat::Png, bytes)));
+
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let pal = theme::palette(cx);
+            let http_copy = http_uri.clone();
+            let socks_copy = socks_uri.clone();
+            let on_confirm: DialogConfirmFn = Rc::new(|_, _| true);
+            let on_key = Rc::clone(&on_confirm);
+
+            let mut body = v_flex().w_full().items_center().gap_3();
+            if let Some(image) = qr_image.clone() {
+                body = body.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(gpui_kit::white())
+                        .child(img(image).size(px(180.0))),
+                );
+            }
+            body = body
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_secondary)
+                        .child(format!(
+                            "主机：{host}:{port} · 用户名：{}（若局域网 IP 变化请替换为本机当前内网 IP）",
+                            device.name
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            Button::new("lan-dev-copy-http")
+                                .outline()
+                                .small()
+                                .icon(LucideIcon::Copy)
+                                .label("复制 HTTP 代理链接")
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        http_copy.clone(),
+                                    ));
+                                    window.push_notification(
+                                        Notification::success("已复制 HTTP 代理连接串"),
+                                        cx,
+                                    );
+                                }),
+                        )
+                        .child(
+                            Button::new("lan-dev-copy-socks")
+                                .outline()
+                                .small()
+                                .icon(LucideIcon::Copy)
+                                .label("复制 SOCKS5 代理链接")
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        socks_copy.clone(),
+                                    ));
+                                    window.push_notification(
+                                        Notification::success("已复制 SOCKS5 代理连接串"),
+                                        cx,
+                                    );
+                                }),
+                        ),
+                );
+
+            dialog
+                .w(px(460.0))
+                .title(format!("局域网设备「{}」接入凭据", device.name))
+                .child(body)
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(false)
+                        .on_ok(move |_, window, cx| on_key(window, cx)),
+                )
+                .footer(build_dialog_footer("关闭", "完成", on_confirm))
+        });
+    }
+}
+
+fn local_lan_host_hint() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|sock| {
+            sock.connect("192.0.2.1:80")?;
+            sock.local_addr()
+        })
+        .map_or_else(|_| "127.0.0.1".to_string(), |addr| addr.ip().to_string())
 }

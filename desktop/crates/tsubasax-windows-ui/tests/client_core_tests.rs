@@ -45,18 +45,33 @@ fn tsubasa_uri_parse_format_and_validation_boundaries() {
     assert_eq!(node.password, "my-secret");
     assert_eq!(node.transport, "auto");
     assert!(node.obfs);
-    assert_eq!(node.obfs_prefix, "tls");
+    assert_eq!(node.obfs_prefix, "");
     assert_eq!(node.sni, "cdn.example.com");
     assert_eq!(node.pin, SAMPLE_PIN);
 
     let formatted = format_tsubasa_uri(&node);
+    assert!(formatted.contains("obfs=tls"));
     let Ok(reparsed) = parse_tsubasa_uri(&formatted) else {
         panic!("expected formatted URI to re-parse: {formatted}");
     };
     assert_eq!(reparsed.server, node.server);
     assert_eq!(reparsed.password, node.password);
+    assert_eq!(reparsed.obfs_prefix, "");
     assert_eq!(reparsed.pin, node.pin);
     assert_eq!(reparsed.name, node.name);
+
+    let Ok(random_obfs) =
+        parse_tsubasa_uri("tsubasa://secret-key@198.51.100.32:15300?obfs=random#Rnd")
+    else {
+        panic!("expected obfs=random URI to parse");
+    };
+    assert!(random_obfs.obfs);
+    assert_eq!(random_obfs.obfs_prefix, "none");
+    assert!(format_tsubasa_uri(&random_obfs).contains("obfs=random"));
+
+    let mut explicit_tls = random_obfs.clone();
+    explicit_tls.obfs_prefix = "tls".to_string();
+    assert!(format_tsubasa_uri(&explicit_tls).contains("obfs=tls"));
 
     // IPv6 host + via relay on datagram transport
     let ipv6_uri = "tsubasa://pass:word@[2001:db8::1]:443?transport=udp&via=hop-secret#V6";
@@ -75,14 +90,14 @@ fn tsubasa_uri_parse_format_and_validation_boundaries() {
     assert_eq!(yb.name, "日本东京2");
     assert_eq!(yb.server, "198.51.100.30:15300");
     assert!(yb.obfs);
-    assert_eq!(yb.obfs_prefix, "tls");
+    assert_eq!(yb.obfs_prefix, "");
 
     let Ok(dtls) = parse_tsubasa_uri("tsubasa://secret-key@198.51.100.31:15300?obfs=dtls#DTLS")
     else {
         panic!("expected yamabiko obfs=dtls URI to parse");
     };
     assert!(dtls.obfs);
-    assert_eq!(dtls.obfs_prefix, "tls");
+    assert_eq!(dtls.obfs_prefix, "");
 
     // Boundary rejections
     assert_eq!(parse_tsubasa_uri(""), Err(TsubasaUriError::Empty));
@@ -127,6 +142,46 @@ fn tsubasa_uri_parse_format_and_validation_boundaries() {
         normalize_tls_pin("not-a-sha256"),
         Err(TsubasaUriError::InvalidTlsPin)
     ));
+}
+
+#[test]
+fn tsubasa_uri_v313_hello_obfs_auto_and_error_redaction() {
+    let Ok(hello_node) = parse_tsubasa_uri(
+        "tsubasa://pass-hello@edge.example.com:443?look=quic&sni=cdn.example.com&hello=browser#H1",
+    ) else {
+        panic!("expected look=quic with hello=browser to parse");
+    };
+    assert_eq!(hello_node.look, "quic");
+    assert_eq!(hello_node.hello, "browser");
+    let hello_uri = format_tsubasa_uri(&hello_node);
+    assert!(hello_uri.contains("hello=browser"));
+
+    let mut hello_without_look = TsubasaNode::new(
+        "NoLook".to_string(),
+        "edge.example.com:443".to_string(),
+        "secret".to_string(),
+    );
+    hello_without_look.hello = "browser".to_string();
+    assert!(!format_tsubasa_uri(&hello_without_look).contains("hello="));
+
+    let Ok(parsed_no_look_hello) =
+        parse_tsubasa_uri("tsubasa://pass-hello@edge.example.com:443?hello=browser#NoLook")
+    else {
+        panic!("expected hello=browser without look to parse and clear hello");
+    };
+    assert_eq!(parsed_no_look_hello.hello, "");
+
+    assert!(matches!(
+        parse_tsubasa_uri("tsubasa://pass@host:443?look=quic&sni=a.com&hello=firefox"),
+        Err(TsubasaUriError::UnsupportedHello(_))
+    ));
+
+    let Err(bad_uri_err) =
+        parse_tsubasa_uri("tsubasa://super-secret-pass@host:443?transport=bogus")
+    else {
+        panic!("expected bad transport error");
+    };
+    assert!(!bad_uri_err.to_string().contains("super-secret-pass"));
 }
 
 #[test]
@@ -202,6 +257,7 @@ fn profile_generator_orders_user_rules_before_private_and_rulesets() {
     let paths = ProfileRenderPaths {
         cache_file_path: Some(temp.path().join("cache.db").to_string_lossy().into_owned()),
         ruleset_dir: Some(rs_dir.to_string_lossy().into_owned()),
+        mesh_state_dir: None,
     };
 
     let Ok(doc) = build_core_profile_value(&cfg, &paths) else {
@@ -262,6 +318,7 @@ fn profile_generator_expands_auto_and_tcp_nodes_to_anytls() {
     let paths = ProfileRenderPaths {
         cache_file_path: None,
         ruleset_dir: None,
+        mesh_state_dir: None,
     };
     let Ok(doc) = build_core_profile_value(&cfg, &paths) else {
         panic!("profile generation should succeed");
@@ -318,6 +375,7 @@ fn profile_generator_rejects_auto_sub_outbound_tag_collisions() {
     let paths = ProfileRenderPaths {
         cache_file_path: None,
         ruleset_dir: None,
+        mesh_state_dir: None,
     };
 
     for (first_name, first_transport, second_name, second_transport) in [
@@ -504,6 +562,7 @@ fn build_fakeip_test_profile(configure: impl FnOnce(&mut AppConfig)) -> serde_js
     let paths = ProfileRenderPaths {
         cache_file_path: None,
         ruleset_dir: None,
+        mesh_state_dir: None,
     };
     let Ok(doc) = build_core_profile_value(&cfg, &paths) else {
         panic!("profile generation should succeed");
@@ -1664,6 +1723,7 @@ fn allow_lan_and_protocol_tuning_and_custom_rulesets_propagate_to_ssot_and_local
     let paths = ProfileRenderPaths {
         cache_file_path: None,
         ruleset_dir: None,
+        mesh_state_dir: None,
     };
     let req = AppProfileRequest::from_app_config(&cfg, &paths);
     assert!(req.allow_lan);
@@ -1886,4 +1946,712 @@ fn telemetry_decodes_hops_window_max_wire_and_fallback_active() {
     assert!(tele.paths[0].in_known);
     assert_eq!(tele.hops.len(), 1);
     assert_eq!(tele.hops[0].hop, 1);
+}
+
+#[test]
+fn profile_gen_emits_hello_with_look_and_omits_auto_obfs_prefix() {
+    let mut cfg = AppConfig::default();
+
+    let mut look_node = TsubasaNode::new(
+        "LookHello".to_string(),
+        "edge.example.com:443".to_string(),
+        "pw-1".to_string(),
+    );
+    look_node.look = "quic".to_string();
+    look_node.sni = "cdn.example.com".to_string();
+    look_node.hello = "browser".to_string();
+
+    let mut auto_obfs = TsubasaNode::new(
+        "AutoObfs".to_string(),
+        "edge2.example.com:443".to_string(),
+        "pw-2".to_string(),
+    );
+    auto_obfs.obfs = true;
+    auto_obfs.obfs_prefix = String::new();
+    auto_obfs.hello = "browser".to_string();
+
+    cfg.nodes.push(look_node);
+    cfg.nodes.push(auto_obfs);
+
+    let Ok(doc) = build_core_profile_value(
+        &cfg,
+        &ProfileRenderPaths {
+            cache_file_path: None,
+            ruleset_dir: None,
+            mesh_state_dir: None,
+        },
+    ) else {
+        panic!("expected local profile generation to succeed");
+    };
+    let Some(outbounds) = doc["outbounds"].as_array() else {
+        panic!("outbounds missing");
+    };
+    let look_ob = outbounds
+        .iter()
+        .find(|o| o["tag"] == "LookHello")
+        .unwrap_or_else(|| panic!("LookHello outbound missing"));
+    assert_eq!(look_ob["look"], "quic");
+    assert_eq!(look_ob["hello"], "browser");
+
+    let obfs_ob = outbounds
+        .iter()
+        .find(|o| o["tag"] == "AutoObfs")
+        .unwrap_or_else(|| panic!("AutoObfs outbound missing"));
+    assert_eq!(obfs_ob["obfs"], true);
+    assert!(obfs_ob.get("obfs_prefix").is_none());
+    assert!(obfs_ob.get("hello").is_none());
+}
+
+#[tokio::test]
+async fn fetch_subscription_error_never_leaks_subscription_url() {
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+        panic!("bind ephemeral port failed");
+    };
+    let Ok(addr) = listener.local_addr() else {
+        panic!("local_addr failed");
+    };
+    drop(listener);
+
+    let secret_url = format!("http://{addr}/private-feed/ultra-secret-token?sig=secret-sig");
+    let Err(err) = fetch_subscription(&secret_url, None).await else {
+        panic!("expected fetch_subscription against closed port to fail");
+    };
+    let rendered = err.to_string();
+    assert!(
+        !rendered.contains("ultra-secret-token") && !rendered.contains("secret-sig"),
+        "subscription error leaked URL: {rendered}"
+    );
+}
+
+#[test]
+fn mesh_pure_mode_profile_generation_and_exits() {
+    use tsubasax_windows_ui::model::MeshExitConfig;
+
+    let mut cfg = AppConfig::default();
+    assert!(!cfg.can_start_core());
+    assert!(!cfg.is_mesh_only_mode());
+    assert!(cfg.mesh.enable_dht);
+    assert!(!cfg.mesh.expose_local_ports);
+
+    cfg.mesh.enabled = true;
+    cfg.mesh.expose_local_ports = true;
+    cfg.mesh.exits.push(MeshExitConfig {
+        tag: "Mesh-Tokyo".to_string(),
+        exit_node: "tokyo".to_string(),
+        via_node: "hk".to_string(),
+        enabled: true,
+    });
+    assert!(cfg.can_start_core());
+    assert!(cfg.is_mesh_only_mode());
+    assert!(cfg.is_valid_rule_outbound("Mesh-Tokyo"));
+
+    let Ok(doc) = build_core_profile_value(
+        &cfg,
+        &ProfileRenderPaths {
+            cache_file_path: None,
+            ruleset_dir: None,
+            mesh_state_dir: Some("/tmp/tsubasax-mesh-test".to_string()),
+        },
+    ) else {
+        panic!("expected pure-mesh profile generation to succeed");
+    };
+    assert_eq!(doc["endpoints"][0]["type"], "tsubasa-mesh");
+    assert_eq!(doc["endpoints"][0]["tag"], "mesh");
+    assert_eq!(doc["endpoints"][0]["enable_dht"], true);
+    assert_eq!(doc["endpoints"][0]["expose_local_ports"], true);
+    assert_eq!(doc["endpoints"][0]["state_dir"], "/tmp/tsubasax-mesh-test");
+    assert_eq!(doc["dns"]["rules"][0]["server"], "mesh-dns");
+    assert_eq!(doc["dns"]["rules"][0]["domain_suffix"][0], ".internal");
+    let Some(outbounds) = doc["outbounds"].as_array() else {
+        panic!("outbounds missing");
+    };
+    assert!(outbounds.iter().any(|o| {
+        o["type"] == "tsubasa-mesh-exit"
+            && o["tag"] == "Mesh-Tokyo"
+            && o["exit_node"] == "tokyo"
+            && o["via_node"] == "hk"
+    }));
+    let Some(route_rules) = doc["route"]["rules"].as_array() else {
+        panic!("route.rules missing");
+    };
+    assert!(
+        route_rules.iter().any(|r| {
+            r["outbound"] == "mesh" && r["preferred_by"] == serde_json::json!(["mesh"])
+        })
+    );
+}
+
+#[test]
+fn mesh_control_dto_decodes_status_and_things() {
+    use tsubasax_windows_ui::control_api::{
+        MeshNodeThingsResponse, MeshRevokeResponse, MeshStatusResponse,
+    };
+
+    let status_json = r#"{
+        "configured": true,
+        "endpoint": "mesh",
+        "running": true,
+        "provider_mode": true,
+        "low_memory": false,
+        "enable_dht": true,
+        "primary": {
+            "id": "primary",
+            "is_share": false,
+            "self": "node-self",
+            "self_name": "home-pc",
+            "in": true,
+            "late": false,
+            "inside": ["10.1.2.3/32"],
+            "nodes": [
+                {
+                    "id": "node-self",
+                    "name": "home-pc",
+                    "can": "admit",
+                    "inside": "10.1.2.3",
+                    "runs": "tsubasax-core dev",
+                    "links": [{"to": "node-2", "name": "tokyo", "rtt_ms": 24.5, "via": true, "by": "hk"}]
+                },
+                {
+                    "id": "node-2",
+                    "name": "tokyo",
+                    "can": "exit relay",
+                    "inside": "10.1.2.4",
+                    "behind": ["192.168.10.0/24"]
+                }
+            ],
+            "invitations": [],
+            "exits": [{"id": "node-2", "name": "tokyo", "network": "primary", "relay_eligible": true}]
+        },
+        "shares": [],
+        "exits": [{"id": "node-2", "name": "tokyo", "network": "primary", "relay_eligible": true}]
+    }"#;
+    let Ok(status): Result<MeshStatusResponse, _> = serde_json::from_str(status_json) else {
+        panic!("MeshStatusResponse decode failed");
+    };
+    assert!(status.running);
+    assert!(status.provider_mode);
+    let Some(primary) = status.primary.as_ref() else {
+        panic!("primary network missing");
+    };
+    assert_eq!(primary.self_id, "node-self");
+    assert!(primary.is_in);
+    assert_eq!(primary.nodes.len(), 2);
+    assert_eq!(primary.nodes[0].runs, "tsubasax-core dev");
+    assert!(primary.nodes[0].links[0].via);
+    assert_eq!(primary.nodes[0].links[0].by, "hk");
+
+    let revoke_json = r#"{"ok":true,"with":[{"ID":"node-3","Name":"guest-1"}]}"#;
+    let Ok(revoked): Result<MeshRevokeResponse, _> = serde_json::from_str(revoke_json) else {
+        panic!("MeshRevokeResponse decode failed");
+    };
+    assert!(revoked.ok);
+    assert_eq!(revoked.with.len(), 1);
+    assert_eq!(revoked.with[0].id, "node-3");
+    assert_eq!(revoked.with[0].name, "guest-1");
+
+    let things_json = r#"{"node":"tokyo","things":[{"port":8096,"program":"jellyfin","speaks":"http","title":"Jellyfin"}]}"#;
+    let Ok(things): Result<MeshNodeThingsResponse, _> = serde_json::from_str(things_json) else {
+        panic!("MeshNodeThingsResponse decode failed");
+    };
+    assert_eq!(things.things.len(), 1);
+    assert_eq!(things.things[0].port, 8096);
+}
+
+#[test]
+fn mesh_credentials_redacted_and_mesh_dir_excluded_from_diagnostics_bundle() {
+    let mut cfg = AppConfig::default();
+    cfg.mesh.enabled = true;
+
+    let scrubbed = redact_text(
+        "owner=tsubasa-owner:SecretOwner1 join=tsubasa-join:SecretJoin2 share=tsubasa-share:SecretShare3 net=tsubasa-net:PublicNet",
+    );
+    assert!(!scrubbed.contains("SecretOwner1"));
+    assert!(!scrubbed.contains("SecretJoin2"));
+    assert!(!scrubbed.contains("SecretShare3"));
+    assert!(scrubbed.contains("tsubasa-net:PublicNet"));
+
+    let Ok(temp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let paths = AppPaths::from_root_dir(temp.path(), true);
+    assert!(paths.ensure_dirs().is_ok());
+    let mesh_dir = paths.mesh_state_dir();
+    assert!(fs::create_dir_all(&mesh_dir).is_ok());
+    assert!(
+        fs::write(
+            mesh_dir.join("private.key"),
+            b"MESH-PRIVATE-KEY-DO-NOT-EXPORT"
+        )
+        .is_ok()
+    );
+    let nested_mesh_in_logs = paths.log_dir.join("mesh");
+    assert!(fs::create_dir_all(&nested_mesh_in_logs).is_ok());
+    assert!(fs::write(nested_mesh_in_logs.join("leak.log"), b"MESH-LOG-LEAK").is_ok());
+
+    let mut ring = LogRingBuffer::new(64);
+    ring.push(
+        LogLevel::Info,
+        "mesh",
+        "join failed for tsubasa-join:TopSecretInvite99",
+    );
+    let zip_path = temp.path().join("diag.zip");
+    let Ok(_) = export_redacted_bundle(&zip_path, &paths, &cfg, &ring, "ok") else {
+        panic!("export_redacted_bundle failed");
+    };
+    let Ok(file) = File::open(&zip_path) else {
+        panic!("open zip failed");
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        panic!("read zip failed");
+    };
+    for idx in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(idx) else {
+            panic!("zip entry failed");
+        };
+        assert!(!entry.name().to_ascii_lowercase().contains("mesh"));
+        let mut body = String::new();
+        let _ = entry.read_to_string(&mut body);
+        assert!(!body.contains("MESH-PRIVATE-KEY-DO-NOT-EXPORT"));
+        assert!(!body.contains("TopSecretInvite99"));
+    }
+}
+
+#[test]
+fn tsubasa_uri_ip_and_protocol_no_tail_repair_autotune_roundtrip() {
+    use tsubasax_windows_ui::core_ssot::AppProfileRequest;
+
+    let raw = "tsubasa://secret-pw@edge.example.com:443?obfs=tls&ip=10.9.0.5%2F24%2Cfd09%3A%3A5%2F64#StaticIP";
+    let Ok(mut node) = parse_tsubasa_uri(raw) else {
+        panic!("expected ip= URI to parse");
+    };
+    assert_eq!(node.ip, "10.9.0.5/24,fd09::5/64");
+    let formatted = format_tsubasa_uri(&node);
+    let Ok(reparsed) = parse_tsubasa_uri(&formatted) else {
+        panic!("expected formatted ip= URI to reparse");
+    };
+    assert_eq!(reparsed.ip, "10.9.0.5/24,fd09::5/64");
+
+    assert!(matches!(
+        parse_tsubasa_uri("tsubasa://secret-pw@edge.example.com:443?ip=not-a-cidr"),
+        Err(TsubasaUriError::InvalidIp(_))
+    ));
+
+    node.protocol.no_tail_repair = Some(true);
+    node.protocol.autotune = "30m".to_string();
+    let mut cfg = AppConfig::default();
+    cfg.nodes.push(node);
+
+    let paths = ProfileRenderPaths::default();
+    let req = AppProfileRequest::from_app_config(&cfg, &paths);
+    assert_eq!(req.nodes[0].ip, "10.9.0.5/24,fd09::5/64");
+    let Some(proto) = req.nodes[0].protocol.as_ref() else {
+        panic!("expected protocol tuning in SSOT request");
+    };
+    assert_eq!(proto.no_tail_repair, Some(true));
+    assert_eq!(proto.autotune, "30m");
+
+    let Ok(doc) = build_core_profile_value(&cfg, &paths) else {
+        panic!("expected local profile build to succeed");
+    };
+    let Some(outbounds) = doc["outbounds"].as_array() else {
+        panic!("outbounds missing");
+    };
+    let ob = outbounds
+        .iter()
+        .find(|o| o["tag"] == "StaticIP")
+        .unwrap_or_else(|| panic!("StaticIP outbound missing"));
+    assert_eq!(ob["ip"], "10.9.0.5/24,fd09::5/64");
+    assert_eq!(ob["no_tail_repair"], true);
+    assert_eq!(ob["autotune"], "30m");
+}
+
+#[test]
+fn connections_group_aggregates_by_process_and_hover_freeze_preserves_order() {
+    use std::collections::HashMap;
+    use tsubasax_windows_ui::connections_group::{
+        ConnectionOrderFreeze, UNKNOWN_PROCESS_LABEL, aggregate_connections_by_process,
+    };
+    use tsubasax_windows_ui::control_api::{ActiveConnection, ConnectionMetadata};
+
+    let make_conn =
+        |id: &str, process: &str, chain: &str, rule: &str, up: u64, down: u64| ActiveConnection {
+            id: id.to_string(),
+            metadata: ConnectionMetadata {
+                process: process.to_string(),
+                host: "example.com".to_string(),
+                destination_port: "443".to_string(),
+                ..ConnectionMetadata::default()
+            },
+            upload: up,
+            download: down,
+            chains: vec![chain.to_string()],
+            rule: rule.to_string(),
+            ..ActiveConnection::default()
+        };
+
+    let c1 = make_conn(
+        "c1",
+        "chrome.exe",
+        "Edge-JP::tsubasa",
+        "DomainSuffix",
+        200,
+        1800,
+    );
+    let c2 = make_conn(
+        "c2",
+        "Chrome.exe",
+        "Edge-JP::tsubasa",
+        "DomainSuffix",
+        100,
+        400,
+    );
+    let c3 = make_conn("c3", "", "direct", "Match", 50, 150);
+    let conns = [c1, c2, c3];
+    let conn_refs: Vec<&ActiveConnection> = conns.iter().collect();
+
+    let mut prev = HashMap::new();
+    prev.insert("c1".to_string(), (100, 800));
+    prev.insert("c2".to_string(), (100, 400));
+
+    let groups = aggregate_connections_by_process(&conn_refs, &prev, 2000);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].display_name, "chrome.exe");
+    assert_eq!(groups[0].connection_count, 2);
+    assert_eq!(groups[0].upload_bytes, 300);
+    assert_eq!(groups[0].download_bytes, 2200);
+    assert_eq!(groups[0].total_bytes, 2500);
+    assert_eq!(groups[0].upload_bps, 50);
+    assert_eq!(groups[0].download_bps, 500);
+    assert_eq!(groups[0].primary_outbound, "Edge-JP");
+    assert_eq!(groups[0].connection_ids, vec!["c1", "c2"]);
+    assert_eq!(groups[1].display_name, UNKNOWN_PROCESS_LABEL);
+    assert_eq!(groups[1].connection_ids, vec!["c3"]);
+
+    let mut freeze = ConnectionOrderFreeze::default();
+    freeze.freeze(
+        vec!["c3".to_string(), "c1".to_string()],
+        vec![groups[1].process_key.clone(), groups[0].process_key.clone()],
+    );
+    assert!(freeze.is_frozen());
+    let live_refs: Vec<&ActiveConnection> = conns.iter().collect();
+    let frozen_rows = freeze.apply_to_connections(&live_refs);
+    assert_eq!(
+        frozen_rows
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c3", "c1"]
+    );
+    let frozen_groups = freeze.apply_to_groups(groups.clone());
+    assert_eq!(frozen_groups[0].display_name, UNKNOWN_PROCESS_LABEL);
+    assert_eq!(frozen_groups[1].display_name, "chrome.exe");
+
+    freeze.unfreeze();
+    assert!(!freeze.is_frozen());
+    let live_again = freeze.apply_to_groups(groups);
+    assert_eq!(live_again[0].display_name, "chrome.exe");
+}
+
+#[test]
+fn windivert_detection_and_faketcp_guidance_cover_all_states() {
+    use tsubasax_windows_ui::windivert::{
+        config_uses_faketcp, inspect_windivert_in_dirs, node_uses_faketcp,
+    };
+
+    let Ok(temp) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let dir = temp.path().to_path_buf();
+
+    let missing_both = inspect_windivert_in_dirs(std::slice::from_ref(&dir), false);
+    assert!(!missing_both.is_driver_installed());
+    assert!(!missing_both.is_ready_for_faketcp());
+    let reason = missing_both.missing_reason().unwrap_or_default();
+    assert!(reason.contains("WinDivert.dll"));
+    assert!(reason.contains("WinDivert64.sys"));
+    assert!(missing_both.guidance_summary().contains("auto"));
+
+    assert!(std::fs::write(dir.join("windivert.dll"), b"dll").is_ok());
+    let missing_sys = inspect_windivert_in_dirs(std::slice::from_ref(&dir), true);
+    assert!(!missing_sys.is_driver_installed());
+    assert!(
+        missing_sys
+            .missing_reason()
+            .unwrap_or_default()
+            .contains("WinDivert64.sys")
+    );
+
+    assert!(std::fs::write(dir.join("WinDivert64.SYS"), b"sys").is_ok());
+    let unprivileged = inspect_windivert_in_dirs(std::slice::from_ref(&dir), false);
+    assert!(unprivileged.is_driver_installed());
+    assert!(!unprivileged.is_ready_for_faketcp());
+    assert!(
+        unprivileged
+            .missing_reason()
+            .unwrap_or_default()
+            .contains("TsubasaXHelper")
+    );
+
+    let ready = inspect_windivert_in_dirs(std::slice::from_ref(&dir), true);
+    assert!(ready.is_ready_for_faketcp());
+    assert!(ready.missing_reason().is_none());
+
+    assert!(node_uses_faketcp("faketcp"));
+    assert!(node_uses_faketcp("FakeTCP-Auto"));
+    assert!(!node_uses_faketcp("auto"));
+
+    let mut cfg = AppConfig::default();
+    assert!(!config_uses_faketcp(&cfg));
+    let mut node = TsubasaNode::new(
+        "FT".to_string(),
+        "198.51.100.2:443".to_string(),
+        "pw".to_string(),
+    );
+    node.transport = "faketcp-auto".to_string();
+    cfg.nodes.push(node);
+    assert!(config_uses_faketcp(&cfg));
+}
+
+#[tokio::test]
+async fn control_api_scorecard_metrics_and_selector_switch_contracts() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tsubasax_windows_ui::control_api::{
+        ControlApiClient, ControlApiError, OutboundTelemetry, SelectorSwitchRequest,
+    };
+
+    let legacy_tele: OutboundTelemetry =
+        match serde_json::from_str(r#"{"tag":"Edge-1","rtt_ms":42.5}"#) {
+            Ok(v) => v,
+            Err(err) => panic!("legacy telemetry decode failed: {err}"),
+        };
+    assert!(!legacy_tele.score_available);
+    assert_eq!(legacy_tele.score_points, 0);
+    assert_eq!(legacy_tele.scorecard, "");
+
+    let scored_tele: OutboundTelemetry = match serde_json::from_str(
+        r#"{"tag":"Edge-1","score_points":88,"score_available":true,"scorecard":"score 88/100 rtt=31ms","scorecard_updated_at":"2026-12-27T12:00:00Z"}"#,
+    ) {
+        Ok(v) => v,
+        Err(err) => panic!("scorecard telemetry decode failed: {err}"),
+    };
+    assert!(scored_tele.score_available);
+    assert_eq!(scored_tele.score_points, 88);
+    assert_eq!(scored_tele.scorecard, "score 88/100 rtt=31ms");
+    assert_eq!(scored_tele.scorecard_updated_at, "2026-12-27T12:00:00Z");
+
+    let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+        panic!("bind mock server failed");
+    };
+    let Ok(addr) = listener.local_addr() else {
+        panic!("local_addr failed");
+    };
+
+    let server_task = tokio::spawn(async move {
+        for idx in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let response = if idx == 0 {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"switched\":false,\"previous\":\"Edge-A\",\"target\":\"Edge-B\",\"reason\":\"prewarm timeout\"}"
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nnot found"
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let Ok(client) = ControlApiClient::from_addr_and_token(&addr.to_string(), "secret-token")
+    else {
+        panic!("ControlApiClient init failed");
+    };
+    assert_eq!(client.metrics_url(), format!("http://{addr}/metrics"));
+
+    let req = SelectorSwitchRequest {
+        group: "代理选择".to_string(),
+        target: "Edge-B".to_string(),
+        prewarm: true,
+        force: false,
+        timeout_ms: Some(3000),
+    };
+    let Ok(resp) = client.switch_selector_outbound(&req).await else {
+        panic!("first switch_selector_outbound call failed");
+    };
+    assert!(!resp.switched);
+    assert_eq!(resp.previous, "Edge-A");
+    assert_eq!(resp.target, "Edge-B");
+    assert_eq!(resp.reason, "prewarm timeout");
+
+    let err = client.switch_selector_outbound(&req).await;
+    assert!(matches!(
+        err,
+        Err(ControlApiError::Status { status: 404, .. })
+    ));
+    let _ = server_task.await;
+}
+
+#[test]
+fn lan_device_keys_trilingual_i18n_and_redaction_contracts() {
+    use tsubasax_windows_ui::core_ssot::AppProfileRequest;
+    use tsubasax_windows_ui::diagnostics::{redact_config, redact_text};
+    use tsubasax_windows_ui::i18n::{TextKey, format_latency, t};
+    use tsubasax_windows_ui::model::{
+        LAN_DEVICE_KEY_PREFIX, LanDeviceKey, Language, MIN_LAN_DEVICE_KEY_LEN,
+        generate_lan_device_key,
+    };
+
+    let key = generate_lan_device_key();
+    assert!(key.starts_with(LAN_DEVICE_KEY_PREFIX));
+    assert!(key.len() >= LAN_DEVICE_KEY_PREFIX.len() + 64);
+    assert!(key.len() >= MIN_LAN_DEVICE_KEY_LEN);
+
+    let dev = LanDeviceKey::new("Apple TV", "2026-12-28T00:00:00Z".to_string());
+    let debug_str = format!("{dev:?}");
+    assert!(!debug_str.contains(&dev.key));
+    assert!(debug_str.contains("[REDACTED]"));
+
+    let http_uri = dev.http_proxy_uri("192.168.1.10", 7890);
+    let socks_uri = dev.socks5_proxy_uri("192.168.1.10", 7890);
+    assert!(http_uri.starts_with("http://Apple%20TV:txlan_"));
+    assert!(socks_uri.starts_with("socks5://Apple%20TV:txlan_"));
+    assert!(!redact_text(&http_uri).contains(&dev.key));
+    assert!(!redact_text(&dev.key).contains(&dev.key[6..]));
+
+    let mut cfg = AppConfig::default();
+    cfg.settings.allow_lan = true;
+    cfg.settings.lan_devices.push(dev.clone());
+    cfg.mesh.enabled = true;
+    cfg.mesh.allow_remote_manage = true;
+
+    let safe_cfg = redact_config(&cfg);
+    assert_eq!(safe_cfg.settings.lan_devices[0].key, "<redacted>");
+
+    let paths = ProfileRenderPaths::default();
+    let req = AppProfileRequest::from_app_config(&cfg, &paths);
+    assert_eq!(req.lan_devices.len(), 1);
+    assert_eq!(req.lan_devices[0].name, "Apple TV");
+    assert!(req.mesh.as_ref().is_some_and(|m| m.allow_remote_manage));
+
+    let Ok(doc) = build_core_profile_value(&cfg, &paths) else {
+        panic!("expected local profile build with lan_devices to succeed");
+    };
+    assert_eq!(doc["inbounds"][0]["users"][0]["username"], "Apple TV");
+    assert_eq!(doc["inbounds"][0]["users"][0]["password"], dev.key);
+    assert_eq!(doc["endpoints"][0]["allow_remote_manage"], true);
+    let Some(rules) = doc["route"]["rules"].as_array() else {
+        panic!("route.rules missing");
+    };
+    assert!(rules.iter().any(|r| {
+        r["type"] == "logical"
+            && r["mode"] == "and"
+            && r["action"] == "reject"
+            && r["rules"][0]["inbound"] == serde_json::json!(["mixed-in"])
+            && r["rules"][1]["invert"] == true
+    }));
+
+    for lang in Language::all() {
+        assert_ne!(t(lang, TextKey::NavOverview), "");
+        assert_ne!(t(lang, TextKey::LanDevicesTitle), "");
+        assert_ne!(t(lang, TextKey::MeshRemoteDenied), "");
+        assert_ne!(format_latency(None, lang), "");
+    }
+    let Ok(ja_json) = serde_json::to_string(&Language::Ja) else {
+        panic!("Language::Ja serialize failed");
+    };
+    assert_eq!(ja_json, "\"ja\"");
+    assert_eq!(format_latency(None, Language::Ja), "タイムアウト");
+
+    // Local profile_gen must fail-fast when lan_devices and lan_no_key_cidrs are both configured.
+    cfg.settings
+        .lan_no_key_cidrs
+        .push("192.168.1.0/24".to_string());
+    assert!(build_core_profile_value(&cfg, &paths).is_err());
+}
+
+#[tokio::test]
+async fn mesh_remote_control_api_handles_status_switch_and_forbidden() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tsubasax_windows_ui::control_api::{ControlApiClient, MeshRemoteSwitchRequest};
+
+    let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+        panic!("bind mock server failed");
+    };
+    let Ok(addr) = listener.local_addr() else {
+        panic!("local_addr failed");
+    };
+
+    let server_task = tokio::spawn(async move {
+        for idx in 0..5 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let response = match idx {
+                0 => {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"running\":true,\"version\":\"0.1.0\",\"mode\":\"Rule\",\"selected_default\":\"Edge-JP\",\"active_connections\":5,\"allow_remote_manage\":true,\"groups\":[{\"tag\":\"Proxy\",\"now\":\"Edge-JP\"}]}"
+                }
+                1 => {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"switched\":true,\"confirmed\":true,\"commit_id\":\"c-1\",\"previous\":\"Edge-JP\",\"target\":\"Edge-SG\"}"
+                }
+                2 => {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"message\":\"remote management disabled\"}"
+                }
+                3 => {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"users\":[{\"name\":\"u1\"},{\"name\":\"u2\"}]}"
+                }
+                _ => {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"flows\":[{\"id\":\"f1\"},{\"id\":\"f2\"},{\"id\":\"f3\"}]}"
+                }
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let Ok(client) = ControlApiClient::from_addr_and_token(&addr.to_string(), "tok") else {
+        panic!("ControlApiClient init failed");
+    };
+    let Ok(st) = client.mesh_remote_status("home-mac", Some("primary")).await else {
+        panic!("mesh_remote_status failed");
+    };
+    assert!(st.running);
+    assert_eq!(st.version, "0.1.0");
+    assert_eq!(st.active_connections, 5);
+    assert_eq!(st.selected_default, "Edge-JP");
+    assert_eq!(st.groups.len(), 1);
+    assert_eq!(st.groups[0].now, "Edge-JP");
+
+    let req = MeshRemoteSwitchRequest {
+        group: "默认出口".to_string(),
+        target: "Edge-SG".to_string(),
+        prewarm: true,
+        force: false,
+        timeout_ms: Some(5000),
+    };
+    let Ok(sw) = client
+        .mesh_remote_switch("home-mac", Some("primary"), &req)
+        .await
+    else {
+        panic!("mesh_remote_switch failed");
+    };
+    assert!(sw.switched);
+    assert!(sw.confirmed);
+    assert_eq!(sw.target, "Edge-SG");
+
+    let denied = client.mesh_remote_status("locked-box", None).await;
+    assert!(
+        denied
+            .as_ref()
+            .is_err_and(tsubasax_windows_ui::control_api::ControlApiError::is_forbidden)
+    );
+
+    let Ok(srv) = client
+        .mesh_remote_server_summary("linux-vps", Some("primary"))
+        .await
+    else {
+        panic!("mesh_remote_server_summary failed");
+    };
+    assert_eq!(srv.users_count + srv.flows_count, 5);
+    let _ = server_task.await;
 }

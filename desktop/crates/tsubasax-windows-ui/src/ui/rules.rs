@@ -27,6 +27,7 @@ use gpui_kit::{
 
 use crate::diagnostics::redact_text;
 use crate::i18n::format_bytes;
+use crate::i18n::{TextKey, t};
 use crate::model::{
     AppConfig, CustomRuleSetConfig, CustomRuleSetFormat, GROUP_AI, GROUP_DEFAULT, GROUP_DIRECT_CN,
     OUTBOUND_DIRECT, RuleMatcherKind, RulesetCadence, UserRule, is_valid_custom_ruleset_tag,
@@ -54,6 +55,7 @@ pub fn render_toolbar(
     cx: &mut Context<TsubasaXAppView>,
 ) -> AnyElement {
     let snap = &view.snapshot;
+    let lang = snap.config.settings.language;
     let seg_idx = match view.rule_segment {
         RuleSegment::Custom => 0,
         RuleSegment::Rulesets => 1,
@@ -241,9 +243,9 @@ pub fn render_toolbar(
                         cx.notify();
                     }
                 }))
-                .child(Tab::new().label("自定义规则"))
-                .child(Tab::new().label("规则集"))
-                .child(Tab::new().label("试算与 DNS")),
+                .child(Tab::new().label(t(lang, TextKey::RulesTabCustom)))
+                .child(Tab::new().label(t(lang, TextKey::RulesTabRuleSets)))
+                .child(Tab::new().label(t(lang, TextKey::RulesTabDnsLog))),
         )
         .child(trailing)
         .into_any_element()

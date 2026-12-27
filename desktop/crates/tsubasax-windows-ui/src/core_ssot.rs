@@ -88,6 +88,10 @@ pub struct SsotNode {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub look: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hello: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ip: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub via: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub also: String,
@@ -106,6 +110,8 @@ impl SsotNode {
             sni: node.sni.clone(),
             pin: node.pin.clone(),
             look: node.look.clone(),
+            hello: node.hello.clone(),
+            ip: node.ip.clone(),
             via: node.via.clone(),
             also: node.also.join(","),
         }
@@ -120,6 +126,8 @@ impl SsotNode {
         node.sni = self.sni;
         node.pin = self.pin;
         node.look = self.look;
+        node.hello = self.hello;
+        node.ip = self.ip;
         node.via = self.via;
         node.also = split_also_list(&self.also);
         node
@@ -152,6 +160,10 @@ pub struct AppProtocolOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harq: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_tail_repair: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub autotune: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_over_stream: Option<bool>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub max_rate: String,
@@ -180,6 +192,8 @@ impl AppProtocolOptions {
             fec_min_redundancy: t.fec_min_redundancy.filter(|v| *v > 0),
             fec_residual_target: t.fec_residual_target.filter(|v| v.is_finite() && *v > 0.0),
             harq: t.harq,
+            no_tail_repair: t.no_tail_repair,
+            autotune: t.autotune.trim().to_string(),
             udp_over_stream: t.udp_over_stream,
             max_rate: t.max_rate.trim().to_string(),
             conn_window: t.conn_window.filter(|v| *v > 0),
@@ -199,6 +213,8 @@ impl AppProtocolOptions {
             fec_min_redundancy: self.fec_min_redundancy,
             fec_residual_target: self.fec_residual_target,
             harq: self.harq,
+            no_tail_repair: self.no_tail_repair,
+            autotune: self.autotune,
             udp_over_stream: self.udp_over_stream,
             max_rate: self.max_rate,
             conn_window: self.conn_window,
@@ -285,6 +301,10 @@ pub struct AppNodeInput {
     pub pin: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub look: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hello: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ip: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,6 +330,8 @@ impl AppNodeInput {
             sni: node.sni.clone(),
             pin: node.pin.clone(),
             look: node.look.clone(),
+            hello: node.hello.clone(),
+            ip: node.ip.clone(),
             also: node.also.clone(),
             protocol: AppProtocolOptions::from_tuning(&node.protocol),
             enabled: Some(node.enabled),
@@ -327,6 +349,8 @@ impl AppNodeInput {
         node.sni = self.sni;
         node.pin = self.pin;
         node.look = self.look;
+        node.hello = self.hello;
+        node.ip = self.ip;
         node.via = self.via_password.unwrap_or_default();
         node.also = self.also;
         node.protocol = self
@@ -456,6 +480,58 @@ pub struct AppControlApiInput {
     pub allowed_origins: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppMeshExitInput {
+    pub tag: String,
+    pub exit_node: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub via_node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AppMeshInput {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state_dir: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_dht: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expose_local_ports: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_remote_manage: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_mesh_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exits: Vec<AppMeshExitInput>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppLanDeviceKey {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub name: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl std::fmt::Debug for AppLanDeviceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppLanDeviceKey")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("key", &"[REDACTED]")
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppProfileRequest {
     pub platform: String,
@@ -464,6 +540,8 @@ pub struct AppProfileRequest {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub outbound_mode: String,
     pub nodes: Vec<AppNodeInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<AppMeshInput>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub selected_members: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -479,6 +557,12 @@ pub struct AppProfileRequest {
     pub mixed_port: u16,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_lan: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_devices: Vec<AppLanDeviceKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_allow_cidrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_no_key_cidrs: Vec<String>,
     pub tun: AppTunInput,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url_test_url: String,
@@ -511,11 +595,37 @@ impl AppProfileRequest {
             DirectDnsProtocol::Local => "local",
         };
 
+        let mesh = cfg.mesh.enabled.then(|| AppMeshInput {
+            enabled: true,
+            state_dir: paths
+                .mesh_state_dir
+                .as_deref()
+                .and_then(non_empty_trimmed)
+                .unwrap_or_default(),
+            transport: cfg.mesh.transport.trim().to_string(),
+            enable_dht: Some(cfg.mesh.enable_dht),
+            expose_local_ports: cfg.mesh.expose_local_ports,
+            allow_remote_manage: cfg.mesh.allow_remote_manage,
+            allow_mesh_only: true,
+            exits: cfg
+                .mesh
+                .exits
+                .iter()
+                .map(|e| AppMeshExitInput {
+                    tag: e.tag.clone(),
+                    exit_node: e.exit_node.clone(),
+                    via_node: e.via_node.clone(),
+                    enabled: Some(e.enabled),
+                })
+                .collect(),
+        });
+
         Self {
             platform: PLATFORM_WINDOWS.to_string(),
             inbound_mode: inbound_mode.to_string(),
             outbound_mode: cfg.settings.outbound_mode.as_clash_mode().to_string(),
             nodes: cfg.nodes.iter().map(AppNodeInput::from_model).collect(),
+            mesh,
             selected_members: cfg.selected_members.clone(),
             custom_groups: cfg
                 .custom_groups
@@ -542,6 +652,19 @@ impl AppProfileRequest {
             protocol_defaults: AppProtocolOptions::from_tuning(&cfg.settings.protocol_defaults),
             mixed_port: cfg.settings.mixed_port,
             allow_lan: cfg.settings.allow_lan,
+            lan_devices: cfg
+                .settings
+                .lan_devices
+                .iter()
+                .map(|d| AppLanDeviceKey {
+                    id: d.id.to_string(),
+                    name: d.name.clone(),
+                    key: d.key.clone(),
+                    enabled: Some(d.enabled),
+                })
+                .collect(),
+            lan_allow_cidrs: cfg.settings.lan_allow_cidrs.clone(),
+            lan_no_key_cidrs: cfg.settings.lan_no_key_cidrs.clone(),
             tun: AppTunInput {
                 interface_name: cfg.settings.tun.interface_name.clone(),
                 mtu: cfg.settings.tun.mtu,
@@ -1154,23 +1277,78 @@ pub async fn build_delay_probe_json_prefer_ssot_async(
 pub fn parse_uri_prefer_ssot(raw: &str) -> Result<TsubasaNode, String> {
     if let Some(client) = CoreSsotClient::discover() {
         match client.parse_uri(raw) {
-            Ok(node) => return Ok(node),
+            Ok(node) => {
+                if !node.ip.is_empty() {
+                    tracing::info!(
+                        component = "core_ssot",
+                        event = "uri_parsed_with_ip",
+                        node = %node.name,
+                        has_ip = true,
+                        "parsed tsubasa URI with static tunnel ip via core SSOT"
+                    );
+                }
+                return Ok(node);
+            }
             Err(err) if err.should_fallback_to_local() => {}
-            Err(err) => return Err(err.to_string()),
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "core_ssot",
+                    event = "uri_parse_failed",
+                    err = %safe,
+                    "core SSOT parse-uri failed"
+                );
+                return Err(safe);
+            }
         }
     }
-    parse_tsubasa_uri(raw).map_err(|err| err.to_string())
+    parse_tsubasa_uri(raw).map_err(|err| {
+        let safe = crate::diagnostics::redact_text(&err.to_string());
+        tracing::warn!(
+            component = "core_ssot",
+            event = "uri_parse_local_failed",
+            err = %safe,
+            "local tsubasa URI parse failed"
+        );
+        safe
+    })
 }
 
 pub fn parse_subscription_prefer_ssot(body: &[u8]) -> Result<Vec<TsubasaNode>, String> {
     if let Some(client) = CoreSsotClient::discover() {
         match client.parse_subscription(body) {
-            Ok(nodes) => return Ok(nodes),
+            Ok(nodes) => {
+                tracing::info!(
+                    component = "core_ssot",
+                    event = "subscription_parsed",
+                    node_count = nodes.len(),
+                    "parsed subscription via core SSOT"
+                );
+                return Ok(nodes);
+            }
             Err(err) if err.should_fallback_to_local() => {}
-            Err(err) => return Err(err.to_string()),
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "core_ssot",
+                    event = "subscription_parse_failed",
+                    err = %safe,
+                    "core SSOT parse-subscription failed"
+                );
+                return Err(safe);
+            }
         }
     }
-    parse_subscription_body(body).map_err(|err| err.to_string())
+    parse_subscription_body(body).map_err(|err| {
+        let safe = crate::diagnostics::redact_text(&err.to_string());
+        tracing::warn!(
+            component = "core_ssot",
+            event = "subscription_parse_local_failed",
+            err = %safe,
+            "local subscription parse failed"
+        );
+        safe
+    })
 }
 
 pub async fn parse_subscription_prefer_ssot_async(body: &[u8]) -> Result<Vec<TsubasaNode>, String> {
@@ -1178,10 +1356,19 @@ pub async fn parse_subscription_prefer_ssot_async(body: &[u8]) -> Result<Vec<Tsu
         match client.parse_subscription_async(body).await {
             Ok(nodes) => return Ok(nodes),
             Err(err) if err.should_fallback_to_local() => {}
-            Err(err) => return Err(err.to_string()),
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "core_ssot",
+                    event = "subscription_parse_async_failed",
+                    err = %safe,
+                    "core SSOT async parse-subscription failed"
+                );
+                return Err(safe);
+            }
         }
     }
-    parse_subscription_body(body).map_err(|err| err.to_string())
+    parse_subscription_body(body).map_err(|err| crate::diagnostics::redact_text(&err.to_string()))
 }
 
 pub fn validate_node_prefer_ssot(node: &TsubasaNode) -> Result<TsubasaNode, String> {
@@ -1189,7 +1376,17 @@ pub fn validate_node_prefer_ssot(node: &TsubasaNode) -> Result<TsubasaNode, Stri
         match client.validate_node(node) {
             Ok(validated) => return Ok(validated),
             Err(err) if err.should_fallback_to_local() => {}
-            Err(err) => return Err(err.to_string()),
+            Err(err) => {
+                let safe = crate::diagnostics::redact_text(&err.to_string());
+                tracing::warn!(
+                    component = "core_ssot",
+                    event = "node_validate_failed",
+                    node = %node.name,
+                    err = %safe,
+                    "core SSOT validate-node failed"
+                );
+                return Err(safe);
+            }
         }
     }
     Ok(node.clone())
@@ -1750,6 +1947,8 @@ fn merge_validated_node(original: &TsubasaNode, normalized: SsotNode) -> Tsubasa
     updated.sni = normalized.sni;
     updated.pin = normalized.pin;
     updated.look = normalized.look;
+    updated.hello = normalized.hello;
+    updated.ip = normalized.ip;
     updated.via = normalized.via;
     updated.also = split_also_list(&normalized.also);
     updated

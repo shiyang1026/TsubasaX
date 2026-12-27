@@ -1,4 +1,5 @@
 pub mod app;
+pub mod connections_group;
 pub mod control_api;
 pub mod core_ssot;
 pub mod diagnostics;
@@ -15,6 +16,7 @@ pub mod setup_engine;
 pub mod storage;
 pub mod tsubasa_uri;
 pub mod updater;
+pub mod windivert;
 
 #[cfg(target_os = "windows")]
 pub mod platform_win;

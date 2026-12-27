@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
@@ -45,6 +46,8 @@ const SENSITIVE_KEY_TOKENS: &[&str] = &[
     "passphrase",
     "cookie",
     "via",
+    "lankey",
+    "sockskey",
 ];
 
 const RESERVED_JSON_KEYS: &[&str] = &[
@@ -187,6 +190,25 @@ pub fn is_sensitive_key(key: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    // Zero-allocation ASCII fast path for the overwhelming majority of tracing field names.
+    if trimmed.is_ascii() && trimmed.len() <= 64 {
+        let mut stack_buf = [0u8; 64];
+        let mut has_delim_or_upper = false;
+        for (idx, &b) in trimmed.as_bytes().iter().enumerate() {
+            if matches!(b, b'_' | b'-' | b'.' | b' ' | b'\t') || b.is_ascii_uppercase() {
+                has_delim_or_upper = true;
+            }
+            stack_buf[idx] = b.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&stack_buf[..trimmed.len()]) {
+            if SENSITIVE_KEY_TOKENS.contains(&lower) {
+                return true;
+            }
+            if !has_delim_or_upper {
+                return false;
+            }
+        }
+    }
     let tokens = split_identifier_tokens(trimmed);
     if tokens.is_empty() {
         return false;
@@ -239,10 +261,32 @@ fn split_identifier_tokens(raw: &str) -> Vec<String> {
     tokens
 }
 
+const PREFIXED_CREDENTIAL_MARKERS: &[&str] = &[
+    "tsubasa-owner:",
+    "tsubasa-join:",
+    "tsubasa-share:",
+    "txlan_",
+];
+
+#[must_use]
+pub fn redact_uri_cow(raw: &str) -> Cow<'_, str> {
+    match redact_uri_schemes(raw) {
+        Cow::Borrowed(s) => redact_prefixed_credentials(s),
+        Cow::Owned(owned) => match redact_prefixed_credentials(&owned) {
+            Cow::Borrowed(_) => Cow::Owned(owned),
+            Cow::Owned(redacted) => Cow::Owned(redacted),
+        },
+    }
+}
+
 #[must_use]
 pub fn redact_uri(raw: &str) -> String {
+    redact_uri_cow(raw).into_owned()
+}
+
+fn redact_uri_schemes(raw: &str) -> Cow<'_, str> {
     if !raw.contains("://") {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     }
 
     let bytes = raw.as_bytes();
@@ -283,10 +327,121 @@ pub fn redact_uri(raw: &str) -> String {
     }
 
     if !changed {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     }
     out.push_str(&raw[cursor..]);
-    out
+    Cow::Owned(out)
+}
+
+fn find_ascii_ignore_case(haystack: &[u8], start: usize, needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len().saturating_sub(start) < needle_lower.len() {
+        return None;
+    }
+    let first_lower = needle_lower[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let limit = haystack.len() - needle_lower.len();
+    let mut i = start;
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first_lower || b == first_upper)
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn redact_prefixed_credentials(raw: &str) -> Cow<'_, str> {
+    let bytes = raw.as_bytes();
+    if find_ascii_ignore_case(bytes, 0, b"tsubasa-").is_none()
+        && find_ascii_ignore_case(bytes, 0, b"txlan_").is_none()
+    {
+        return Cow::Borrowed(raw);
+    }
+
+    let mut out = String::new();
+    let mut changed = false;
+    let mut cursor = 0;
+
+    while cursor < raw.len() {
+        let mut best: Option<(usize, usize)> = None;
+        for prefix in PREFIXED_CREDENTIAL_MARKERS {
+            if let Some(abs) = find_ascii_ignore_case(bytes, cursor, prefix.as_bytes())
+                && best.is_none_or(|(best_idx, _)| abs < best_idx)
+            {
+                best = Some((abs, prefix.len()));
+            }
+        }
+        let Some((best_idx, pfx_len)) = best else {
+            break;
+        };
+
+        let val_start = best_idx + pfx_len;
+        if raw[val_start..].starts_with(REDACTED_PLACEHOLDER) {
+            let val_end = val_start + REDACTED_PLACEHOLDER.len();
+            if changed {
+                out.push_str(&raw[cursor..val_end]);
+            }
+            cursor = val_end;
+            continue;
+        }
+        let val_end = find_mesh_token_end(bytes, val_start);
+        if val_end > val_start {
+            if changed {
+                out.push_str(&raw[cursor..val_start]);
+            } else {
+                out.reserve(raw.len() + 16);
+                out.push_str(&raw[..val_start]);
+                changed = true;
+            }
+            out.push_str(REDACTED_PLACEHOLDER);
+            cursor = val_end;
+            continue;
+        }
+
+        if changed {
+            out.push_str(&raw[cursor..val_end]);
+        }
+        cursor = val_end.max(val_start);
+    }
+
+    if !changed {
+        return Cow::Borrowed(raw);
+    }
+    out.push_str(&raw[cursor..]);
+    Cow::Owned(out)
+}
+
+fn find_mesh_token_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b <= 0x20
+            || b == 0x7f
+            || matches!(
+                b,
+                b'"' | b'\''
+                    | b'<'
+                    | b'>'
+                    | b'`'
+                    | b','
+                    | b';'
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b'&'
+                    | b'#'
+                    | b'?'
+                    | b'/'
+            )
+        {
+            break;
+        }
+        end += 1;
+    }
+    end
 }
 
 fn find_scheme_start(bytes: &[u8], sep_pos: usize) -> usize {
@@ -470,7 +625,7 @@ fn redact_query_string(query: &str) -> Option<String> {
 
 struct FieldCollector {
     message: Option<String>,
-    fields: Vec<(String, String)>,
+    fields: Vec<(&'static str, String)>,
 }
 
 impl FieldCollector {
@@ -486,12 +641,12 @@ impl FieldCollector {
         let scrubbed = if is_sensitive_key(name) {
             REDACTED_PLACEHOLDER.to_string()
         } else {
-            redact_uri(raw)
+            redact_uri_cow(raw).into_owned()
         };
         if name == "message" {
             self.message = Some(scrubbed);
         } else {
-            self.fields.push((name.to_string(), scrubbed));
+            self.fields.push((name, scrubbed));
         }
     }
 }
@@ -610,7 +765,7 @@ impl RedactingEventFormatter {
         }
         for (k, v) in &collector.fields {
             writer.write_str(",\"")?;
-            if RESERVED_JSON_KEYS.contains(&k.as_str()) {
+            if RESERVED_JSON_KEYS.contains(k) {
                 writer.write_str("field_")?;
             }
             write_json_escaped(writer, k)?;
@@ -1069,5 +1224,50 @@ mod tests {
             init(&bad_file_cfg),
             Err(InitError::FileAppender(_))
         ));
+    }
+
+    #[test]
+    fn redact_uri_scrubs_mesh_credentials_case_insensitively_and_idempotently() {
+        let input = r#"failed with tsubasa-owner:AbCdEf123456_- and "TSUBASA-JOIN:XyZ987654321" plus tsubasa-share:ShArE000111; net=tsubasa-net:PublicNetKey123"#;
+        let redacted = redact_uri(input);
+        assert!(!redacted.contains("AbCdEf123456_-"));
+        assert!(!redacted.contains("XyZ987654321"));
+        assert!(!redacted.contains("ShArE000111"));
+        assert!(redacted.contains("tsubasa-owner:[REDACTED]"));
+        assert!(redacted.contains("TSUBASA-JOIN:[REDACTED]"));
+        assert!(redacted.contains("tsubasa-share:[REDACTED]"));
+        assert!(redacted.contains("net=tsubasa-net:PublicNetKey123"));
+        assert_eq!(redact_uri(&redacted), redacted);
+    }
+
+    #[test]
+    fn redact_uri_scrubs_txlan_device_keys_case_insensitively_and_idempotently() {
+        let input = r#"lan key txlan_0123456789abcdef0123456789abcdef and "TXLAN_DeadBeef99887766554433221100" plus http://tv:txlan_uri_secret@192.168.1.5:7890"#;
+        let redacted = redact_uri(input);
+        assert!(!redacted.contains("0123456789abcdef0123456789abcdef"));
+        assert!(!redacted.contains("DeadBeef99887766554433221100"));
+        assert!(!redacted.contains("txlan_uri_secret"));
+        assert!(redacted.contains("txlan_[REDACTED]"));
+        assert!(redacted.contains("TXLAN_[REDACTED]"));
+        assert!(redacted.contains("http://[REDACTED]@192.168.1.5:7890"));
+        assert_eq!(redact_uri(&redacted), redacted);
+        assert!(is_sensitive_key("lan_key"));
+        assert!(is_sensitive_key("socksKey"));
+        assert!(!is_sensitive_key("outbound"));
+
+        // Zero-allocation fast path when input has no credentials and UTF-8 safety with non-ASCII prefixes.
+        let clean = "normal log line with utf8 中文 and İstanbul";
+        assert!(matches!(redact_uri_cow(clean), Cow::Borrowed(_)));
+        let non_ascii_secret = "İstanbul txlan_SecretValue999";
+        let scrubbed = redact_uri(non_ascii_secret);
+        assert_eq!(scrubbed, "İstanbul txlan_[REDACTED]");
+
+        let embedded = "https://example.com/txlan_PathSecret123/info?line=tsubasa-join:QuerySecret456&x=1#txlan_FragSecret789";
+        let scrubbed_embedded = redact_uri(embedded);
+        assert_eq!(
+            scrubbed_embedded,
+            "https://example.com/txlan_[REDACTED]/info?line=tsubasa-join:[REDACTED]&x=1#txlan_[REDACTED]"
+        );
+        assert_eq!(redact_uri(&scrubbed_embedded), scrubbed_embedded);
     }
 }

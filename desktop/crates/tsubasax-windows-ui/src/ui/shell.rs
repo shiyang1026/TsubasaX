@@ -25,6 +25,7 @@ actions!(
     [
         ShowOverview,
         ShowPolicies,
+        ShowMachines,
         ShowRules,
         ShowConnections,
         ShowLogs,
@@ -49,9 +50,10 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-1", ShowOverview, global),
         KeyBinding::new("ctrl-2", ShowPolicies, global),
-        KeyBinding::new("ctrl-3", ShowRules, global),
-        KeyBinding::new("ctrl-4", ShowConnections, global),
-        KeyBinding::new("ctrl-5", ShowLogs, global),
+        KeyBinding::new("ctrl-3", ShowMachines, global),
+        KeyBinding::new("ctrl-4", ShowRules, global),
+        KeyBinding::new("ctrl-5", ShowConnections, global),
+        KeyBinding::new("ctrl-6", ShowLogs, global),
         KeyBinding::new("ctrl-,", OpenSettings, global),
         KeyBinding::new("ctrl-b", ToggleSidebar, global),
         KeyBinding::new("ctrl-k", ToggleProxy, global),
@@ -68,20 +70,39 @@ pub fn bind_keys(cx: &mut App) {
 /// Lifecycle summary shown under the brand name, mirroring `MacSidebarCard` copy.
 #[must_use]
 pub fn lifecycle_summary(snap: &RuntimeSnapshot) -> (String, LifecycleTone) {
+    let lang = snap.config.settings.language;
     if matches!(snap.helper_state, UiConnectionState::Error(_)) {
-        return ("异常".to_string(), LifecycleTone::Danger);
+        return (
+            t(lang, TextKey::StatusError).to_string(),
+            LifecycleTone::Danger,
+        );
     }
     if snap.proxy_running {
+        if snap.config.is_mesh_only_mode() {
+            return (
+                t(lang, TextKey::StatusMeshOnly).to_string(),
+                LifecycleTone::Connected,
+            );
+        }
         let inbound = match snap.config.settings.inbound_mode {
-            UiInboundMode::SystemProxy => "系统代理",
-            UiInboundMode::Tun => "TUN 接管",
+            UiInboundMode::SystemProxy => t(lang, TextKey::InboundSystemProxy),
+            UiInboundMode::Tun => t(lang, TextKey::InboundTun),
         };
-        return (format!("运行中 · {inbound}"), LifecycleTone::Connected);
+        return (
+            format!("{} · {inbound}", t(lang, TextKey::StatusConnected)),
+            LifecycleTone::Connected,
+        );
     }
     if snap.busy_message.is_some() {
-        return ("连接中".to_string(), LifecycleTone::Transitioning);
+        return (
+            t(lang, TextKey::StatusConnecting).to_string(),
+            LifecycleTone::Transitioning,
+        );
     }
-    ("未连接".to_string(), LifecycleTone::Idle)
+    (
+        t(lang, TextKey::StatusDisconnected).to_string(),
+        LifecycleTone::Idle,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,8 +183,8 @@ impl TsubasaXAppView {
         if self.snapshot.busy_message.is_some() {
             return;
         }
-        if !self.snapshot.proxy_running && !self.snapshot.config.has_nodes() {
-            Self::notify_warning("请先导入至少一个节点", window, cx);
+        if !self.snapshot.proxy_running && !self.snapshot.config.can_start_core() {
+            Self::notify_warning("请先导入至少一个节点或启用设备组网", window, cx);
             return;
         }
         self.controller.send(UiCommand::ToggleProxy);
@@ -227,7 +248,11 @@ impl TsubasaXAppView {
             NavPage::Policies if self.policy_segment == PolicySegment::Groups => {
                 Some(&self.node_filter_input)
             }
-            NavPage::Overview | NavPage::Policies | NavPage::Rules | NavPage::Settings => None,
+            NavPage::Overview
+            | NavPage::Policies
+            | NavPage::Machines
+            | NavPage::Rules
+            | NavPage::Settings => None,
         };
         if let Some(input) = target {
             input.focus_handle(cx).focus(window, cx);
@@ -253,6 +278,11 @@ impl TsubasaXAppView {
             .on_action(cx.listener(|this, _: &ShowPolicies, window, cx| {
                 if Self::can_dispatch_global_shortcut(window, cx) {
                     this.set_page(NavPage::Policies, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowMachines, window, cx| {
+                if Self::can_dispatch_global_shortcut(window, cx) {
+                    this.set_page(NavPage::Machines, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowRules, window, cx| {
@@ -458,6 +488,12 @@ impl TsubasaXAppView {
                 icon: LucideIcon::Layers,
                 label: t(lang, TextKey::NavPolicies),
                 id: "nav-policies",
+            },
+            NavItem {
+                page: NavPage::Machines,
+                icon: LucideIcon::Server,
+                label: t(lang, TextKey::NavMachines),
+                id: "nav-machines",
             },
             NavItem {
                 page: NavPage::Rules,

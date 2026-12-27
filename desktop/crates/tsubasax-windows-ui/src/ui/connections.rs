@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -20,13 +21,17 @@ use gpui_kit::{
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::connections_group::{ConnectionProcessGroup, aggregate_connections_by_process};
 use crate::control_api::ActiveConnection;
+use crate::i18n::{TextKey, t};
 use crate::model::{GROUP_DEFAULT, GROUP_DIRECT_CN, OUTBOUND_DIRECT, RuleMatcherKind, UserRule};
-use crate::presentation::{format_elapsed_short, format_si_bytes, normalize_logical_node_tag};
+use crate::presentation::{
+    format_elapsed_short, format_si_bytes, format_si_rate, normalize_logical_node_tag,
+};
 use crate::runtime::{AppController, RuntimeSnapshot, UiCommand};
 use crate::ui::components::{empty_state, grouped_card, status_dot};
 use crate::ui::theme::{self, TextRole, text_size};
-use crate::ui::{ConnectionScope, ConnectionSortColumn, TsubasaXAppView};
+use crate::ui::{ConnectionScope, ConnectionSortColumn, ConnectionViewMode, TsubasaXAppView};
 
 pub fn render_toolbar(
     view: &TsubasaXAppView,
@@ -34,10 +39,15 @@ pub fn render_toolbar(
     cx: &mut Context<TsubasaXAppView>,
 ) -> AnyElement {
     let pal = theme::palette(cx);
+    let lang = view.snapshot.config.settings.language;
     let scope_idx = match view.connection_scope {
         ConnectionScope::All => 0,
         ConnectionScope::Proxied => 1,
         ConnectionScope::Direct => 2,
+    };
+    let mode_idx = match view.connection_view_mode {
+        ConnectionViewMode::Detail => 0,
+        ConnectionViewMode::ByProcess => 1,
     };
 
     let inspector_btn = Button::new("conns-toggle-inspector")
@@ -65,6 +75,23 @@ pub fn render_toolbar(
         .gap_2()
         .items_center()
         .child(
+            TabBar::new("conns-view-mode-tabs")
+                .segmented()
+                .small()
+                .selected_index(mode_idx)
+                .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                    this.connection_view_mode = if *idx == 1 {
+                        ConnectionViewMode::ByProcess
+                    } else {
+                        ConnectionViewMode::Detail
+                    };
+                    this.connection_hover_freeze.unfreeze();
+                    cx.notify();
+                }))
+                .child(Tab::new().label(t(lang, TextKey::ConnectionsViewDetail)))
+                .child(Tab::new().label(t(lang, TextKey::ConnectionsViewByApp))),
+        )
+        .child(
             TabBar::new("conns-scope-tabs")
                 .segmented()
                 .small()
@@ -77,9 +104,9 @@ pub fn render_toolbar(
                     };
                     cx.notify();
                 }))
-                .child(Tab::new().label("全部"))
-                .child(Tab::new().label("代理"))
-                .child(Tab::new().label("直连")),
+                .child(Tab::new().label(t(lang, TextKey::ConnectionsScopeAll)))
+                .child(Tab::new().label(t(lang, TextKey::ConnectionsScopeProxied)))
+                .child(Tab::new().label(t(lang, TextKey::ConnectionsScopeDirect))),
         )
         .child(
             div()
@@ -143,12 +170,37 @@ pub fn render_connections(
     let (sort_col, sort_asc) = view.connection_sort;
     rows.sort_by(|a, b| compare_connections(a, b, sort_col, sort_asc));
 
+    let is_by_process = view.connection_view_mode == ConnectionViewMode::ByProcess;
+    let (live_ids, live_group_keys, display_rows, display_groups) = if is_by_process {
+        let live_groups = aggregate_connections_by_process(
+            &rows,
+            &view.snapshot.connection_prev_bytes,
+            view.snapshot.connection_poll_elapsed_ms,
+        );
+        let group_keys: Vec<String> = live_groups.iter().map(|g| g.process_key.clone()).collect();
+        let display_groups = view.connection_hover_freeze.apply_to_groups(live_groups);
+        (Vec::new(), group_keys, rows, display_groups)
+    } else {
+        let ids: Vec<String> = rows.iter().map(|c| c.id.clone()).collect();
+        let display_rows = view.connection_hover_freeze.apply_to_connections(&rows);
+        (ids, Vec::new(), display_rows, Vec::new())
+    };
+
     let selected_conn = view
         .selected_connection
         .as_deref()
         .and_then(|id| view.snapshot.connections.iter().find(|c| c.id == id));
 
-    let table_pane = render_table_pane(view, &rows, &filter, compact, cx);
+    let table_pane = render_table_pane(
+        view,
+        &display_rows,
+        &display_groups,
+        live_ids,
+        live_group_keys,
+        &filter,
+        compact,
+        cx,
+    );
     let inspector_pane = view
         .inspector_open
         .then(|| render_inspector_pane(view, selected_conn, compact, cx));
@@ -165,71 +217,137 @@ pub fn render_connections(
     )
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn render_table_pane(
     view: &TsubasaXAppView,
     rows: &[&ActiveConnection],
+    groups: &[ConnectionProcessGroup],
+    live_ids: Vec<String>,
+    live_group_keys: Vec<String>,
     filter: &str,
     compact: bool,
     cx: &mut Context<TsubasaXAppView>,
 ) -> impl IntoElement + use<> {
     let pal = theme::palette(cx);
+    let lang = view.snapshot.config.settings.language;
     let (sort_col, sort_asc) = view.connection_sort;
+    let is_by_process = view.connection_view_mode == ConnectionViewMode::ByProcess;
+    let is_frozen = view.connection_hover_freeze.is_frozen();
     let (w_app, w_out, w_dl) = if compact {
         (70.0, 96.0, 62.0)
     } else {
         (88.0, 132.0, 76.0)
     };
 
-    let header = h_flex()
-        .w_full()
-        .h(px(30.0))
-        .flex_shrink_0()
-        .px(px(14.0))
-        .gap(px(8.0))
-        .items_center()
-        .border_b_1()
-        .border_color(pal.separator)
-        .child(render_sort_header(
-            "conn-sort-process",
-            "应用",
-            ConnectionSortColumn::Process,
-            sort_col,
-            sort_asc,
-            false,
-            Some(w_app),
-            cx,
-        ))
-        .child(render_sort_header(
-            "conn-sort-target",
-            "目标",
-            ConnectionSortColumn::Target,
-            sort_col,
-            sort_asc,
-            false,
-            None,
-            cx,
-        ))
-        .child(render_sort_header(
-            "conn-sort-outbound",
-            "出口",
-            ConnectionSortColumn::Outbound,
-            sort_col,
-            sort_asc,
-            false,
-            Some(w_out),
-            cx,
-        ))
-        .child(render_sort_header(
-            "conn-sort-download",
-            "下载",
-            ConnectionSortColumn::Download,
-            sort_col,
-            sort_asc,
-            true,
-            Some(w_dl),
-            cx,
-        ));
+    let header = if is_by_process {
+        h_flex()
+            .w_full()
+            .h(px(30.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .gap(px(8.0))
+            .items_center()
+            .border_b_1()
+            .border_color(pal.separator)
+            .text_size(text_size(TextRole::Caption))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(pal.text_secondary)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(t(lang, TextKey::ConnectionsColAppCount)),
+            )
+            .child(
+                div()
+                    .w(px(w_out))
+                    .flex_shrink_0()
+                    .child(t(lang, TextKey::ConnectionsColPrimaryOutbound)),
+            )
+            .child(
+                div()
+                    .w(px(110.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child(t(lang, TextKey::ConnectionsColTrafficRate)),
+            )
+            .child(
+                div()
+                    .w(px(58.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child(t(lang, TextKey::ConnectionsColAction)),
+            )
+    } else {
+        h_flex()
+            .w_full()
+            .h(px(30.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .gap(px(8.0))
+            .items_center()
+            .border_b_1()
+            .border_color(pal.separator)
+            .child(render_sort_header(
+                "conn-sort-process",
+                t(lang, TextKey::ConnectionsColApp),
+                ConnectionSortColumn::Process,
+                sort_col,
+                sort_asc,
+                false,
+                Some(w_app),
+                cx,
+            ))
+            .child(render_sort_header(
+                "conn-sort-target",
+                t(lang, TextKey::ConnectionsColTarget),
+                ConnectionSortColumn::Target,
+                sort_col,
+                sort_asc,
+                false,
+                None,
+                cx,
+            ))
+            .child(render_sort_header(
+                "conn-sort-outbound",
+                t(lang, TextKey::ConnectionsColOutbound),
+                ConnectionSortColumn::Outbound,
+                sort_col,
+                sort_asc,
+                false,
+                Some(w_out),
+                cx,
+            ))
+            .child(render_sort_header(
+                "conn-sort-download",
+                t(lang, TextKey::ConnectionsColDownload),
+                ConnectionSortColumn::Download,
+                sort_col,
+                sort_asc,
+                true,
+                Some(w_dl),
+                cx,
+            ))
+    };
+
+    let freeze_banner = is_frozen.then(|| {
+        h_flex()
+            .w_full()
+            .h(px(24.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .gap(px(6.0))
+            .items_center()
+            .bg(pal.subtle_fill)
+            .border_b_1()
+            .border_color(pal.separator)
+            .child(
+                div()
+                    .text_size(text_size(TextRole::Micro))
+                    .text_color(pal.text_secondary)
+                    .child(t(lang, TextKey::ConnectionsSortPausedHint)),
+            )
+    });
 
     let body = if !view.snapshot.proxy_running {
         div()
@@ -240,16 +358,16 @@ fn render_table_pane(
             .justify_center()
             .child(empty_state(
                 LucideIcon::Waypoints,
-                "代理未运行",
-                "启动代理后可实时查看每个进程的活跃连接与路由决策路径",
+                t(lang, TextKey::ConnectionsEmptyStoppedTitle),
+                t(lang, TextKey::ConnectionsEmptyStoppedDesc),
                 cx,
             ))
             .into_any_element()
     } else if rows.is_empty() {
         let detail = if filter.is_empty() && view.connection_scope == ConnectionScope::All {
-            "当前没有正在传输的网络会话"
+            t(lang, TextKey::ConnectionsEmptyActiveDesc)
         } else {
-            "没有匹配当前筛选条件的连接"
+            t(lang, TextKey::ConnectionsEmptyFilteredDesc)
         };
         div()
             .flex_1()
@@ -259,24 +377,47 @@ fn render_table_pane(
             .justify_center()
             .child(empty_state(
                 LucideIcon::Waypoints,
-                "暂无活跃连接",
+                t(lang, TextKey::ConnectionsEmptyActiveTitle),
                 detail,
                 cx,
             ))
             .into_any_element()
     } else {
         let mut list = v_flex().w_full();
-        for (row_idx, conn) in rows.iter().enumerate() {
-            let selected = view.selected_connection.as_deref() == Some(conn.id.as_str());
-            let odd = row_idx % 2 == 1;
-            list = list.child(render_connection_row(
-                view,
-                conn,
-                selected,
-                odd,
-                (w_app, w_out, w_dl),
-                cx,
-            ));
+        if is_by_process {
+            let has_expanded = groups
+                .iter()
+                .any(|g| view.expanded_process_groups.contains(&g.process_key));
+            let rows_by_id: HashMap<&str, &ActiveConnection> = if has_expanded {
+                rows.iter().map(|&c| (c.id.as_str(), c)).collect()
+            } else {
+                HashMap::new()
+            };
+            for (idx, group) in groups.iter().enumerate() {
+                let expanded = view.expanded_process_groups.contains(&group.process_key);
+                list = list.child(render_process_group_row(
+                    view,
+                    group,
+                    &rows_by_id,
+                    expanded,
+                    idx % 2 == 1,
+                    (w_app, w_out, w_dl),
+                    cx,
+                ));
+            }
+        } else {
+            for (row_idx, conn) in rows.iter().enumerate() {
+                let selected = view.selected_connection.as_deref() == Some(conn.id.as_str());
+                let odd = row_idx % 2 == 1;
+                list = list.child(render_connection_row(
+                    view,
+                    conn,
+                    selected,
+                    odd,
+                    (w_app, w_out, w_dl),
+                    cx,
+                ));
+            }
         }
         div()
             .id("conns-table-scroll")
@@ -284,6 +425,18 @@ fn render_table_pane(
             .w_full()
             .min_h_0()
             .overflow_y_scrollbar()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    if !this.connection_hover_freeze.is_frozen() {
+                        this.connection_hover_freeze
+                            .freeze(live_ids.clone(), live_group_keys.clone());
+                        cx.notify();
+                    }
+                } else if this.connection_hover_freeze.is_frozen() {
+                    this.connection_hover_freeze.unfreeze();
+                    cx.notify();
+                }
+            }))
             .child(list)
             .into_any_element()
     };
@@ -296,6 +449,12 @@ fn render_table_pane(
             let up: u64 = view.snapshot.connections.iter().map(|c| c.upload).sum();
             (down, up)
         };
+
+    let count_summary = if is_by_process {
+        format!("{} 个应用 · {} 个活跃连接", groups.len(), rows.len())
+    } else {
+        format!("{} 个活跃连接", rows.len())
+    };
 
     let footer = h_flex()
         .w_full()
@@ -311,7 +470,7 @@ fn render_table_pane(
                 .font(theme::mono_font(cx))
                 .text_size(text_size(TextRole::Caption))
                 .text_color(pal.text_tertiary)
-                .child(format!("{} 个活跃连接", rows.len())),
+                .child(count_summary),
         )
         .child(
             div()
@@ -331,8 +490,177 @@ fn render_table_pane(
         .min_w_0()
         .min_h_0()
         .child(header)
+        .children(freeze_banner)
         .child(body)
         .child(footer)
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_process_group_row(
+    view: &TsubasaXAppView,
+    group: &ConnectionProcessGroup,
+    rows_by_id: &HashMap<&str, &ActiveConnection>,
+    expanded: bool,
+    odd: bool,
+    (w_app, w_out, w_dl): (f32, f32, f32),
+    cx: &mut Context<TsubasaXAppView>,
+) -> impl IntoElement + use<> {
+    let pal = theme::palette(cx);
+    let lang = view.snapshot.config.settings.language;
+    let key_toggle = group.process_key.clone();
+    let proc_close = group.display_name.clone();
+    let ids_close = group.connection_ids.clone();
+    let row_id = SharedString::from(format!("conn-group-{}", group.process_key));
+    let close_id = SharedString::from(format!("conn-group-close-{}", group.process_key));
+
+    let speed_line = if group.download_bps > 0 || group.upload_bps > 0 {
+        format!(
+            "↓{} ↑{}",
+            format_si_rate(group.download_bps),
+            format_si_rate(group.upload_bps)
+        )
+    } else {
+        format!(
+            "↓{} ↑{}",
+            format_si_bytes(group.download_bytes),
+            format_si_bytes(group.upload_bytes)
+        )
+    };
+
+    let summary_row = h_flex()
+        .id(row_id)
+        .w_full()
+        .min_h(px(40.0))
+        .px(px(14.0))
+        .py(px(6.0))
+        .gap(px(8.0))
+        .items_center()
+        .when(odd, |s| s.bg(pal.zebra))
+        .hover(move |s| s.bg(pal.subtle_fill))
+        .border_b_1()
+        .border_color(pal.separator)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.expanded_process_groups.remove(&key_toggle) {
+                this.expanded_process_groups.insert(key_toggle.clone());
+            }
+            cx.notify();
+        }))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.0))
+                .items_center()
+                .child(
+                    div().text_color(pal.text_tertiary).child(
+                        Icon::new(if expanded {
+                            LucideIcon::ChevronDown
+                        } else {
+                            LucideIcon::ChevronRight
+                        })
+                        .with_size(Size::XSmall),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Body))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_primary)
+                        .truncate()
+                        .child(group.display_name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_tertiary)
+                        .flex_shrink_0()
+                        .child(format!("{} 条连接", group.connection_count)),
+                ),
+        )
+        .child(
+            v_flex()
+                .w(px(w_out))
+                .flex_shrink_0()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_primary)
+                        .truncate()
+                        .child(group.primary_outbound.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Micro))
+                        .text_color(pal.text_tertiary)
+                        .truncate()
+                        .child(group.primary_rule.clone()),
+                ),
+        )
+        .child(
+            v_flex()
+                .w(px(110.0))
+                .flex_shrink_0()
+                .items_end()
+                .child(
+                    div()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_primary)
+                        .child(format_si_bytes(group.total_bytes)),
+                )
+                .child(
+                    div()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Micro))
+                        .text_color(pal.text_tertiary)
+                        .child(speed_line),
+                ),
+        )
+        .child(
+            div()
+                .w(px(58.0))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .child(
+                    Button::new(close_id)
+                        .ghost()
+                        .xsmall()
+                        .label(t(lang, TextKey::ActionDisconnect))
+                        .tooltip("断开该应用全部活跃连接")
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.controller.send(UiCommand::DisconnectConnectionsBatch {
+                                process_name: proc_close.clone(),
+                                ids: ids_close.clone(),
+                            });
+                        })),
+                ),
+        );
+
+    let mut container = v_flex().w_full().child(summary_row);
+    if expanded {
+        let mut children_box = v_flex()
+            .w_full()
+            .pl(px(18.0))
+            .border_b_1()
+            .border_color(pal.separator);
+        for (child_idx, cid) in group.connection_ids.iter().enumerate() {
+            if let Some(&conn) = rows_by_id.get(cid.as_str()) {
+                let selected = view.selected_connection.as_deref() == Some(conn.id.as_str());
+                children_box = children_box.child(render_connection_row(
+                    view,
+                    conn,
+                    selected,
+                    child_idx % 2 == 1,
+                    (w_app, w_out, w_dl),
+                    cx,
+                ));
+            }
+        }
+        container = container.child(children_box);
+    }
+    container
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -425,7 +753,7 @@ fn render_connection_row(
     };
 
     let ctrl_menu = view.controller.clone();
-    let conn_menu = conn.clone();
+    let conn_id_menu = conn.id.clone();
 
     let row = h_flex()
         .id(row_id)
@@ -540,7 +868,14 @@ fn render_connection_row(
                 .child(download_text),
         );
 
-    row.context_menu(move |menu, _, _| build_connection_context_menu(menu, &conn_menu, &ctrl_menu))
+    row.context_menu(move |menu, _, _| {
+        let snap = ctrl_menu.snapshot();
+        if let Some(conn) = snap.connections.iter().find(|c| c.id == conn_id_menu) {
+            build_connection_context_menu(menu, conn, &ctrl_menu)
+        } else {
+            menu
+        }
+    })
 }
 
 #[allow(clippy::too_many_lines)]
