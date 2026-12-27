@@ -414,7 +414,7 @@ jobs:
               fh.write(f"sign_id={matched}\n")
           PY
 
-      - name: Archive TsubasaX.app and apply bottom-up Hardened Runtime codesign
+      - name: Archive TsubasaX.app and apply bottom-up codesign
         shell: bash
         env:
           SIGNED: ${{ steps.cfg.outputs.signed }}
@@ -465,31 +465,21 @@ jobs:
             done
           fi
 
+          bash -n deploy/scripts/sign-macos-app.sh
           if [ "$SIGNED" = "true" ]; then
-            sign_bin() {
-              codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$@"
-            }
-            sign_bin "$app_bundle/Contents/MacOS/tsubasax-core"
-            sign_bin "$app_bundle/Contents/MacOS/tsubasax-helper"
-
-            sparkle_fw="$app_bundle/Contents/Frameworks/Sparkle.framework"
-            if [ -d "$sparkle_fw" ]; then
-              sparkle_ver="$sparkle_fw/Versions/Current"
-              for xpc in "$sparkle_ver/XPCServices/"*.xpc; do
-                if [ -d "$xpc" ]; then
-                  sign_bin --preserve-metadata=entitlements "$xpc"
-                fi
-              done
-              for helper_tool in "$sparkle_ver/Autoupdate" "$sparkle_ver/Updater.app"; do
-                if [ -e "$helper_tool" ]; then
-                  sign_bin "$helper_tool"
-                fi
-              done
-              sign_bin "$sparkle_fw"
-            fi
-
-            sign_bin --entitlements apple/Apps/macOS/Resources/TsubasaXMac.entitlements "$app_bundle"
-            codesign --verify --deep --strict -vv "$app_bundle"
+            bash deploy/scripts/sign-macos-app.sh \
+              --app "$app_bundle" \
+              --identity "$SIGN_ID" \
+              --entitlements apple/Apps/macOS/Resources/TsubasaXMac.entitlements \
+              --hardened-runtime \
+              --timestamp
+          else
+            # SMAppService and Security.framework peer validation require sealed CodeResources
+            # and a valid nested Sparkle.framework signature even for ad-hoc open-source builds.
+            bash deploy/scripts/sign-macos-app.sh \
+              --app "$app_bundle" \
+              --identity - \
+              --entitlements apple/Apps/macOS/Resources/TsubasaXMac.entitlements
           fi
 
       - name: Build Retina DMG installer via dmgbuild and Pillow

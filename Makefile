@@ -46,6 +46,7 @@ ARGS          ?=
 IOS_PLATFORMS     ?= ios,iossimulator
 IOS_DEST          ?= generic/platform=iOS Simulator
 IOS_BUNDLE_ID     ?= io.github.shiyang1026.tsubasax.ios
+MACOS_SIGN_ID     ?= -
 ANDROID_PLATFORMS ?= android/arm64
 DEVICE            ?=
 
@@ -210,9 +211,22 @@ apple/build-macos: apple/gen-macos ## Build macOS Apple Silicon app (PROFILE, AR
 		-derivedDataPath '$(MAC_DERIVED_DIR)' \
 		$(ARGS)
 
-apple/dmg: ## Package built macOS TsubasaX.app into Retina DMG via dmgbuild (sequential stage -> build -> dmg)
+apple/dmg: ## Package built macOS TsubasaX.app into Retina DMG via dmgbuild (sequential stage -> build -> sign -> dmg)
 	$(MAKE) apple/stage-macos
-	$(MAKE) apple/build-macos
+	$(MAKE) apple/build-macos ARGS='CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" $(ARGS)'
+	@if [ "$(MACOS_SIGN_ID)" = "-" ]; then \
+		bash deploy/scripts/sign-macos-app.sh \
+			--app "$(MAC_DERIVED_DIR)/Build/Products/$(XCODE_CONFIG)/TsubasaX.app" \
+			--identity - \
+			--entitlements apple/Apps/macOS/Resources/TsubasaXMac.entitlements; \
+	else \
+		bash deploy/scripts/sign-macos-app.sh \
+			--app "$(MAC_DERIVED_DIR)/Build/Products/$(XCODE_CONFIG)/TsubasaX.app" \
+			--identity "$(MACOS_SIGN_ID)" \
+			--entitlements apple/Apps/macOS/Resources/TsubasaXMac.entitlements \
+			--hardened-runtime \
+			--timestamp; \
+	fi
 	python3 deploy/scripts/build-macos-dmg.py \
 		--app "$(MAC_DERIVED_DIR)/Build/Products/$(XCODE_CONFIG)/TsubasaX.app" \
 		--output "apple/dist/macos-arm64/TsubasaX-$(VERSION)-macos-arm64.dmg"
@@ -289,10 +303,10 @@ pkg/test: ## Run Go tests in pkg/
 	cd pkg && $(GO) test -race ./...
 
 deploy/lint: ## Syntax-check and shellcheck deploy scripts
-	bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh
+	bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh deploy/scripts/render-homebrew-cask.sh deploy/scripts/sign-macos-app.sh
 	python3 -m py_compile deploy/scripts/build-macos-dmg.py
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh; \
+		shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh deploy/scripts/render-homebrew-cask.sh deploy/scripts/sign-macos-app.sh; \
 	else \
 		echo "shellcheck not found; skipped shellcheck lint" >&2; \
 	fi

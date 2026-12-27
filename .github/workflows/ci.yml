@@ -61,6 +61,7 @@ jobs:
             apple:
               - 'apple/**'
               - 'deploy/scripts/build-macos-dmg.py'
+              - 'deploy/scripts/sign-macos-app.sh'
               - '.github/workflows/ci.yml'
             android:
               - 'android/**'
@@ -183,9 +184,9 @@ jobs:
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./pkg/logging/... ./server/...
 
           short_sha="${GITHUB_SHA:0:7}"
-          bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh deploy/scripts/render-homebrew-cask.sh
+          bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh deploy/scripts/render-homebrew-cask.sh deploy/scripts/sign-macos-app.sh
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh deploy/scripts/render-homebrew-cask.sh
+            shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh deploy/scripts/render-homebrew-cask.sh deploy/scripts/sign-macos-app.sh
           fi
           cask_dir="$(mktemp -d)"
           printf '%s  %s\n' "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "TsubasaX-0.0.1-b1-macos-arm64.dmg" > "${cask_dir}/SHA256SUMS"
@@ -862,6 +863,10 @@ jobs:
           test -d "${app_bundle}/Contents/Frameworks/Sparkle.framework"
           test -f "${app_bundle}/Contents/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist"
           test -f "${app_bundle}/Contents/Resources/PrivacyInfo.xcprivacy"
+          bash deploy/scripts/sign-macos-app.sh \
+            --app "$app_bundle" \
+            --identity - \
+            --entitlements apple/Apps/macOS/Resources/TsubasaXMac.entitlements
 
   android-check:
     name: Android Kotlin checks and Debug APK build
