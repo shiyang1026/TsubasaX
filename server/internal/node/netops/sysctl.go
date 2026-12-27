@@ -366,3 +366,15 @@ func ReadIPForwardEnabled() (bool, error) {
 	}
 	return strings.TrimSpace(string(data)) == "1", nil
 }
+
+func ReadRmemMax() (int, error) {
+	data, err := os.ReadFile("/proc/sys/net/core/rmem_max")
+	if err != nil {
+		return 0, err
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return 0, fmt.Errorf("parse /proc/sys/net/core/rmem_max: %w", err)
+	}
+	return v, nil
+}

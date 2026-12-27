@@ -171,3 +171,34 @@ func TestStateApplyNodeUsageIncrementalRestartAndUserInfoHeader(t *testing.T) {
 	st.Users[1].TrafficUpload = 10
 	require.Equal(t, "upload=10; download=0; total=0; expire=0", st.Users[1].SubscriptionUserInfoHeader())
 }
+
+func TestNodeNormalizeAndValidateObfsPrefixDefaultsToEmptyAuto(t *testing.T) {
+	base := model.Node{
+		ID:         "obfs-node",
+		Name:       "ObfsNode",
+		Enabled:    true,
+		PublicHost: "203.0.113.10",
+		UDPPort:    443,
+		TCPPort:    0,
+		TLSMode:    nodeconfig.TLSModeNone,
+		Obfs:       true,
+	}
+
+	autoNode := base
+	require.NoError(t, autoNode.NormalizeAndValidate())
+	require.Empty(t, autoNode.ObfsPrefix)
+
+	tlsNode := base
+	tlsNode.ObfsPrefix = "TLS"
+	require.NoError(t, tlsNode.NormalizeAndValidate())
+	require.Equal(t, "tls", tlsNode.ObfsPrefix)
+
+	noneNode := base
+	noneNode.ObfsPrefix = "none"
+	require.NoError(t, noneNode.NormalizeAndValidate())
+	require.Equal(t, "none", noneNode.ObfsPrefix)
+
+	badNode := base
+	badNode.ObfsPrefix = "http"
+	require.ErrorIs(t, badNode.NormalizeAndValidate(), model.ErrInvalidInput)
+}

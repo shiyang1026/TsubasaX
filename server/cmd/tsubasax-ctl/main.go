@@ -181,7 +181,7 @@ func cmdNodes(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&tlsMode, "tls-mode", "self-signed", "TLS mode (self-signed|acme|none)")
 	fs.StringVar(&tlsPin, "tls-pin", "", "TLS SHA-256 certificate pin")
 	fs.BoolVar(&obfs, "obfs", true, "enable obfs")
-	fs.StringVar(&obfsPrefix, "obfs-prefix", "tls", "obfs prefix (tls|none)")
+	fs.StringVar(&obfsPrefix, "obfs-prefix", "", "obfs prefix (auto when empty, or tls|none)")
 	fs.StringVar(&transport, "transport", "", "node transport (udp|tcp|auto|faketcp|faketcp-auto)")
 	fs.StringVar(&look, "look", "", "wire look (quic|tls)")
 	fs.StringVar(&lookSite, "look-site", "", "probe forwarding site host:port (avoid Cloudflare/shared multi-tenant CDN domains)")

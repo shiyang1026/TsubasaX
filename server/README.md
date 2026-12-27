@@ -63,6 +63,14 @@ When configuring `--look-site` (under `faketcp`, `auto`, or `udp`), upstream `ts
 - Use a self-hosted static HTTPS site on your own domain with strict SNI rejection (for example Nginx `ssl_reject_handshake on;` on the default server block), or a single-tenant origin server.
 - Avoid pointing `--look-site` at Cloudflare or other shared multi-tenant CDN domains (such as Fastly or CloudFront). `tsubasax-node install` automatically blocks resolved Cloudflare public edge IPs by default (override only when accepting the risk via `--allow-shared-cdn-look-site` or `TSUBASAX_ALLOW_SHARED_CDN_LOOK_SITE=true`), `tsubasax-node doctor` reports shared-CDN risk via the `look_site_cdn` check, and `table inet tsubasax_node` applies per-source-IP TCP SYN rate limiting on FakeTCP listening ports (refreshed automatically on `tsubasax-node upgrade`).
 
+### Mesh Remote Management Security Boundary
+
+When `-mesh` (`--mesh-dir`) is enabled, upstream `tsubasa-tun` attaches its control handler to `relay.Mesh.Keeper` and enforces peer certificate `manage` rights (`403 Forbidden` for peers without `manage`).
+
+- Under `systemd` (`tsubasax-node.service`), `ProtectSystem=strict` combined with `ReadWritePaths=<MeshDir>` scopes writable filesystem access exclusively to `<MeshDir>`. Authorized remote `manage` peers can perform read-only status/flow/topology observation (`GET /v1/users`, `/v1/flows`, `/v1/map`, `/v1/about`, `/v1/settings`, `/v1/logs`) and Mesh map operations inside `<MeshDir>` (`POST /v1/map`), while remote attempts to write `/etc/tsubasax-node/server.toml` (`POST /v1/settings`, `POST /v1/out` persistence) or replace `/usr/local/bin/tsubasa-tun` (`POST /v1/update`) are blocked by the read-only filesystem sandbox. Host configuration and binary upgrades remain orchestrated locally by `tsubasax-node`.
+- Run `tsubasax-node doctor` to verify both `mesh_dir` (`0700` permissions and `ReadWritePaths=<MeshDir>`) and `mesh_remote_boundary` (active `control.sock` readiness, `ProtectSystem=strict`, and non-exposure of `server.toml` and `tsubasa-tun`).
+- In Docker mode (`read_only: true`), `/usr/local/bin/tsubasa-tun` is immutable and `server.toml` is re-rendered from environment variables on restart; restrict `manage` certificate rights strictly to trusted management nodes.
+
 ### Day-2 Node Operations
 
 All subcommands support `--json`, `--log-level (debug|info|warn|error)`, and `--log-format (auto|json|pretty)`.

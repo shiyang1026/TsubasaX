@@ -454,7 +454,7 @@
       tls_mode: fd.get("tls_mode"),
       tls_pin: fd.get("tls_pin").trim(),
       obfs: true,
-      obfs_prefix: "tls",
+      obfs_prefix: "",
       ssh: {
         host: fd.get("ssh_host").trim(),
         user: fd.get("ssh_user").trim(),

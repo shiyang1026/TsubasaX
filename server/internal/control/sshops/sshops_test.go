@@ -621,3 +621,30 @@ func TestFetchUserUsageOverSSHAndLegacyFallback(t *testing.T) {
 	_, err = legacyOp.FetchUserUsage(context.Background(), node)
 	require.ErrorIs(t, err, ErrUsageUnsupported)
 }
+
+func TestNodeConfigDiffDetectsLegacyTLSDefaultObfsPrefixDrift(t *testing.T) {
+	node := model.Node{
+		ID:         "n-obfs",
+		Name:       "Obfs-Auto",
+		Enabled:    true,
+		PublicHost: "203.0.113.60",
+		UDPPort:    443,
+		TCPPort:    0,
+		TLSMode:    nodeconfig.TLSModeNone,
+		Obfs:       true,
+		ObfsPrefix: "",
+	}
+	remote := nodeconfig.DefaultNodeConfig()
+	remote.PublicHost = node.PublicHost
+	remote.UDPPort = 443
+	remote.TCPPort = 0
+	remote.TLSMode = nodeconfig.TLSModeNone
+	remote.Obfs = true
+	remote.ObfsPrefix = "tls"
+
+	diff := NodeConfigDiff(node, remote)
+	require.Contains(t, diff, `obfs_prefix(want="",got="tls")`)
+
+	remote.ObfsPrefix = ""
+	require.Empty(t, NodeConfigDiff(node, remote))
+}

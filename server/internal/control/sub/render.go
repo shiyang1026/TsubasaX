@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
+	"github.com/shiyang1026/TsubasaX/pkg/logging"
 	"github.com/shiyang1026/TsubasaX/server/internal/control/model"
 	nodeconfig "github.com/shiyang1026/TsubasaX/server/internal/node/config"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/link"
@@ -19,6 +21,7 @@ type RenderOptions struct {
 	TransportOverride string
 	Base64            bool
 	DisableUserInfo   bool
+	Logger            *slog.Logger
 }
 
 type RenderedLink struct {
@@ -26,6 +29,7 @@ type RenderedLink struct {
 	NodeName  string `json:"node_name"`
 	Region    string `json:"region,omitempty"`
 	Transport string `json:"transport"`
+	IP        string `json:"ip,omitempty"`
 	URI       string `json:"uri"`
 }
 
@@ -42,7 +46,20 @@ type RenderedSubscription struct {
 // by delegating to server/internal/node/link.BuildWithOptions so tsubasax-node, tsubasax-control,
 // and tsubasax-ctl share a single URI renderer.
 func BuildNodeURI(n model.Node, user model.User, transportOverride string) (RenderedLink, error) {
+	return buildNodeURIWithLogger(n, user, transportOverride, slog.Default())
+}
+
+func buildNodeURIWithLogger(n model.Node, user model.User, transportOverride string, logger *slog.Logger) (RenderedLink, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	if strings.TrimSpace(user.Password) == "" {
+		logger.Warn("rejected node URI build due to empty user password",
+			logging.KeyEvent, "subscription_node_link_failed",
+			"node_id", n.ID,
+			"user", user.Name,
+			"reason", "empty_password",
+		)
 		return RenderedLink{}, fmt.Errorf("%w: user %q has empty password", model.ErrInvalidInput, user.Name)
 	}
 	effectiveTransport := strings.ToLower(strings.TrimSpace(transportOverride))
@@ -50,6 +67,13 @@ func BuildNodeURI(n model.Node, user model.User, transportOverride string) (Rend
 		effectiveTransport = strings.ToLower(strings.TrimSpace(n.Transport))
 	}
 	if err := model.ValidateTransport(effectiveTransport, true); err != nil {
+		logger.Warn("rejected node URI build due to invalid transport",
+			logging.KeyEvent, "subscription_node_link_failed",
+			"node_id", n.ID,
+			"user", user.Name,
+			"transport", effectiveTransport,
+			logging.KeyErr, err,
+		)
 		return RenderedLink{}, err
 	}
 
@@ -57,12 +81,22 @@ func BuildNodeURI(n model.Node, user model.User, transportOverride string) (Rend
 	sh, err := link.BuildWithOptions(cfg, peers.Peer{
 		Name:     nodeconfig.DefaultPeerName,
 		Password: user.Password,
+		IPs:      user.IPs,
 	}, link.BuildOptions{
 		Transport: effectiveTransport,
 		Via:       n.Via,
 		Also:      n.Also,
+		PeerIPs:   user.IPs,
+		Logger:    logger,
 	})
 	if err != nil {
+		logger.Warn("failed to build node share URI",
+			logging.KeyEvent, "subscription_node_link_failed",
+			"node_id", n.ID,
+			"user", user.Name,
+			"transport", effectiveTransport,
+			logging.KeyErr, err,
+		)
 		return RenderedLink{}, fmt.Errorf("%w: build link for node %q: %w", model.ErrInvalidInput, n.ID, err)
 	}
 	return RenderedLink{
@@ -70,6 +104,7 @@ func BuildNodeURI(n model.Node, user model.User, transportOverride string) (Rend
 		NodeName:  n.Name,
 		Region:    n.Region,
 		Transport: sh.Transport,
+		IP:        sh.IP,
 		URI:       sh.URI,
 	}, nil
 }
@@ -115,7 +150,16 @@ func toNodeConfig(n model.Node) nodeconfig.NodeConfig {
 }
 
 func Render(nodes []model.Node, user model.User, opts RenderOptions) (RenderedSubscription, error) {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	if !user.Enabled {
+		logger.Warn("subscription render rejected for disabled user",
+			logging.KeyEvent, "subscription_render_rejected",
+			"user", user.Name,
+			"reason", "user_disabled",
+		)
 		return RenderedSubscription{}, fmt.Errorf("%w: user %q is disabled", model.ErrForbidden, user.Name)
 	}
 
@@ -142,7 +186,7 @@ func Render(nodes []model.Node, user model.User, opts RenderOptions) (RenderedSu
 	links := make([]RenderedLink, 0, len(sortedNodes))
 	lines := make([]string, 0, len(sortedNodes))
 	for _, n := range sortedNodes {
-		rl, err := BuildNodeURI(n, user, opts.TransportOverride)
+		rl, err := buildNodeURIWithLogger(n, user, opts.TransportOverride, logger)
 		if err != nil {
 			return RenderedSubscription{}, err
 		}
@@ -168,6 +212,14 @@ func Render(nodes []model.Node, user model.User, opts RenderOptions) (RenderedSu
 	if !opts.DisableUserInfo {
 		userInfo = user.SubscriptionUserInfoHeader()
 	}
+
+	logger.Info("subscription rendered",
+		logging.KeyEvent, "subscription_rendered",
+		"user", user.Name,
+		"node_count", len(links),
+		"base64", opts.Base64,
+		"has_userinfo", userInfo != "",
+	)
 
 	return RenderedSubscription{
 		UserName:       user.Name,

@@ -1,6 +1,8 @@
 package link_test
 
 import (
+	"bytes"
+	"log/slog"
 	"net/url"
 	"strings"
 	"testing"
@@ -36,6 +38,9 @@ func TestBuildShareLinkSelfSignedAndACME(t *testing.T) {
 		assert.Equal(t, "secret-password-value", u.User.Username())
 		assert.Equal(t, "auto", u.Query().Get("transport"))
 		assert.Equal(t, "tls", u.Query().Get("obfs"))
+		assert.Empty(t, u.Query().Get("hello"))
+		assert.Equal(t, "10.9.0.2/24", u.Query().Get("ip"))
+		assert.Equal(t, "10.9.0.2/24", got.IP)
 		assert.Equal(t, config.DefaultSelfSignedSNI, u.Query().Get("sni"))
 		assert.Equal(t, pin, u.Query().Get("pin"))
 		assert.Equal(t, "Tokyo-01-laptop", u.Fragment)
@@ -98,6 +103,7 @@ func TestBuildShareLinkV312OrchestrationParameters(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "faketcp-auto", got.Transport)
 		assert.Equal(t, "quic", got.Look)
+		assert.Equal(t, "browser", got.Hello)
 		assert.Equal(t, "www.cloudflare.com", got.SNI)
 		assert.Equal(t, []string{"2001:db8::1", "198.51.100.9:8443"}, got.Also)
 
@@ -105,6 +111,7 @@ func TestBuildShareLinkV312OrchestrationParameters(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "faketcp-auto", u.Query().Get("transport"))
 		assert.Equal(t, "quic", u.Query().Get("look"))
+		assert.Equal(t, "browser", u.Query().Get("hello"))
 		assert.Equal(t, "www.cloudflare.com", u.Query().Get("sni"))
 		assert.Equal(t, "2001:db8::1,198.51.100.9:8443", u.Query().Get("also"))
 		assert.Empty(t, u.Query().Get("obfs"))
@@ -140,6 +147,7 @@ func TestBuildShareLinkV312OrchestrationParameters(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "faketcp", u.Query().Get("transport"))
 		assert.Equal(t, "tls", u.Query().Get("look"))
+		assert.Equal(t, "browser", u.Query().Get("hello"))
 		assert.Equal(t, "cdn.example.com", u.Query().Get("sni"))
 		assert.Empty(t, u.Query().Get("obfs"))
 
@@ -181,5 +189,74 @@ func TestBuildShareLinkV312OrchestrationParameters(t *testing.T) {
 			Also:      []string{"2001:db8::2"},
 		})
 		require.Error(t, err)
+	})
+}
+
+func TestBuildShareLinkPeerIPAndStructuredLogging(t *testing.T) {
+	t.Run("single IPv4, masked subnet, dual-stack IPv4+IPv6, empty IPs, and invalid IP skipping", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+		cfg := config.DefaultNodeConfig()
+		cfg.NodeName = "JP-Dual"
+		cfg.PublicHost = "203.0.113.40"
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.TunCIDR = "10.9.0.1/24"
+		cfg.TunCIDR6 = "fd09::1/64"
+
+		// Dual-stack IPv4 + IPv6 via Peer.IPs.
+		dualPeer := peers.Peer{
+			Name:     "alice",
+			Password: "super-secret-peer-pw",
+			IPs:      []string{"10.9.0.5", "fd09::5"},
+		}
+		gotDual, err := link.BuildWithOptions(cfg, dualPeer, link.BuildOptions{Logger: logger})
+		require.NoError(t, err)
+		assert.Equal(t, "10.9.0.5/24,fd09::5/64", gotDual.IP)
+		uDual, err := url.Parse(gotDual.URI)
+		require.NoError(t, err)
+		assert.Equal(t, "10.9.0.5/24,fd09::5/64", uDual.Query().Get("ip"))
+		assert.Contains(t, logBuf.String(), `"event":"share_link_built"`)
+		assert.NotContains(t, logBuf.String(), "super-secret-peer-pw")
+
+		// Masked subnet picks first host address with server TUN prefix bits.
+		gotSubnet, err := link.BuildWithOptions(cfg, peers.Peer{
+			Name:     "subnet-user",
+			Password: "pw-subnet",
+			IPs:      []string{"10.9.0.16/28"},
+		}, link.BuildOptions{Logger: logger})
+		require.NoError(t, err)
+		assert.Equal(t, "10.9.0.17/24", gotSubnet.IP)
+
+		// Empty IPs omit ip= parameter.
+		gotEmpty, err := link.BuildWithOptions(cfg, peers.Peer{
+			Name:     "unbound",
+			Password: "pw-empty",
+		}, link.BuildOptions{Logger: logger})
+		require.NoError(t, err)
+		assert.Empty(t, gotEmpty.IP)
+		uEmpty, err := url.Parse(gotEmpty.URI)
+		require.NoError(t, err)
+		assert.Empty(t, uEmpty.Query().Get("ip"))
+
+		// Invalid IP entries and IPv6 when server TunCIDR6 is disabled are skipped with peer_ip_skipped warning.
+		logBuf.Reset()
+		cfgV4Only := cfg
+		cfgV4Only.TunCIDR6 = ""
+		gotSkipped, err := link.BuildWithOptions(cfgV4Only, peers.Peer{
+			Name:     "mixed",
+			Password: "pw-mixed-secret",
+		}, link.BuildOptions{
+			PeerIPs: []string{"not-an-ip", "fe80::1%eth0", "fd09::9", "10.9.0.9"},
+			Logger:  logger,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "10.9.0.9/24", gotSkipped.IP)
+		assert.Contains(t, logBuf.String(), `"event":"peer_ip_skipped"`)
+		assert.Contains(t, logBuf.String(), `"reason":"invalid_ip_or_cidr"`)
+		assert.Contains(t, logBuf.String(), `"reason":"zoned_address"`)
+		assert.Contains(t, logBuf.String(), `"reason":"server_tun_cidr6_disabled"`)
+		assert.NotContains(t, logBuf.String(), "pw-mixed-secret")
 	})
 }

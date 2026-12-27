@@ -107,21 +107,48 @@ func allOwnedByPID(owners []PortOwner, pid int) bool {
 }
 
 func inspectListeningOwners(ctx context.Context, runner system.Runner, proto string, port uint16) []PortOwner {
-	if runner == nil {
-		return nil
+	owners, _, _ := InspectListeningOwners(ctx, runner, proto, port)
+	return owners
+}
+
+func InspectListeningOwners(ctx context.Context, runner system.Runner, proto string, port uint16) ([]PortOwner, bool, error) {
+	byPort, supported, err := InspectListeningOwnersRange(ctx, runner, proto, port, port)
+	if err != nil || !supported {
+		return nil, supported, err
 	}
-	if _, err := runner.LookPath("ss"); err != nil {
-		return nil
+	return byPort[port], true, nil
+}
+
+func InspectListeningOwnersRange(ctx context.Context, runner system.Runner, proto string, startPort, endPort uint16) (map[uint16][]PortOwner, bool, error) {
+	if runner == nil {
+		return nil, false, nil
+	}
+	if ssPath, _ := runner.LookPath("ss"); ssPath == "" {
+		return nil, false, nil
+	}
+	if endPort < startPort {
+		endPort = startPort
 	}
 	flag := "-ulnp"
 	if proto == "tcp" {
 		flag = "-tlnp"
 	}
-	res, err := runner.Run(ctx, "ss", "-H", flag, fmt.Sprintf("sport = :%d", port))
-	if err != nil {
-		return nil
+	filter := fmt.Sprintf("sport = :%d", startPort)
+	if endPort > startPort {
+		filter = fmt.Sprintf("sport >= :%d and sport <= :%d", startPort, endPort)
 	}
-	return ParseSSListeningOwners(res.Stdout)
+	res, err := runner.Run(ctx, "ss", "-H", flag, filter)
+	if err != nil {
+		return nil, true, err
+	}
+	if startPort == endPort {
+		owners := ParseSSListeningOwners(res.Stdout)
+		if len(owners) == 0 {
+			return map[uint16][]PortOwner{}, true, nil
+		}
+		return map[uint16][]PortOwner{startPort: owners}, true, nil
+	}
+	return ParseSSListeningOwnersByPort(res.Stdout, startPort, endPort), true, nil
 }
 
 // Any non-empty row without a parseable `users:(...)` block contributes an anonymous
@@ -129,48 +156,102 @@ func inspectListeningOwners(ctx context.Context, runner system.Runner, proto str
 func ParseSSListeningOwners(output string) []PortOwner {
 	seen := make(map[PortOwner]struct{})
 	var owners []PortOwner
-	addOwner := func(owner PortOwner) {
-		if _, ok := seen[owner]; ok {
-			return
-		}
-		seen[owner] = struct{}{}
-		owners = append(owners, owner)
-	}
-
 	for rawLine := range strings.SplitSeq(output, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
 		}
-		block, ok := extractUsersBlock(line)
-		if !ok {
-			addOwner(PortOwner{})
-			continue
-		}
-		lineFound := false
-		rest := block
-		for {
-			start := strings.IndexByte(rest, '(')
-			if start < 0 {
-				break
-			}
-			end := strings.IndexByte(rest[start+1:], ')')
-			if end < 0 {
-				break
-			}
-			entry := rest[start+1 : start+1+end]
-			rest = rest[start+1+end+1:]
-
-			owner := parseSSOwnerEntry(entry)
-			if owner.Process == "" && owner.PID == 0 {
+		for _, owner := range parseSSLineOwners(line) {
+			if _, ok := seen[owner]; ok {
 				continue
 			}
-			lineFound = true
-			addOwner(owner)
+			seen[owner] = struct{}{}
+			owners = append(owners, owner)
 		}
-		if !lineFound {
-			addOwner(PortOwner{})
+	}
+	return owners
+}
+
+func ParseSSListeningOwnersByPort(output string, startPort, endPort uint16) map[uint16][]PortOwner {
+	if endPort < startPort {
+		endPort = startPort
+	}
+	byPort := make(map[uint16][]PortOwner)
+	seen := make(map[uint16]map[PortOwner]struct{})
+	for rawLine := range strings.SplitSeq(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
 		}
+		port, ok := parseSSLocalPort(line)
+		if !ok {
+			if startPort != endPort {
+				continue
+			}
+			port = startPort
+		} else if port < startPort || port > endPort {
+			continue
+		}
+		portSeen := seen[port]
+		if portSeen == nil {
+			portSeen = make(map[PortOwner]struct{})
+			seen[port] = portSeen
+		}
+		for _, owner := range parseSSLineOwners(line) {
+			if _, dup := portSeen[owner]; dup {
+				continue
+			}
+			portSeen[owner] = struct{}{}
+			byPort[port] = append(byPort[port], owner)
+		}
+	}
+	return byPort
+}
+
+func parseSSLocalPort(line string) (uint16, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 4 {
+		return 0, false
+	}
+	localAddr := fields[3]
+	colon := strings.LastIndexByte(localAddr, ':')
+	if colon < 0 || colon+1 >= len(localAddr) {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(localAddr[colon+1:], 10, 16)
+	if err != nil {
+		return 0, false
+	}
+	return uint16(n), true
+}
+
+func parseSSLineOwners(line string) []PortOwner {
+	block, ok := extractUsersBlock(line)
+	if !ok {
+		return []PortOwner{{}}
+	}
+	var owners []PortOwner
+	rest := block
+	for {
+		start := strings.IndexByte(rest, '(')
+		if start < 0 {
+			break
+		}
+		end := strings.IndexByte(rest[start+1:], ')')
+		if end < 0 {
+			break
+		}
+		entry := rest[start+1 : start+1+end]
+		rest = rest[start+1+end+1:]
+
+		owner := parseSSOwnerEntry(entry)
+		if owner.Process == "" && owner.PID == 0 {
+			continue
+		}
+		owners = append(owners, owner)
+	}
+	if len(owners) == 0 {
+		return []PortOwner{{}}
 	}
 	return owners
 }

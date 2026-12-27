@@ -24,6 +24,7 @@ type MainUnitOptions struct {
 	GoGC           int
 	GoMemLimit     string
 	EnableFakeTCP  bool
+	MeshDir        string
 }
 
 type FallbackUnitOptions struct {
@@ -73,6 +74,11 @@ func RenderMainService(opts MainUnitOptions) string {
 	b.WriteString("DeviceAllow=/dev/net/tun rw\n")
 	b.WriteString("NoNewPrivileges=yes\n")
 	b.WriteString("ProtectSystem=strict\n")
+	if meshDir := strings.TrimSpace(opts.MeshDir); meshDir != "" {
+		// Scope writable access solely to the Mesh state directory so tsubasa-tun can persist
+		// certificates, topology map, and control.sock without weakening ProtectSystem=strict.
+		fmt.Fprintf(&b, "ReadWritePaths=%s\n", meshDir)
+	}
 	b.WriteString("ProtectHome=yes\n")
 	b.WriteString("ProtectKernelTunables=yes\n")
 	b.WriteString("ProtectKernelModules=yes\n")

@@ -35,7 +35,7 @@ const (
 	DefaultTunCIDR       = "10.9.0.1/24"
 	DefaultTunMTU        = 1380
 	DefaultIdleTimeout   = "2m"
-	DefaultObfsPrefix    = "tls"
+	DefaultObfsPrefix    = ""
 	DefaultSelfSignedSNI = "node.tsubasax.local"
 	DefaultPeerName      = "default"
 	DefaultNodeName      = "tsubasax-node"
@@ -111,6 +111,9 @@ func (p Paths) ACMEAccountKeyPath() string {
 }
 func (p Paths) ACMELockPath() string {
 	return filepath.Join(p.Normalized().StateDir, "acme.lock")
+}
+func (p Paths) DefaultMeshDir() string {
+	return filepath.Join(p.Normalized().StateDir, "mesh")
 }
 
 type HopRange struct {
@@ -196,6 +199,11 @@ type NodeConfig struct {
 	MaxRate                string                `json:"max_rate,omitempty"`
 	ConnWindow             string                `json:"conn_window,omitempty"`
 	ControlSocket          string                `json:"control_socket,omitempty"`
+	MeshDir                string                `json:"mesh_dir,omitempty"`
+	MeshOut                string                `json:"mesh_out,omitempty"`
+	UDPFloodGuard          *bool                 `json:"udp_flood_guard,omitempty"`
+	FreePortFallback       bool                  `json:"free_port_fallback,omitempty"`
+	OpenNAT                bool                  `json:"open_nat,omitempty"`
 	TLSMode                string                `json:"tls_mode"`
 	TLSPin                 string                `json:"tls_pin,omitempty"`
 	ACMEEmail              string                `json:"acme_email,omitempty"`
@@ -322,6 +330,13 @@ func (c NodeConfig) EffectiveGoGC() int {
 	return DefaultGoGC
 }
 
+func (c NodeConfig) EffectiveUDPFloodGuard() bool {
+	if c.UDPFloodGuard == nil {
+		return true
+	}
+	return *c.UDPFloodGuard
+}
+
 func (c NodeConfig) Validate() error {
 	if c.Version <= 0 {
 		return errors.New("config version must be positive")
@@ -422,7 +437,7 @@ func (c NodeConfig) Validate() error {
 	return nil
 }
 
-// validateOrchestration enforces the tsubasa-tun v1.312.25 server flag contract
+// validateOrchestration enforces the tsubasa-tun v313.05 server flag contract
 // (cmd/tsubasa-tun/main.go, relay/config.go) plus the port ownership rules that
 // follow from fake-TCP holding a listening TCP socket on every wire port.
 func (c NodeConfig) validateOrchestration() error {
@@ -510,7 +525,96 @@ func (c NodeConfig) validateOrchestration() error {
 		}
 		seen[way] = struct{}{}
 	}
+
+	if c.MeshDir != "" {
+		if err := ValidateMeshDir(c.MeshDir); err != nil {
+			return err
+		}
+	}
+	if c.MeshOut != "" {
+		if strings.TrimSpace(c.MeshDir) == "" {
+			return errors.New("mesh_out requires mesh_dir")
+		}
+		if err := ValidateMeshOut(c.MeshOut); err != nil {
+			return err
+		}
+	}
+
+	if c.FreePortFallback {
+		if c.EffectiveWireTransport() != WireTransportUDP {
+			return fmt.Errorf("free_port_fallback requires transport=udp (got %s)", c.EffectiveWireTransport())
+		}
+		if c.UDPPortRangeEnabled() {
+			return fmt.Errorf("free_port_fallback requires a single UDP listen port (got %s)", c.UDPPortDisplay())
+		}
+		if c.Look != "" {
+			return fmt.Errorf("free_port_fallback is incompatible with look=%s", c.Look)
+		}
+		if c.HopRange.Enabled() {
+			return fmt.Errorf("free_port_fallback is incompatible with hop_range %s", c.HopRange)
+		}
+	}
 	return nil
+}
+
+// ValidateMeshDir validates a tsubasa-tun -mesh state directory path.
+// Spaces and root "/" are rejected so systemd ReadWritePaths=<MeshDir> stays
+// strictly scoped under ProtectSystem=strict.
+func ValidateMeshDir(raw string) error {
+	if raw == "" || raw != strings.TrimSpace(raw) || strings.ContainsAny(raw, " \t\r\n\x00") {
+		return fmt.Errorf("invalid mesh_dir %q: must be an absolute path without whitespace or control characters", raw)
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return fmt.Errorf("invalid mesh_dir %q: must be an absolute path", raw)
+	}
+	for part := range strings.SplitSeq(raw, "/") {
+		if part == ".." {
+			return fmt.Errorf("invalid mesh_dir %q: must not contain '..'", raw)
+		}
+	}
+	if filepath.Clean(raw) == "/" {
+		return fmt.Errorf("invalid mesh_dir %q: must not be filesystem root", raw)
+	}
+	return nil
+}
+
+// ValidateMeshOut validates a tsubasa-tun -out route (NAME or BY>NAME) matching
+// upstream mesh.GoodName and relay.Mesh.ByName rules.
+func ValidateMeshOut(raw string) error {
+	if raw == "" || raw != strings.TrimSpace(raw) || strings.ContainsAny(raw, " \t\r\n\x00") {
+		return fmt.Errorf("invalid mesh_out %q: expected NAME or BY>NAME", raw)
+	}
+	if first, last, hasRelay := strings.Cut(raw, ">"); hasRelay {
+		if strings.Contains(last, ">") {
+			return fmt.Errorf("invalid mesh_out %q: expected NAME or BY>NAME", raw)
+		}
+		if !isValidMeshNodeName(first) || !isValidMeshNodeName(last) {
+			return fmt.Errorf("invalid mesh_out %q: node names must match [a-z0-9-], 1..63 chars, without leading/trailing '-'", raw)
+		}
+		if first == last {
+			return fmt.Errorf("invalid mesh_out %q: relay node and exit node must differ", raw)
+		}
+		return nil
+	}
+	if !isValidMeshNodeName(raw) {
+		return fmt.Errorf("invalid mesh_out %q: node name must match [a-z0-9-], 1..63 chars, without leading/trailing '-'", raw)
+	}
+	return nil
+}
+
+func isValidMeshNodeName(s string) bool {
+	if len(s) == 0 || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // ParseListenSpec parses a tsubasa listen address: HOST:PORT or HOST:FIRST-LAST

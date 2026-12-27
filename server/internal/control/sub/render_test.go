@@ -1,7 +1,9 @@
 package sub
 
 import (
+	"bytes"
 	"encoding/base64"
+	"log/slog"
 	"net/url"
 	"strings"
 	"testing"
@@ -28,7 +30,6 @@ func TestRenderPlainBase64FilterAndETag(t *testing.T) {
 			TLSPin:     pin,
 			SNI:        "la.tsubasax.local",
 			Obfs:       true,
-			ObfsPrefix: "tls",
 		},
 		{
 			ID:         "jp-tokyo-1",
@@ -42,7 +43,6 @@ func TestRenderPlainBase64FilterAndETag(t *testing.T) {
 			TLSMode:    nodeconfig.TLSModeACME,
 			SNI:        "jp1.example.com",
 			Obfs:       true,
-			ObfsPrefix: "tls",
 		},
 		{
 			ID:         "disabled-node",
@@ -80,6 +80,7 @@ func TestRenderPlainBase64FilterAndETag(t *testing.T) {
 	require.Equal(t, "jp1.example.com:443", u0.Host)
 	require.Equal(t, "auto", u0.Query().Get("transport"))
 	require.Equal(t, "tls", u0.Query().Get("obfs"))
+	require.Empty(t, u0.Query().Get("hello"))
 	require.Equal(t, "jp1.example.com", u0.Query().Get("sni"))
 	require.Empty(t, u0.Query().Get("pin"))
 	require.Equal(t, "JP-Tokyo", u0.Fragment)
@@ -136,6 +137,7 @@ func TestBuildNodeURIV312FakeTCPLookViaAndAlso(t *testing.T) {
 		require.Equal(t, "203.0.113.10:443", u.Host)
 		require.Equal(t, "faketcp-auto", u.Query().Get("transport"))
 		require.Equal(t, "quic", u.Query().Get("look"))
+		require.Equal(t, "browser", u.Query().Get("hello"))
 		require.Equal(t, "www.cloudflare.com", u.Query().Get("sni"))
 		require.Equal(t, "2001:db8::1,198.51.100.2:8443", u.Query().Get("also"))
 		require.Empty(t, u.Query().Get("pin"))
@@ -163,7 +165,78 @@ func TestBuildNodeURIV312FakeTCPLookViaAndAlso(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "faketcp", u.Query().Get("transport"))
 		require.Equal(t, "tls", u.Query().Get("look"))
+		require.Equal(t, "browser", u.Query().Get("hello"))
 		require.Equal(t, "cdn.example.com", u.Query().Get("sni"))
 		require.Equal(t, "hop1-secret", u.Query().Get("via"))
 	})
+}
+
+func TestRenderUserPeerIPsAndStructuredLogging(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	nodes := []model.Node{
+		{
+			ID:         "dual-1",
+			Name:       "Dual-1",
+			Enabled:    true,
+			PublicHost: "dual.example.com",
+			UDPPort:    443,
+			TCPPort:    0,
+			TLSMode:    nodeconfig.TLSModeNone,
+			TunCIDR:    "10.9.0.1/24",
+			TunCIDR6:   "fd09::1/64",
+			Obfs:       true,
+		},
+		{
+			ID:         "v4-only",
+			Name:       "V4-Only",
+			Enabled:    true,
+			PublicHost: "v4.example.com",
+			UDPPort:    443,
+			TCPPort:    0,
+			TLSMode:    nodeconfig.TLSModeNone,
+			TunCIDR:    "10.10.0.1/24",
+			Obfs:       true,
+		},
+	}
+
+	user := model.User{
+		Name:     "alice",
+		Password: "secret-sub-user-pw",
+		Enabled:  true,
+		IPs:      []string{"not-valid", "10.9.0.5", "fd09::5"},
+	}
+
+	rendered, err := Render(nodes, user, RenderOptions{Logger: logger})
+	require.NoError(t, err)
+	require.Len(t, rendered.Links, 2)
+
+	// dual-1 emits dual-stack ip=10.9.0.5/24,fd09::5/64.
+	require.Equal(t, "dual-1", rendered.Links[0].NodeID)
+	require.Equal(t, "10.9.0.5/24,fd09::5/64", rendered.Links[0].IP)
+	uDual, err := url.Parse(rendered.Links[0].URI)
+	require.NoError(t, err)
+	require.Equal(t, "10.9.0.5/24,fd09::5/64", uDual.Query().Get("ip"))
+
+	// v4-only emits single IPv4 ip=10.9.0.5/24 and skips IPv6 with peer_ip_skipped.
+	require.Equal(t, "v4-only", rendered.Links[1].NodeID)
+	require.Equal(t, "10.9.0.5/24", rendered.Links[1].IP)
+	uV4, err := url.Parse(rendered.Links[1].URI)
+	require.NoError(t, err)
+	require.Equal(t, "10.9.0.5/24", uV4.Query().Get("ip"))
+
+	require.Contains(t, logBuf.String(), `"event":"peer_ip_skipped"`)
+	require.Contains(t, logBuf.String(), `"event":"share_link_built"`)
+	require.Contains(t, logBuf.String(), `"event":"subscription_rendered"`)
+	require.NotContains(t, logBuf.String(), "secret-sub-user-pw")
+
+	// User without bound IPs omits ip= cleanly.
+	unbound := model.User{Name: "bob", Password: "bob-pw", Enabled: true}
+	renderedUnbound, err := Render(nodes[:1], unbound, RenderOptions{Logger: logger})
+	require.NoError(t, err)
+	require.Empty(t, renderedUnbound.Links[0].IP)
+	uUnbound, err := url.Parse(renderedUnbound.Links[0].URI)
+	require.NoError(t, err)
+	require.Empty(t, uUnbound.Query().Get("ip"))
 }
