@@ -651,23 +651,39 @@ func validateProtocolOptions(opts *AppProtocolOptions, nodeLook string, hasVia, 
 	return nil
 }
 
+const maxBackupRateBitsPerSec = float64(math.MaxInt64 / 2)
+
+func backupRateUnitMultiplier(unit byte) (float64, bool) {
+	switch strings.ToLower(string(unit)) {
+	case "k":
+		return 1e3, true
+	case "m":
+		return 1e6, true
+	case "g":
+		return 1e9, true
+	default:
+		return 0, false
+	}
+}
+
 func validateBackupMaxRate(raw string) error {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "0" || s == "none" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "0" || trimmed == "none" {
 		return nil
 	}
-	var mult float64
-	switch s[len(s)-1] {
-	case 'k', 'K':
-		mult = 1e3
-	case 'm', 'M':
-		mult = 1e6
-	case 'g', 'G':
-		mult = 1e9
+	if len(trimmed) < 2 {
+		return fmt.Errorf("invalid max_rate %q: expected 0, none, or a positive number with k/M/G suffix (e.g. 100M)", raw)
 	}
-	v, err := strconv.ParseFloat(s[:len(s)-1], 64)
-	if mult == 0 || err != nil || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) || v*mult > math.MaxInt64/2 {
-		return fmt.Errorf("max_rate %q: want a number and k, M or G (bits per second), as 100M", raw)
+	scale, ok := backupRateUnitMultiplier(trimmed[len(trimmed)-1])
+	if !ok {
+		return fmt.Errorf("invalid max_rate %q: unsupported unit suffix; expected k, M, or G (e.g. 100M)", raw)
+	}
+	magnitude, err := strconv.ParseFloat(trimmed[:len(trimmed)-1], 64)
+	if err != nil || math.IsNaN(magnitude) || math.IsInf(magnitude, 0) || magnitude <= 0 {
+		return fmt.Errorf("invalid max_rate %q: expected a positive number before unit suffix", raw)
+	}
+	if magnitude > maxBackupRateBitsPerSec/scale {
+		return fmt.Errorf("invalid max_rate %q: exceeds supported upper bound", raw)
 	}
 	return nil
 }

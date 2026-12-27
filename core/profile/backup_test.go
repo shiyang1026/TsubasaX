@@ -307,6 +307,35 @@ func TestValidateConfigBackupRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
+func TestValidateConfigBackupMaxRateBoundaries(t *testing.T) {
+	validRates := []string{"", " ", "0", " 0 ", "none", " none ", "500k", "500K", "50m", "50M", "1.5g", "1.5G", " 25.5M "}
+	for _, rate := range validRates {
+		t.Run("valid/"+rate, func(t *testing.T) {
+			_, err := profile.ValidateConfigBackup(profile.ConfigBackup{
+				SchemaVersion: profile.CurrentBackupSchemaVersion,
+				Settings: profile.BackupCoreSettings{
+					ProtocolDefaults: &profile.AppProtocolOptions{MaxRate: rate},
+				},
+			})
+			require.NoError(t, err)
+		})
+	}
+
+	invalidRates := []string{"100", "M", "0M", "-10M", "NaNM", "InfG", "+InfM", "100T", "100 M", "1e12G", "1e309G", "noneM"}
+	for _, rate := range invalidRates {
+		t.Run("invalid/"+rate, func(t *testing.T) {
+			_, err := profile.ValidateConfigBackup(profile.ConfigBackup{
+				SchemaVersion: profile.CurrentBackupSchemaVersion,
+				Settings: profile.BackupCoreSettings{
+					ProtocolDefaults: &profile.AppProtocolOptions{MaxRate: rate},
+				},
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "max_rate")
+		})
+	}
+}
+
 func makeBackupRule(kind, pattern, outbound, note string) profile.BackupUserRule {
 	var r profile.BackupUserRule
 	r.Kind = kind
