@@ -1090,7 +1090,7 @@ fn render_remote_manage_inspector_section(
 
 fn render_remote_snapshot_body(
     snap: &crate::runtime::MeshRemoteNodeSnapshot,
-    lang: crate::model::AppLanguage,
+    lang: crate::model::Language,
     node_name: &str,
     net_id: &str,
     cx: &mut Context<TsubasaXAppView>,
