@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	uploadPacerNominalBudgetBytes  = 6 << 20
+	uploadPacerNominalBudgetBytes  = 8 << 20
 	uploadPacerMinRTT              = 20 * time.Millisecond
 	uploadPacerFallbackRTT         = 120 * time.Millisecond
 	uploadPacerMaxRTT              = 2 * time.Second

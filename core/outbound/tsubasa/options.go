@@ -53,13 +53,14 @@ const (
 	TransportFakeTCPAuto = "faketcp-auto"
 
 	// Upstream bounds receive store at recvCap = 2*ConnWindow + 4 MiB plus inbound queue
-	// c.in capped at 1*ConnWindow (total 3*ConnWindow + 4 MiB). 2 MiB ConnWindow (10 MiB total
-	// receive budget) and 1 MiB StreamWindow leave headroom below GOMEMLIMIT=32 MiB and the
-	// 50 MiB iOS NE Jetsam ceiling. Keeping lowMemMaxPaths=1 bounds initial path fan-out.
-	lowMemDefaultStreamWindow     uint64        = 1 << 20
-	lowMemMaxStreamWindow         uint64        = 1536 << 10
-	lowMemDefaultConnWindow       uint64        = 2 << 20
-	lowMemMaxConnWindow           uint64        = 3 << 20
+	// c.in capped at 1*ConnWindow. With iOS using the XNU system TCP stack (removing gVisor
+	// per-connection heap), 4 MiB ConnWindow and 2 MiB StreamWindow double high-RTT BDP
+	// throughput (~187 Mbps at 180 ms RTT) while staying inside the 50 MiB NE Jetsam ceiling.
+	// Keeping lowMemMaxPaths=1 bounds initial path fan-out.
+	lowMemDefaultStreamWindow     uint64        = 2 << 20
+	lowMemMaxStreamWindow         uint64        = 3 << 20
+	lowMemDefaultConnWindow       uint64        = 4 << 20
+	lowMemMaxConnWindow           uint64        = 6 << 20
 	lowMemDefaultStreamSendBuffer int           = 64 << 10
 	lowMemMaxStreamSendBuffer     int           = 128 << 10
 	lowMemMaxPaths                int           = 1
