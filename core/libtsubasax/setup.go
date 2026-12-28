@@ -21,10 +21,10 @@ import (
 const (
 	defaultGCPercent          = 100
 	defaultLowMemLimitBytes   = int64(oomkiller.DefaultAppleNetworkExtensionMemoryLimit)
-	defaultLowMemReserveBytes = 28 << 20
-	// GOGC=30 paired with GOMEMLIMIT=22 MiB bounds transient heap spikes within the 50 MiB
-	// iOS NE Jetsam ceiling while keeping GC CPU overhead low on GOMAXPROCS=1.
-	defaultLowMemGCPercent = 30
+	defaultLowMemReserveBytes = 24 << 20
+	// GOGC=50 paired with GOMEMLIMIT=26 MiB keeps headroom above the 24-25 MiB live heap
+	// measured during multi-stream iOS speedtests while staying inside the 50 MiB NE Jetsam ceiling.
+	defaultLowMemGCPercent = 50
 	// Single Go P in low-memory NE avoids cross-core wakep() interrupt wakeups (XNU EXC_RESOURCE WAKEUPS) and stream.Conn contention.
 	defaultLowMemMaxProcs = 1
 
