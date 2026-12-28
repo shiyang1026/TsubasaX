@@ -21,12 +21,13 @@ import (
 const (
 	defaultGCPercent          = 100
 	defaultLowMemLimitBytes   = int64(oomkiller.DefaultAppleNetworkExtensionMemoryLimit)
-	defaultLowMemReserveBytes = 24 << 20
-	// GOGC=50 paired with GOMEMLIMIT=26 MiB keeps headroom above the 24-25 MiB live heap
-	// measured during multi-stream iOS speedtests while staying inside the 50 MiB NE Jetsam ceiling.
+	defaultLowMemReserveBytes = 18 << 20
+	// GOGC=50 paired with GOMEMLIMIT=32 MiB (50 MiB - 18 MiB reserve) matches sing-box SFI's
+	// NetworkExtension tuning once TCP moves off userspace gVisor onto the XNU system stack.
 	defaultLowMemGCPercent = 50
-	// Single Go P in low-memory NE avoids cross-core wakep() interrupt wakeups (XNU EXC_RESOURCE WAKEUPS) and stream.Conn contention.
-	defaultLowMemMaxProcs = 1
+	// Two Go Ps let tsubasa stream.Conn enable parallel framing/crypto and Go GC mark concurrently
+	// with packet forwarding while bounding worker M threads inside the iOS NE sandbox.
+	defaultLowMemMaxProcs = 2
 
 	MemoryPressureNormal   int32 = 0
 	MemoryPressureWarning  int32 = 1

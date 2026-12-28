@@ -54,9 +54,8 @@ const (
 
 	// Upstream bounds receive store at recvCap = 2*ConnWindow + 4 MiB plus inbound queue
 	// c.in capped at 1*ConnWindow (total 3*ConnWindow + 4 MiB). 2 MiB ConnWindow (10 MiB total
-	// receive budget) and 1 MiB StreamWindow leave headroom below GOMEMLIMIT=26 MiB and the
-	// 50 MiB iOS NE Jetsam ceiling. Keeping lowMemMaxPaths=1 avoids triggering upstream
-	// multiWire.fan() which allocates 256*64 KiB (16 MiB) packet buffers.
+	// receive budget) and 1 MiB StreamWindow leave headroom below GOMEMLIMIT=32 MiB and the
+	// 50 MiB iOS NE Jetsam ceiling. Keeping lowMemMaxPaths=1 bounds initial path fan-out.
 	lowMemDefaultStreamWindow     uint64        = 1 << 20
 	lowMemMaxStreamWindow         uint64        = 1536 << 10
 	lowMemDefaultConnWindow       uint64        = 2 << 20
