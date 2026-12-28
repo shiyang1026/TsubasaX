@@ -879,7 +879,7 @@ func buildAppTUNInbound(appPlatform string, req AppProfileRequest) (map[string]a
 		if len(tun.RouteExcludeAddress) > 0 {
 			tunInbound["route_exclude_address"] = slices.Clone(tun.RouteExcludeAddress)
 		} else {
-			tunInbound["route_exclude_address"] = buildAndroidDefaultTUNExcludes(tunPrefixes, req.DNS)
+			tunInbound["route_exclude_address"] = buildAndroidDefaultTUNExcludes(tunPrefixes, req.DNS, req.Mesh != nil && req.Mesh.Enabled)
 		}
 	case AppPlatformMacOS:
 		mtu := tun.MTU
@@ -892,11 +892,7 @@ func buildAppTUNInbound(appPlatform string, req AppProfileRequest) (map[string]a
 		if len(tun.RouteExcludeAddress) > 0 {
 			tunInbound["route_exclude_address"] = slices.Clone(tun.RouteExcludeAddress)
 		} else if tun.ExcludeLocalAndContinuity {
-			excludes := slices.Clone(defaultMacOSTUNExcludeIPv4)
-			if req.DNS.EnableIPv6 {
-				excludes = append(excludes, defaultMacOSTUNExcludeIPv6...)
-			}
-			tunInbound["route_exclude_address"] = excludes
+			tunInbound["route_exclude_address"] = buildMacOSDefaultTUNExcludes(req.DNS.EnableIPv6, req.Mesh != nil && req.Mesh.Enabled)
 		} else {
 			tunInbound["route_exclude_address"] = []string{}
 		}
@@ -941,11 +937,35 @@ func subtractPrefix(base, cut netip.Prefix) []netip.Prefix {
 	return out
 }
 
+// buildMacOSDefaultTUNExcludes builds macOS LAN/continuity route exclusions.
+// When Mesh is enabled, 10.0.0.0/8 is kept routable into TUN so Mesh 10.x.x.x node addresses
+// hit preferred_by:["mesh"] while non-Mesh 10.x traffic still falls back to direct via ip_is_private.
+func buildMacOSDefaultTUNExcludes(enableIPv6, meshEnabled bool) []string {
+	excludes := make([]string, 0, len(defaultMacOSTUNExcludeIPv4)+len(defaultMacOSTUNExcludeIPv6))
+	for _, cidr := range defaultMacOSTUNExcludeIPv4 {
+		if meshEnabled && cidr == "10.0.0.0/8" {
+			continue
+		}
+		excludes = append(excludes, cidr)
+	}
+	if enableIPv6 {
+		excludes = append(excludes, defaultMacOSTUNExcludeIPv6...)
+	}
+	return excludes
+}
+
 // buildAndroidDefaultTUNExcludes builds Android private/LAN route exclusions while carving out
 // active TUN subnets (so TUN address and next-IP DNS hijack stay in GetInet4/6RouteRange and
-// bypass API 33+ excludeRoute) and active FakeIP ranges.
-func buildAndroidDefaultTUNExcludes(tunPrefixes []netip.Prefix, dnsCfg AppDNSInput) []string {
-	rawExcludes := slices.Clone(defaultAndroidTUNExcludeIPv4)
+// bypass API 33+ excludeRoute) and active FakeIP ranges. When Mesh is enabled, 10.0.0.0/8 is
+// omitted so Mesh 10.x.x.x node addresses enter TUN and route to preferred_by:["mesh"].
+func buildAndroidDefaultTUNExcludes(tunPrefixes []netip.Prefix, dnsCfg AppDNSInput, meshEnabled bool) []string {
+	rawExcludes := make([]string, 0, len(defaultAndroidTUNExcludeIPv4)+len(defaultAndroidTUNExcludeIPv6))
+	for _, cidr := range defaultAndroidTUNExcludeIPv4 {
+		if meshEnabled && cidr == "10.0.0.0/8" {
+			continue
+		}
+		rawExcludes = append(rawExcludes, cidr)
+	}
 	if dnsCfg.EnableIPv6 {
 		rawExcludes = append(rawExcludes, defaultAndroidTUNExcludeIPv6...)
 	}

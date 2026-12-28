@@ -105,7 +105,16 @@ class TsubasaVpnClient(
                 clientScope.launch { syncFromService(proxy) }
             },
             onDisconnected = {
-                _snapshot.update { it.copy(serviceBound = false) }
+                _snapshot.update { current ->
+                    current.copy(
+                        state = VpnTunnelState.DISCONNECTED,
+                        connectedSinceEpochMs = 0L,
+                        uploadSpeedBps = 0L,
+                        downloadSpeedBps = 0L,
+                        statusSnapshot = null,
+                        serviceBound = false,
+                    )
+                }
             },
         )
 
@@ -149,7 +158,17 @@ class TsubasaVpnClient(
                 putExtra(VpnServiceContract.EXTRA_OUTBOUND_MODE, outboundMode)
                 putExtra(VpnServiceContract.EXTRA_ALLOW_LAN, allowLan)
             }
-        ContextCompat.startForegroundService(appContext, startIntent)
+        try {
+            ContextCompat.startForegroundService(appContext, startIntent)
+        } catch (ex: Exception) {
+            _snapshot.update {
+                it.copy(
+                    state = VpnTunnelState.DISCONNECTED,
+                    lastError = ex.message ?: "启动前台 VPN 服务失败",
+                )
+            }
+            throw ex
+        }
         bind()
     }
 

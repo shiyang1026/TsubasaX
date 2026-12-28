@@ -38,10 +38,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.MeshCreateResponse
+import io.github.shiyang1026.tsubasax.model.MeshNodeNameValidator
 import io.github.shiyang1026.tsubasax.model.MeshPeerNode
 import io.github.shiyang1026.tsubasax.model.MeshServiceThing
 import io.github.shiyang1026.tsubasax.qr.QrCodeCodec
@@ -51,50 +54,59 @@ import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
 import io.github.shiyang1026.tsubasax.ui.viewmodel.MeshShareCodeDisplay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.util.Locale
 
 @Composable
-fun CreateNetworkDialog(
+internal fun CreateNetworkDialog(
+    isSubmitting: Boolean = false,
+    error: MeshModalError? = null,
     onDismiss: () -> Unit,
     onCreate: (deviceName: String) -> Unit,
 ) {
     var deviceName by remember { mutableStateOf(defaultAndroidMeshName()) }
+    val nameValid = MeshNodeNameValidator.isValid(deviceName.trim())
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("创建设备网络") },
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        title = { Text(stringResource(R.string.mesh_dialog_create_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md)) {
                 Text(
-                    text = "为当前设备设置一个简短名称，创建后将一次性显示网络根密钥。",
+                    text = stringResource(R.string.mesh_dialog_create_desc),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                OutlinedTextField(
+                MeshNodeNameField(
                     value = deviceName,
                     onValueChange = { deviceName = it },
-                    label = { Text("本机名称") },
-                    placeholder = { Text("例如 phone") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    label = stringResource(R.string.mesh_dialog_device_name_label),
+                    placeholder = stringResource(R.string.mesh_dialog_device_name_placeholder),
+                    allowBlank = false,
+                    enabled = !isSubmitting,
+                    serverSuggestion = error?.suggestion,
                 )
+                MeshInlineErrorNotice(error = error)
             }
         },
         confirmButton = {
-            TextButton(onClick = { onCreate(deviceName.trim()) }) {
-                Text("创建")
+            TextButton(
+                enabled = !isSubmitting && nameValid,
+                onClick = { onCreate(deviceName.trim()) },
+            ) {
+                Text(stringResource(R.string.mesh_dialog_create_confirm))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
+            TextButton(enabled = !isSubmitting, onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
             }
         },
     )
 }
 
 @Composable
-fun JoinMeshDialog(
+internal fun JoinMeshDialog(
+    isSubmitting: Boolean = false,
+    error: MeshModalError? = null,
     onDismiss: () -> Unit,
     onJoin: (line: String, deviceName: String) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -102,6 +114,8 @@ fun JoinMeshDialog(
     var code by remember { mutableStateOf("") }
     var deviceName by remember { mutableStateOf(defaultAndroidMeshName()) }
     var showScanner by remember { mutableStateOf(false) }
+    val trimmedName = deviceName.trim()
+    val nameValid = trimmedName.isEmpty() || MeshNodeNameValidator.isValid(trimmedName)
 
     if (showScanner) {
         QrScannerDialog(
@@ -118,52 +132,62 @@ fun JoinMeshDialog(
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("加入或接收分享") },
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        title = { Text(stringResource(R.string.mesh_dialog_join_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md)) {
                 OutlinedTextField(
                     value = code,
                     onValueChange = { code = it },
-                    label = { Text("邀请码或分享码") },
-                    placeholder = { Text("粘贴链接或点击下方扫码") },
+                    enabled = !isSubmitting,
+                    label = { Text(stringResource(R.string.mesh_dialog_code_label)) },
+                    placeholder = { Text(stringResource(R.string.mesh_dialog_code_placeholder)) },
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedButton(
+                    enabled = !isSubmitting,
                     onClick = { showScanner = true },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(Icons.Filled.QrCodeScanner, contentDescription = null)
-                    Text("扫描二维码", modifier = Modifier.padding(start = TsubasaXSpacing.Sm))
+                    Text(
+                        stringResource(R.string.mesh_dialog_scan_qr),
+                        modifier = Modifier.padding(start = TsubasaXSpacing.Sm),
+                    )
                 }
-                OutlinedTextField(
+                MeshNodeNameField(
                     value = deviceName,
                     onValueChange = { deviceName = it },
-                    label = { Text("本机名称（可选）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    label = stringResource(R.string.mesh_dialog_device_name_optional_label),
+                    placeholder = stringResource(R.string.mesh_dialog_device_name_placeholder),
+                    allowBlank = true,
+                    enabled = !isSubmitting,
+                    serverSuggestion = error?.suggestion,
                 )
+                MeshInlineErrorNotice(error = error)
             }
         },
         confirmButton = {
             TextButton(
-                enabled = code.isNotBlank(),
-                onClick = { onJoin(code.trim(), deviceName.trim()) },
+                enabled = !isSubmitting && code.isNotBlank() && nameValid,
+                onClick = { onJoin(code.trim(), trimmedName) },
             ) {
-                Text("加入")
+                Text(stringResource(R.string.mesh_action_join))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
+            TextButton(enabled = !isSubmitting, onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
             }
         },
     )
 }
 
 @Composable
-fun InviteDeviceDialog(
+internal fun InviteDeviceDialog(
+    isSubmitting: Boolean = false,
+    error: MeshModalError? = null,
     onDismiss: () -> Unit,
     onInvite: (role: String, ownerKey: String) -> Unit,
 ) {
@@ -171,54 +195,63 @@ fun InviteDeviceDialog(
     var ownerKey by remember { mutableStateOf("") }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("邀请新设备") },
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        title = { Text(stringResource(R.string.mesh_dialog_invite_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md)) {
                 Text(
-                    text = "选择新设备角色，生成 24 小时一次性邀请码。",
+                    text = stringResource(R.string.mesh_dialog_invite_desc),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
                     FilterChip(
+                        enabled = !isSubmitting,
                         selected = selectedRole == "own",
                         onClick = { selectedRole = "own" },
-                        label = { Text("常用设备") },
+                        label = { Text(stringResource(R.string.mesh_dialog_role_own)) },
                     )
                     FilterChip(
+                        enabled = !isSubmitting,
                         selected = selectedRole == "server",
                         onClick = { selectedRole = "server" },
-                        label = { Text("服务器节点") },
+                        label = { Text(stringResource(R.string.mesh_dialog_role_server)) },
                     )
                 }
                 OutlinedTextField(
                     value = ownerKey,
                     onValueChange = { ownerKey = it },
-                    label = { Text("网络根密钥（无管理权限时填写）") },
+                    enabled = !isSubmitting,
+                    label = { Text(stringResource(R.string.mesh_dialog_owner_key_admin_label)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                MeshInlineErrorNotice(error = error)
             }
         },
         confirmButton = {
-            TextButton(onClick = { onInvite(selectedRole, ownerKey.trim()) }) {
-                Text("生成邀请码")
+            TextButton(
+                enabled = !isSubmitting,
+                onClick = { onInvite(selectedRole, ownerKey.trim()) },
+            ) {
+                Text(stringResource(R.string.mesh_dialog_invite_confirm))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
+            TextButton(enabled = !isSubmitting, onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
             }
         },
     )
 }
 
 @Composable
-fun ShareNodeDialog(
+internal fun ShareNodeDialog(
     node: MeshPeerNode,
     discoveredThings: List<MeshServiceThing>,
     initialTarget: String? = null,
+    isSubmitting: Boolean = false,
+    error: MeshModalError? = null,
     onDismiss: () -> Unit,
     onConfirm: (targets: List<String>, title: String, ownerKey: String) -> Unit,
 ) {
@@ -228,14 +261,15 @@ fun ShareNodeDialog(
             ?: if (node.isExitEligible()) "${node.name}:*" else "${node.name}:80"
     var targetInput by remember(node.id, initialTarget) { mutableStateOf(defaultTarget) }
     var ownerKey by remember { mutableStateOf("") }
+    val shareTitle = stringResource(R.string.mesh_dialog_share_title_prefix, node.name)
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("创建 24 小时临时分享") },
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        title = { Text(stringResource(R.string.mesh_dialog_share_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md)) {
                 Text(
-                    text = "仅开放指定端口或出口给访客，24 小时后自动失效。",
+                    text = stringResource(R.string.mesh_dialog_share_desc),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -243,42 +277,46 @@ fun ShareNodeDialog(
                     node = node,
                     discoveredThings = discoveredThings,
                     currentTarget = targetInput,
+                    enabled = !isSubmitting,
                     onPick = { targetInput = it },
                 )
                 OutlinedTextField(
                     value = targetInput,
                     onValueChange = { targetInput = it },
-                    label = { Text("分享目标（设备:端口 或 设备:*）") },
+                    enabled = !isSubmitting,
+                    label = { Text(stringResource(R.string.mesh_dialog_share_target_label)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = ownerKey,
                     onValueChange = { ownerKey = it },
-                    label = { Text("网络根密钥（可选）") },
+                    enabled = !isSubmitting,
+                    label = { Text(stringResource(R.string.mesh_dialog_owner_key_optional_label)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                MeshInlineErrorNotice(error = error)
             }
         },
         confirmButton = {
             TextButton(
-                enabled = targetInput.isNotBlank(),
+                enabled = !isSubmitting && targetInput.isNotBlank(),
                 onClick = {
                     val targets =
                         targetInput
                             .split(',', ' ')
                             .map { it.trim() }
                             .filter { it.isNotEmpty() }
-                    onConfirm(targets, "临时分享：${node.name}", ownerKey.trim())
+                    onConfirm(targets, shareTitle, ownerKey.trim())
                 },
             ) {
-                Text("生成分享码")
+                Text(stringResource(R.string.mesh_dialog_share_confirm))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
+            TextButton(enabled = !isSubmitting, onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
             }
         },
     )
@@ -289,22 +327,28 @@ private fun ShareTargetPresetRow(
     node: MeshPeerNode,
     discoveredThings: List<MeshServiceThing>,
     currentTarget: String,
+    enabled: Boolean,
     onPick: (String) -> Unit,
 ) {
+    val asExitLabel = stringResource(R.string.mesh_dialog_share_as_exit)
     val presets =
         buildList {
             discoveredThings.take(2).forEach { thing ->
-                val label = thing.title.ifBlank { thing.program }.ifBlank { "端口 ${thing.port}" }
+                val label =
+                    thing.title
+                        .ifBlank { thing.program }
+                        .ifBlank { stringResource(R.string.mesh_detail_port_fallback, thing.port) }
                 add("$label (${thing.port})" to "${node.name}:${thing.port}")
             }
             if (node.isExitEligible()) {
-                add("作为出口" to "${node.name}:*")
+                add(asExitLabel to "${node.name}:*")
             }
         }
     if (presets.isEmpty()) return
     Row(horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
         presets.forEach { (label, value) ->
             FilterChip(
+                enabled = enabled,
                 selected = currentTarget == value,
                 onClick = { onPick(value) },
                 label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -314,8 +358,10 @@ private fun ShareTargetPresetRow(
 }
 
 @Composable
-fun EditMeshNodeDialog(
+internal fun EditMeshNodeDialog(
     node: MeshPeerNode,
+    isSubmitting: Boolean = false,
+    error: MeshModalError? = null,
     onDismiss: () -> Unit,
     onSave: (name: String, role: String, behind: List<String>, ownerKey: String) -> Unit,
 ) {
@@ -323,55 +369,49 @@ fun EditMeshNodeDialog(
     var rolePreset by remember(node.id) { mutableStateOf(inferRolePreset(node)) }
     var behindInput by remember(node.id) { mutableStateOf(node.behind.joinToString(", ")) }
     var ownerKey by remember { mutableStateOf("") }
+    val nameValid = MeshNodeNameValidator.isValid(nameInput.trim())
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("编辑设备：${node.name}") },
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        title = { Text(stringResource(R.string.mesh_dialog_edit_title, node.name)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md)) {
-                OutlinedTextField(
+                MeshNodeNameField(
                     value = nameInput,
                     onValueChange = { nameInput = it },
-                    label = { Text("设备名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    label = stringResource(R.string.mesh_dialog_edit_name_label),
+                    allowBlank = false,
+                    enabled = !isSubmitting,
+                    serverSuggestion = error?.suggestion,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
-                    FilterChip(
-                        selected = rolePreset == "",
-                        onClick = { rolePreset = "" },
-                        label = { Text("保持角色") },
-                    )
-                    FilterChip(
-                        selected = rolePreset == "own",
-                        onClick = { rolePreset = "own" },
-                        label = { Text("常用设备") },
-                    )
-                    FilterChip(
-                        selected = rolePreset == "server",
-                        onClick = { rolePreset = "server" },
-                        label = { Text("服务器") },
-                    )
-                }
+                EditRoleChipsRow(
+                    selectedRole = rolePreset,
+                    enabled = !isSubmitting,
+                    onSelectRole = { rolePreset = it },
+                )
                 OutlinedTextField(
                     value = behindInput,
                     onValueChange = { behindInput = it },
-                    label = { Text("后方子网（CIDR，逗号分隔）") },
-                    placeholder = { Text("例如 192.168.1.0/24") },
+                    enabled = !isSubmitting,
+                    label = { Text(stringResource(R.string.mesh_dialog_edit_behind_label)) },
+                    placeholder = { Text(stringResource(R.string.mesh_dialog_edit_behind_placeholder)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = ownerKey,
                     onValueChange = { ownerKey = it },
-                    label = { Text("网络根密钥（可选）") },
+                    enabled = !isSubmitting,
+                    label = { Text(stringResource(R.string.mesh_dialog_owner_key_optional_label)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                MeshInlineErrorNotice(error = error)
             }
         },
         confirmButton = {
             TextButton(
+                enabled = !isSubmitting && nameValid,
                 onClick = {
                     val cidrs =
                         behindInput
@@ -381,12 +421,86 @@ fun EditMeshNodeDialog(
                     onSave(nameInput.trim(), rolePreset, cidrs, ownerKey.trim())
                 },
             ) {
-                Text("保存")
+                Text(stringResource(R.string.action_save))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
+            TextButton(enabled = !isSubmitting, onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun EditRoleChipsRow(
+    selectedRole: String,
+    enabled: Boolean,
+    onSelectRole: (String) -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
+        FilterChip(
+            enabled = enabled,
+            selected = selectedRole == "",
+            onClick = { onSelectRole("") },
+            label = { Text(stringResource(R.string.mesh_dialog_role_keep)) },
+        )
+        FilterChip(
+            enabled = enabled,
+            selected = selectedRole == "own",
+            onClick = { onSelectRole("own") },
+            label = { Text(stringResource(R.string.mesh_dialog_role_own)) },
+        )
+        FilterChip(
+            enabled = enabled,
+            selected = selectedRole == "server",
+            onClick = { onSelectRole("server") },
+            label = { Text(stringResource(R.string.mesh_dialog_role_server_short)) },
+        )
+    }
+}
+
+@Composable
+internal fun RevokeMeshNodeDialog(
+    targetLabel: String,
+    isSubmitting: Boolean = false,
+    error: MeshModalError? = null,
+    onDismiss: () -> Unit,
+    onConfirm: (ownerKey: String) -> Unit,
+) {
+    var ownerKey by remember(targetLabel) { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        title = { Text(stringResource(R.string.mesh_revoke_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md)) {
+                Text(
+                    text = stringResource(R.string.mesh_revoke_msg, targetLabel),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                OutlinedTextField(
+                    value = ownerKey,
+                    onValueChange = { ownerKey = it },
+                    enabled = !isSubmitting,
+                    label = { Text(stringResource(R.string.mesh_dialog_owner_key_admin_label)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                MeshInlineErrorNotice(error = error)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !isSubmitting,
+                onClick = { onConfirm(ownerKey.trim()) },
+            ) {
+                Text(stringResource(R.string.mesh_action_revoke), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !isSubmitting, onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
             }
         },
     )
@@ -401,11 +515,11 @@ fun OwnerKeyRevealDialog(
     val context = LocalContext.current
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("请立即备份网络根密钥") },
+        title = { Text(stringResource(R.string.mesh_dialog_owner_key_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md)) {
                 Text(
-                    text = "此根密钥仅显示一次且不会保存在本机。请离线妥善保管，丢失后将无法恢复网络管理权限。",
+                    text = stringResource(R.string.mesh_dialog_owner_key_warning),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -429,12 +543,12 @@ fun OwnerKeyRevealDialog(
                     onCopied()
                 },
             ) {
-                Text("复制根密钥")
+                Text(stringResource(R.string.mesh_dialog_copy_owner_key))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("我已备份")
+                Text(stringResource(R.string.mesh_dialog_owner_key_backed_up))
             }
         },
     )
@@ -481,7 +595,10 @@ fun MeshCodeQrDialog(
                                 .padding(TsubasaXSpacing.Sm),
                     )
                 } else {
-                    Text("正在生成二维码...", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        stringResource(R.string.mesh_dialog_generating_qr),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
                 Text(
                     text = display.subtitle,
@@ -504,12 +621,12 @@ fun MeshCodeQrDialog(
                     onCopied()
                 },
             ) {
-                Text("复制分享码")
+                Text(stringResource(R.string.mesh_dialog_copy_share_code))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("关闭")
+                Text(stringResource(R.string.action_close))
             }
         },
     )
@@ -524,21 +641,12 @@ internal fun copyTextToClipboard(
     clipboard?.setPrimaryClip(ClipData.newPlainText(label, text))
 }
 
-internal fun defaultAndroidMeshName(): String {
-    val raw =
-        Build.MODEL
-            ?.trim()
-            .orEmpty()
-            .lowercase(Locale.ROOT)
-    val sanitized =
-        raw
-            .map { ch -> if (ch in 'a'..'z' || ch in '0'..'9') ch else '-' }
-            .joinToString("")
-            .trim('-')
-            .replace(Regex("-+"), "-")
-            .take(24)
-    return sanitized.ifEmpty { "android" }
-}
+internal fun defaultAndroidMeshName(model: String? = Build.MODEL): String =
+    MeshNodeNameValidator.normalize(
+        raw = model.orEmpty(),
+        fallback = MeshNodeNameValidator.DEFAULT_ANDROID_FALLBACK,
+        maxLength = MeshNodeNameValidator.DEFAULT_ANDROID_MAX_LENGTH,
+    )
 
 private fun inferRolePreset(node: MeshPeerNode): String =
     when {
@@ -557,11 +665,11 @@ fun AddMeshExitDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("添加出口 ${exitNode.internalFqdn()}") },
+        title = { Text(stringResource(R.string.mesh_dialog_add_exit_title, exitNode.internalFqdn())) },
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "选择出口路径",
+                    text = stringResource(R.string.mesh_dialog_add_exit_path_label),
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(bottom = TsubasaXSpacing.Xs),
@@ -571,8 +679,10 @@ fun AddMeshExitDialog(
                     leadingContent = {
                         RadioButton(selected = selectedVia == null, onClick = { selectedVia = null })
                     },
-                    headlineContent = { Text("直连（默认）") },
-                    supportingContent = { Text("直连 -> ${exitNode.internalFqdn()}") },
+                    headlineContent = { Text(stringResource(R.string.mesh_dialog_add_exit_direct)) },
+                    supportingContent = {
+                        Text(stringResource(R.string.mesh_exit_direct_route, exitNode.name))
+                    },
                 )
                 relayPeers.forEach { peer ->
                     val chosen = selectedVia == peer.name
@@ -581,20 +691,22 @@ fun AddMeshExitDialog(
                         leadingContent = {
                             RadioButton(selected = chosen, onClick = { selectedVia = peer.name })
                         },
-                        headlineContent = { Text("经 ${peer.name} 中转") },
-                        supportingContent = { Text("经 ${peer.name} 中转 -> ${exitNode.internalFqdn()}") },
+                        headlineContent = { Text(stringResource(R.string.mesh_dialog_add_exit_via, peer.name)) },
+                        supportingContent = {
+                            Text(stringResource(R.string.mesh_exit_via_route, peer.name, exitNode.name))
+                        },
                     )
                 }
             }
         },
         confirmButton = {
             TextButton(onClick = { onConfirm(selectedVia) }) {
-                Text("添加出口")
+                Text(stringResource(R.string.mesh_dialog_add_exit_confirm))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消")
+                Text(stringResource(R.string.action_cancel))
             }
         },
     )

@@ -170,9 +170,10 @@ fn extract_tun_route_exclude_address(inbounds: &[Value]) -> Option<Vec<String>> 
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn default_macos_tun_exclude_addresses(ipv6: bool) -> Vec<String> {
+fn default_macos_tun_exclude_addresses(ipv6: bool, has_mesh: bool) -> Vec<String> {
     let mut list: Vec<String> = DEFAULT_MACOS_TUN_EXCLUDE_IPV4
         .iter()
+        .filter(|entry| !(has_mesh && **entry == "10.0.0.0/8"))
         .map(|entry| (*entry).to_string())
         .collect();
     if ipv6 {
@@ -183,6 +184,19 @@ fn default_macos_tun_exclude_addresses(ipv6: bool) -> Vec<String> {
         );
     }
     list
+}
+
+fn has_tsubasa_mesh_endpoint(root: &Map<String, Value>) -> bool {
+    root.get("endpoints")
+        .and_then(Value::as_array)
+        .is_some_and(|endpoints| {
+            endpoints.iter().any(|item| {
+                item.as_object()
+                    .and_then(|obj| obj.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("tsubasa-mesh")
+            })
+        })
 }
 
 fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, HelperError> {
@@ -211,6 +225,7 @@ fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, HelperError
 }
 
 fn patch_inbounds(root: &mut Map<String, Value>, params: &RenderParams) {
+    let has_mesh = has_tsubasa_mesh_endpoint(root);
     let existing_inbounds = root
         .get("inbounds")
         .and_then(Value::as_array)
@@ -270,13 +285,21 @@ fn patch_inbounds(root: &mut Map<String, Value>, params: &RenderParams) {
         tun_obj.insert("dns_mode".to_string(), Value::String("hijack".to_string()));
 
         if let Some(excludes) = base_tun_excludes {
-            if !excludes.is_empty() {
-                tun_obj.insert("route_exclude_address".to_string(), json!(excludes));
+            let effective: Vec<String> = if has_mesh {
+                excludes
+                    .into_iter()
+                    .filter(|entry| entry != "10.0.0.0/8")
+                    .collect()
+            } else {
+                excludes
+            };
+            if !effective.is_empty() {
+                tun_obj.insert("route_exclude_address".to_string(), json!(effective));
             }
         } else {
             #[cfg(target_os = "macos")]
             {
-                let defaults = default_macos_tun_exclude_addresses(*ipv6);
+                let defaults = default_macos_tun_exclude_addresses(*ipv6, has_mesh);
                 tun_obj.insert("route_exclude_address".to_string(), json!(defaults));
             }
         }
@@ -452,7 +475,131 @@ mod tests {
             doc["inbounds"][1]["route_exclude_address"],
             json!(["10.0.0.0/8", "100.64.0.0/10"])
         );
-        assert!(default_macos_tun_exclude_addresses(false).contains(&"100.64.0.0/10".to_string()));
-        assert!(default_macos_tun_exclude_addresses(true).contains(&"fe80::/10".to_string()));
+        assert!(
+            default_macos_tun_exclude_addresses(false, false).contains(&"10.0.0.0/8".to_string())
+        );
+        assert!(
+            default_macos_tun_exclude_addresses(false, false)
+                .contains(&"100.64.0.0/10".to_string())
+        );
+        assert!(
+            default_macos_tun_exclude_addresses(true, false).contains(&"fe80::/10".to_string())
+        );
+        assert!(
+            !default_macos_tun_exclude_addresses(false, true).contains(&"10.0.0.0/8".to_string())
+        );
+        assert!(
+            default_macos_tun_exclude_addresses(false, true).contains(&"100.64.0.0/10".to_string())
+        );
+    }
+
+    #[test]
+    fn render_runtime_config_removes_10_8_tun_exclude_when_mesh_endpoint_present() {
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("failed to create temp dir");
+        };
+        let base_path = dir.path().join("base-mesh.json");
+        let base_json = json!({
+            "endpoints": [
+                {"type": "tsubasa-mesh", "tag": "mesh", "transport": "udp"}
+            ],
+            "inbounds": [
+                {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890},
+                {
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "route_exclude_address": ["10.0.0.0/8", "100.64.0.0/10", "192.168.0.0/16"]
+                }
+            ],
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        });
+        assert!(fs::write(&base_path, base_json.to_string()).is_ok());
+
+        let params = RenderParams {
+            base_config_path: base_path,
+            output_path: dir.path().join("runtime").join("mesh-core-config.json"),
+            max_config_bytes: DEFAULT_MAX_CONFIG_BYTES,
+            inbound_mode: InboundMode::Tun {
+                interface_name: "utun9".to_string(),
+                mtu: 1500,
+                strict_route: true,
+                ipv6: false,
+            },
+            normalized_tun_name: Some("utun9".to_string()),
+            outbound_mode: OutboundMode::Rule,
+            resolved_mixed_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7890),
+            control_api_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090),
+            control_api_token: Secret::new("abcdef".to_string()),
+        };
+
+        let Ok(rendered) = render_runtime_config(&params) else {
+            panic!("render_runtime_config failed");
+        };
+        let Ok(bytes) = fs::read(&rendered.rendered_path) else {
+            panic!("failed to read rendered config");
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            panic!("rendered config is not valid JSON");
+        };
+
+        assert_eq!(
+            doc["inbounds"][1]["route_exclude_address"],
+            json!(["100.64.0.0/10", "192.168.0.0/16"])
+        );
+    }
+
+    #[test]
+    fn render_runtime_config_keeps_ssot_mesh_excludes_without_reinjecting_10_8() {
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("failed to create temp dir");
+        };
+        let base_path = dir.path().join("base-mesh-ssot.json");
+        let base_json = json!({
+            "endpoints": [
+                {"type": "tsubasa-mesh", "tag": "mesh", "transport": "udp"}
+            ],
+            "inbounds": [
+                {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890},
+                {
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "route_exclude_address": ["100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16"]
+                }
+            ],
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        });
+        assert!(fs::write(&base_path, base_json.to_string()).is_ok());
+
+        let params = RenderParams {
+            base_config_path: base_path,
+            output_path: dir.path().join("runtime").join("mesh-ssot-config.json"),
+            max_config_bytes: DEFAULT_MAX_CONFIG_BYTES,
+            inbound_mode: InboundMode::Tun {
+                interface_name: "utun9".to_string(),
+                mtu: 1500,
+                strict_route: true,
+                ipv6: false,
+            },
+            normalized_tun_name: Some("utun9".to_string()),
+            outbound_mode: OutboundMode::Rule,
+            resolved_mixed_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7890),
+            control_api_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090),
+            control_api_token: Secret::new("abcdef".to_string()),
+        };
+
+        let Ok(rendered) = render_runtime_config(&params) else {
+            panic!("render_runtime_config failed");
+        };
+        let Ok(bytes) = fs::read(&rendered.rendered_path) else {
+            panic!("failed to read rendered config");
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            panic!("rendered config is not valid JSON");
+        };
+
+        assert_eq!(
+            doc["inbounds"][1]["route_exclude_address"],
+            json!(["100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16"])
+        );
     }
 }

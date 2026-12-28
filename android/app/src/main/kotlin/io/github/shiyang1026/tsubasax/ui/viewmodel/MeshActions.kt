@@ -8,16 +8,23 @@ import io.github.shiyang1026.tsubasax.model.MeshCreateRequest
 import io.github.shiyang1026.tsubasax.model.MeshInviteRequest
 import io.github.shiyang1026.tsubasax.model.MeshJoinRequest
 import io.github.shiyang1026.tsubasax.model.MeshLeaveRequest
+import io.github.shiyang1026.tsubasax.model.MeshNodeNameValidator
 import io.github.shiyang1026.tsubasax.model.MeshRevokeRequest
 import io.github.shiyang1026.tsubasax.model.MeshShareRequest
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
+import io.github.shiyang1026.tsubasax.vpn.MeshApiErrorCode
+import io.github.shiyang1026.tsubasax.vpn.MeshApiException
+import io.github.shiyang1026.tsubasax.vpn.MeshErrorParser
+import io.github.shiyang1026.tsubasax.vpn.VpnLifecycleState
 import io.github.shiyang1026.tsubasax.vpn.VpnRuntimeBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 
 object MeshConfigHelper {
@@ -85,6 +92,8 @@ class MeshActions(
     private val vpnBridge: VpnRuntimeBridge,
     private val host: ViewModelActionHost,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val reloadReadyTimeoutMs: Long = DEFAULT_MESH_RELOAD_TIMEOUT_MS,
+    private val reloadPollIntervalMs: Long = DEFAULT_MESH_RELOAD_POLL_MS,
 ) {
     val remote: MeshRemoteActions =
         MeshRemoteActions(
@@ -125,10 +134,15 @@ class MeshActions(
 
     fun setMeshEnabled(enabled: Boolean) {
         scope.launch {
-            host.mutateConfig(reloadIfConnected = true) { cfg ->
+            val current = host.currentState()
+            val turningOffMeshOnly = !enabled && current.config.allActiveNodes().isEmpty()
+            host.mutateConfig(reloadIfConnected = !turningOffMeshOnly) { cfg ->
                 cfg.copy(mesh = cfg.mesh.copy(enabled = enabled))
             }
             if (!enabled) {
+                if (turningOffMeshOnly && current.runtimeStatus.isConnected) {
+                    vpnBridge.tunnel.stopVpn()
+                }
                 host.updateState { it.copy(meshStatus = null, meshError = null) }
             }
             host.showMessage(if (enabled) "已开启组网功能" else "已关闭组网功能")
@@ -147,18 +161,29 @@ class MeshActions(
     fun createNetwork(
         deviceName: String,
         can: String = "",
+        onResult: ((Result<Unit>) -> Unit)? = null,
     ) {
         val cleanName = deviceName.trim()
-        runMeshMutation("创建网络失败") {
-            ensureMeshConfigReady()
+        runMeshMutation("创建网络失败", onResult) {
+            if (cleanName.isNotEmpty()) {
+                requireValidNodeName(cleanName)
+            }
+            val autoEnabled = ensureMeshConfigReady()
             val resp =
-                vpnBridge.mesh
-                    .createNetwork(
-                        MeshCreateRequest(
-                            name = cleanName.ifEmpty { null },
-                            can = can.trim().ifEmpty { null },
-                        ),
-                    ).getOrThrow()
+                try {
+                    vpnBridge.mesh
+                        .createNetwork(
+                            MeshCreateRequest(
+                                name = cleanName.ifEmpty { null },
+                                can = can.trim().ifEmpty { null },
+                            ),
+                        ).getOrThrow()
+                } catch (ex: Exception) {
+                    if (autoEnabled) {
+                        rollbackAutoEnabledMesh()
+                    }
+                    throw ex
+                }
             host.updateState { it.copy(pendingOwnerKeyReveal = resp) }
             Timber.tag(LOG_TAG).i(
                 "event=mesh_network_created node=%s network=%s",
@@ -173,22 +198,40 @@ class MeshActions(
     fun joinNetwork(
         line: String,
         deviceName: String = "",
+        onResult: ((Result<Unit>) -> Unit)? = null,
     ) {
         val cleanLine = line.trim()
         if (cleanLine.isEmpty()) {
-            host.showMessage("请输入邀请码或分享码")
+            val err =
+                MeshApiException(
+                    code = MeshApiErrorCode.INVALID_JOIN_LINE,
+                    userMessage = "请输入邀请码或分享码",
+                )
+            host.showMessage(err.message.orEmpty())
+            onResult?.invoke(Result.failure(err))
             return
         }
-        runMeshMutation("加入网络失败") {
-            ensureMeshConfigReady()
+        val cleanName = deviceName.trim()
+        runMeshMutation("加入网络失败", onResult) {
+            if (cleanName.isNotEmpty()) {
+                requireValidNodeName(cleanName)
+            }
+            val autoEnabled = ensureMeshConfigReady()
             val resp =
-                vpnBridge.mesh
-                    .join(
-                        MeshJoinRequest(
-                            line = cleanLine,
-                            name = deviceName.trim().ifEmpty { null },
-                        ),
-                    ).getOrThrow()
+                try {
+                    vpnBridge.mesh
+                        .join(
+                            MeshJoinRequest(
+                                line = cleanLine,
+                                name = cleanName.ifEmpty { null },
+                            ),
+                        ).getOrThrow()
+                } catch (ex: Exception) {
+                    if (autoEnabled) {
+                        rollbackAutoEnabledMesh()
+                    }
+                    throw ex
+                }
             val label = if (resp.kind == "share") "已接收临时分享" else "已加入设备网络"
             Timber.tag(LOG_TAG).i(
                 "event=mesh_network_joined kind=%s network_id=%s node=%s",
@@ -204,8 +247,9 @@ class MeshActions(
     fun inviteDevice(
         role: String,
         ownerKey: String = "",
+        onResult: ((Result<Unit>) -> Unit)? = null,
     ) {
-        runMeshMutation("生成邀请码失败") {
+        runMeshMutation("生成邀请码失败", onResult) {
             val resp =
                 vpnBridge.mesh
                     .invite(
@@ -233,13 +277,20 @@ class MeshActions(
         targets: List<String>,
         title: String,
         ownerKey: String = "",
+        onResult: ((Result<Unit>) -> Unit)? = null,
     ) {
         val cleaned = targets.map { it.trim() }.filter { it.isNotEmpty() }
         if (cleaned.isEmpty()) {
-            host.showMessage("请选择至少一个分享目标")
+            val err =
+                MeshApiException(
+                    code = MeshApiErrorCode.INVALID_REQUEST,
+                    userMessage = "请选择至少一个分享目标",
+                )
+            host.showMessage(err.message.orEmpty())
+            onResult?.invoke(Result.failure(err))
             return
         }
-        runMeshMutation("生成临时分享失败") {
+        runMeshMutation("生成临时分享失败", onResult) {
             val resp =
                 vpnBridge.mesh
                     .share(
@@ -269,15 +320,20 @@ class MeshActions(
         can: String,
         behindCidrs: List<String>? = null,
         ownerKey: String = "",
+        onResult: ((Result<Unit>) -> Unit)? = null,
     ) {
         val cleanWho = who.trim()
         if (cleanWho.isEmpty()) return
-        runMeshMutation("更新设备配置失败") {
+        val cleanName = name.trim()
+        runMeshMutation("更新设备配置失败", onResult) {
+            if (cleanName.isNotEmpty()) {
+                requireValidNodeName(cleanName)
+            }
             vpnBridge.mesh
                 .changeNode(
                     MeshChangeRequest(
                         who = cleanWho,
-                        name = name.trim().ifEmpty { null },
+                        name = cleanName.ifEmpty { null },
                         can = can.trim().ifEmpty { null },
                         behind = behindCidrs,
                         ownerKey = ownerKey.trim().ifEmpty { null },
@@ -296,10 +352,11 @@ class MeshActions(
     fun revokeTarget(
         who: String,
         ownerKey: String = "",
+        onResult: ((Result<Unit>) -> Unit)? = null,
     ) {
         val cleanWho = who.trim()
         if (cleanWho.isEmpty()) return
-        runMeshMutation("吊销失败") {
+        runMeshMutation("吊销失败", onResult) {
             vpnBridge.mesh
                 .revoke(
                     MeshRevokeRequest(
@@ -313,9 +370,12 @@ class MeshActions(
         }
     }
 
-    fun leaveNetwork(networkId: String = TsubasaConstants.MESH_PRIMARY_NETWORK_ID) {
+    fun leaveNetwork(
+        networkId: String = TsubasaConstants.MESH_PRIMARY_NETWORK_ID,
+        onResult: ((Result<Unit>) -> Unit)? = null,
+    ) {
         val targetId = networkId.trim().ifEmpty { TsubasaConstants.MESH_PRIMARY_NETWORK_ID }
-        runMeshMutation("退出网络失败") {
+        runMeshMutation("退出网络失败", onResult) {
             vpnBridge.mesh.leave(MeshLeaveRequest(id = targetId)).getOrThrow()
             val label =
                 if (targetId == TsubasaConstants.MESH_PRIMARY_NETWORK_ID) {
@@ -424,42 +484,120 @@ class MeshActions(
         host.updateState { it.copy(pendingShareCode = null) }
     }
 
-    private suspend fun ensureMeshConfigReady() {
-        val current = host.currentState()
-        if (!current.config.mesh.enabled) {
-            host.mutateConfig(reloadIfConnected = true) { cfg ->
-                cfg.copy(mesh = cfg.mesh.copy(enabled = true))
-            }
-            if (current.runtimeStatus.isConnected) {
-                error("已开启组网并正在重载隧道，请稍后重试")
-            }
+    private fun requireValidNodeName(name: String) {
+        val validation = MeshNodeNameValidator.validate(name)
+        if (!validation.isValid) {
+            throw MeshApiException(
+                code = MeshApiErrorCode.INVALID_NODE_NAME,
+                detail = "invalid mesh node name \"$name\"",
+                suggestion = validation.suggestion,
+                userMessage =
+                    MeshErrorParser.defaultMessageFor(
+                        code = MeshApiErrorCode.INVALID_NODE_NAME,
+                        detail = name,
+                        suggestion = validation.suggestion,
+                    ),
+            )
         }
-        check(current.runtimeStatus.isConnected) { "已启用组网配置，请先建立连接后再继续操作" }
+    }
+
+    private suspend fun ensureMeshConfigReady(): Boolean {
+        val current = host.currentState()
+        if (!current.runtimeStatus.isConnected) {
+            throw MeshApiException(
+                code = MeshApiErrorCode.SERVICE_NOT_RUNNING,
+                userMessage =
+                    MeshErrorParser.defaultMessageFor(MeshApiErrorCode.SERVICE_NOT_RUNNING, "", null),
+            )
+        }
+        if (current.config.mesh.enabled) {
+            return false
+        }
+        val alreadyConfigured =
+            vpnBridge.mesh
+                .fetchStatus()
+                .getOrNull()
+                ?.configured == true
+        host.mutateConfig(reloadIfConnected = !alreadyConfigured) { cfg ->
+            cfg.copy(mesh = cfg.mesh.copy(enabled = true))
+        }
+        if (alreadyConfigured) {
+            return true
+        }
+        val ready = waitForMeshConfigured()
+        if (!ready) {
+            rollbackAutoEnabledMesh()
+            throw MeshApiException(
+                code = MeshApiErrorCode.MESH_NOT_CONFIGURED,
+                userMessage = "启用组网并重载隧道超时或失败，已自动回滚配置，请确认隧道状态后重试",
+            )
+        }
+        return true
+    }
+
+    private suspend fun waitForMeshConfigured(): Boolean =
+        withTimeoutOrNull(reloadReadyTimeoutMs) {
+            var sawReloading = false
+            while (true) {
+                val rt = vpnBridge.tunnel.runtimeStatus.value
+                val currentUi = host.currentState().runtimeStatus
+                val effective = if (rt.state != VpnLifecycleState.DISCONNECTED) rt else currentUi
+                if (effective.state == VpnLifecycleState.CONNECTING) {
+                    sawReloading = true
+                } else if (effective.state == VpnLifecycleState.DISCONNECTED && sawReloading) {
+                    return@withTimeoutOrNull false
+                } else if (effective.isConnected) {
+                    val status = vpnBridge.mesh.fetchStatus().getOrNull()
+                    if (status?.configured == true) {
+                        return@withTimeoutOrNull true
+                    }
+                }
+                delay(reloadPollIntervalMs)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            false
+        } == true
+
+    private suspend fun rollbackAutoEnabledMesh() {
+        try {
+            host.mutateConfig(reloadIfConnected = false) { cfg ->
+                cfg.copy(mesh = cfg.mesh.copy(enabled = false))
+            }
+        } catch (ex: Exception) {
+            Timber.tag(LOG_TAG).w("event=mesh_enable_rollback_failed err=%s", ex.message)
+        }
     }
 
     private fun runMeshMutation(
         errorPrefix: String,
+        onResult: ((Result<Unit>) -> Unit)? = null,
         block: suspend () -> Unit,
     ) {
         if (host.currentState().isMeshMutating) return
         host.updateState { it.copy(isMeshMutating = true, meshError = null) }
         scope.launch {
+            var outcome: Result<Unit> = Result.success(Unit)
             try {
                 withContext(ioDispatcher) { block() }
             } catch (ex: CancellationException) {
                 throw ex
             } catch (ex: Exception) {
-                val safe = TsubasaXLogging.redactUri(ex.message ?: "操作失败")
+                val mapped = MeshErrorParser.parseException(ex)
+                val safe = TsubasaXLogging.redactUri(mapped.message ?: "操作失败")
                 Timber.tag(LOG_TAG).w("%s: %s", errorPrefix, safe)
                 host.updateState { it.copy(meshError = safe) }
                 host.showMessage("$errorPrefix: $safe")
+                outcome = Result.failure(mapped)
             } finally {
                 host.updateState { it.copy(isMeshMutating = false) }
             }
+            onResult?.invoke(outcome)
         }
     }
 
     companion object {
         private const val LOG_TAG = "MeshActions"
+        private const val DEFAULT_MESH_RELOAD_TIMEOUT_MS = 12_000L
+        private const val DEFAULT_MESH_RELOAD_POLL_MS = 250L
     }
 }

@@ -67,7 +67,8 @@ extension AppState {
             excludeCellularServices: net.excludeCellularServices,
             serverHosts: rendered.serverHosts,
             tunIPv4: net.tunIPv4Address,
-            tunIPv6: net.tunIPv6Address
+            tunIPv6: net.tunIPv6Address,
+            meshEnabled: config.settings.mesh.enabled
         )
 
         guard let profileData = rendered.json.data(using: .utf8) else {

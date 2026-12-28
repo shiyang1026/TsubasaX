@@ -53,12 +53,18 @@ extension AppState {
     }
 
     func ensureMeshTunnelReady() async throws -> MeshControlClient {
+        if !isTunnelActive, tunnelClient.currentStatus == .connected {
+            handleNEStatusChange(.connected)
+        }
         // iOS enforces strict Consumer mode to stay within the 50 MiB PacketTunnel Jetsam budget.
         config.settings.mesh.exposeLocalPorts = false
-        if !config.settings.mesh.enabled {
+        let didAutoEnable = !config.settings.mesh.enabled
+        let wasActive = isTunnelActive
+
+        if didAutoEnable {
             config.settings.mesh.enabled = true
-            saveConfig(requiresReconnect: true)
-            if isTunnelActive {
+            saveConfig(requiresReconnect: wasActive)
+            if wasActive {
                 await reconnectToApplyChanges()
             } else {
                 await connect()
@@ -66,10 +72,61 @@ extension AppState {
         } else if !isTunnelActive {
             await connect()
         }
-        guard isTunnelActive else {
-            throw MeshControlClientError.transport("请先完成 VPN 隧道启动后再操作设备组网")
+
+        if vpnPermissionDenied {
+            rollbackAutoEnabledMesh(didAutoEnable)
+            throw TunnelManagerError.permissionDenied
         }
-        return makeMeshControlClient()
+
+        if !isTunnelActive || tunnelClient.currentStatus != .connected {
+            let result = await tunnelClient.waitUntilConnected(timeoutSeconds: 15.0)
+            switch result {
+            case .connected:
+                handleNEStatusChange(.connected)
+            case .failed:
+                rollbackAutoEnabledMesh(didAutoEnable)
+                let detail = lastErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                throw MeshControlClientError.transport(
+                    detail.isEmpty ? "VPN 隧道未能完成启动，请检查网络或日志后重试" : detail
+                )
+            case .timedOut:
+                rollbackAutoEnabledMesh(didAutoEnable)
+                throw MeshControlClientError.transport("等待 VPN 隧道启动超时，请确认系统 VPN 状态后重试")
+            }
+        }
+
+        let client = makeMeshControlClient()
+        do {
+            try await probeMeshControlReady(client)
+            return client
+        } catch {
+            rollbackAutoEnabledMesh(didAutoEnable)
+            throw error
+        }
+    }
+
+    private func rollbackAutoEnabledMesh(_ didAutoEnable: Bool) {
+        guard didAutoEnable else { return }
+        config.settings.mesh.enabled = false
+        saveConfig()
+    }
+
+    private func probeMeshControlReady(_ client: MeshControlClient) async throws {
+        var lastError: (any Error)?
+        for attempt in 0..<4 {
+            do {
+                _ = try await client.fetchStatus()
+                return
+            } catch {
+                lastError = error
+                if attempt < 3 {
+                    try? await Task.sleep(for: .milliseconds(300))
+                }
+            }
+        }
+        if let lastError {
+            throw lastError
+        }
     }
 
     func refreshMeshStatus(silent: Bool = false) async {

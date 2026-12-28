@@ -13,6 +13,8 @@ import io.github.shiyang1026.tsubasax.model.MeshInviteRequest
 import io.github.shiyang1026.tsubasax.model.MeshJoinRequest
 import io.github.shiyang1026.tsubasax.model.MeshJoinResponse
 import io.github.shiyang1026.tsubasax.model.MeshLeaveRequest
+import io.github.shiyang1026.tsubasax.model.MeshNetworkView
+import io.github.shiyang1026.tsubasax.model.MeshNodeNameValidator
 import io.github.shiyang1026.tsubasax.model.MeshPeerLink
 import io.github.shiyang1026.tsubasax.model.MeshPeerNode
 import io.github.shiyang1026.tsubasax.model.MeshRemoteServerFlow
@@ -23,12 +25,17 @@ import io.github.shiyang1026.tsubasax.model.MeshRemoteSwitchResult
 import io.github.shiyang1026.tsubasax.model.MeshRevokeRequest
 import io.github.shiyang1026.tsubasax.model.MeshShareRequest
 import io.github.shiyang1026.tsubasax.model.MeshStatusResponse
+import io.github.shiyang1026.tsubasax.ui.machines.SelectedMeshMachine
+import io.github.shiyang1026.tsubasax.ui.machines.defaultAndroidMeshName
 import io.github.shiyang1026.tsubasax.ui.machines.formatPeerLinkTrailing
 import io.github.shiyang1026.tsubasax.ui.machines.formatPeerSupportingLine
+import io.github.shiyang1026.tsubasax.ui.machines.resolveLiveSelectedMachine
 import io.github.shiyang1026.tsubasax.vpn.FallbackCoreSsotGateway
 import io.github.shiyang1026.tsubasax.vpn.FallbackMeshControlGateway
 import io.github.shiyang1026.tsubasax.vpn.FallbackObservabilityGateway
 import io.github.shiyang1026.tsubasax.vpn.FallbackTunnelGateway
+import io.github.shiyang1026.tsubasax.vpn.MeshApiErrorCode
+import io.github.shiyang1026.tsubasax.vpn.MeshApiException
 import io.github.shiyang1026.tsubasax.vpn.MeshControlClient
 import io.github.shiyang1026.tsubasax.vpn.MeshRemoteManageDisabledException
 import io.github.shiyang1026.tsubasax.vpn.MeshRemoteNotFoundException
@@ -46,6 +53,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MeshActionsAndClientTest {
@@ -388,6 +396,257 @@ class MeshActionsAndClientTest {
             assertEquals(2, snap.serverObservation!!.userCount)
             assertEquals(3, snap.serverObservation!!.activeFlowCount)
         }
+
+    @Test
+    fun defaultAndroidMeshNameTrimsTrailingHyphenAndFallsBackSafely() {
+        val boundary = defaultAndroidMeshName("abcdefghijklmnopqrstuvw-xyz")
+        assertEquals("abcdefghijklmnopqrstuvw", boundary)
+        assertTrue(MeshNodeNameValidator.isValid(boundary))
+        assertEquals("pixel-9-pro-xl", defaultAndroidMeshName("Pixel 9 Pro XL"))
+        assertEquals("android", defaultAndroidMeshName("中文机型名"))
+        assertEquals("android", defaultAndroidMeshName(null))
+    }
+
+    @Test
+    fun meshControlClientParsesStructuredErrorsAndHidesRawRouteStatus() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val structuredClient =
+                MeshControlClient(
+                    invokeRoute = { _, _, _ ->
+                        throw IllegalStateException(
+                            """control route POST "/tsubasax/mesh/create" failed with status 400: """ +
+                                """{"code":"invalid_node_name","message":"invalid mesh node name",""" +
+                                """"suggestion":"sia-phone"}""",
+                        )
+                    },
+                    ioDispatcher = dispatcher,
+                )
+            val invalidErr = structuredClient.createNetwork(MeshCreateRequest(name = "Sia")).exceptionOrNull()
+            assertTrue(invalidErr is MeshApiException)
+            val apiErr = invalidErr as MeshApiException
+            assertEquals(MeshApiErrorCode.INVALID_NODE_NAME, apiErr.code)
+            assertEquals("sia-phone", apiErr.suggestion)
+            assertFalse(apiErr.message.orEmpty().contains("control route"))
+            assertFalse(apiErr.message.orEmpty().contains("status 400"))
+
+            val legacyClient =
+                MeshControlClient(
+                    invokeRoute = { _, _, _ ->
+                        throw IllegalStateException(
+                            """control route POST "/tsubasax/mesh/create" failed with status 400: """ +
+                                """invalid mesh node name "Sia 's Phone"""",
+                        )
+                    },
+                    ioDispatcher = dispatcher,
+                )
+            val legacyErr =
+                legacyClient
+                    .createNetwork(
+                        MeshCreateRequest(name = "Sia"),
+                    ).exceptionOrNull() as MeshApiException
+            assertEquals(MeshApiErrorCode.INVALID_NODE_NAME, legacyErr.code)
+            assertEquals("sia-s-phone", legacyErr.suggestion)
+
+            val bindTimeoutClient =
+                MeshControlClient(
+                    invokeRoute = { _, _, _ -> throw IOException("Timed out binding TsubasaVpnService") },
+                    ioDispatcher = dispatcher,
+                )
+            val timeoutErr = bindTimeoutClient.fetchStatus().exceptionOrNull() as MeshApiException
+            assertEquals(MeshApiErrorCode.BIND_TIMEOUT, timeoutErr.code)
+        }
+
+    @Test
+    fun meshControlClientUnwrapsReflectiveGoCorePrefixesForContract2Errors() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val cases =
+                listOf(
+                    Triple(
+                        """Go core call BoxService.invokeControlRoute failed: control route POST """ +
+                            """"/tsubasax/mesh/create" failed with status 400: """ +
+                            """{"code":"invalid_node_name","message":"invalid mesh node name",""" +
+                            """"suggestion":"sia-pixel"}""",
+                        MeshApiErrorCode.INVALID_NODE_NAME,
+                        "sia-pixel",
+                    ),
+                    Triple(
+                        """Go core call BoxService.invokeControlRoute failed: control route POST """ +
+                            """"/tsubasax/mesh/change" failed with status 409: """ +
+                            """{"code":"name_conflict","message":"machine name already in use"}""",
+                        MeshApiErrorCode.NAME_CONFLICT,
+                        null,
+                    ),
+                    Triple(
+                        """VPN IPC call failed: Go core call BoxService.invokeControlRoute failed: """ +
+                            """control route POST "/tsubasax/mesh/revoke" failed with status 400: """ +
+                            """{"code":"owner_key_required","message":"owner key is required"}""",
+                        MeshApiErrorCode.OWNER_KEY_REQUIRED,
+                        null,
+                    ),
+                    Triple(
+                        """Go core call BoxService.invokeControlRoute failed: control route POST """ +
+                            """"/tsubasax/mesh/leave" failed with status 500: """ +
+                            """{"code":"io_error","message":"remove state failed"}""",
+                        MeshApiErrorCode.IO_ERROR,
+                        null,
+                    ),
+                )
+            for ((rawError, expectedCode, expectedSuggestion) in cases) {
+                val client =
+                    MeshControlClient(
+                        invokeRoute = { _, _, _ -> throw IllegalStateException(rawError) },
+                        ioDispatcher = dispatcher,
+                    )
+                val err = client.createNetwork(MeshCreateRequest(name = "pixel")).exceptionOrNull() as MeshApiException
+                assertEquals(expectedCode, err.code)
+                assertEquals(expectedSuggestion, err.suggestion)
+                assertFalse(err.message.orEmpty().contains("Go core call"))
+                assertFalse(err.message.orEmpty().contains("control route"))
+                assertFalse(err.message.orEmpty().contains("{\"code\""))
+            }
+
+            val unknownReflectedClient =
+                MeshControlClient(
+                    invokeRoute = { _, _, _ ->
+                        throw IllegalStateException(
+                            "Go core call BoxService.invokeControlRoute failed: peer unreachable",
+                        )
+                    },
+                    ioDispatcher = dispatcher,
+                )
+            val unknownErr = unknownReflectedClient.fetchStatus().exceptionOrNull() as MeshApiException
+            assertEquals(MeshApiErrorCode.UNKNOWN, unknownErr.code)
+            assertEquals("peer unreachable", unknownErr.message)
+        }
+
+    @Test
+    fun meshActionsAutoEnablesWaitsForReloadRollsBackOnTimeoutAndStopsMeshOnlyOnDisable() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val host = FakeMeshActionHost()
+            host.state = host.state.copy(config = AppConfig(mesh = MeshConfig(enabled = false)))
+            var statusChecks = 0
+            var stopCalls = 0
+            val tunnel =
+                object : FallbackTunnelGateway() {
+                    override suspend fun stopVpn(): Result<Unit> {
+                        stopCalls++
+                        return Result.success(Unit)
+                    }
+                }
+            val meshGateway =
+                object : FallbackMeshControlGateway() {
+                    override suspend fun fetchStatus(): Result<MeshStatusResponse> {
+                        statusChecks++
+                        return Result.success(MeshStatusResponse(configured = statusChecks >= 2, running = false))
+                    }
+
+                    override suspend fun createNetwork(request: MeshCreateRequest): Result<MeshCreateResponse> =
+                        Result.success(
+                            MeshCreateResponse(
+                                ownerKey = "tsubasa-owner:KEY",
+                                network = "net-1",
+                                name = request.name ?: "android",
+                                self = "self-1",
+                            ),
+                        )
+                }
+            val actions =
+                MeshActions(
+                    scope = this,
+                    vpnBridge =
+                        VpnRuntimeBridge(
+                            tunnel,
+                            FallbackObservabilityGateway(),
+                            FallbackCoreSsotGateway(),
+                            meshGateway,
+                        ),
+                    host = host,
+                    ioDispatcher = dispatcher,
+                    reloadReadyTimeoutMs = 500L,
+                    reloadPollIntervalMs = 20L,
+                )
+
+            var invalidOutcome: Result<Unit>? = null
+            actions.createNetwork(deviceName = "Sia的手机") { invalidOutcome = it }
+            advanceUntilIdle()
+            assertTrue(invalidOutcome?.isFailure == true)
+            assertEquals(
+                MeshApiErrorCode.INVALID_NODE_NAME,
+                (invalidOutcome?.exceptionOrNull() as? MeshApiException)?.code,
+            )
+            assertFalse(host.state.config.mesh.enabled)
+
+            var createOutcome: Result<Unit>? = null
+            actions.createNetwork(deviceName = "pixel-9") { createOutcome = it }
+            advanceUntilIdle()
+            assertTrue(createOutcome?.isSuccess == true)
+            assertTrue(host.state.config.mesh.enabled)
+            assertEquals("pixel-9", host.state.pendingOwnerKeyReveal?.name)
+
+            actions.setMeshEnabled(false)
+            advanceUntilIdle()
+            assertFalse(host.state.config.mesh.enabled)
+            assertEquals(1, stopCalls)
+
+            val stuckGateway =
+                object : FallbackMeshControlGateway() {
+                    override suspend fun fetchStatus(): Result<MeshStatusResponse> =
+                        Result.success(MeshStatusResponse(configured = false, running = false))
+                }
+            val stuckActions =
+                MeshActions(
+                    scope = this,
+                    vpnBridge =
+                        VpnRuntimeBridge(
+                            tunnel,
+                            FallbackObservabilityGateway(),
+                            FallbackCoreSsotGateway(),
+                            stuckGateway,
+                        ),
+                    host = host,
+                    ioDispatcher = dispatcher,
+                    reloadReadyTimeoutMs = 80L,
+                    reloadPollIntervalMs = 20L,
+                )
+            var timeoutOutcome: Result<Unit>? = null
+            stuckActions.createNetwork(deviceName = "pixel-9") { timeoutOutcome = it }
+            advanceUntilIdle()
+            assertTrue(timeoutOutcome?.isFailure == true)
+            assertEquals(
+                MeshApiErrorCode.MESH_NOT_CONFIGURED,
+                (timeoutOutcome?.exceptionOrNull() as? MeshApiException)?.code,
+            )
+            assertFalse(host.state.config.mesh.enabled)
+        }
+
+    @Test
+    fun resolveLiveSelectedMachineRefreshesNodeAndLinkFromStatus() {
+        val oldNode = MeshPeerNode(id = "n-2", name = "old-name", inside = "10.0.0.2", behind = emptyList())
+        val selected =
+            SelectedMeshMachine(
+                networkId = "primary",
+                isShare = false,
+                isSelf = false,
+                node = oldNode,
+                linkFromSelf = null,
+            )
+        val updatedNode =
+            MeshPeerNode(id = "n-2", name = "new-name", inside = "10.0.0.2", behind = listOf("192.168.1.0/24"))
+        val selfNode = MeshPeerNode(id = "n-1", name = "pixel", links = listOf(MeshPeerLink(to = "n-2", rttMs = 15.0)))
+        val status =
+            MeshStatusResponse(
+                configured = true,
+                running = true,
+                primary = MeshNetworkView(id = "primary", self = "n-1", nodes = listOf(selfNode, updatedNode)),
+            )
+        val resolved = resolveLiveSelectedMachine(selected, status)
+        assertEquals("new-name", resolved.node.name)
+        assertEquals(listOf("192.168.1.0/24"), resolved.node.behind)
+        assertEquals(15.0, resolved.linkFromSelf?.rttMs ?: 0.0, 0.01)
+    }
 
     private class FakeRemoteMeshGateway : FallbackMeshControlGateway() {
         var proxiesCalled: Boolean = false

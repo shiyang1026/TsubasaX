@@ -2854,3 +2854,230 @@ async fn mesh_remote_control_api_handles_status_switch_and_forbidden() {
     assert_eq!(srv.users_count + srv.flows_count, 5);
     let _ = server_task.await;
 }
+
+#[test]
+fn mesh_node_name_normalization_and_validation_match_contract() {
+    use tsubasax_windows_ui::model::Language;
+    use tsubasax_windows_ui::presentation::{
+        MESH_NODE_NAME_MAX_LEN, MeshNodeNameError, format_mesh_node_name_error,
+        normalize_mesh_node_name, validate_mesh_node_name,
+    };
+
+    let cases = [
+        ("Sia的 MacBook Pro", "mac", "sia-macbook-pro"),
+        ("Sia 's iPhone 17", "iphone", "sia-s-iphone-17"),
+        ("DESKTOP-7K2A9P", "windows", "desktop-7k2a9p"),
+        ("home_pc", "windows", "home-pc"),
+        ("vps.example.com", "machine", "vps"),
+        ("  --My__PC--  ", "windows", "my-pc"),
+        ("---我的电脑---", "windows", "windows"),
+        ("   ", "windows", "windows"),
+        ("", "", "machine"),
+    ];
+    for (raw, fallback, expected) in cases {
+        let got = normalize_mesh_node_name(raw, fallback);
+        assert_eq!(got, expected, "normalize({raw:?}, {fallback:?})");
+        assert_eq!(validate_mesh_node_name(&got), Ok(()));
+    }
+
+    // Truncation at 63 bytes must strip any trailing hyphen left at the boundary.
+    let boundary_raw = format!("{}-tail", "a".repeat(MESH_NODE_NAME_MAX_LEN - 1));
+    let boundary_norm = normalize_mesh_node_name(&boundary_raw, "windows");
+    assert_eq!(boundary_norm.len(), MESH_NODE_NAME_MAX_LEN - 1);
+    assert!(!boundary_norm.ends_with('-'));
+    assert_eq!(validate_mesh_node_name(&boundary_norm), Ok(()));
+
+    assert_eq!(validate_mesh_node_name("a"), Ok(()));
+    assert_eq!(validate_mesh_node_name("home-pc-01"), Ok(()));
+    assert_eq!(validate_mesh_node_name(&"x".repeat(63)), Ok(()));
+    assert_eq!(validate_mesh_node_name(""), Err(MeshNodeNameError::Empty));
+    assert_eq!(
+        validate_mesh_node_name(&"x".repeat(64)),
+        Err(MeshNodeNameError::TooLong)
+    );
+    assert_eq!(
+        validate_mesh_node_name("DESKTOP-1"),
+        Err(MeshNodeNameError::InvalidChars)
+    );
+    assert_eq!(
+        validate_mesh_node_name("home_pc"),
+        Err(MeshNodeNameError::InvalidChars)
+    );
+    assert_eq!(
+        validate_mesh_node_name("中文节点"),
+        Err(MeshNodeNameError::InvalidChars)
+    );
+    assert_eq!(
+        validate_mesh_node_name("-bad"),
+        Err(MeshNodeNameError::LeadingOrTrailingHyphen)
+    );
+    assert_eq!(
+        validate_mesh_node_name("bad-"),
+        Err(MeshNodeNameError::LeadingOrTrailingHyphen)
+    );
+
+    let err_msg = format_mesh_node_name_error(
+        "DESKTOP-7K2A9P",
+        MeshNodeNameError::InvalidChars,
+        Language::ZhCn,
+    );
+    assert!(err_msg.contains("desktop-7k2a9p"));
+}
+
+#[test]
+fn mesh_api_error_formats_contract_codes_and_strips_raw_http_json() {
+    use tsubasax_windows_ui::control_api::ControlApiError;
+    use tsubasax_windows_ui::model::Language;
+    use tsubasax_windows_ui::presentation::format_mesh_api_error;
+
+    let structured_cases = [
+        (
+            400,
+            r#"{"code":"invalid_node_name","message":"invalid mesh node name \"Bad\"","suggestion":"bad"}"#,
+            Some("bad"),
+        ),
+        (
+            409,
+            r#"{"code":"name_conflict","message":"name already taken"}"#,
+            None,
+        ),
+        (
+            409,
+            r#"{"code":"already_joined","message":"already joined"}"#,
+            None,
+        ),
+        (404, r#"{"code":"not_joined","message":"not joined"}"#, None),
+        (
+            404,
+            r#"{"code":"network_not_found","message":"network not found"}"#,
+            None,
+        ),
+        (
+            400,
+            r#"{"code":"invalid_join_line","message":"invalid mesh invitation line"}"#,
+            None,
+        ),
+        (
+            503,
+            r#"{"code":"mesh_not_configured","message":"tsubasa-mesh endpoint is not configured"}"#,
+            None,
+        ),
+        (
+            400,
+            r#"{"code":"owner_key_required","message":"owner key required"}"#,
+            None,
+        ),
+        (
+            400,
+            r#"{"code":"invalid_request","message":"invalid request"}"#,
+            None,
+        ),
+        (500, r#"{"code":"io_error","message":"disk full"}"#, None),
+    ];
+
+    for (status, body, expected_substr) in structured_cases {
+        let err = ControlApiError::Status {
+            status,
+            body: body.to_string(),
+        };
+        assert!(err.parse_structured_error().is_some());
+        for lang in [Language::ZhCn, Language::En, Language::Ja] {
+            let formatted = format_mesh_api_error(&err, lang);
+            assert_ne!(formatted, "");
+            assert!(!formatted.contains("HTTP "), "leaked status: {formatted}");
+            assert!(!formatted.contains('{'), "leaked JSON: {formatted}");
+            if let Some(sub) = expected_substr {
+                assert!(
+                    formatted.contains(sub),
+                    "missing suggestion {sub:?} in {formatted:?}"
+                );
+            }
+        }
+    }
+
+    // Legacy core response without `code` field must still be mapped without leaking raw JSON.
+    let legacy_err = ControlApiError::Status {
+        status: 400,
+        body: r#"{"message":"invalid mesh node name \"Sia的 MacBook Pro\""}"#.to_string(),
+    };
+    let formatted_legacy = format_mesh_api_error(&legacy_err, Language::ZhCn);
+    assert!(!formatted_legacy.contains('{'));
+    assert!(!formatted_legacy.contains("HTTP"));
+    assert!(formatted_legacy.contains("设备名称格式无效"));
+}
+
+#[test]
+fn mesh_exit_rename_and_persisted_state_detection_work() {
+    use tsubasax_windows_ui::i18n::{TextKey, t};
+    use tsubasax_windows_ui::model::{Language, MeshExitConfig};
+    use tsubasax_windows_ui::presentation::rename_mesh_exits_for_node;
+    use tsubasax_windows_ui::runtime::has_persisted_mesh_state;
+
+    let mut exits = vec![
+        MeshExitConfig {
+            tag: "组网出口 · home-pc".to_string(),
+            exit_node: "home-pc".to_string(),
+            via_node: String::new(),
+            enabled: true,
+        },
+        MeshExitConfig {
+            tag: "组网出口 · home-pc>tokyo".to_string(),
+            exit_node: "tokyo".to_string(),
+            via_node: "home-pc".to_string(),
+            enabled: true,
+        },
+        MeshExitConfig {
+            tag: "自定义标签".to_string(),
+            exit_node: "home-pc".to_string(),
+            via_node: String::new(),
+            enabled: true,
+        },
+    ];
+    assert!(rename_mesh_exits_for_node(&mut exits, "home-pc", "studio"));
+    assert_eq!(exits[0].exit_node, "studio");
+    assert_eq!(exits[0].tag, "组网出口 · studio");
+    assert_eq!(exits[1].via_node, "studio");
+    assert_eq!(exits[1].tag, "组网出口 · studio>tokyo");
+    assert_eq!(exits[2].exit_node, "studio");
+    assert_eq!(exits[2].tag, "自定义标签");
+    assert!(!rename_mesh_exits_for_node(&mut exits, "studio", "studio"));
+
+    let Ok(dir) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    assert!(!has_persisted_mesh_state(dir.path()));
+    assert!(fs::create_dir_all(dir.path().join("primary")).is_ok());
+    assert!(!has_persisted_mesh_state(dir.path()));
+    assert!(fs::write(dir.path().join("primary").join("network"), b"ok").is_ok());
+    assert!(has_persisted_mesh_state(dir.path()));
+
+    let keys = [
+        TextKey::MeshNodeNameRuleHint,
+        TextKey::MeshNodeNameInvalidEmpty,
+        TextKey::MeshNodeNameInvalidTooLong,
+        TextKey::MeshNodeNameInvalidChars,
+        TextKey::MeshNodeNameInvalidHyphen,
+        TextKey::MeshNodeNameApplySuggestion,
+        TextKey::MeshErrInvalidNodeName,
+        TextKey::MeshErrNameConflict,
+        TextKey::MeshErrAlreadyJoined,
+        TextKey::MeshErrNotJoined,
+        TextKey::MeshErrInvalidJoinLine,
+        TextKey::MeshErrNotConfigured,
+        TextKey::MeshErrOwnerKeyRequired,
+        TextKey::MeshErrInvalidRequest,
+        TextKey::MeshErrIo,
+        TextKey::MeshErrConnectionFailed,
+        TextKey::MeshCoreStoppedTitle,
+        TextKey::MeshCoreStoppedDesc,
+        TextKey::MeshCoreStoppedAction,
+        TextKey::MeshSystemProxyBannerTitle,
+        TextKey::MeshSystemProxyBannerDesc,
+        TextKey::MeshSystemProxyBannerSwitchTun,
+    ];
+    for lang in [Language::ZhCn, Language::En, Language::Ja] {
+        for key in keys {
+            assert_ne!(t(lang, key).trim(), "");
+        }
+    }
+}

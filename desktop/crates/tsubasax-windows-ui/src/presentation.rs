@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use url::Url;
 
-use crate::control_api::{GroupInfo, OutboundTelemetry, PathTelemetry};
+use crate::control_api::{ControlApiError, GroupInfo, OutboundTelemetry, PathTelemetry};
 use crate::i18n::{TextKey, t};
 use crate::model::{
     AppConfig, GROUP_AI, GROUP_AUTO, GROUP_DEFAULT, GROUP_DIRECT_CN, GROUP_FALLBACK, Language,
-    OUTBOUND_DIRECT, TsubasaNode,
+    MeshExitConfig, OUTBOUND_DIRECT, TsubasaNode,
 };
 
 /// Link quality classification ported from
@@ -752,6 +752,254 @@ pub fn format_look_cut_sites_pill(count: usize, lang: Language) -> String {
         Language::En => format!("Bypassed {count} blocked sites"),
         Language::Ja => format!("遮断サイト {count} 件回避"),
     }
+}
+
+pub const MESH_NODE_NAME_MAX_LEN: usize = 63;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshNodeNameError {
+    Empty,
+    TooLong,
+    InvalidChars,
+    LeadingOrTrailingHyphen,
+}
+
+fn sanitize_dns_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let host_part = trimmed.split('.').next().unwrap_or("");
+    let mut out = String::with_capacity(host_part.len().min(MESH_NODE_NAME_MAX_LEN));
+    let mut prev_dash = false;
+    for ch in host_part.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed_dashes = out.trim_matches('-');
+    let capped = if trimmed_dashes.len() > MESH_NODE_NAME_MAX_LEN {
+        trimmed_dashes[..MESH_NODE_NAME_MAX_LEN].trim_end_matches('-')
+    } else {
+        trimmed_dashes
+    };
+    capped.to_string()
+}
+
+/// Normalizes a raw hostname or user input into a valid `mesh.GoodName` DNS label.
+#[must_use]
+pub fn normalize_mesh_node_name(raw: &str, fallback: &str) -> String {
+    let candidate = sanitize_dns_label(raw);
+    if !candidate.is_empty() {
+        return candidate;
+    }
+    let fallback_clean = sanitize_dns_label(fallback);
+    if !fallback_clean.is_empty() {
+        return fallback_clean;
+    }
+    "machine".to_string()
+}
+
+/// Derives a valid default Mesh node name from `COMPUTERNAME` / `HOSTNAME`, falling back to `"windows"`.
+#[must_use]
+pub fn default_windows_mesh_node_name() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
+    normalize_mesh_node_name(&raw, "windows")
+}
+
+/// Validates a Mesh node name against upstream `mesh.GoodName`:
+/// 1..=63 ASCII bytes, only `[a-z0-9-]`, neither starting nor ending with `'-'`.
+pub fn validate_mesh_node_name(name: &str) -> Result<(), MeshNodeNameError> {
+    if name.is_empty() {
+        return Err(MeshNodeNameError::Empty);
+    }
+    if name.len() > MESH_NODE_NAME_MAX_LEN {
+        return Err(MeshNodeNameError::TooLong);
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(MeshNodeNameError::InvalidChars);
+    }
+    if name.starts_with('-') || name.ends_with('-') {
+        return Err(MeshNodeNameError::LeadingOrTrailingHyphen);
+    }
+    Ok(())
+}
+
+#[must_use]
+pub fn format_mesh_node_name_error(raw: &str, err: MeshNodeNameError, lang: Language) -> String {
+    let base = match err {
+        MeshNodeNameError::Empty => t(lang, TextKey::MeshNodeNameInvalidEmpty),
+        MeshNodeNameError::TooLong => t(lang, TextKey::MeshNodeNameInvalidTooLong),
+        MeshNodeNameError::InvalidChars => t(lang, TextKey::MeshNodeNameInvalidChars),
+        MeshNodeNameError::LeadingOrTrailingHyphen => t(lang, TextKey::MeshNodeNameInvalidHyphen),
+    };
+    if err == MeshNodeNameError::Empty {
+        return base.to_string();
+    }
+    let suggestion = normalize_mesh_node_name(raw, "windows");
+    if suggestion == raw.trim() {
+        base.to_string()
+    } else {
+        format_with_suggestion(base, &suggestion, lang)
+    }
+}
+
+fn format_with_suggestion(base: &str, suggestion: &str, lang: Language) -> String {
+    let trimmed = suggestion.trim();
+    if trimmed.is_empty() {
+        return base.to_string();
+    }
+    match lang {
+        Language::ZhCn => format!("{base}（建议使用：{trimmed}）"),
+        Language::En => format!("{base} (suggested: {trimmed})"),
+        Language::Ja => format!("{base}（推奨名：{trimmed}）"),
+    }
+}
+
+/// Maps structured Mesh Control API errors (Contract 2) and legacy text bodies to user-facing copy,
+/// stripping raw HTTP status wrappers and JSON payloads.
+#[must_use]
+pub fn format_mesh_api_error(err: &ControlApiError, lang: Language) -> String {
+    if let Some(structured) = err.parse_structured_error() {
+        let code = structured.code.trim().to_ascii_lowercase();
+        let suggestion = structured.suggestion.trim();
+        let msg = structured.primary_message();
+        if let Some(mapped) = map_mesh_error_code(&code, suggestion, lang) {
+            return mapped;
+        }
+        if let Some(mapped) = map_mesh_legacy_message(msg, suggestion, lang) {
+            return mapped;
+        }
+        if !msg.is_empty() {
+            return crate::diagnostics::redact_text(msg);
+        }
+    }
+
+    match err {
+        ControlApiError::Status { body, .. } => {
+            let clean = crate::diagnostics::redact_text(body.trim());
+            if let Some(mapped) = map_mesh_legacy_message(&clean, "", lang) {
+                return mapped;
+            }
+            if !clean.is_empty() && !clean.starts_with('{') {
+                return clean;
+            }
+            t(lang, TextKey::MeshErrInvalidRequest).to_string()
+        }
+        ControlApiError::Http(_) | ControlApiError::WebSocket(_) => {
+            t(lang, TextKey::MeshErrConnectionFailed).to_string()
+        }
+        _ => crate::diagnostics::redact_text(&err.to_string()),
+    }
+}
+
+fn map_mesh_error_code(code: &str, suggestion: &str, lang: Language) -> Option<String> {
+    let text = match code {
+        "invalid_node_name" => {
+            return Some(format_with_suggestion(
+                t(lang, TextKey::MeshErrInvalidNodeName),
+                suggestion,
+                lang,
+            ));
+        }
+        "name_conflict" => t(lang, TextKey::MeshErrNameConflict),
+        "already_joined" => t(lang, TextKey::MeshErrAlreadyJoined),
+        "not_joined" | "network_not_found" => t(lang, TextKey::MeshErrNotJoined),
+        "invalid_join_line" => t(lang, TextKey::MeshErrInvalidJoinLine),
+        "mesh_not_configured" => t(lang, TextKey::MeshErrNotConfigured),
+        "owner_key_required" => t(lang, TextKey::MeshErrOwnerKeyRequired),
+        "invalid_request" => t(lang, TextKey::MeshErrInvalidRequest),
+        "io_error" => t(lang, TextKey::MeshErrIo),
+        _ => return None,
+    };
+    Some(text.to_string())
+}
+
+fn map_mesh_legacy_message(msg: &str, suggestion: &str, lang: Language) -> Option<String> {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("invalid mesh node name") || lower.contains("is no name for a machine") {
+        return Some(format_with_suggestion(
+            t(lang, TextKey::MeshErrInvalidNodeName),
+            suggestion,
+            lang,
+        ));
+    }
+    if lower.contains("already joined") {
+        return Some(t(lang, TextKey::MeshErrAlreadyJoined).to_string());
+    }
+    if lower.contains("name already") || lower.contains("name conflict") {
+        return Some(t(lang, TextKey::MeshErrNameConflict).to_string());
+    }
+    if lower.contains("not joined") || lower.contains("network not found") {
+        return Some(t(lang, TextKey::MeshErrNotJoined).to_string());
+    }
+    if lower.contains("invalid mesh invitation") || lower.contains("invalid mesh share") {
+        return Some(t(lang, TextKey::MeshErrInvalidJoinLine).to_string());
+    }
+    if lower.contains("not configured") {
+        return Some(t(lang, TextKey::MeshErrNotConfigured).to_string());
+    }
+    if lower.contains("owner key") || lower.contains("owner_key") {
+        return Some(t(lang, TextKey::MeshErrOwnerKeyRequired).to_string());
+    }
+    None
+}
+
+/// Updates configured Mesh exits referencing `old_name` after a node is renamed to `new_name`.
+/// Returns `true` if any exit entry was modified.
+pub fn rename_mesh_exits_for_node(
+    exits: &mut [MeshExitConfig],
+    old_name: &str,
+    new_name: &str,
+) -> bool {
+    let old = old_name.trim();
+    let next = new_name.trim();
+    if old.is_empty() || next.is_empty() || old == next {
+        return false;
+    }
+    let mut changed = false;
+    for exit in exits {
+        let old_exit = exit.exit_node.clone();
+        let old_via = exit.via_node.clone();
+        let mut entry_changed = false;
+        if exit.exit_node == old {
+            exit.exit_node = next.to_string();
+            entry_changed = true;
+        }
+        if exit.via_node == old {
+            exit.via_node = next.to_string();
+            entry_changed = true;
+        }
+        if entry_changed {
+            let expected_old_tag = if old_via.is_empty() {
+                format!("组网出口 · {old_exit}")
+            } else {
+                format!("组网出口 · {old_via}>{old_exit}")
+            };
+            if exit.tag == expected_old_tag {
+                exit.tag = if exit.via_node.is_empty() {
+                    format!("组网出口 · {}", exit.exit_node)
+                } else {
+                    format!("组网出口 · {}>{}", exit.via_node, exit.exit_node)
+                };
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

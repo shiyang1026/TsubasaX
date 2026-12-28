@@ -303,7 +303,9 @@ extension CoreProfileRoutingBuilder {
 
         var excludeAddresses: [String] = []
         if desktop.excludeLocalAndContinuityInTUN {
-            excludeAddresses = DesktopNetworkSettings.defaultMacOSTUNExcludeIPv4
+            excludeAddresses = config.settings.mesh.enabled
+                ? DesktopNetworkSettings.defaultMacOSTUNExcludeIPv4.filter { $0 != "10.0.0.0/8" }
+                : DesktopNetworkSettings.defaultMacOSTUNExcludeIPv4
             if config.settings.dns.enableIPv6 {
                 excludeAddresses.append(contentsOf: DesktopNetworkSettings.defaultMacOSTUNExcludeIPv6)
             }

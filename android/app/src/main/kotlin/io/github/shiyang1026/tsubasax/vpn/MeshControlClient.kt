@@ -4,7 +4,6 @@ import io.github.shiyang1026.tsubasax.logging.TsubasaXLogging
 import io.github.shiyang1026.tsubasax.model.ConnectionsSnapshot
 import io.github.shiyang1026.tsubasax.model.GroupsSnapshot
 import io.github.shiyang1026.tsubasax.model.MeshChangeRequest
-import io.github.shiyang1026.tsubasax.model.MeshControlErrorResponse
 import io.github.shiyang1026.tsubasax.model.MeshCreateRequest
 import io.github.shiyang1026.tsubasax.model.MeshCreateResponse
 import io.github.shiyang1026.tsubasax.model.MeshInviteRequest
@@ -31,7 +30,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import timber.log.Timber
 import java.net.URLEncoder
@@ -386,31 +384,18 @@ class MeshControlClient(
         } catch (ex: CancellationException) {
             throw ex
         } catch (ex: Exception) {
-            val safeMessage = TsubasaXLogging.redactUri(ex.message ?: "组网控制请求失败")
+            val mapped = MeshErrorParser.parseException(ex)
+            val safeMessage = TsubasaXLogging.redactUri(mapped.message ?: "组网控制请求失败")
             Timber.tag(LOG_TAG).w(
                 "event=mesh_api_err route=%s err=%s",
                 TsubasaXLogging.redactUri(route),
                 safeMessage,
             )
-            Result.failure(IllegalStateException(safeMessage))
+            Result.failure(mapped)
         }
 
     private fun throwIfApiError(raw: String) {
-        if (raw.isBlank()) return
-        val err =
-            try {
-                TsubasaJson.codec.decodeFromString<MeshControlErrorResponse>(raw)
-            } catch (_: SerializationException) {
-                null
-            }
-        val msg = err?.error?.trim()?.ifEmpty { null } ?: err?.message?.trim()?.ifEmpty { null }
-        if (err?.rolledBack == true) {
-            val safe = TsubasaXLogging.redactUri(msg ?: MeshRemoteSwitchRolledBackException.DEFAULT_MESSAGE)
-            throw MeshRemoteSwitchRolledBackException(safe)
-        }
-        if (msg != null) {
-            throw IllegalStateException(TsubasaXLogging.redactUri(msg))
-        }
+        MeshErrorParser.parsePayloadIfError(raw)?.let { throw it }
     }
 
     private fun buildRemotePath(

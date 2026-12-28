@@ -24,10 +24,17 @@ use gpui_kit::{
 
 use crate::control_api::{GroupInfo, MeshNetworkView, MeshPeerNode, MeshServiceThing};
 use crate::i18n::{TextKey, t};
+use crate::model::{Language, UiInboundMode};
+use crate::presentation::{
+    default_windows_mesh_node_name, format_mesh_node_name_error, normalize_mesh_node_name,
+    validate_mesh_node_name,
+};
 use crate::qr::generate_qr_png;
 use crate::runtime::UiCommand;
 use crate::ui::TsubasaXAppView;
-use crate::ui::components::{DialogConfirmFn, build_dialog_footer, grouped_card, status_dot};
+use crate::ui::components::{
+    DialogConfirmFn, build_dialog_footer, build_dialog_footer_with_cancel, grouped_card, status_dot,
+};
 use crate::ui::theme::{self, TextRole, layout, text_size};
 
 pub fn render_toolbar(
@@ -103,10 +110,16 @@ pub fn render_machines(
     cx: &mut Context<TsubasaXAppView>,
 ) -> impl IntoElement {
     let pal = theme::palette(cx);
+    let lang = view.snapshot.config.settings.language;
     let mesh = &view.snapshot.mesh_status;
     let joined = mesh.primary.is_some() || !mesh.shares.is_empty();
 
     if !joined {
+        if !view.snapshot.proxy_running
+            && (view.snapshot.mesh_has_local_state || view.snapshot.config.mesh.enabled)
+        {
+            return render_core_stopped_mesh_state(lang, cx).into_any_element();
+        }
         return render_unjoined_state(cx).into_any_element();
     }
 
@@ -114,6 +127,10 @@ pub fn render_machines(
     let show_inspector = view.machine_inspector_open && !compact;
 
     let mut left_col = v_flex().flex_1().min_w_0().gap(layout::SECTION_GAP);
+
+    if view.snapshot.config.settings.inbound_mode != UiInboundMode::Tun {
+        left_col = left_col.child(render_system_proxy_mesh_banner(lang, cx));
+    }
 
     if let Some(primary) = &mesh.primary {
         left_col = left_col.child(render_network_list_section(view, "我的设备", primary, cx));
@@ -156,6 +173,99 @@ pub fn render_machines(
     }
 
     body.into_any_element()
+}
+
+fn render_core_stopped_mesh_state(lang: Language, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let pal = theme::palette(cx);
+    v_flex()
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .gap(px(16.0))
+        .px(px(24.0))
+        .child(
+            div()
+                .size(px(44.0))
+                .rounded(px(12.0))
+                .bg(pal.subtle_fill)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(pal.brand)
+                .child(Icon::new(LucideIcon::Power).size(px(22.0))),
+        )
+        .child(
+            v_flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Section))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .child(t(lang, TextKey::MeshCoreStoppedTitle)),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Body))
+                        .text_color(pal.text_secondary)
+                        .child(t(lang, TextKey::MeshCoreStoppedDesc)),
+                ),
+        )
+        .child(
+            Button::new("mesh-core-stopped-start")
+                .primary()
+                .icon(LucideIcon::Play)
+                .label(t(lang, TextKey::MeshCoreStoppedAction))
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.controller.send(UiCommand::StartProxy);
+                })),
+        )
+}
+
+fn render_system_proxy_mesh_banner(lang: Language, cx: &mut Context<TsubasaXAppView>) -> Div {
+    let pal = theme::palette(cx);
+    h_flex()
+        .w_full()
+        .px(px(14.0))
+        .py(px(10.0))
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .rounded(layout::CARD_RADIUS)
+        .bg(pal.warning.opacity(0.08))
+        .border_1()
+        .border_color(pal.warning.opacity(0.30))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.warning)
+                        .child(t(lang, TextKey::MeshSystemProxyBannerTitle)),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_secondary)
+                        .child(t(lang, TextKey::MeshSystemProxyBannerDesc)),
+                ),
+        )
+        .child(
+            Button::new("mesh-switch-tun-banner")
+                .outline()
+                .xsmall()
+                .label(t(lang, TextKey::MeshSystemProxyBannerSwitchTun))
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.controller
+                        .send(UiCommand::SetInboundMode(UiInboundMode::Tun));
+                })),
+        )
 }
 
 fn render_unjoined_state(cx: &mut Context<TsubasaXAppView>) -> Div {
@@ -1415,7 +1525,13 @@ impl TsubasaXAppView {
     }
 
     pub fn open_mesh_create_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 home-pc"));
+        let lang = self.snapshot.config.settings.language;
+        let default_name = default_windows_mesh_node_name();
+        let name_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 home-pc")
+                .default_value(default_name)
+        });
         let focus_once = Cell::new(true);
         let ctrl = self.controller.clone();
 
@@ -1423,12 +1539,27 @@ impl TsubasaXAppView {
             if focus_once.replace(false) {
                 name_in.focus_handle(cx).focus(window, cx);
             }
+            let pal = theme::palette(cx);
+            let current_raw = name_in.read(cx).value().to_string();
+            let current_trimmed = current_raw.trim();
+            let validation_hint = validate_mesh_node_name(current_trimmed).err().map(|err| {
+                render_mesh_name_validation_notice(
+                    "mesh-create-apply-suggestion",
+                    current_trimmed,
+                    err,
+                    &name_in,
+                    lang,
+                    &pal,
+                )
+            });
+
             let n_ok = name_in.clone();
             let ctrl_ok = ctrl.clone();
             let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
                 let name = n_ok.read(cx).value().trim().to_string();
-                if name.is_empty() {
-                    window.push_notification(Notification::error("请输入本机设备名称"), cx);
+                if let Err(err) = validate_mesh_node_name(&name) {
+                    let msg = format_mesh_node_name_error(&name, err, lang);
+                    window.push_notification(Notification::error(msg), cx);
                     return false;
                 }
                 ctrl_ok.send(UiCommand::MeshCreate { name });
@@ -1436,13 +1567,20 @@ impl TsubasaXAppView {
             });
             let on_key = Rc::clone(&on_confirm);
             dialog
-                .w(px(420.0))
+                .w(px(440.0))
                 .title("创建私有设备网络")
                 .child(
                     v_flex()
                         .gap_2()
                         .child(Label::new("本机名称（将作为 <名称>.internal 访问）").text_xs())
-                        .child(Input::new(&name_in).small()),
+                        .child(Input::new(&name_in).small())
+                        .child(
+                            div()
+                                .text_size(text_size(TextRole::Caption))
+                                .text_color(pal.text_secondary)
+                                .child(t(lang, TextKey::MeshNodeNameRuleHint)),
+                        )
+                        .children(validation_hint),
                 )
                 .button_props(
                     DialogButtonProps::default()
@@ -1454,6 +1592,7 @@ impl TsubasaXAppView {
     }
 
     pub fn open_mesh_join_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.snapshot.config.settings.language;
         let line_in = cx.new(|cx| {
             InputState::new(window, cx).placeholder("粘贴 tsubasa-join:... 或 tsubasa-share:...")
         });
@@ -1465,6 +1604,23 @@ impl TsubasaXAppView {
             if focus_once.replace(false) {
                 line_in.focus_handle(cx).focus(window, cx);
             }
+            let pal = theme::palette(cx);
+            let current_raw = name_in.read(cx).value().to_string();
+            let current_trimmed = current_raw.trim();
+            let validation_hint = (!current_trimmed.is_empty())
+                .then(|| validate_mesh_node_name(current_trimmed).err())
+                .flatten()
+                .map(|err| {
+                    render_mesh_name_validation_notice(
+                        "mesh-join-apply-suggestion",
+                        current_trimmed,
+                        err,
+                        &name_in,
+                        lang,
+                        &pal,
+                    )
+                });
+
             let l_ok = line_in.clone();
             let n_ok = name_in.clone();
             let ctrl_ok = ctrl.clone();
@@ -1475,6 +1631,13 @@ impl TsubasaXAppView {
                     return false;
                 }
                 let name = n_ok.read(cx).value().trim().to_string();
+                if !name.is_empty()
+                    && let Err(err) = validate_mesh_node_name(&name)
+                {
+                    let msg = format_mesh_node_name_error(&name, err, lang);
+                    window.push_notification(Notification::error(msg), cx);
+                    return false;
+                }
                 ctrl_ok.send(UiCommand::MeshJoin { line, name });
                 true
             });
@@ -1487,8 +1650,15 @@ impl TsubasaXAppView {
                         .gap_2()
                         .child(Label::new("邀请码或临时分享链接").text_xs())
                         .child(Input::new(&line_in).small())
-                        .child(Label::new("本机名称（可选）").text_xs())
-                        .child(Input::new(&name_in).small()),
+                        .child(Label::new("本机名称（可选，留空自动规范化主机名）").text_xs())
+                        .child(Input::new(&name_in).small())
+                        .child(
+                            div()
+                                .text_size(text_size(TextRole::Caption))
+                                .text_color(pal.text_secondary)
+                                .child(t(lang, TextKey::MeshNodeNameRuleHint)),
+                        )
+                        .children(validation_hint),
                 )
                 .button_props(
                     DialogButtonProps::default()
@@ -1633,12 +1803,14 @@ impl TsubasaXAppView {
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn open_mesh_change_dialog(
         &self,
         node: &MeshPeerNode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.snapshot.config.settings.language;
         let who = node.name.clone();
         let name_in = cx.new(|cx| InputState::new(window, cx).default_value(node.name.clone()));
         let behind_in = cx.new(|cx| {
@@ -1658,14 +1830,39 @@ impl TsubasaXAppView {
         });
         let ctrl = self.controller.clone();
 
-        window.open_dialog(cx, move |dialog, _window, _cx| {
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let pal = theme::palette(cx);
+            let current_raw = name_in.read(cx).value().to_string();
+            let current_trimmed = current_raw.trim();
+            let validation_hint = (!current_trimmed.is_empty())
+                .then(|| validate_mesh_node_name(current_trimmed).err())
+                .flatten()
+                .map(|err| {
+                    render_mesh_name_validation_notice(
+                        "mesh-change-apply-suggestion",
+                        current_trimmed,
+                        err,
+                        &name_in,
+                        lang,
+                        &pal,
+                    )
+                });
+
             let who_ok = who.clone();
             let n_ok = name_in.clone();
             let b_ok = behind_in.clone();
             let c_ok = can_in.clone();
             let o_ok = owner_in.clone();
             let ctrl_ok = ctrl.clone();
-            let on_confirm: DialogConfirmFn = Rc::new(move |_, cx| {
+            let on_confirm: DialogConfirmFn = Rc::new(move |window, cx| {
+                let name = n_ok.read(cx).value().trim().to_string();
+                if !name.is_empty()
+                    && let Err(err) = validate_mesh_node_name(&name)
+                {
+                    let msg = format_mesh_node_name_error(&name, err, lang);
+                    window.push_notification(Notification::error(msg), cx);
+                    return false;
+                }
                 let behind: Vec<String> = b_ok
                     .read(cx)
                     .value()
@@ -1676,7 +1873,7 @@ impl TsubasaXAppView {
                     .collect();
                 ctrl_ok.send(UiCommand::MeshChange {
                     who: who_ok.clone(),
-                    name: n_ok.read(cx).value().trim().to_string(),
+                    name,
                     can: c_ok.read(cx).value().trim().to_string(),
                     behind,
                     owner_key: o_ok.read(cx).value().trim().to_string(),
@@ -1692,6 +1889,13 @@ impl TsubasaXAppView {
                         .gap_2()
                         .child(Label::new("设备名称").text_xs())
                         .child(Input::new(&name_in).small())
+                        .child(
+                            div()
+                                .text_size(text_size(TextRole::Caption))
+                                .text_color(pal.text_secondary)
+                                .child(t(lang, TextKey::MeshNodeNameRuleHint)),
+                        )
+                        .children(validation_hint)
                         .child(Label::new("后方子网（逗号分隔 CIDR）").text_xs())
                         .child(Input::new(&behind_in).small())
                         .child(Label::new("角色预设（留空保持不变）").text_xs())
@@ -1763,6 +1967,8 @@ impl TsubasaXAppView {
             let pal = theme::palette(cx);
             let k_copy = key_copy.clone();
             let c_ok = ctrl_clear.clone();
+            let c_cancel_key = ctrl_clear.clone();
+            let c_cancel_btn = ctrl_clear.clone();
             let on_confirm: DialogConfirmFn = Rc::new(move |_, _| {
                 c_ok.send(UiCommand::ClearMeshOneTimeSecret);
                 true
@@ -1812,10 +2018,22 @@ impl TsubasaXAppView {
                 )
                 .button_props(
                     DialogButtonProps::default()
-                        .show_cancel(false)
+                        .show_cancel(true)
+                        .on_cancel(move |_, _, _| {
+                            c_cancel_key.send(UiCommand::ClearMeshOneTimeSecret);
+                            true
+                        })
                         .on_ok(move |_, window, cx| on_key(window, cx)),
                 )
-                .footer(build_dialog_footer("关闭", "我已保存", on_confirm))
+                .footer(build_dialog_footer_with_cancel(
+                    "关闭",
+                    "我已保存",
+                    false,
+                    Some(Rc::new(move |_, _| {
+                        c_cancel_btn.send(UiCommand::ClearMeshOneTimeSecret);
+                    })),
+                    on_confirm,
+                ))
         });
     }
 
@@ -1897,6 +2115,8 @@ impl TsubasaXAppView {
             let pal = theme::palette(cx);
             let l_copy = line_copy.clone();
             let c_ok = ctrl_clear.clone();
+            let c_cancel_key = ctrl_clear.clone();
+            let c_cancel_btn = ctrl_clear.clone();
             let on_confirm: DialogConfirmFn = Rc::new(move |_, _| {
                 c_ok.send(UiCommand::ClearMeshOneTimeSecret);
                 true
@@ -1943,10 +2163,73 @@ impl TsubasaXAppView {
                 .child(body)
                 .button_props(
                     DialogButtonProps::default()
-                        .show_cancel(false)
+                        .show_cancel(true)
+                        .on_cancel(move |_, _, _| {
+                            c_cancel_key.send(UiCommand::ClearMeshOneTimeSecret);
+                            true
+                        })
                         .on_ok(move |_, window, cx| on_key(window, cx)),
                 )
-                .footer(build_dialog_footer("关闭", "完成", on_confirm))
+                .footer(build_dialog_footer_with_cancel(
+                    "关闭",
+                    "完成",
+                    false,
+                    Some(Rc::new(move |_, _| {
+                        c_cancel_btn.send(UiCommand::ClearMeshOneTimeSecret);
+                    })),
+                    on_confirm,
+                ))
         });
     }
+}
+
+fn render_mesh_name_validation_notice(
+    apply_btn_id: &'static str,
+    raw: &str,
+    err: crate::presentation::MeshNodeNameError,
+    input: &gpui_kit::Entity<InputState>,
+    lang: Language,
+    pal: &theme::Palette,
+) -> Div {
+    let message = format_mesh_node_name_error(raw, err, lang);
+    let suggestion = normalize_mesh_node_name(raw, "windows");
+    let show_apply = !suggestion.is_empty() && suggestion != raw;
+    let input_apply = input.clone();
+    let suggestion_apply = suggestion.clone();
+
+    let mut box_el = v_flex()
+        .w_full()
+        .gap(px(4.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(6.0))
+        .bg(pal.danger.opacity(0.08))
+        .border_1()
+        .border_color(pal.danger.opacity(0.28))
+        .child(
+            div()
+                .text_size(text_size(TextRole::Caption))
+                .text_color(pal.danger)
+                .child(message),
+        );
+    if show_apply {
+        box_el = box_el.child(
+            h_flex().w_full().justify_start().child(
+                Button::new(apply_btn_id)
+                    .outline()
+                    .xsmall()
+                    .label(format!(
+                        "{}: {suggestion}",
+                        t(lang, TextKey::MeshNodeNameApplySuggestion)
+                    ))
+                    .on_click(move |_, window, cx| {
+                        let next = suggestion_apply.clone();
+                        input_apply.update(cx, |state, cx| {
+                            state.set_value(next, window, cx);
+                        });
+                    }),
+            ),
+        );
+    }
+    box_el
 }

@@ -1,4 +1,5 @@
 import SwiftUI
+import TsubasaXCoreBridge
 import TsubasaXDesignSystem
 import TsubasaXShared
 import UIKit
@@ -8,17 +9,32 @@ struct IOSMeshCreateSheet: View {
     @Environment(\.dismiss) private var dismiss
     let onCreated: (MeshCreateResponse) -> Void
 
-    @State private var deviceName = UIDevice.current.name
+    @State private var deviceName = IOSMeshNameDefaults.defaultDeviceName()
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+    @State private var serverSuggestion: String?
+
+    private var trimmedName: String {
+        deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isNameValid: Bool {
+        MeshNodeNameValidator.isValid(trimmedName)
+    }
 
     var body: some View {
+        let fallback = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
         NavigationStack {
             Form {
                 Section("本机信息") {
-                    TextField("设备名称", text: $deviceName)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    IOSMeshNodeNameInputGroup(
+                        label: "设备名称",
+                        name: $deviceName,
+                        allowEmpty: false,
+                        fallback: fallback,
+                        language: appState.config.settings.language,
+                        serverSuggestion: serverSuggestion
+                    )
                 }
                 if let errorMessage {
                     Section {
@@ -36,20 +52,25 @@ struct IOSMeshCreateSheet: View {
                     Button(isSubmitting ? "创建中…" : "创建") {
                         Task { await submit() }
                     }
-                    .disabled(isSubmitting)
+                    .disabled(isSubmitting || !isNameValid)
                 }
             }
         }
     }
 
     private func submit() async {
+        guard isNameValid else { return }
         isSubmitting = true
         errorMessage = nil
+        serverSuggestion = nil
         defer { isSubmitting = false }
         do {
-            let created = try await appState.createMeshNetwork(deviceName: deviceName)
+            let created = try await appState.createMeshNetwork(deviceName: trimmedName)
             dismiss()
             onCreated(created)
+        } catch let meshErr as MeshControlClientError {
+            serverSuggestion = meshErr.suggestedNodeName
+            errorMessage = TsubasaXLogging.redactText(meshErr.localizedDescription)
         } catch {
             errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
         }
@@ -105,8 +126,18 @@ struct IOSMeshJoinSheet: View {
     @State private var showScanner = false
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+    @State private var serverSuggestion: String?
+
+    private var trimmedName: String {
+        deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isNameValidOrEmpty: Bool {
+        trimmedName.isEmpty || MeshNodeNameValidator.isValid(trimmedName)
+    }
 
     var body: some View {
+        let fallback = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
         NavigationStack {
             Form {
                 Section("邀请码或临时分享码") {
@@ -115,9 +146,14 @@ struct IOSMeshJoinSheet: View {
                         .frame(minHeight: 88)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("本机名称（可选）", text: $deviceName)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    IOSMeshNodeNameInputGroup(
+                        label: "本机名称（留空自动命名）",
+                        name: $deviceName,
+                        allowEmpty: true,
+                        fallback: fallback,
+                        language: appState.config.settings.language,
+                        serverSuggestion: serverSuggestion
+                    )
                 }
                 Section("快捷填充") {
                     PasteButton(payloadType: String.self) { items in
@@ -147,7 +183,11 @@ struct IOSMeshJoinSheet: View {
                     Button(isSubmitting ? "加入中…" : "加入") {
                         Task { await submit() }
                     }
-                    .disabled(line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmitting)
+                    .disabled(
+                        line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || !isNameValidOrEmpty
+                            || isSubmitting
+                    )
                 }
             }
             .sheet(isPresented: $showScanner) {
@@ -159,13 +199,18 @@ struct IOSMeshJoinSheet: View {
     }
 
     private func submit() async {
+        guard isNameValidOrEmpty else { return }
         isSubmitting = true
         errorMessage = nil
+        serverSuggestion = nil
         defer { isSubmitting = false }
         do {
-            _ = try await appState.joinMesh(line: line, deviceName: deviceName)
+            _ = try await appState.joinMesh(line: line, deviceName: trimmedName)
             appState.showToast("已成功加入设备网络", style: .success)
             dismiss()
+        } catch let meshErr as MeshControlClientError {
+            serverSuggestion = meshErr.suggestedNodeName
+            errorMessage = TsubasaXLogging.redactText(meshErr.localizedDescription)
         } catch {
             errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
         }
@@ -332,144 +377,6 @@ private struct IOSMeshQRCodeResultSection: View {
                 .font(.caption.monospaced())
                 .textSelection(.enabled)
             Button("复制文本", action: onCopy)
-        }
-    }
-}
-
-struct IOSMeshEditNodeSheet: View {
-    @Environment(AppState.self) private var appState
-    @Environment(\.dismiss) private var dismiss
-    let node: MeshNodeView
-
-    @State private var name: String
-    @State private var behindText: String
-    @State private var allowExit: Bool
-    @State private var allowRelay: Bool
-    @State private var ownerKey = ""
-    @State private var isSubmitting = false
-    @State private var errorMessage: String?
-
-    init(node: MeshNodeView) {
-        self.node = node
-        _name = State(initialValue: node.name)
-        _behindText = State(initialValue: node.behind.joined(separator: ", "))
-        _allowExit = State(initialValue: node.isExitCapable)
-        _allowRelay = State(initialValue: node.isRelayCapable)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("设备名称与权限") {
-                    TextField("设备名称", text: $name)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Toggle("允许作为代理出口", isOn: $allowExit)
-                    Toggle("允许作为中转节点", isOn: $allowRelay)
-                    TextField("后方局域网网段（逗号分隔）", text: $behindText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("所有者密钥（高权限变更时填写）", text: $ownerKey)
-                }
-                if let errorMessage {
-                    Section {
-                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
-                    }
-                }
-            }
-            .navigationTitle("编辑设备")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isSubmitting ? "保存中…" : "保存") {
-                        Task { await save() }
-                    }
-                    .disabled(isSubmitting)
-                }
-            }
-        }
-    }
-
-    private func save() async {
-        isSubmitting = true
-        errorMessage = nil
-        defer { isSubmitting = false }
-        var caps = node.canTokens
-        if allowExit { caps.insert("exit") } else { caps.remove("exit") }
-        if allowRelay { caps.insert("relay") } else { caps.remove("relay") }
-        let behindList = behindText
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let cleanKey = ownerKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let req = MeshChangeRequest(
-            who: node.id,
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            can: caps.sorted().joined(separator: ","),
-            behind: behindList,
-            ownerKey: cleanKey.isEmpty ? nil : cleanKey
-        )
-        do {
-            try await appState.updateMeshNode(req)
-            dismiss()
-        } catch {
-            errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
-        }
-    }
-}
-
-struct IOSMeshRevokeSheet: View {
-    @Environment(AppState.self) private var appState
-    @Environment(\.dismiss) private var dismiss
-    let node: MeshNodeView
-
-    @State private var ownerKey = ""
-    @State private var isSubmitting = false
-    @State private var errorMessage: String?
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("吊销「\(node.name)」") {
-                    Text("吊销后将立即断开该设备与网络内所有节点的连接。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    SecureField("所有者密钥（可选）", text: $ownerKey)
-                }
-                if let errorMessage {
-                    Section {
-                        TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
-                    }
-                }
-            }
-            .navigationTitle("吊销设备")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isSubmitting ? "吊销中…" : "确认吊销", role: .destructive) {
-                        Task { await submit() }
-                    }
-                    .disabled(isSubmitting)
-                }
-            }
-        }
-    }
-
-    private func submit() async {
-        isSubmitting = true
-        errorMessage = nil
-        defer { isSubmitting = false }
-        do {
-            try await appState.revokeMeshMember(who: node.id, ownerKey: ownerKey)
-            dismiss()
-        } catch {
-            errorMessage = TsubasaXLogging.redactText(error.localizedDescription)
         }
     }
 }

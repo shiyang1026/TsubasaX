@@ -4,6 +4,20 @@ import TsubasaXDesignSystem
 import TsubasaXDesktopCore
 import TsubasaXShared
 
+private enum MacLifecycleGuardError: LocalizedError {
+    case transitioning
+    case cannotStartCore
+
+    var errorDescription: String? {
+        switch self {
+        case .transitioning:
+            return "核心服务正在切换状态，请稍后再试"
+        case .cannotStartCore:
+            return "请先导入节点或开启设备组网"
+        }
+    }
+}
+
 extension MacAppState {
     func toggleProxy() async {
         if isActive {
@@ -13,11 +27,14 @@ extension MacAppState {
         }
     }
 
-    func startProxy(inboundOverride: DesktopInboundMode? = nil) async {
-        guard !isTransitioning else { return }
+    @discardableResult
+    func startProxy(inboundOverride: DesktopInboundMode? = nil) async -> (any Error)? {
+        guard !isTransitioning else {
+            return MacLifecycleGuardError.transitioning
+        }
         guard config.canStartCore else {
             showToast("请先导入节点或开启设备组网", style: .warning)
-            return
+            return MacLifecycleGuardError.cannotStartCore
         }
 
         approvalPollTask?.cancel()
@@ -80,6 +97,7 @@ extension MacAppState {
             await syncFromHelperStatus(client: conn.client)
             recordAppLog(level: "info", message: "代理已启动（模式：\(targetInbound.rawValue)）")
             showToast("代理已启动", style: .success)
+            return nil
         } catch {
             var liveStatus: HelperStatus?
             if let liveClient = await resolveLiveHelperClient() {
@@ -96,6 +114,7 @@ extension MacAppState {
                 lifecycleState = .disconnected
             }
             handleLifecycleError(error, requestedMode: targetInbound)
+            return error
         }
     }
 
@@ -189,16 +208,22 @@ extension MacAppState {
         }
     }
 
-    func reloadRunningCoreIfNeeded() async {
-        guard isActive, !isTransitioning else { return }
+    @discardableResult
+    func reloadRunningCoreIfNeeded() async -> (any Error)? {
+        guard isActive else { return nil }
+        guard !isTransitioning else {
+            return MacLifecycleGuardError.transitioning
+        }
         do {
             let conn = try await helperManager.ensureClient(preferPrivileged: activeInboundMode == .tun)
             let baseURL = try renderCoreBaseConfigFile(forPrivilegedDaemon: conn.mode == .privilegedDaemon)
             _ = try await conn.client.reloadConfig(configPath: baseURL.path)
             await syncFromHelperStatus(client: conn.client)
             showToast("配置已生效", style: .success)
+            return nil
         } catch {
             presentError(error, context: "重新加载配置失败", requestedMode: activeInboundMode)
+            return error
         }
     }
 

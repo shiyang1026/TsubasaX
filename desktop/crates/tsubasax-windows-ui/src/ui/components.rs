@@ -34,6 +34,7 @@ pub fn circular_flag(label_or_code: &str, size_px: f32) -> Option<AnyElement> {
 }
 
 pub type DialogConfirmFn = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+pub type DialogCancelFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Card surface used by every page section, mirroring `MacCard` (padding 16).
 #[must_use]
@@ -307,6 +308,17 @@ pub fn build_dialog_footer_styled(
     danger: bool,
     on_confirm: DialogConfirmFn,
 ) -> DialogFooter {
+    build_dialog_footer_with_cancel(cancel_label, ok_label, danger, None, on_confirm)
+}
+
+/// Modal dialog footer allowing custom cleanup when the cancel/close button is clicked.
+pub fn build_dialog_footer_with_cancel(
+    cancel_label: &'static str,
+    ok_label: &'static str,
+    danger: bool,
+    on_cancel: Option<DialogCancelFn>,
+    on_confirm: DialogConfirmFn,
+) -> DialogFooter {
     let confirm_btn = Button::new("dialog-ok")
         .label(ok_label)
         .on_click(move |_, window, cx| {
@@ -323,7 +335,10 @@ pub fn build_dialog_footer_styled(
         .child(
             Button::new("dialog-cancel")
                 .label(cancel_label)
-                .on_click(|_, window, cx| {
+                .on_click(move |_, window, cx| {
+                    if let Some(cancel) = on_cancel.as_ref() {
+                        cancel(window, cx);
+                    }
                     window.close_dialog(cx);
                 }),
         )

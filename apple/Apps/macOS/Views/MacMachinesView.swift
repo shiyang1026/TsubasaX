@@ -42,7 +42,11 @@ struct MacMachinesView: View {
         MacPageScaffold(title: MacNavigationTab.machines.title) {
             toolbar
         } content: {
-            Group {
+            VStack(spacing: 0) {
+                if appState.activeInboundMode != .tun {
+                    systemProxyNoticeBar
+                    sectionDivider
+                }
                 if hasJoinedNetwork {
                     joinedWorkspace
                 } else {
@@ -422,6 +426,29 @@ private extension MacMachinesView {
         Rectangle()
             .fill(MacPalette.separator(scheme))
             .frame(height: 0.5)
+    }
+
+    var systemProxyNoticeBar: some View {
+        let lang = appState.config.settings.language
+        return HStack(spacing: 10) {
+            Image(systemName: "info.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(MacPalette.warning(scheme))
+            Text(AppStrings.text(.meshSystemProxyNotice, language: lang))
+                .font(.system(size: 11.5))
+                .foregroundStyle(MacPalette.secondaryText(scheme))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button(AppStrings.text(.meshSwitchToTUNAction, language: lang)) {
+                Task { await appState.switchInboundMode(.tun) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(appState.isTransitioning)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(MacPalette.warning(scheme).opacity(scheme == .dark ? 0.12 : 0.08))
     }
 
     @ViewBuilder

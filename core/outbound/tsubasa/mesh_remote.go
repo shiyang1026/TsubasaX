@@ -24,6 +24,7 @@ import (
 	"github.com/shiyang1026/TsubasaX/core/engine"
 	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
 	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
+	"github.com/shiyang1026/TsubasaX/core/profile"
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
 
@@ -663,7 +664,7 @@ func handleMeshRemote(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint, 
 	}
 	nodeName, err := url.PathUnescape(rawNode)
 	if err != nil || strings.TrimSpace(nodeName) == "" || strings.Contains(nodeName, "/") {
-		writeMeshJSONError(w, http.StatusBadRequest, "invalid mesh node name")
+		writeMeshCodedError(w, http.StatusBadRequest, meshErrCodeInvalidNodeName, "invalid mesh node name", profile.NormalizeMeshNodeName(nodeName, profile.DefaultMeshNodeName))
 		return
 	}
 
@@ -852,6 +853,7 @@ func handleRemoteTransactionalSwitch(w http.ResponseWriter, r *http.Request, ep 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code":        meshErrCodeRemoteRolledBack,
 			"message":     msg,
 			"error":       msg,
 			"rolled_back": true,
@@ -882,6 +884,7 @@ func handleRemoteTransactionalSwitch(w http.ResponseWriter, r *http.Request, ep 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code":        meshErrCodeRemoteRolledBack,
 			"message":     msg,
 			"error":       msg,
 			"rolled_back": true,

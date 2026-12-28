@@ -25,6 +25,8 @@ import (
 )
 
 func TestInstallUpgradeDoctorAndControlCoexistenceWithMesh(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
+
 	runner := &fakeRunner{ufwActive: true}
 	a, tsBin := newTestApp(t, runner)
 	meshDir := filepath.Join(a.Paths.StateDir, "mesh")
@@ -77,6 +79,19 @@ func TestInstallUpgradeDoctorAndControlCoexistenceWithMesh(t *testing.T) {
 	assert.True(t, checks["mesh_dir"].OK, "mesh_dir check failed: %+v", checks["mesh_dir"])
 	assert.Contains(t, checks["mesh_dir"].Detail, "mode 0700")
 	assert.Contains(t, checks["mesh_dir"].Detail, "out=hk>tokyo")
+	// Before mesh new/join creates <mesh_dir>/network, doctor warns operator to initialize.
+	assert.Contains(t, checks["mesh_dir"].Detail, "warning:")
+	assert.Contains(t, checks["mesh_dir"].Detail, "mesh new")
+
+	// Once <mesh_dir>/network exists, the initialization warning disappears.
+	require.NoError(t, os.WriteFile(filepath.Join(meshDir, "network"), []byte("net-id\n"), 0o600))
+	docInit := a.Doctor(context.Background())
+	for _, c := range docInit.Checks {
+		if c.Name == "mesh_dir" {
+			assert.True(t, c.OK)
+			assert.NotContains(t, c.Detail, "warning:")
+		}
+	}
 
 	// Control-plane reconciliation reinstall (--preserve-peers without --mesh-dir/--mesh-out)
 	// must preserve node-local Mesh configuration, server.toml entries, and ReadWritePaths.
@@ -204,6 +219,8 @@ func (r *meshCaptureRunner) LookPath(name string) (string, error) {
 }
 
 func TestAppMeshSubcommandsAndSecretRedaction(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
+
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 
@@ -350,9 +367,11 @@ func TestDoctorMeshRemoteBoundaryCheck(t *testing.T) {
 	assert.Contains(t, logBuf.String(), `"binary_write_blocked":true`)
 
 	// 2. Active control.sock inside meshDir transitions remote read-only observation to ready.
-	ln, lerr := net.Listen("unix", filepath.Join(meshDir, "control.sock"))
+	sockPath := filepath.Join(meshDir, "control.sock")
+	ln, lerr := net.Listen("unix", sockPath)
 	require.NoError(t, lerr)
 	defer func() { _ = ln.Close() }()
+	require.NoError(t, os.Chmod(sockPath, 0o600))
 
 	logBuf.Reset()
 	docReady := a.Doctor(context.Background())
@@ -363,6 +382,15 @@ func TestDoctorMeshRemoteBoundaryCheck(t *testing.T) {
 	assert.Contains(t, chkReady.Detail, "control.sock active")
 	assert.Contains(t, logBuf.String(), `"event":"doctor_mesh_remote_boundary_checked"`)
 	assert.Contains(t, logBuf.String(), `"control_socket_active":true`)
+
+	// 2b. World-accessible control.sock inside meshDir must fail mesh_remote_boundary.
+	require.NoError(t, os.Chmod(sockPath, 0o666))
+	docWorldSock := a.Doctor(context.Background())
+	chkWorld, ok := findCheck(docWorldSock, "mesh_remote_boundary")
+	require.True(t, ok)
+	assert.False(t, chkWorld.OK)
+	assert.Contains(t, chkWorld.Detail, "world access must be disabled")
+	require.NoError(t, os.Chmod(sockPath, 0o600))
 
 	// 3. Removing ProtectSystem=strict must fail mesh_remote_boundary.
 	unitPath := system.UnitPath(a.SystemdDir, system.UnitMainService)
@@ -409,4 +437,87 @@ func TestDoctorMeshRemoteBoundaryCheck(t *testing.T) {
 	assert.Contains(t, chkDocker.Detail, "read_only")
 	assert.Contains(t, logBuf.String(), `"event":"doctor_mesh_remote_boundary_checked"`)
 	assert.Contains(t, logBuf.String(), `"deploy_mode":"docker"`)
+
+	// 5b. Docker mode also rejects world-accessible control.sock permissions.
+	require.NoError(t, os.Chmod(sockPath, 0o666))
+	docDockerBadPerm := a.Doctor(context.Background())
+	chkDockerBad, ok := findCheck(docDockerBadPerm, "mesh_remote_boundary")
+	require.True(t, ok)
+	assert.False(t, chkDockerBad.OK)
+	assert.Contains(t, chkDockerBad.Detail, "world access must be disabled")
+	require.NoError(t, os.Chmod(sockPath, 0o600))
+}
+
+func TestAppMeshNameDerivationAndValidation(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
+
+	root := t.TempDir()
+	cfgDir := filepath.Join(root, "etc")
+	stateDir := filepath.Join(root, "var")
+	meshDir := filepath.Join(stateDir, "mesh")
+	tsBin := filepath.Join(root, "tsubasa-tun")
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	runner := &meshCaptureRunner{
+		res: system.CommandResult{Stdout: "tsubasa-owner:MOCK_KEY\n"},
+	}
+	a := app.New(config.Paths{ConfigDir: cfgDir, StateDir: stateDir}, logger)
+	a.Runner = runner
+	a.Hostname = func() (string, error) { return "VPS_01.example.com", nil }
+
+	// 1. mesh new omitting NAME derives normalized hostname and writes notice to stderr (not stdout).
+	var stdout, stderr bytes.Buffer
+	err := a.Mesh(context.Background(), app.MeshOptions{
+		Subcommand: "new",
+		MeshDir:    meshDir,
+		TsubasaBin: tsBin,
+		Args:       []string{"-can", "own"},
+	}, &stdout, &stderr)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"mesh", "new", meshDir, "vps-01", "-can", "own"}, runner.gotArgs)
+	assert.Equal(t, "tsubasa-owner:MOCK_KEY\n", stdout.String())
+	assert.Contains(t, stderr.String(), "Using derived mesh node name: vps-01")
+	assert.Contains(t, logBuf.String(), `"event":"mesh_node_name_derived"`)
+
+	// 2. Non-ASCII hostname falls back to "machine".
+	a.Hostname = func() (string, error) { return "北京主机", nil }
+	stdout.Reset()
+	stderr.Reset()
+	err = a.Mesh(context.Background(), app.MeshOptions{
+		Subcommand: "new",
+		MeshDir:    meshDir,
+		TsubasaBin: tsBin,
+	}, &stdout, &stderr)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"mesh", "new", meshDir, "machine"}, runner.gotArgs)
+	assert.Contains(t, stderr.String(), "Using derived mesh node name: machine")
+
+	// 3. Explicit invalid names fail closed before invoking tsubasa-tun and include suggestion.
+	invalidCalls := []struct {
+		name       string
+		sub        string
+		args       []string
+		suggestion string
+	}{
+		{name: "mesh new uppercase FQDN", sub: "new", args: []string{"VPS_01.example.com"}, suggestion: `"vps-01"`},
+		{name: "mesh join -name invalid", sub: "join", args: []string{"tsubasa-join:SECRET_INVITE", "-name", "Tokyo_01"}, suggestion: `"tokyo-01"`},
+		{name: "mesh join --name= invalid", sub: "join", args: []string{"tsubasa-join:SECRET_INVITE", "--name=张三's Node"}, suggestion: `"s-node"`},
+		{name: "mesh change -name invalid", sub: "change", args: []string{"tokyo", "-name", "Bad_Name"}, suggestion: `"bad-name"`},
+	}
+	for _, tc := range invalidCalls {
+		t.Run(tc.name, func(t *testing.T) {
+			runner.gotArgs = nil
+			err := a.Mesh(context.Background(), app.MeshOptions{
+				Subcommand: tc.sub,
+				MeshDir:    meshDir,
+				TsubasaBin: tsBin,
+				Args:       tc.args,
+			}, &stdout, &stderr)
+			require.Error(t, err)
+			assert.Nil(t, runner.gotArgs, "tsubasa-tun must not be invoked on invalid explicit node name")
+			assert.Contains(t, err.Error(), "suggestion: "+tc.suggestion)
+			assert.NotContains(t, err.Error(), "SECRET_INVITE")
+		})
+	}
 }
