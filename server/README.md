@@ -54,9 +54,14 @@ For automatic Let's Encrypt TLS instead of a self-signed certificate with SHA-25
 tsubasax-node install --name "US-Edge" --domain edge.example.com --acme-email ops@example.com
 ```
 
-### `--look-site` & FakeTCP Security Guidance
+### `--look`, `--look-site`, CapElsewhere & v313.33 Security Hardening
 
 Default deployments (`--transport udp` with authenticated AnyTLS fallback and no `--look-site`) close unauthenticated connections and do not relay third-party traffic.
+
+- **SNI-optional `--look quic|tls` & `CapElsewhere` spare ports**: Aligned with upstream `tsubasa-tun v1.313.33`, `--sni` and `--look-site` may be omitted under `--look quic` or `--look tls` so clients automatically select among 16 built-in HTTP/3 sites and switch away from blocked SNIs. For fast port-switch failover under `look=quic`, either configure a native UDP port range (`--udp-port-end`) or enable `--free-port-fallback` (which delegates `firewall = true` to `tsubasa-tun`'s isolated `table inet tsubasa_<port>` so `SparePorts`/`FreePorts` discovery is active).
+- **CVE-2021-3773 NAT source-port isolation**: `table inet tsubasax_node` guards the server's listening ports, active host service ports (`lent_asked`/`lent_lends`, with automatic static fallback on kernels without `nft_socket`), and the delegated `10000-32767` `SparePorts` range when `--free-port-fallback` is enabled so tunnel clients cannot hijack server or host ports via NAT port preservation.
+- **Control socket & stranger probe memory cap**: `tsubasax-node` exclusively uses an absolute Unix domain socket (`unix:/run/tsubasax-node/control.sock`, checked by `tsubasax-node doctor` for the 107-byte path limit and non-world-accessible permissions), matching upstream v313.33 `-control` hardening. Upstream `tsubasa-tun v1.313.33` bounds total look-mode stranger probe relay memory to ~8 MB globally across all sites.
+- **`--client-to-client` interoperability**: Enabling `--client-to-client` allows tunnel peers to reach each other through the server; `yamabiko` v313.33+ peers that should accept inbound connections from other clients also require `let-in = true`.
 
 When configuring `--look-site` (under `faketcp`, `auto`, or `udp`), upstream `tsubasa-tun` forwards unauthenticated TCP (`sitestack`) or QUIC/UDP (`ProbeRelay`) probes directly to `--look-site` without checking the TLS SNI. Pointing `--look-site` at Cloudflare or another shared multi-tenant CDN domain turns the node into an open reverse proxy (ProxyIP) usable by public scanners for arbitrary tenants on that CDN:
 

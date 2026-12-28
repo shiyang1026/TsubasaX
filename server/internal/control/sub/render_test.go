@@ -169,6 +169,27 @@ func TestBuildNodeURIV312FakeTCPLookViaAndAlso(t *testing.T) {
 		require.Equal(t, "cdn.example.com", u.Query().Get("sni"))
 		require.Equal(t, "hop1-secret", u.Query().Get("via"))
 	})
+
+	t.Run("look=quic without sni omits sni query parameter", func(t *testing.T) {
+		n := model.Node{
+			ID:         "quic-auto-site",
+			Name:       "QUIC-Auto",
+			Enabled:    true,
+			PublicHost: "203.0.113.25",
+			UDPPort:    443,
+			TCPPort:    0,
+			TLSMode:    nodeconfig.TLSModeNone,
+			Transport:  "udp",
+			Look:       "quic",
+		}
+		rl, err := BuildNodeURI(n, user, "")
+		require.NoError(t, err)
+		u, err := url.Parse(rl.URI)
+		require.NoError(t, err)
+		require.Equal(t, "quic", u.Query().Get("look"))
+		require.Equal(t, "browser", u.Query().Get("hello"))
+		require.False(t, u.Query().Has("sni"))
+	})
 }
 
 func TestRenderUserPeerIPsAndStructuredLogging(t *testing.T) {

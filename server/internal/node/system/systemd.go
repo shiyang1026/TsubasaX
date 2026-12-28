@@ -63,13 +63,15 @@ func RenderMainService(opts MainUnitOptions) string {
 	b.WriteString("RuntimeDirectory=tsubasax-node\n")
 	b.WriteString("RuntimeDirectoryMode=0750\n\n")
 
-	caps := "CAP_NET_ADMIN CAP_NET_BIND_SERVICE"
+	ambientCaps := "CAP_NET_ADMIN CAP_NET_BIND_SERVICE"
 	if opts.EnableFakeTCP {
-		caps += " CAP_NET_RAW"
+		ambientCaps += " CAP_NET_RAW"
 	}
-	b.WriteString("# Least-privilege sandboxing: tsubasax-node manages sysctl and nftables separately.\n")
-	fmt.Fprintf(&b, "AmbientCapabilities=%s\n", caps)
-	fmt.Fprintf(&b, "CapabilityBoundingSet=%s\n", caps)
+	boundingCaps := ambientCaps + " CAP_CHOWN"
+	b.WriteString("# Least-privilege sandboxing: tsubasax-node manages sysctl and host NAT separately;\n")
+	b.WriteString("# CAP_CHOWN in bounding set aligns with upstream v313.33 local.Listen for non-root config owners.\n")
+	fmt.Fprintf(&b, "AmbientCapabilities=%s\n", ambientCaps)
+	fmt.Fprintf(&b, "CapabilityBoundingSet=%s\n", boundingCaps)
 	b.WriteString("DevicePolicy=closed\n")
 	b.WriteString("DeviceAllow=/dev/net/tun rw\n")
 	b.WriteString("NoNewPrivileges=yes\n")

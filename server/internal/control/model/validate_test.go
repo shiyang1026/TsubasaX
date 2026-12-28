@@ -70,6 +70,27 @@ func TestNodeNormalizeAndValidateLookTLS(t *testing.T) {
 	fakeTCPNode.TCPPort = 0
 	fakeTCPNode.TLSMode = nodeconfig.TLSModeNone
 	require.NoError(t, fakeTCPNode.NormalizeAndValidate())
+
+	// v313.33: IP public_host with omitted SNI and look_site is valid for both look=quic and look=tls.
+	quicAutoSite := model.Node{
+		ID:         "look-quic-auto-site",
+		Name:       "LookQUICAuto",
+		Enabled:    true,
+		PublicHost: "203.0.113.55",
+		UDPPort:    443,
+		TCPPort:    0,
+		TLSMode:    nodeconfig.TLSModeNone,
+		Obfs:       false,
+		Transport:  "udp",
+		Look:       "quic",
+	}
+	require.NoError(t, quicAutoSite.NormalizeAndValidate())
+
+	tlsAutoSite := quicAutoSite
+	tlsAutoSite.ID = "look-tls-auto-site"
+	tlsAutoSite.Transport = "faketcp"
+	tlsAutoSite.Look = "tls"
+	require.NoError(t, tlsAutoSite.NormalizeAndValidate())
 }
 
 func TestNodeNormalizeAndValidateV312OrchestrationAndViewRedaction(t *testing.T) {

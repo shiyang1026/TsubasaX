@@ -20,25 +20,26 @@ import (
 const (
 	SchemaVersion = 1
 
-	DefaultConfigDir     = "/etc/tsubasax-node"
-	DefaultStateDir      = "/var/lib/tsubasax-node"
-	DefaultControlSocket = "/run/tsubasax-node/control.sock"
-	DefaultTsubasaBin    = "/usr/local/bin/tsubasa-tun"
-	DefaultNodeBin       = "/usr/local/bin/tsubasax-node"
-	DefaultUDPPort       = 443
-	DefaultTCPPort       = 443
-	MaxUDPListenPorts    = 64
-	DefaultGoGC          = 75
-	DefaultHopStart      = 20000
-	DefaultHopEnd        = 50000
-	DefaultTunName       = "tsub0"
-	DefaultTunCIDR       = "10.9.0.1/24"
-	DefaultTunMTU        = 1380
-	DefaultIdleTimeout   = "2m"
-	DefaultObfsPrefix    = ""
-	DefaultSelfSignedSNI = "node.tsubasax.local"
-	DefaultPeerName      = "default"
-	DefaultNodeName      = "tsubasax-node"
+	DefaultConfigDir        = "/etc/tsubasax-node"
+	DefaultStateDir         = "/var/lib/tsubasax-node"
+	DefaultControlSocket    = "/run/tsubasax-node/control.sock"
+	MaxControlSocketPathLen = 107
+	DefaultTsubasaBin       = "/usr/local/bin/tsubasa-tun"
+	DefaultNodeBin          = "/usr/local/bin/tsubasax-node"
+	DefaultUDPPort          = 443
+	DefaultTCPPort          = 443
+	MaxUDPListenPorts       = 64
+	DefaultGoGC             = 75
+	DefaultHopStart         = 20000
+	DefaultHopEnd           = 50000
+	DefaultTunName          = "tsub0"
+	DefaultTunCIDR          = "10.9.0.1/24"
+	DefaultTunMTU           = 1380
+	DefaultIdleTimeout      = "2m"
+	DefaultObfsPrefix       = ""
+	DefaultSelfSignedSNI    = "node.tsubasax.local"
+	DefaultPeerName         = "default"
+	DefaultNodeName         = "tsubasax-node"
 
 	DeployModeSystemd = "systemd"
 	DeployModeDocker  = "docker"
@@ -337,6 +338,13 @@ func (c NodeConfig) EffectiveUDPFloodGuard() bool {
 	return *c.UDPFloodGuard
 }
 
+// DelegatesHostFirewall reports whether tsubasa-tun manages its own isolated
+// nftables table (table inet tsubasa_<port>) via firewall=true so upstream
+// SparePorts / FreePorts detection works for CapElsewhere spare port failover.
+func (c NodeConfig) DelegatesHostFirewall() bool {
+	return c.FreePortFallback
+}
+
 func (c NodeConfig) Validate() error {
 	if c.Version <= 0 {
 		return errors.New("config version must be positive")
@@ -427,6 +435,9 @@ func (c NodeConfig) Validate() error {
 		if (!strings.HasPrefix(sock, "/") && !filepath.IsAbs(sock)) || strings.ContainsAny(sock, " \t\r\n\x00") {
 			return fmt.Errorf("invalid control_socket %q: must be an absolute Unix socket path", c.ControlSocket)
 		}
+		if len(sock) > MaxControlSocketPathLen {
+			return fmt.Errorf("invalid control_socket %q: path length %d exceeds Unix socket limit (%d bytes)", c.ControlSocket, len(sock), MaxControlSocketPathLen)
+		}
 	}
 	if err := c.validateTLS(); err != nil {
 		return err
@@ -437,9 +448,10 @@ func (c NodeConfig) Validate() error {
 	return nil
 }
 
-// validateOrchestration enforces the tsubasa-tun v313.05 server flag contract
-// (cmd/tsubasa-tun/main.go, relay/config.go) plus the port ownership rules that
-// follow from fake-TCP holding a listening TCP socket on every wire port.
+// validateOrchestration enforces the tsubasa-tun v313.33 server flag contract
+// (cmd/tsubasa-tun/main.go, relay/config.go, relay/stranger.go) plus the port
+// ownership rules that follow from fake-TCP holding a listening TCP socket on
+// every wire port.
 func (c NodeConfig) validateOrchestration() error {
 	switch c.WireTransport {
 	case "", WireTransportUDP, WireTransportFakeTCP, WireTransportAuto:
@@ -480,9 +492,6 @@ func (c NodeConfig) validateOrchestration() error {
 	if c.Look != "" {
 		if c.Obfs {
 			return fmt.Errorf("look=%s takes the obfuscation's place; disable obfs", c.Look)
-		}
-		if c.LookServerName() == "" {
-			return fmt.Errorf("look=%s requires look_site with a DNS host or an explicit sni", c.Look)
 		}
 	}
 	if site := strings.TrimSpace(c.LookSite); site != "" {
@@ -541,14 +550,11 @@ func (c NodeConfig) validateOrchestration() error {
 	}
 
 	if c.FreePortFallback {
-		if c.EffectiveWireTransport() != WireTransportUDP {
-			return fmt.Errorf("free_port_fallback requires transport=udp (got %s)", c.EffectiveWireTransport())
+		if !c.WireUsesUDP() {
+			return fmt.Errorf("free_port_fallback requires UDP-capable transport udp or auto (got %s)", c.EffectiveWireTransport())
 		}
 		if c.UDPPortRangeEnabled() {
 			return fmt.Errorf("free_port_fallback requires a single UDP listen port (got %s)", c.UDPPortDisplay())
-		}
-		if c.Look != "" {
-			return fmt.Errorf("free_port_fallback is incompatible with look=%s", c.Look)
 		}
 		if c.HopRange.Enabled() {
 			return fmt.Errorf("free_port_fallback is incompatible with hop_range %s", c.HopRange)

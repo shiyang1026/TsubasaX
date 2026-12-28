@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"os"
+	"slices"
 	"strings"
 
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
@@ -33,19 +35,32 @@ const (
 
 	OpenNATMapSize    = 65535
 	OpenNATMapTimeout = "2h"
+
+	// Upstream tsubasa netcfg/lent.go CVE-2021-3773 source-port isolation defaults
+	// and relay/freeports.go SparePorts range (10000-32767).
+	LentHostsSetSize    = 65535
+	DefaultSysPortFirst = 32768
+	DefaultSysPortLast  = 60999
+	SparePortFirst      = 10000
+	SparePortLast       = 32767
 )
 
 type NFTablesRenderOptions struct {
 	DisableUDPFloodGuard    bool
 	DisableFreePortFallback bool
 	DisableOpenNAT          bool
+	DisableLentDynamic      bool
+	SystemPortRange         [2]int
 	Logger                  *slog.Logger
 }
 
 type NFTablesApplyResult struct {
+	FirewallDelegated      bool
 	UDPFloodGuardActive    bool
 	FreePortFallbackActive bool
 	OpenNATActive          bool
+	LentDynamicActive      bool
+	LentStaticActive       bool
 	DegradedFeatures       []string
 }
 
@@ -53,6 +68,15 @@ type NFTablesFeaturesStatus struct {
 	HasUDPFloodGuard    bool
 	HasFreePortFallback bool
 	HasOpenNAT          bool
+	HasLentDynamic      bool
+	HasLentStatic       bool
+}
+
+type TsubasaFirewallStatus struct {
+	TableName           string
+	Present             bool
+	HasStrangerGuard    bool
+	HasFreePortRedirect bool
 }
 
 // RenderNFTables generates a standalone inet table for tsubasax-node that coexists with
@@ -84,10 +108,21 @@ func RenderNFTablesWithOptions(cfg config.NodeConfig, opts NFTablesRenderOptions
 
 	udpListenPorts := collectUDPListenPorts(cfg)
 	udpIngressPorts := collectUDPIngressPorts(cfg)
-	udpFloodActive := cfg.EffectiveUDPFloodGuard() && !opts.DisableUDPFloodGuard && len(udpListenPorts) > 0
-	freePortActive := cfg.FreePortFallback && !opts.DisableFreePortFallback
+	delegatedFirewall := cfg.DelegatesHostFirewall()
+	udpFloodActive := !delegatedFirewall && cfg.EffectiveUDPFloodGuard() && !opts.DisableUDPFloodGuard && len(udpListenPorts) > 0
+	freePortActive := false
 	openNATActive := cfg.OpenNAT && !opts.DisableOpenNAT
 	needsStrangerChain := udpFloodActive || freePortActive || openNATActive
+
+	ownPorts := collectServerOwnPorts(cfg)
+	sysFirst, sysLast := resolveSystemPortRange(opts.SystemPortRange)
+	if delegatedFirewall && sysFirst <= SparePortLast && sysLast > SparePortLast {
+		// Keep remapped ephemeral ports clear of tsubasa-tun's SparePorts range (10000-32767).
+		sysFirst = SparePortLast + 1
+	}
+	lentFirst, lentLast := computeLentPortRange(sysFirst, sysLast, ownPorts)
+	lentDynamicActive := !opts.DisableLentDynamic && lentLast >= lentFirst
+	lentStaticActive := !lentDynamicActive && (len(ownPorts) > 0 || delegatedFirewall) && lentLast >= lentFirst
 
 	var b strings.Builder
 	b.WriteString("#!/usr/sbin/nft -f\n")
@@ -121,12 +156,15 @@ func RenderNFTablesWithOptions(cfg config.NodeConfig, opts NFTablesRenderOptions
 		writeOpenNATRules(&b, cfg, v4Net, v6Net)
 	}
 
-	if freePortActive {
-		writeFreePortFallbackRules(&b, cfg.UDPPort)
+	if lentDynamicActive {
+		writeLentDynamicRules(&b, cfg, v4Net, v6Net, ownPorts, lentFirst, lentLast, delegatedFirewall)
 	}
 
 	b.WriteString("    chain postrouting {\n")
 	b.WriteString("        type nat hook postrouting priority srcnat; policy accept;\n")
+	if lentStaticActive {
+		writeLentStaticRules(&b, cfg, v4Net, v6Net, ownPorts, lentFirst, lentLast, delegatedFirewall)
+	}
 	if ext := strings.TrimSpace(cfg.ExternalInterface); ext != "" {
 		fmt.Fprintf(&b, "        ip saddr %s oifname %q masquerade\n", v4Net, ext)
 		if v6Net != "" {
@@ -183,9 +221,12 @@ func RenderNFTablesWithOptions(cfg config.NodeConfig, opts NFTablesRenderOptions
 		opts.Logger.Info("rendered nftables ruleset",
 			logging.KeyEvent, "nftables_rules_rendered",
 			"table", NFTTableName,
+			"firewall_delegated", delegatedFirewall,
 			"udp_flood_guard", udpFloodActive,
 			"free_port_fallback", freePortActive,
 			"open_nat", openNATActive,
+			"lent_dynamic", lentDynamicActive,
+			"lent_static", lentStaticActive,
 			"faketcp_syn_limit", cfg.WireUsesFakeTCP(),
 			"hop_range", cfg.HopRange.String(),
 		)
@@ -238,34 +279,168 @@ func writeUDPFloodGuardChains(b *strings.Builder, ingressPorts, listenPorts []st
 	b.WriteString("    }\n\n")
 }
 
-// writeFreePortFallbackRules redirects unoccupied host UDP ports to the single listen port.
-// `socket transparent { 0, 1 } return` skips ports bound by any existing local socket
-// (matching upstream netcfg/serverrules.go with Linux 4.18+ compatibility).
-func writeFreePortFallbackRules(b *strings.Builder, udpPort uint16) {
-	b.WriteString("    set free_port_came4 {\n")
-	b.WriteString("        type ipv4_addr . inet_service\n")
-	fmt.Fprintf(b, "        size %d\n", FreePortSetSize)
-	b.WriteString("        flags dynamic, timeout\n")
-	fmt.Fprintf(b, "        timeout %s\n", FreePortSetTimeout)
+// writeLentDynamicRules prevents tunnel clients from masquerading out through
+// server, host service, or delegated SparePorts (10000-32767) ports (CVE-2021-3773),
+// matching upstream netcfg/lent.go. Only the first packet of each conntrack flow
+// traverses these NAT hooks.
+func writeLentDynamicRules(b *strings.Builder, cfg config.NodeConfig, v4Net, v6Net string, ownPorts []uint16, first, last int, protectSpareRange bool) {
+	b.WriteString("    set lent_hosts {\n")
+	b.WriteString("        type inet_proto . inet_service\n")
+	fmt.Fprintf(b, "        size %d\n", LentHostsSetSize)
+	b.WriteString("        flags dynamic\n")
+	if len(ownPorts) > 0 {
+		elems := make([]string, 0, len(ownPorts)*2)
+		for _, p := range ownPorts {
+			elems = append(elems, fmt.Sprintf("udp . %d", p), fmt.Sprintf("tcp . %d", p))
+		}
+		fmt.Fprintf(b, "        elements = { %s }\n", strings.Join(elems, ", "))
+	}
 	b.WriteString("    }\n\n")
 
-	b.WriteString("    set free_port_came6 {\n")
-	b.WriteString("        type ipv6_addr . inet_service\n")
-	fmt.Fprintf(b, "        size %d\n", FreePortSetSize)
-	b.WriteString("        flags dynamic, timeout\n")
-	fmt.Fprintf(b, "        timeout %s\n", FreePortSetTimeout)
-	b.WriteString("    }\n\n")
-
-	b.WriteString("    chain free_port_fallback {\n")
-	b.WriteString("        type nat hook prerouting priority -90; policy accept;\n")
-	b.WriteString("        meta l4proto != udp return\n")
+	b.WriteString("    chain lent_asked {\n")
+	b.WriteString("        type nat hook prerouting priority -94; policy accept;\n")
+	b.WriteString("        meta l4proto != { tcp, udp } return\n")
 	b.WriteString("        fib daddr type != local return\n")
-	b.WriteString("        socket transparent { 0, 1 } return\n")
-	b.WriteString("        jump udp_stranger\n")
-	b.WriteString("        update @free_port_came4 { ip saddr . udp sport }\n")
-	b.WriteString("        update @free_port_came6 { ip6 saddr . udp sport }\n")
-	fmt.Fprintf(b, "        meta l4proto udp counter redirect to :%d\n", udpPort)
+	b.WriteString("        socket transparent { 0, 1 } add @lent_hosts { meta l4proto . th dport }\n")
 	b.WriteString("    }\n\n")
+
+	outMatch := fmt.Sprintf("oifname != %q", cfg.TunName)
+	if ext := strings.TrimSpace(cfg.ExternalInterface); ext != "" {
+		outMatch = fmt.Sprintf("oifname %q", ext)
+	}
+
+	b.WriteString("    chain lent_lends {\n")
+	b.WriteString("        type nat hook postrouting priority 99; policy accept;\n")
+	b.WriteString("        meta l4proto != { tcp, udp } return\n")
+	if protectSpareRange {
+		// tsubasa-tun draws unbound SparePorts from 10000-32767 when firewall=true,
+		// so socket transparent in lent_asked cannot observe them; guard the range explicitly.
+		fmt.Fprintf(b, "        ip saddr %s %s udp sport %d-%d masquerade to :%d-%d\n", v4Net, outMatch, SparePortFirst, SparePortLast, first, last)
+		if v6Net != "" {
+			fmt.Fprintf(b, "        ip6 saddr %s %s udp sport %d-%d masquerade to :%d-%d\n", v6Net, outMatch, SparePortFirst, SparePortLast, first, last)
+		}
+	}
+	b.WriteString("        meta l4proto . th sport != @lent_hosts return\n")
+	fmt.Fprintf(b, "        ip saddr %s %s meta l4proto { tcp, udp } masquerade to :%d-%d\n", v4Net, outMatch, first, last)
+	if v6Net != "" {
+		fmt.Fprintf(b, "        ip6 saddr %s %s meta l4proto { tcp, udp } masquerade to :%d-%d\n", v6Net, outMatch, first, last)
+	}
+	b.WriteString("    }\n\n")
+}
+
+// writeLentStaticRules provides kernel-portable CVE-2021-3773 protection for the
+// server's own listening ports (and delegated SparePorts range) when nft_socket
+// is unavailable, matching upstream netcfg/hostnet.go gatewayNftRules.
+func writeLentStaticRules(b *strings.Builder, cfg config.NodeConfig, v4Net, v6Net string, ownPorts []uint16, first, last int, protectSpareRange bool) {
+	outMatch := fmt.Sprintf("oifname != %q", cfg.TunName)
+	if ext := strings.TrimSpace(cfg.ExternalInterface); ext != "" {
+		outMatch = fmt.Sprintf("oifname %q", ext)
+	}
+	if protectSpareRange {
+		fmt.Fprintf(b, "        ip saddr %s %s udp sport %d-%d masquerade to :%d-%d\n", v4Net, outMatch, SparePortFirst, SparePortLast, first, last)
+		if v6Net != "" {
+			fmt.Fprintf(b, "        ip6 saddr %s %s udp sport %d-%d masquerade to :%d-%d\n", v6Net, outMatch, SparePortFirst, SparePortLast, first, last)
+		}
+	}
+	runs := formatPortRuns(ownPorts)
+	if len(runs) == 0 {
+		return
+	}
+	portSet := "{ " + strings.Join(runs, ", ") + " }"
+	for _, proto := range []string{"udp", "tcp"} {
+		fmt.Fprintf(b, "        ip saddr %s %s %s sport %s masquerade to :%d-%d\n", v4Net, outMatch, proto, portSet, first, last)
+		if v6Net != "" {
+			fmt.Fprintf(b, "        ip6 saddr %s %s %s sport %s masquerade to :%d-%d\n", v6Net, outMatch, proto, portSet, first, last)
+		}
+	}
+}
+
+func collectServerOwnPorts(cfg config.NodeConfig) []uint16 {
+	var ports []uint16
+	if cfg.UDPPort > 0 {
+		end := cfg.EffectiveUDPPortEnd()
+		for p := cfg.UDPPort; ; p++ {
+			ports = append(ports, p)
+			if p == end {
+				break
+			}
+		}
+	}
+	if cfg.TCPPort > 0 {
+		ports = append(ports, cfg.TCPPort)
+	}
+	if first, last, ok := cfg.CarryPorts(); ok {
+		for p := first; ; p++ {
+			ports = append(ports, p)
+			if p == last {
+				break
+			}
+		}
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports)
+}
+
+func resolveSystemPortRange(override [2]int) (first, last int) {
+	if override[0] > 0 && override[0] < override[1] && override[1] < 65535 {
+		return override[0], override[1]
+	}
+	first, last = DefaultSysPortFirst, DefaultSysPortLast
+	if raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		var a, z int
+		if n, _ := fmt.Sscan(string(raw), &a, &z); n == 2 && a > 0 && a < z && z < 65535 {
+			return a, z
+		}
+	}
+	return first, last
+}
+
+// computeLentPortRange picks the widest contiguous range inside [first, last]
+// that excludes every port in own (matching upstream netcfg.lentPorts).
+func computeLentPortRange(first, last int, own []uint16) (from, to int) {
+	from, to = first, first-1
+	at := first
+	sorted := slices.Clone(own)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	for _, p := range sorted {
+		pi := int(p)
+		if pi < first {
+			continue
+		}
+		if pi > last+1 {
+			break
+		}
+		if pi-at > to-from+1 {
+			from, to = at, pi-1
+		}
+		at = pi + 1
+	}
+	if (last+1)-at > to-from+1 {
+		from, to = at, last
+	}
+	return from, to
+}
+
+func formatPortRuns(ports []uint16) []string {
+	if len(ports) == 0 {
+		return nil
+	}
+	sorted := slices.Compact(slices.Sorted(slices.Values(ports)))
+	var runs []string
+	for i := 0; i < len(sorted); {
+		j := i + 1
+		for j < len(sorted) && sorted[j] == sorted[j-1]+1 {
+			j++
+		}
+		if j-i > 1 {
+			runs = append(runs, fmt.Sprintf("%d-%d", sorted[i], sorted[j-1]))
+		} else {
+			runs = append(runs, fmt.Sprintf("%d", sorted[i]))
+		}
+		i = j
+	}
+	return runs
 }
 
 // writeOpenNATRules emits Endpoint-Independent (Full-Cone) UDP NAT maps matching
@@ -370,7 +545,7 @@ func ApplyNFTables(ctx context.Context, runner system.Runner, filePath string) e
 }
 
 // ApplyNFTablesWithFallback validates and applies nftables rules for cfg, progressively
-// degrading optional kernel-dependent features (free_port_fallback -> open_nat -> udp_flood_guard)
+// degrading optional kernel-dependent features (lent_port_guard -> open_nat -> udp_flood_guard)
 // when an older Linux kernel or nftables version lacks nft_socket or dynamic maps.
 func ApplyNFTablesWithFallback(
 	ctx context.Context,
@@ -382,12 +557,18 @@ func ApplyNFTablesWithFallback(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	delegated := cfg.DelegatesHostFirewall()
+	hasUDPListen := len(collectUDPListenPorts(cfg)) > 0
+	hasOwnPorts := len(collectServerOwnPorts(cfg)) > 0
+
 	err := ApplyNFTables(ctx, runner, filePath)
 	if err == nil {
 		return NFTablesApplyResult{
-			UDPFloodGuardActive:    cfg.EffectiveUDPFloodGuard() && len(collectUDPListenPorts(cfg)) > 0,
-			FreePortFallbackActive: cfg.FreePortFallback,
+			FirewallDelegated:      delegated,
+			UDPFloodGuardActive:    !delegated && cfg.EffectiveUDPFloodGuard() && hasUDPListen,
+			FreePortFallbackActive: delegated,
 			OpenNATActive:          cfg.OpenNAT,
+			LentDynamicActive:      true,
 		}, nil
 	}
 	if isNFTPermissionError(err) {
@@ -410,9 +591,9 @@ func ApplyNFTablesWithFallback(
 	}
 	steps := []degradeStep{
 		{
-			name:    "free_port_fallback",
-			enabled: func() bool { return cfg.FreePortFallback && !opts.DisableFreePortFallback },
-			apply:   func(o *NFTablesRenderOptions) { o.DisableFreePortFallback = true },
+			name:    "lent_port_guard",
+			enabled: func() bool { return !opts.DisableLentDynamic },
+			apply:   func(o *NFTablesRenderOptions) { o.DisableLentDynamic = true },
 		},
 		{
 			name:    "open_nat",
@@ -422,7 +603,7 @@ func ApplyNFTablesWithFallback(
 		{
 			name: "udp_flood_guard",
 			enabled: func() bool {
-				return cfg.EffectiveUDPFloodGuard() && len(collectUDPListenPorts(cfg)) > 0 && !opts.DisableUDPFloodGuard
+				return !delegated && cfg.EffectiveUDPFloodGuard() && hasUDPListen && !opts.DisableUDPFloodGuard
 			},
 			apply: func(o *NFTablesRenderOptions) { o.DisableUDPFloodGuard = true },
 		},
@@ -450,9 +631,12 @@ func ApplyNFTablesWithFallback(
 		aerr := ApplyNFTables(ctx, runner, filePath)
 		if aerr == nil {
 			return NFTablesApplyResult{
-				UDPFloodGuardActive:    cfg.EffectiveUDPFloodGuard() && !opts.DisableUDPFloodGuard && len(collectUDPListenPorts(cfg)) > 0,
-				FreePortFallbackActive: cfg.FreePortFallback && !opts.DisableFreePortFallback,
+				FirewallDelegated:      delegated,
+				UDPFloodGuardActive:    !delegated && cfg.EffectiveUDPFloodGuard() && !opts.DisableUDPFloodGuard && hasUDPListen,
+				FreePortFallbackActive: delegated,
 				OpenNATActive:          cfg.OpenNAT && !opts.DisableOpenNAT,
+				LentDynamicActive:      !opts.DisableLentDynamic,
+				LentStaticActive:       opts.DisableLentDynamic && (hasOwnPorts || delegated),
 				DegradedFeatures:       degraded,
 			}, nil
 		}
@@ -488,11 +672,33 @@ func InspectNFTablesFeatures(ctx context.Context, runner system.Runner) (NFTable
 		return NFTablesFeaturesStatus{}, false, err
 	}
 	out := res.Stdout
+	hasLentDynamic := strings.Contains(out, "chain lent_lends")
+	hasLentStatic := !hasLentDynamic && strings.Contains(out, "masquerade to :")
 	return NFTablesFeaturesStatus{
 		HasUDPFloodGuard:    strings.Contains(out, "chain udp_flood_in"),
 		HasFreePortFallback: strings.Contains(out, "chain free_port_fallback"),
 		HasOpenNAT:          strings.Contains(out, "chain open_nat_comes"),
+		HasLentDynamic:      hasLentDynamic,
+		HasLentStatic:       hasLentStatic,
 	}, true, nil
+}
+
+// InspectTsubasaFirewallTable checks the isolated table inet tsubasa_<udpPort>
+// created by tsubasa-tun when firewall = true is delegated for free_port_fallback.
+func InspectTsubasaFirewallTable(ctx context.Context, runner system.Runner, udpPort uint16) (TsubasaFirewallStatus, error) {
+	tableName := fmt.Sprintf("tsubasa_%d", udpPort)
+	status := TsubasaFirewallStatus{TableName: tableName}
+	if runner == nil || udpPort == 0 {
+		return status, nil
+	}
+	res, err := runner.Run(ctx, "nft", "list", "table", "inet", tableName)
+	if err != nil {
+		return status, err
+	}
+	status.Present = true
+	status.HasStrangerGuard = strings.Contains(res.Stdout, "chain comes")
+	status.HasFreePortRedirect = strings.Contains(res.Stdout, "chain nobodys")
+	return status, nil
 }
 
 func HasNFTablesTable(ctx context.Context, runner system.Runner) (bool, error) {

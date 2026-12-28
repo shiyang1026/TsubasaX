@@ -441,6 +441,8 @@
   document.getElementById("add-node-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const look = (fd.get("look") || "").trim();
+    const transport = (fd.get("transport") || "").trim();
     const payload = {
       id: fd.get("id").trim(),
       name: fd.get("name").trim(),
@@ -450,10 +452,12 @@
       public_host: fd.get("public_host").trim(),
       udp_port: Number(fd.get("udp_port") || 443),
       tcp_port: Number(fd.get("tcp_port") || 0),
+      transport,
+      look,
       sni: fd.get("sni").trim(),
       tls_mode: fd.get("tls_mode"),
       tls_pin: fd.get("tls_pin").trim(),
-      obfs: true,
+      obfs: look === "",
       obfs_prefix: "",
       ssh: {
         host: fd.get("ssh_host").trim(),

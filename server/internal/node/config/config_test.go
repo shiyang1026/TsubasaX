@@ -152,11 +152,9 @@ func TestNodeConfigRejectsInvalidFields(t *testing.T) {
 			},
 		},
 		{
-			name: "look without sni or dns look_site rejected",
+			name: "control_socket exceeding Unix path limit rejected",
 			mutate: func(c *config.NodeConfig) {
-				c.Obfs = false
-				c.Look = config.LookQUIC
-				c.LookSite = "198.51.100.1:443"
+				c.ControlSocket = "/" + strings.Repeat("a", config.MaxControlSocketPathLen)
 			},
 		},
 		{
@@ -253,28 +251,10 @@ func TestNodeConfigRejectsInvalidFields(t *testing.T) {
 			},
 		},
 		{
-			name: "free_port_fallback rejected on auto transport",
-			mutate: func(c *config.NodeConfig) {
-				c.WireTransport = config.WireTransportAuto
-				c.TCPPort = 0
-				c.TLSMode = config.TLSModeNone
-				c.FreePortFallback = true
-			},
-		},
-		{
 			name: "free_port_fallback rejected on udp port range",
 			mutate: func(c *config.NodeConfig) {
 				c.UDPPort = 15300
 				c.UDPPortEnd = 15305
-				c.FreePortFallback = true
-			},
-		},
-		{
-			name: "free_port_fallback rejected with look",
-			mutate: func(c *config.NodeConfig) {
-				c.Obfs = false
-				c.Look = config.LookQUIC
-				c.SNI = "edge.example.com"
 				c.FreePortFallback = true
 			},
 		},
@@ -295,6 +275,55 @@ func TestNodeConfigRejectsInvalidFields(t *testing.T) {
 			require.Error(t, cfg.Validate())
 		})
 	}
+
+	// v313.33: look=quic and look=tls allow omitted SNI, and free_port_fallback
+	// is valid on transport=udp|auto as well as with look=quic.
+	t.Run("v313.33 valid combinations", func(t *testing.T) {
+		validCases := []struct {
+			name   string
+			mutate func(*config.NodeConfig)
+		}{
+			{
+				name: "look=quic without sni or dns look_site",
+				mutate: func(c *config.NodeConfig) {
+					c.Obfs = false
+					c.Look = config.LookQUIC
+					c.LookSite = "198.51.100.1:443"
+					c.TCPPort = 0
+					c.TLSMode = config.TLSModeNone
+				},
+			},
+			{
+				name: "look=tls without sni",
+				mutate: func(c *config.NodeConfig) {
+					c.WireTransport = config.WireTransportFakeTCP
+					c.Obfs = false
+					c.Look = config.LookTLS
+					c.TCPPort = 0
+					c.TLSMode = config.TLSModeNone
+				},
+			},
+			{
+				name: "free_port_fallback with transport=auto and look=quic",
+				mutate: func(c *config.NodeConfig) {
+					c.WireTransport = config.WireTransportAuto
+					c.Obfs = false
+					c.Look = config.LookQUIC
+					c.TCPPort = 0
+					c.TLSMode = config.TLSModeNone
+					c.FreePortFallback = true
+				},
+			},
+		}
+		for _, vc := range validCases {
+			t.Run(vc.name, func(t *testing.T) {
+				cfg := config.DefaultNodeConfig()
+				cfg.PublicHost = "203.0.113.10"
+				vc.mutate(&cfg)
+				require.NoError(t, cfg.Validate())
+			})
+		}
+	})
 }
 
 func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
@@ -399,6 +428,22 @@ func TestRenderServerTOMLMatchesTsubasaConfContract(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, renderedMeshDirect, `mesh = "/var/lib/tsubasax-node/mesh"`)
 	assert.NotContains(t, renderedMeshDirect, "\nout = ")
+
+	// Enabling free_port_fallback delegates firewall=true to tsubasa-tun so
+	// SparePorts / FreePorts detection works for CapElsewhere spare ports.
+	spareCfg := config.DefaultNodeConfig()
+	spareCfg.PublicHost = "203.0.113.10"
+	spareCfg.UDPPort = 443
+	spareCfg.TCPPort = 0
+	spareCfg.TLSMode = config.TLSModeNone
+	spareCfg.Obfs = false
+	spareCfg.Look = config.LookQUIC
+	spareCfg.FreePortFallback = true
+	renderedSpare, err := config.RenderServerTOML(spareCfg, paths)
+	require.NoError(t, err)
+	assert.Contains(t, renderedSpare, `gateway = false`)
+	assert.Contains(t, renderedSpare, `firewall = true`)
+	assert.Contains(t, renderedSpare, `look = "quic"`)
 }
 
 func TestParseHopRange(t *testing.T) {

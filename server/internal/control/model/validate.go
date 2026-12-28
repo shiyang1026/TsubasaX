@@ -368,18 +368,6 @@ func (n *Node) NormalizeAndValidate() error {
 		return fmt.Errorf("%w: unsupported look %q", ErrInvalidInput, n.Look)
 	}
 	if n.Look != "" {
-		effectiveSNI := n.SNI
-		if effectiveSNI == "" && n.LookSite != "" {
-			if host, _, herr := net.SplitHostPort(n.LookSite); herr == nil && host != "" && net.ParseIP(host) == nil {
-				effectiveSNI = host
-			}
-		}
-		if effectiveSNI == "" && net.ParseIP(n.PublicHost) == nil {
-			effectiveSNI = n.PublicHost
-		}
-		if effectiveSNI == "" {
-			return fmt.Errorf("%w: look=%s requires sni or look_site with a DNS host", ErrInvalidInput, n.Look)
-		}
 		if n.Obfs {
 			return fmt.Errorf("%w: look=%s cannot be combined with obfs", ErrInvalidInput, n.Look)
 		}

@@ -156,6 +156,66 @@ func TestBuildShareLinkV312OrchestrationParameters(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("v313.33 look=quic and look=tls allow omitted sni for 16-site auto-selection", func(t *testing.T) {
+		cfgQUIC := config.DefaultNodeConfig()
+		cfgQUIC.NodeName = "JP-AutoSite"
+		cfgQUIC.PublicHost = "203.0.113.31"
+		cfgQUIC.UDPPort = 443
+		cfgQUIC.TCPPort = 0
+		cfgQUIC.TLSMode = config.TLSModeNone
+		cfgQUIC.Obfs = false
+		cfgQUIC.Look = config.LookQUIC
+
+		gotQUIC, err := link.Build(cfgQUIC, peer, "")
+		require.NoError(t, err)
+		assert.Equal(t, "quic", gotQUIC.Look)
+		assert.Equal(t, "browser", gotQUIC.Hello)
+		assert.Empty(t, gotQUIC.SNI)
+		uQUIC, err := url.Parse(gotQUIC.URI)
+		require.NoError(t, err)
+		assert.Equal(t, "quic", uQUIC.Query().Get("look"))
+		assert.Equal(t, "browser", uQUIC.Query().Get("hello"))
+		assert.False(t, uQUIC.Query().Has("sni"))
+
+		// Self-signed placeholder SNI must never leak into look=quic URI.
+		cfgAutoSelf := config.DefaultNodeConfig()
+		cfgAutoSelf.NodeName = "JP-AutoSelf"
+		cfgAutoSelf.PublicHost = "203.0.113.32"
+		cfgAutoSelf.UDPPort = 443
+		cfgAutoSelf.TCPPort = 443
+		cfgAutoSelf.TLSMode = config.TLSModeSelfSigned
+		cfgAutoSelf.SNI = config.DefaultSelfSignedSNI
+		cfgAutoSelf.Obfs = false
+		cfgAutoSelf.Look = config.LookQUIC
+
+		gotAutoSelf, err := link.Build(cfgAutoSelf, peer, "")
+		require.NoError(t, err)
+		assert.Empty(t, gotAutoSelf.SNI)
+		uAutoSelf, err := url.Parse(gotAutoSelf.URI)
+		require.NoError(t, err)
+		assert.False(t, uAutoSelf.Query().Has("sni"))
+
+		cfgTLS := config.DefaultNodeConfig()
+		cfgTLS.NodeName = "US-FakeTLS-Auto"
+		cfgTLS.PublicHost = "203.0.113.33"
+		cfgTLS.UDPPort = 443
+		cfgTLS.TCPPort = 0
+		cfgTLS.TLSMode = config.TLSModeNone
+		cfgTLS.WireTransport = config.WireTransportFakeTCP
+		cfgTLS.Obfs = false
+		cfgTLS.Look = config.LookTLS
+
+		gotTLS, err := link.Build(cfgTLS, peer, "")
+		require.NoError(t, err)
+		assert.Equal(t, "tls", gotTLS.Look)
+		assert.Empty(t, gotTLS.SNI)
+		uTLS, err := url.Parse(gotTLS.URI)
+		require.NoError(t, err)
+		assert.Equal(t, "tls", uTLS.Query().Get("look"))
+		assert.Equal(t, "browser", uTLS.Query().Get("hello"))
+		assert.False(t, uTLS.Query().Has("sni"))
+	})
+
 	t.Run("via relay chain and incompatibility guards", func(t *testing.T) {
 		cfg := config.DefaultNodeConfig()
 		cfg.NodeName = "Relay-1"

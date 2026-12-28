@@ -54,14 +54,29 @@ if [ ! -f "${TSUBASA_MOD_DIR}/LICENSE" ] || [ ! -f "${TSUBASA_MOD_DIR}/NOTICE" ]
 	exit 1
 fi
 
+resolve_go_license() {
+	local goroot candidate
+	goroot="$(go env GOROOT)"
+	for candidate in "${goroot}/LICENSE" "${goroot}/../LICENSE"; do
+		if [ -f "$candidate" ]; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+	done
+	echo "ERROR: failed to locate Go LICENSE under ${goroot}/LICENSE or ${goroot}/../LICENSE" >&2
+	return 1
+}
+
 build_third_party_notice() {
 	local bin_path="$1"
 	local out_file="$2"
+	local go_license
+	go_license="$(resolve_go_license)"
 	{
 		echo "Third-party licenses for precompiled tsubasa-tun (${TSUBASA_VERSION}):"
 		echo
 		echo "==== Go standard library ($(go env GOVERSION)) ===="
-		cat "$(go env GOROOT)/LICENSE"
+		cat "$go_license"
 		echo
 		echo "==== Module dependencies ===="
 		go version -m "$bin_path" | awk '$1 == "dep" { print $2 " " $3 }' | sort -u

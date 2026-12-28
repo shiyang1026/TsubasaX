@@ -43,19 +43,20 @@ import (
 )
 
 type fakeRunner struct {
-	mu           sync.Mutex
-	calls        []string
-	failOnMatch  string
-	nftActive    bool
-	nftTableOut  string
-	svcActive    bool
-	svcCrashLoop bool
-	mainPID      int
-	ssTCPOutput  map[uint16]string
-	onReload     func(unit string)
-	journalOut   string
-	ufwActive    bool
-	ufwAdded     string
+	mu              sync.Mutex
+	calls           []string
+	failOnMatch     string
+	nftActive       bool
+	nftTableOut     string
+	tsubasaTableOut map[string]string
+	svcActive       bool
+	svcCrashLoop    bool
+	mainPID         int
+	ssTCPOutput     map[uint16]string
+	onReload        func(unit string)
+	journalOut      string
+	ufwActive       bool
+	ufwAdded        string
 }
 
 func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (system.CommandResult, error) {
@@ -94,6 +95,13 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (system
 	case line == "nft list table inet tsubasax_node":
 		if f.nftActive {
 			return system.CommandResult{Stdout: f.nftTableOut}, nil
+		}
+		return system.CommandResult{ExitCode: 1}, errors.New("table does not exist")
+	case name == "nft" && len(args) == 4 && args[0] == "list" && args[1] == "table" && args[2] == "inet" && strings.HasPrefix(args[3], "tsubasa_"):
+		if f.tsubasaTableOut != nil {
+			if out, ok := f.tsubasaTableOut[args[3]]; ok {
+				return system.CommandResult{Stdout: out}, nil
+			}
 		}
 		return system.CommandResult{ExitCode: 1}, errors.New("table does not exist")
 	case line == "nft delete table inet tsubasax_node":

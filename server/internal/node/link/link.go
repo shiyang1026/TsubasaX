@@ -160,13 +160,12 @@ func BuildWithOptions(cfg config.NodeConfig, peer peers.Peer, opts BuildOptions)
 	var sni, pin, hello string
 	if look != "" {
 		sni = cfg.LookServerName()
-		if sni == "" {
-			return ShareLink{}, fmt.Errorf("look=%s requires sni", look)
-		}
 		hello = "browser"
 		q.Set("look", look)
 		q.Set("hello", hello)
-		q.Set("sni", sni)
+		if sni != "" {
+			q.Set("sni", sni)
+		}
 	} else {
 		if cfg.Obfs {
 			if cfg.ObfsPrefix == "none" {

@@ -62,7 +62,20 @@
           <input name="public_host" required placeholder="公网地址/域名">
           <input name="udp_port" type="number" min="1" max="65535" value="443" placeholder="UDP 端口">
           <input name="tcp_port" type="number" min="0" max="65535" value="443" placeholder="TCP 端口">
-          <input name="sni" placeholder="TLS SNI">
+          <select name="transport" aria-label="传输协议">
+            <option value="">transport: 默认</option>
+            <option value="udp">udp</option>
+            <option value="auto">auto</option>
+            <option value="tcp">tcp</option>
+            <option value="faketcp">faketcp</option>
+            <option value="faketcp-auto">faketcp-auto</option>
+          </select>
+          <select name="look" aria-label="握手伪装">
+            <option value="">look: 无 (obfs)</option>
+            <option value="quic">look=quic</option>
+            <option value="tls">look=tls</option>
+          </select>
+          <input name="sni" placeholder="TLS SNI (look 伪装留空自动选站)">
           <select name="tls_mode">
             <option value="self-signed">self-signed</option>
             <option value="acme">acme</option>
