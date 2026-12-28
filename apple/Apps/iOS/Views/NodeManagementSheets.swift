@@ -185,7 +185,9 @@ extension NodeDetailSheet {
     }
 
     private var advancedConfigSection: some View {
-        Section("高级传输与伪装") {
+        let lang = appState.config.settings.language
+        let lookSummary = AppStrings.nodeLookSummary(look: look, sni: sni, language: lang)
+        return Section("高级传输与伪装") {
             Toggle("启用流量混淆", isOn: $obfs)
                 .disabled(!isEditable)
             if obfs {
@@ -205,10 +207,14 @@ extension NodeDetailSheet {
                     )
                 }
             }
-            TextField("SNI 域名", text: $sni)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .disabled(!isEditable)
+            TextField(
+                "SNI 域名",
+                text: $sni,
+                prompt: look.isEmpty ? nil : Text(AppStrings.text(.nodeLookSNIPrompt, language: lang))
+            )
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .disabled(!isEditable)
             TextField("TLS 证书 SHA-256 指纹", text: $pin)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -220,6 +226,14 @@ extension NodeDetailSheet {
             }
             .disabled(!isEditable)
             if !look.isEmpty {
+                if let lookSummary {
+                    Text(lookSummary)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                Text(AppStrings.text(.nodeLookSNIHint, language: lang))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 Picker("握手指纹（hello）", selection: $hello) {
                     Text("默认").tag("")
                     Text("浏览器（browser）").tag("browser")

@@ -223,39 +223,7 @@ struct ManualNodeEditorSheet: View {
                     }
                 }
 
-                Section("高级传输与伪装") {
-                    Toggle("启用流量混淆", isOn: $obfs)
-                    if obfs {
-                        Picker("混淆前缀", selection: $obfsPrefix) {
-                            Text("自动（推荐）").tag("")
-                            Text("无前缀（纯随机）").tag("none")
-                            Text("TLS 记录头").tag("tls")
-                        }
-                        Text("自动模式：UDP 无前缀，FakeTCP 使用 TLS 记录头。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if obfsPrefix == "tls", usesUDPTransport {
-                            TsubasaXInlineNoticeRow(
-                                style: .warning,
-                                message: "UDP 传输手动选择 TLS 记录头会附加 17 03 03 前缀，易暴露特征，建议改用“自动”。"
-                            )
-                        }
-                    }
-                    TextField("SNI", text: $sni, prompt: Text("可选"))
-                    TextField("TLS Pin（SHA-256）", text: $pin, prompt: Text("可选 64 位十六进制"))
-                    Picker("外层伪装", selection: $look) {
-                        ForEach(lookPickerOptions, id: \.value) { option in
-                            Text(option.title).tag(option.value)
-                        }
-                    }
-                    if !look.isEmpty {
-                        Picker("握手指纹（hello）", selection: $hello) {
-                            Text("默认").tag("")
-                            Text("浏览器（browser）").tag("browser")
-                        }
-                    }
-                    SecureField("中继密钥（via）", text: $viaPassword, prompt: Text("可选"))
-                }
+                advancedConfigSection
 
                 Section {
                     DisclosureGroup("高级协议参数（覆写全局）", isExpanded: $isProtocolExpanded) {
@@ -307,6 +275,53 @@ struct ManualNodeEditorSheet: View {
     private var usesUDPTransport: Bool {
         let normalized = transport.lowercased()
         return normalized == "udp" || normalized == "auto" || normalized == "faketcp-auto"
+    }
+
+    private var advancedConfigSection: some View {
+        let lang = appState.config.settings.language
+        let lookSummary = AppStrings.nodeLookSummary(look: look, sni: sni, language: lang)
+        let sniPrompt = look.isEmpty ? "可选" : AppStrings.text(.nodeLookSNIPrompt, language: lang)
+        return Section("高级传输与伪装") {
+            Toggle("启用流量混淆", isOn: $obfs)
+            if obfs {
+                Picker("混淆前缀", selection: $obfsPrefix) {
+                    Text("自动（推荐）").tag("")
+                    Text("无前缀（纯随机）").tag("none")
+                    Text("TLS 记录头").tag("tls")
+                }
+                Text("自动模式：UDP 无前缀，FakeTCP 使用 TLS 记录头。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if obfsPrefix == "tls", usesUDPTransport {
+                    TsubasaXInlineNoticeRow(
+                        style: .warning,
+                        message: "UDP 传输手动选择 TLS 记录头会附加 17 03 03 前缀，易暴露特征，建议改用“自动”。"
+                    )
+                }
+            }
+            TextField("SNI", text: $sni, prompt: Text(sniPrompt))
+            TextField("TLS Pin（SHA-256）", text: $pin, prompt: Text("可选 64 位十六进制"))
+            Picker("外层伪装", selection: $look) {
+                ForEach(lookPickerOptions, id: \.value) { option in
+                    Text(option.title).tag(option.value)
+                }
+            }
+            if !look.isEmpty {
+                if let lookSummary {
+                    Text(lookSummary)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                Text(AppStrings.text(.nodeLookSNIHint, language: lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("握手指纹（hello）", selection: $hello) {
+                    Text("默认").tag("")
+                    Text("浏览器（browser）").tag("browser")
+                }
+            }
+            SecureField("中继密钥（via）", text: $viaPassword, prompt: Text("可选"))
+        }
     }
 
     // Per core-proto #18, `also` is only valid for UDP / FakeTCP-Auto without relay `via`.

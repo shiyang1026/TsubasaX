@@ -61,11 +61,16 @@ final class MacTelemetryStore {
     }
 
     func updateTsubasaTelemetry(_ telemetry: TsubasaOutboundTelemetry?) {
-        tsubasaTelemetry = telemetry
+        if tsubasaTelemetry != telemetry {
+            tsubasaTelemetry = telemetry
+        }
         let currentBytes = (telemetry?.bytesDown ?? 0) &+ (telemetry?.bytesUp ?? 0)
         let hasProgress = currentBytes > lastTrafficProgressBytes
         lastTrafficProgressBytes = currentBytes
-        linkHealth = linkHealthEvaluator.evaluate(telemetry, hasTrafficProgress: hasProgress)
+        let nextHealth = linkHealthEvaluator.evaluate(telemetry, hasTrafficProgress: hasProgress)
+        if linkHealth != nextHealth {
+            linkHealth = nextHealth
+        }
     }
 
     func resetForDisconnect(startedAt: Date?) -> LastSessionSummary? {

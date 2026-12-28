@@ -333,6 +333,48 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Repair Network" } },
         "ja" : { "stringUnit" : { "state" : "translated", "value" : "ネットワーク修復" } }
       }
+    },
+    "留空自动选站（被拦截时自动更换）" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Leave blank for auto site (rotates if blocked)" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "空欄で自動選択（遮断時に自動切替）" } }
+      }
+    },
+    "留空将自动选择伪装站点，被拦截时自动更换；指定 SNI 连续失败也会自动换站。" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Leave SNI blank to auto-select a mimic site and rotate if blocked; an explicit SNI also falls back after repeated failures." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "SNI を空欄にすると偽装サイトを自動選択し、遮断時は自動で切り替えます。指定 SNI も連続失敗時に自動切替されます。" } }
+      }
+    },
+    "QUIC 伪装（自动选站）" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "QUIC Mimic (Auto Site)" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "QUIC 偽装（自動選択）" } }
+      }
+    },
+    "TLS 伪装（自动选站）" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "TLS Mimic (Auto Site)" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "TLS 偽装（自動選択）" } }
+      }
+    },
+    "仅适用于服务端无法转发 UDP 的场景（需 v313+ 服务端）；开启后游戏与语音通话直连可能受限。" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Use only when the server cannot forward UDP (requires v313+ server); enabling may restrict direct gaming or voice/video calls." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "サーバーが UDP を転送できない環境向け（v313+ サーバーが必要）。有効にするとゲームや通話の直接接続が制限される場合があります。" } }
+      }
+    },
+    "已规避拦截站点" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Avoided Blocked Sites" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "回避中の遮断サイト" } }
+      }
+    },
+    "开启无服务器穿透（DHT）会增加扩展内存占用与电量消耗，仅在直连穿透受限时建议开启。" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Enabling serverless discovery (DHT) increases Extension memory and battery usage; enable only when direct traversal is restricted." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "サーバーレス探索（DHT）を有効にすると拡張機能のメモリとバッテリー消費が増加します。直接接続が制限される環境でのみ有効にしてください。" } }
+      }
     }
   },
   "version" : "1.0"

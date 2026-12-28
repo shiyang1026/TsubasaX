@@ -281,6 +281,9 @@ struct ProtocolOptionsDisclosureSection: View {
     @ViewBuilder
     private var transportTuningFields: some View {
         triStatePicker("UDP over Stream", selection: $draft.udpOverStream)
+        Text("仅适用于服务端无法转发 UDP 的场景（需 v313+ 服务端）；开启后游戏与语音通话直连可能受限。")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
         triStatePicker("HTTP/3 主动降级", selection: $draft.http3Downgrade)
         triStatePicker("QUIC 空闲休眠（rests）", selection: $draft.rests)
         TextField("上行码率上限 max_rate（如 30M / 0）", text: $draft.maxRateText)

@@ -29,7 +29,7 @@ final class CoreProfileGeneratorTests: XCTestCase {
         let defaultLog = try XCTUnwrap(defaultRoot["log"] as? [String: Any])
         XCTAssertEqual(defaultLog["level"] as? String, "warn")
         let defaultServices = try XCTUnwrap(defaultRoot["services"] as? [[String: Any]])
-        XCTAssertEqual(defaultServices.first?["safety_margin"] as? String, "5MB")
+        XCTAssertEqual(defaultServices.first?["safety_margin"] as? String, "8MB")
 
         config.settings.mobileNetwork.conservativeMTU = true
         config.settings.mobileNetwork.tunStack = .system

@@ -77,5 +77,35 @@ final class ProtocolAndIPContractTests: XCTestCase {
             ip: "not-a-cidr"
         )
         XCTAssertThrowsError(try CoreSSOTBridge.validateNode(invalid, runtime: UnavailableCoreRuntime()))
+
+        let quicAutoSite = try CoreSSOTBridge.validateNode(
+            ParsedTsubasaURI(
+                name: "QUICAutoSite",
+                server: "198.51.100.1:443",
+                password: "pw",
+                transport: "udp",
+                sni: "   ",
+                look: "quic",
+                hello: "browser"
+            ),
+            runtime: UnavailableCoreRuntime()
+        )
+        XCTAssertEqual(quicAutoSite.look, "quic")
+        XCTAssertEqual(quicAutoSite.sni, "")
+        XCTAssertEqual(quicAutoSite.hello, "browser")
+
+        let tlsAutoSite = try CoreSSOTBridge.validateNode(
+            ParsedTsubasaURI(
+                name: "TLSAutoSite",
+                server: "198.51.100.1:443",
+                password: "pw",
+                transport: "faketcp",
+                sni: "",
+                look: "tls"
+            ),
+            runtime: UnavailableCoreRuntime()
+        )
+        XCTAssertEqual(tlsAutoSite.look, "tls")
+        XCTAssertEqual(tlsAutoSite.sni, "")
     }
 }

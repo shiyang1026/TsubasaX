@@ -60,10 +60,19 @@ public enum TsubasaXConstants {
     public static let maxDiagnosticBundleBytes = 20 * 1024 * 1024
 
     public static let extensionMemoryHardLimitMiB = 50
-    public static let extensionMemorySafetyMarginMiB = 5
+    public static let extensionMemorySafetyMarginMiB = 8
     public static let extensionMemoryHardLimitBytes = Int64(extensionMemoryHardLimitMiB) * 1024 * 1024
-    public static let extensionMemoryWarningBytes: Int64 = 35 * 1024 * 1024
-    public static let extensionMemoryCriticalBytes: Int64 = 39 * 1024 * 1024
+    public static let extensionMemoryWarningBytes: Int64 = 32 * 1024 * 1024
+    public static let extensionMemoryCriticalBytes: Int64 = 36 * 1024 * 1024
+    public static let maxExtensionCacheDBBytes: UInt64 = 8 * 1024 * 1024
+
+    public static var defaultMeshEnableDHT: Bool {
+        #if os(iOS)
+        false
+        #else
+        true
+        #endif
+    }
 
     public static let reservedOutboundTags: Set<String> = [
         outboundDirect,
@@ -146,6 +155,10 @@ public struct TsubasaXContainerPaths: Sendable {
 
     public var extensionWorkingDirectory: URL {
         privateCacheRoot.appendingPathComponent("work", isDirectory: true)
+    }
+
+    public var extensionWorkingCacheDBURL: URL {
+        extensionWorkingDirectory.appendingPathComponent("cache.db")
     }
 
     public var extensionTempDirectory: URL {

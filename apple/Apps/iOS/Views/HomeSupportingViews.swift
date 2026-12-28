@@ -182,6 +182,13 @@ struct QuickOutboundPickerSheet: View {
             return "直连网络"
         }
         if let node = appState.config.nodes.first(where: { $0.name == logicalMember }) {
+            if let lookSummary = AppStrings.nodeLookSummary(
+                look: node.look,
+                sni: node.sni,
+                language: appState.config.settings.language
+            ) {
+                return "\(node.transport.uppercased()) · \(lookSummary)"
+            }
             return node.transport.uppercased()
         }
         return "策略"

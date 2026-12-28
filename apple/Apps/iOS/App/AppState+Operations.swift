@@ -435,54 +435,22 @@ extension AppState {
         }.value
     }
 
-    private struct PendingPSKDerivation {
-        let index: Int
-        let password: String
-        let viaPassword: String
-    }
-
-    private struct DerivedPSKResult {
-        let index: Int
-        let psk: String
-        let viaPSK: String
-    }
-
     func ensureAllActiveNodesHaveDerivedPSK() async throws {
-        var missing: [PendingPSKDerivation] = []
-        for idx in config.nodes.indices where config.nodes[idx].enabled && config.nodes[idx].derivedPSK.isEmpty {
-            let transport = config.nodes[idx].transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if transport == "tcp" {
-                continue
-            }
-            let nodeID = config.nodes[idx].id
-            guard let pw = keychain.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: nodeID)),
-                  !pw.isEmpty
-            else {
-                throw ProfileGeneratorError.missingDerivedPSK(config.nodes[idx].name)
-            }
-            let via = keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: nodeID)) ?? ""
-            missing.append(PendingPSKDerivation(index: idx, password: pw, viaPassword: via))
-        }
+        let missing = try NodePSKDerivationPlanner.planMissingDerivations(
+            nodes: config.nodes,
+            readPassword: { keychain.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: $0)) },
+            readViaPassword: { keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: $0)) }
+        )
         guard !missing.isEmpty else { return }
 
         let runtime = coreRuntime
-        let pending = missing
-        let derived: [DerivedPSKResult] = try await Task.detached(priority: .userInitiated) {
-            var out: [DerivedPSKResult] = []
-            for item in pending {
-                let psk = try runtime.deriveTsubasaPSK(password: item.password)
-                let viaPSK = item.viaPassword.isEmpty
-                    ? ""
-                    : try runtime.deriveTsubasaPSK(password: item.viaPassword)
-                out.append(DerivedPSKResult(index: item.index, psk: psk, viaPSK: viaPSK))
+        let updates = try await Task.detached(priority: .userInitiated) {
+            try NodePSKDerivationPlanner.deriveAll(pending: missing) { secret in
+                try runtime.deriveTsubasaPSK(password: secret)
             }
-            return out
         }.value
 
-        for item in derived where config.nodes.indices.contains(item.index) {
-            config.nodes[item.index].derivedPSK = item.psk
-            config.nodes[item.index].derivedViaPSK = item.viaPSK
-        }
+        NodePSKDerivationPlanner.apply(updates, to: &config.nodes)
         saveConfig()
     }
 }

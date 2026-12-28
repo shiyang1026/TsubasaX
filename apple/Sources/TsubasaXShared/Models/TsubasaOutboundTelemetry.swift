@@ -129,6 +129,7 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
     public let scoreAvailable: Bool
     public let scorecard: String
     public let scorecardUpdatedAt: String
+    public let lookCutSites: [String]?
     public let paths: [TsubasaPathTelemetry]?
     public let hops: [TsubasaHopTelemetry]?
 
@@ -166,6 +167,7 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
         case scoreAvailable = "score_available"
         case scorecard
         case scorecardUpdatedAt = "scorecard_updated_at"
+        case lookCutSites = "look_cut_sites"
         case paths
         case hops
     }
@@ -206,6 +208,7 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
         scoreAvailable = try container.decodeIfPresent(Bool.self, forKey: .scoreAvailable) ?? false
         scorecard = try container.decodeIfPresent(String.self, forKey: .scorecard) ?? ""
         scorecardUpdatedAt = try container.decodeIfPresent(String.self, forKey: .scorecardUpdatedAt) ?? ""
+        lookCutSites = try container.decodeIfPresent([String].self, forKey: .lookCutSites)
         paths = try container.decodeIfPresent([TsubasaPathTelemetry].self, forKey: .paths)
         hops = try container.decodeIfPresent([TsubasaHopTelemetry].self, forKey: .hops)
     }

@@ -50,7 +50,7 @@ public struct MeshSettings: Codable, Sendable, Equatable {
     public init(
         enabled: Bool = false,
         transport: String = "udp",
-        enableDHT: Bool = true,
+        enableDHT: Bool = TsubasaXConstants.defaultMeshEnableDHT,
         exposeLocalPorts: Bool = false,
         allowRemoteManage: Bool = false,
         exits: [MeshExitConfig] = []
@@ -67,7 +67,8 @@ public struct MeshSettings: Codable, Sendable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         transport = try container.decodeIfPresent(String.self, forKey: .transport) ?? "udp"
-        enableDHT = try container.decodeIfPresent(Bool.self, forKey: .enableDHT) ?? true
+        enableDHT = try container.decodeIfPresent(Bool.self, forKey: .enableDHT)
+            ?? TsubasaXConstants.defaultMeshEnableDHT
         exposeLocalPorts = try container.decodeIfPresent(Bool.self, forKey: .exposeLocalPorts) ?? false
         allowRemoteManage = try container.decodeIfPresent(Bool.self, forKey: .allowRemoteManage) ?? false
         exits = try container.decodeIfPresent([MeshExitConfig].self, forKey: .exits) ?? []

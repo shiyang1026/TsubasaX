@@ -92,7 +92,64 @@ final class TsubasaURIParserTests: XCTestCase {
         XCTAssertFalse(TsubasaURIParser.formatURI(helloWithoutLook).contains("hello=browser"))
     }
 
+    func testParseLookModesWithoutSNIRoundTrip() throws {
+        let quicAuto = try TsubasaURIParser.parseURI(
+            "tsubasa://secret@198.51.100.10:443?look=quic#AutoQUIC"
+        )
+        XCTAssertEqual(quicAuto.transport, "udp")
+        XCTAssertEqual(quicAuto.look, "quic")
+        XCTAssertEqual(quicAuto.sni, "")
+        XCTAssertNoThrow(try TsubasaURIParser.validate(quicAuto))
+        let formattedQuic = TsubasaURIParser.formatURI(quicAuto)
+        XCTAssertTrue(formattedQuic.contains("look=quic"))
+        XCTAssertFalse(formattedQuic.contains("sni="))
+        XCTAssertEqual(try TsubasaURIParser.parseURI(formattedQuic), quicAuto)
+
+        let quicBrowserAuto = try TsubasaURIParser.parseURI(
+            "tsubasa://secret@198.51.100.10:443?transport=auto&look=quic&hello=browser#AutoQUICBrowser"
+        )
+        XCTAssertEqual(quicBrowserAuto.transport, "auto")
+        XCTAssertEqual(quicBrowserAuto.look, "quic")
+        XCTAssertEqual(quicBrowserAuto.hello, "browser")
+        XCTAssertEqual(quicBrowserAuto.sni, "")
+        let formattedQuicBrowser = TsubasaURIParser.formatURI(quicBrowserAuto)
+        XCTAssertFalse(formattedQuicBrowser.contains("sni="))
+        XCTAssertTrue(formattedQuicBrowser.contains("look=quic"))
+        XCTAssertTrue(formattedQuicBrowser.contains("hello=browser"))
+        XCTAssertEqual(try TsubasaURIParser.parseURI(formattedQuicBrowser), quicBrowserAuto)
+
+        let tlsAuto = try TsubasaURIParser.parseURI(
+            "tsubasa://secret@198.51.100.10:443?transport=faketcp&look=tls#AutoTLS"
+        )
+        XCTAssertEqual(tlsAuto.transport, "faketcp")
+        XCTAssertEqual(tlsAuto.look, "tls")
+        XCTAssertEqual(tlsAuto.sni, "")
+        XCTAssertNoThrow(try TsubasaURIParser.validate(tlsAuto))
+        let formattedTLS = TsubasaURIParser.formatURI(tlsAuto)
+        XCTAssertTrue(formattedTLS.contains("look=tls"))
+        XCTAssertFalse(formattedTLS.contains("sni="))
+        XCTAssertEqual(try TsubasaURIParser.parseURI(formattedTLS), tlsAuto)
+
+        let quicFakeTCPAuto = try TsubasaURIParser.parseURI(
+            "tsubasa://secret@198.51.100.10:443?transport=faketcp-auto&look=quic"
+        )
+        XCTAssertEqual(quicFakeTCPAuto.look, "quic")
+        XCTAssertEqual(quicFakeTCPAuto.sni, "")
+
+        let whitespaceSNI = ParsedTsubasaURI(
+            name: "TrimSNI",
+            server: "198.51.100.10:443",
+            password: "secret",
+            transport: "udp",
+            sni: "   ",
+            look: "quic"
+        )
+        XCTAssertNoThrow(try TsubasaURIParser.validate(whitespaceSNI))
+        XCTAssertFalse(TsubasaURIParser.formatURI(whitespaceSNI).contains("sni="))
+    }
+
     func testRejectInvalidURIs() {
+        let pin = String(repeating: "a1", count: 32)
         let invalid: [String] = [
             "",
             "http://example.com:443",
@@ -100,9 +157,13 @@ final class TsubasaURIParserTests: XCTestCase {
             "tsubasa://pw@198.51.100.10",
             "tsubasa://pw@198.51.100.10:15300?transport=ws",
             "tsubasa://pw@198.51.100.10:15300?transport=tcp&via=hop-secret",
-            "tsubasa://pw@198.51.100.10:443?look=quic",
+            "tsubasa://pw@198.51.100.10:443?transport=tcp&look=quic",
+            "tsubasa://pw@198.51.100.10:443?transport=udp&look=tls",
+            "tsubasa://pw@198.51.100.10:443?look=quic&obfs=tls",
             "tsubasa://pw@198.51.100.10:443?look=quic&sni=a.com&obfs=tls",
+            "tsubasa://pw@198.51.100.10:443?look=quic&pin=\(pin)",
             "tsubasa://pw@198.51.100.10:443?transport=tcp&look=tls&sni=a.com",
+            "tsubasa://pw@198.51.100.10:443?look=unknown",
             "tsubasa://pw@198.51.100.10:443?pin=deadbeef",
             "tsubasa://pw@198.51.100.10:443?look=quic&sni=a.com&hello=firefox",
             "tsubasa://pw@198.51.100.10:443\ninjected",

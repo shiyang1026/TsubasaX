@@ -90,15 +90,18 @@ public final class AppConfigStore: @unchecked Sendable {
     private let configURL: URL
     private let lastGoodURL: URL
     private let fileManager: FileManager
+    private let defaultConfigFactory: @Sendable () -> AppConfig
 
     public init(
         configURL: URL,
         lastGoodURL: URL,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        defaultConfig: @escaping @Sendable () -> AppConfig = { AppConfig() }
     ) {
         self.configURL = configURL
         self.lastGoodURL = lastGoodURL
         self.fileManager = fileManager
+        defaultConfigFactory = defaultConfig
     }
 
     public func load() -> AppConfigLoadResult {
@@ -122,12 +125,12 @@ public final class AppConfigStore: @unchecked Sendable {
         }
         if fileManager.fileExists(atPath: configURL.path) {
             return AppConfigLoadResult(
-                config: AppConfig(),
+                config: defaultConfigFactory(),
                 recoveredFromBackup: false,
                 warningMessage: "本地配置文件损坏且无可用备份，已重置为默认配置"
             )
         }
-        return AppConfigLoadResult(config: AppConfig())
+        return AppConfigLoadResult(config: defaultConfigFactory())
     }
 
     public func save(_ config: AppConfig) throws {

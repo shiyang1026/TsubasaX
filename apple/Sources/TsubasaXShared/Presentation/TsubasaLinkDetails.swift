@@ -34,6 +34,7 @@ public struct TsubasaLinkDetails: Sendable, Equatable {
     public let scorePoints: Int?
     public let scorecard: String
     public let scorecardUpdatedAt: String
+    public let lookCutSites: [String]
 
     public init(telemetry: TsubasaOutboundTelemetry) {
         paths = (telemetry.paths ?? []).sorted { $0.id < $1.id }
@@ -52,10 +53,15 @@ public struct TsubasaLinkDetails: Sendable, Equatable {
         scorePoints = telemetry.scoreAvailable ? telemetry.scorePoints : nil
         scorecard = telemetry.scorecard.trimmingCharacters(in: .whitespacesAndNewlines)
         scorecardUpdatedAt = telemetry.scorecardUpdatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
+        lookCutSites = Self.normalizeCutSites(telemetry.lookCutSites)
     }
 
     public var hasScorecardInfo: Bool {
         scorePoints != nil || !scorecard.isEmpty
+    }
+
+    public var hasLookCutSites: Bool {
+        !lookCutSites.isEmpty
     }
 
     public var activePathCount: Int {
@@ -80,6 +86,20 @@ public struct TsubasaLinkDetails: Sendable, Equatable {
         let mode = telemetry.channelMode.lowercased()
         guard active == "anytls" || mode == "anytls" else { return .native }
         return telemetry.transport.lowercased() == "tcp" ? .anyTLSOnly : .anyTLSFallback
+    }
+
+    private static func normalizeCutSites(_ sites: [String]?) -> [String] {
+        guard let sites, !sites.isEmpty else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(sites.count)
+        for site in sites {
+            let trimmed = site.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
     }
 }
 
