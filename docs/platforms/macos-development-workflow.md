@@ -13,7 +13,7 @@
 - **目标平台**：Apple Silicon (`arm64`) 专用，最低部署版本 **macOS 14.0 (Sonoma)**，针对 **macOS 26 (Tahoe)** 在浮动功能层启用原生 Liquid Glass 并保留 macOS 14/15 材质降级与 Reduce Transparency 不透明降级。
 - **三层隔离映射**：
   - **Proxy Core**：嵌入应用包 `Contents/MacOS/tsubasax-core`（由 `core/cmd/build-libtsubasax -target desktop -platform darwin/arm64` 构建），承担线协议、规则分流、本地 60 秒无锁流量环形桶（`GET /tsubasax/traffic-history`）与环回 Control API。
-  - **Platform Helper**：嵌入应用包 `Contents/MacOS/tsubasax-helper`（`desktop/crates/tsubasax-helper` + `desktop/crates/tsubasax-ipc`），默认以非特权用户态启动接管系统代理；启用 TUN 或遇到 macOS 15+ `networksetup` 管理员策略限制时，按需注册 `SMAppService.daemon`（`Contents/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist`），在生产签名构建中通过 `LOCAL_PEERTOKEN` + `Security.framework` 代码签名校验限定仅授权 `TsubasaX.app` 接入。
+  - **Platform Helper**：嵌入应用包 `Contents/MacOS/tsubasax-helper`（`desktop/crates/tsubasax-helper` + `desktop/crates/tsubasax-ipc`），默认以非特权用户态启动接管系统代理（零管理员密码、零系统目录写入）；启用 TUN 或遇到 macOS 15+ `networksetup` 管理员策略限制时，通过 macOS 原生管理员授权弹窗一次性安装传统系统 LaunchDaemon（`/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist`，`root:wheel 0644`），并将 `tsubasax-helper` 与 `tsubasax-core` 经临时文件原子锁定安装至 `/Library/PrivilegedHelperTools/io.github.shiyang1026.tsubasax.{helper,core}`（`root:wheel 0755`，清除 quarantine），通信套接字位于 `/var/run/tsubasax/tsubasax-helper.sock`，状态目录位于 `/Library/Application Support/TsubasaX/state`。安装脚本按应用实际签名自动生成对端校验参数：签名版附加 `--macos-peer-requirement` 与 `--macos-core-requirement` 校验 TeamIdentifier；开源未签名版要求 `.app` 位于 `/Applications/` 并附加 `--macos-allowed-bundle-dir "<AppBundle>/Contents/MacOS"`，经 `LOCAL_PEERTOKEN` + `Security.framework`（`SecCodeCopyGuestWithAttributes` + `SecCodeCheckValidity` + `SecCodeCopyPath`）校验对端进程来自该应用包且签名完好（开源未签名与签名版行为一致，规避 `SMAppService` BTM/LWCR 数据库强绑定 Developer ID 与卡死限制）；`SMAppService.mainApp` 仅保留用于开机登录项。
   - **UI 与桌面核心层**：`apple/Sources/TsubasaXDesktopCore/`（Unix Domain Socket IPC 客户端、绕过系统代理的环回 Control API 客户端、零空闲轮询状态机、Shell 代理导出、路径防呆与订阅拉取）+ 共享模块 `TsubasaXShared` / `TsubasaXDesignSystem` + 原生界面壳 `apple/Apps/macOS/`。严禁在 UI 层或 Helper 中实现线协议或路由判定逻辑。
 
 ### 1.2 工具链与单一事实源
@@ -50,7 +50,7 @@
 | **视图失效隔离** | 高频数据不触碰全局树 | 将 1 Hz 遥测（`MacTelemetryStore`）、连接表（`MacConnectionsStore`）与日志（`MacLogStore`）从根 `MacAppState` 彻底拆分 |
 | **内存占用** | 空载 UI ≤ 80 MiB | 连接进程图标统一经 `NSCache(countLimit: 128)` 复用；日志视图内存上限 1000 条并按需懒渲染 |
 | **磁盘占用治理** | 日志 ≤ 50 MiB / `.srs` ≤ 32 MiB / 诊断包 ≤ 20 MiB | 滚动日志 5×10 MiB 7 天清理；`LaunchDaemons` 不写无轮转 stderr 文件；敏感凭证以 `0600` 权限独立存放于 `secrets.json`（不随诊断包导出） |
-| **安全安装与退场** | 无脏残留 | `MoveToApplicationsPrompt` 防止从 DMG / App Translocation 直接运行；`Settings → 网络` 提供一键「移除服务」停止核心、回滚网络并注销 `SMAppService.daemon` 与登录项，之后可直接拖入废纸篓卸载 |
+| **安全安装与退场** | 无脏残留 | `MoveToApplicationsPrompt` 防止从 DMG / App Translocation 直接运行（开源未签名版启用特权服务亦强制要求位于 `/Applications/`）；`Settings → 网络` 提供一键「移除服务」停止核心、强制回滚网络、注销开机登录项（`SMAppService.mainApp`）与历史 BTM 记录，并经管理员授权执行 `launchctl bootout` 与彻底删除 `/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist`、`/Library/PrivilegedHelperTools/io.github.shiyang1026.tsubasax.{helper,core}`、`/var/run/tsubasax` 与 `/Library/Application Support/TsubasaX`，回落用户态后可直接拖入废纸篓卸载 |
 
 ---
 

@@ -140,7 +140,7 @@
 | 平台 | yamabiko 现状 | TsubasaX 现状 | TsubasaX 相对短板 |
 | :--- | :--- | :--- | :--- |
 | **Windows** | Flutter 桌面面板 + UAC 提权/Windows Service + Wintun + 可选 WinDivert FakeTCP；提供 `winget`/`chocolatey` 包清单；支持中/英/日三语与多色主题。 | 原生 Rust `gpui-kit` + 双模式 `tsubasax-helper`（用户态零提权 / `LocalSystem` SCM 服务）+ 自研事务级安装卸载向导 + 15 组快捷键 + 12–20px 字号缩放 + 离线测速与服务解锁探测。 | 1) 无自动更新机制；2) 未注册 `tsubasa://` URL Scheme；3) 硬编码禁 `allow_lan`；4) 无自定义策略组与订阅编辑 UI；5) 仅简体中文；6) 未接入 Winget 分发；7) 使用 FakeTCP 时缺少 WinDivert 引导/状态检测。 |
-| **macOS** | Flutter `Yamabiko.app` 仅在 CI 构建冒烟，未经手工实测，未签名公证，靠 `osascript` 提权，无应用分流。 | 原生 SwiftUI + `SMAppService` LaunchDaemon + Sparkle 2 自动更新 + `MenuBarExtra` 实时网速 + 低电量/休眠智能降频 + 进程分流 + Continuity/AirDrop 排除段。 | 1) 无离线测速与服务解锁探测；2) 无后台定时刷新订阅与订阅编辑 UI；3) 无自定义策略组编辑 UI；4) 设置页缺少远程 DNS 地址输入框与直连 DNS 协议/Bootstrap 配置；5) 无节点分享 URI 按钮；6) 仅简体中文。 |
+| **macOS** | Flutter `Yamabiko.app` 仅在 CI 构建冒烟，未经手工实测，未签名公证，靠 `osascript` 提权，无应用分流。 | 原生 SwiftUI + 传统 `/Library/LaunchDaemons` 特权服务 + Sparkle 2 自动更新 + `MenuBarExtra` 实时网速 + 低电量/休眠智能降频 + 进程分流 + Continuity/AirDrop 排除段。 | 1) 无离线测速与服务解锁探测；2) 无后台定时刷新订阅与订阅编辑 UI；3) 无自定义策略组编辑 UI；4) 设置页缺少远程 DNS 地址输入框与直连 DNS 协议/Bootstrap 配置；5) 无节点分享 URI 按钮；6) 仅简体中文。 |
 | **iOS** | 极简预览版（仅手动粘贴/编辑 TOML 文本 + 开关 + 切出口/车道），无订阅/规则/测速 UI，未上架签名。 | 完整原生 SwiftUI App + 50 MiB Jetsam 深度内存治理（`oom-killer` + 预派生 PSK + `uploadPacer` + 内存压力监听 + 休眠回收 + 崩溃熔断）+ 扫码 + 自定义策略组 + 规则集回滚 + On-Demand 按需连接。 | 1) 无 WidgetKit 桌面小组件、iOS 18 ControlWidget 控制中心开关与 AppIntents 快捷指令；2) 无离线测速；3) 无二维码生成分享；4) 无配置导入导出；5) 仅简体中文。 |
 | **Linux / FreeBSD** | Linux 为一等公民（支持全部特性含透明网关）；FreeBSD 支持适配器与代理。 | `core/` 与 `server/` 原生支持 Linux，但无 Linux 桌面客户端（符合当前三平台定位）。 | 若未来扩展 Linux 桌面端可复用 Rust `gpui-kit` 与 `tsubasax-helper`。 |
 
@@ -150,7 +150,7 @@
 
 在规划补齐项前，需明确 TsubasaX 已经显著领先于 `yamabiko` 的核心工程能力，后续演进应在此基础上增强而非倒退：
 
-1. **生产级 Apple 生态体验与 iOS 50 MiB 内存治理**：原生 SwiftUI、macOS `SMAppService` + Sparkle 2、iOS 全链路低内存裁剪（预派生 PSK、`uploadPacer`、休眠释放、崩溃熔断）远超 `yamabiko` 的预览级实现。
+1. **生产级 Apple 生态体验与 iOS 50 MiB 内存治理**：原生 SwiftUI、macOS 传统 `/Library/LaunchDaemons` 特权服务 + Sparkle 2、iOS 全链路低内存裁剪（预派生 PSK、`uploadPacer`、休眠释放、崩溃熔断）远超 `yamabiko` 的预览级实现。
 2. **AnyTLS 无驱动回退体系**：无需 WinDivert 驱动即可在 Windows（兼容反作弊环境）、macOS、iOS 上提供 UDP 受限时的自动回退通道，且与 `tsubasax-node` / `tsubasax-control` 形成服务端闭环。
 3. **三层隔离与 Go Core SSOT**：`tsubasa`（`PolyForm-Noncommercial-1.0.0`）被严格隔离在可插拔 `outbound/tsubasa` 边界内；URI 解析、校验、配置编译已统一收口至 Go Core SSOT，避免了多端逻辑分叉。
 4. **完整的集群控制面与运维体系**：`tsubasax-control` + `tsubasax-node` + `tsubasax-ctl` 提供了多节点并发同步、两阶段密钥轮换、RBAC、订阅按标签分发、热重载即刻踢出吊销会话等服务端能力，而上游仅有单机 `tsubasa-tun` + 静态 `-peers` 文件。

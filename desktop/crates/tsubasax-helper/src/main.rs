@@ -39,6 +39,8 @@ struct CliOptions {
     macos_peer_requirement: Option<String>,
     #[cfg(target_os = "macos")]
     macos_core_requirement: Option<String>,
+    #[cfg(target_os = "macos")]
+    macos_allowed_bundle_dir: Option<PathBuf>,
     log_format: LogFormat,
     log_filter: String,
 }
@@ -60,6 +62,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
     let mut macos_peer_requirement = None;
     #[cfg(target_os = "macos")]
     let mut macos_core_requirement = None;
+    #[cfg(target_os = "macos")]
+    let mut macos_allowed_bundle_dir = None;
     let mut log_format = LogFormat::Auto;
     let mut log_filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
 
@@ -128,6 +132,21 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
                     macos_core_requirement = Some(raw);
                 }
             }
+            #[cfg(target_os = "macos")]
+            "--macos-allowed-bundle-dir" => {
+                let raw = next_value(&mut iter, "--macos-allowed-bundle-dir")?;
+                let trimmed = raw.trim();
+                let candidate = PathBuf::from(trimmed);
+                if trimmed.is_empty()
+                    || !candidate.is_absolute()
+                    || !tsubasax_helper::is_macos_app_bundle_macos_dir(&candidate)
+                {
+                    return Err(format!(
+                        "invalid --macos-allowed-bundle-dir '{raw}': must be an absolute *.app/Contents/MacOS path"
+                    ));
+                }
+                macos_allowed_bundle_dir = Some(candidate);
+            }
             "--log-format" => {
                 let raw = next_value(&mut iter, "--log-format")?;
                 log_format = LogFormat::from_str(&raw).map_err(|err| err.to_string())?;
@@ -155,6 +174,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
         macos_peer_requirement,
         #[cfg(target_os = "macos")]
         macos_core_requirement,
+        #[cfg(target_os = "macos")]
+        macos_allowed_bundle_dir,
         log_format,
         log_filter,
     })
@@ -218,6 +239,8 @@ fn build_configs(cli: &CliOptions) -> (HelperConfig, RuntimeConfig) {
         additional_allowed_uids: cli.additional_allowed_uids.clone(),
         #[cfg(target_os = "macos")]
         macos_peer_requirement: cli.macos_peer_requirement.clone(),
+        #[cfg(target_os = "macos")]
+        macos_allowed_bundle_dir: cli.macos_allowed_bundle_dir.clone(),
         ..HelperConfig::default()
     };
 
@@ -343,6 +366,11 @@ fn main() -> ExitCode {
     };
 
     if cli.mode == RunMode::Help {
+        #[cfg(target_os = "macos")]
+        println!(
+            "Usage: tsubasax-helper [--endpoint <path|pipe>] [--core-binary <path>] [--state-dir <dir>] [--allowed-root <dir>] [--ui-crash-policy rollback[:secs]|keep] [--service] [--macos-peer-requirement <req>] [--macos-core-requirement <req>] [--macos-allowed-bundle-dir <*.app/Contents/MacOS>] [--log-format auto|json|pretty] [--log-level <filter>]"
+        );
+        #[cfg(not(target_os = "macos"))]
         println!(
             "Usage: tsubasax-helper [--endpoint <path|pipe>] [--core-binary <path>] [--state-dir <dir>] [--allowed-root <dir>] [--ui-crash-policy rollback[:secs]|keep] [--service] [--log-format auto|json|pretty] [--log-level <filter>]"
         );
@@ -425,5 +453,76 @@ fn main() -> ExitCode {
     #[cfg(not(target_os = "macos"))]
     {
         run_foreground(helper_cfg, runtime_cfg)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn to_args<'a>(raw: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
+        raw.iter().map(|s| (*s).to_string())
+    }
+
+    #[test]
+    fn parse_args_accepts_valid_macos_allowed_bundle_dir_and_wires_config() {
+        let Ok(cli) = parse_args(to_args(&[
+            "--service",
+            "--endpoint",
+            "/var/run/tsubasax/tsubasax-helper.sock",
+            "--core-binary",
+            "/Library/PrivilegedHelperTools/io.github.shiyang1026.tsubasax.core",
+            "--state-dir",
+            "/Library/Application Support/TsubasaX/state",
+            "--macos-allowed-bundle-dir",
+            "/Applications/TsubasaX.app/Contents/MacOS",
+        ])) else {
+            panic!("expected valid --macos-allowed-bundle-dir CLI args to parse");
+        };
+        assert_eq!(
+            cli.macos_allowed_bundle_dir,
+            Some(PathBuf::from("/Applications/TsubasaX.app/Contents/MacOS"))
+        );
+        let (helper_cfg, runtime_cfg) = build_configs(&cli);
+        assert!(helper_cfg.service_mode);
+        assert_eq!(
+            helper_cfg.macos_allowed_bundle_dir,
+            Some(PathBuf::from("/Applications/TsubasaX.app/Contents/MacOS"))
+        );
+        assert_eq!(
+            runtime_cfg.core_binary_path,
+            PathBuf::from("/Library/PrivilegedHelperTools/io.github.shiyang1026.tsubasax.core")
+        );
+
+        let Ok(trailing) = parse_args(to_args(&[
+            "--macos-allowed-bundle-dir",
+            "/Applications/TsubasaX.app/Contents/MacOS/",
+        ])) else {
+            panic!("expected trailing slash bundle dir to parse");
+        };
+        assert_eq!(
+            trailing.macos_allowed_bundle_dir,
+            Some(PathBuf::from("/Applications/TsubasaX.app/Contents/MacOS/"))
+        );
+    }
+
+    #[test]
+    fn parse_args_rejects_invalid_macos_allowed_bundle_dir_fail_closed() {
+        for bad in [
+            "",
+            "   ",
+            "TsubasaX.app/Contents/MacOS",
+            "/Library/PrivilegedHelperTools",
+            "/Applications/TsubasaX.app/Contents",
+            "/Applications/TsubasaX/Contents/MacOS",
+            "/tmp/evil",
+        ] {
+            let res = parse_args(to_args(&["--macos-allowed-bundle-dir", bad]));
+            assert!(
+                res.is_err(),
+                "expected invalid --macos-allowed-bundle-dir '{bad}' to be rejected"
+            );
+        }
+        assert!(parse_args(to_args(&["--macos-allowed-bundle-dir"])).is_err());
     }
 }

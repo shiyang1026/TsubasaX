@@ -40,6 +40,18 @@ public enum AppStringKey: String, CaseIterable, Sendable {
     case nodeLookTLSPrefix = "node.look.tls_prefix"
     case protocolUDPOverStreamHint = "protocol.udp_over_stream_hint"
     case telemetryLookCutSitesTitle = "telemetry.look_cut_sites.title"
+    case macDaemonStatusNotInstalled = "mac.daemon.status.not_installed"
+    case macDaemonStatusInstalled = "mac.daemon.status.installed"
+    case macDaemonStatusNeedsUpdate = "mac.daemon.status.needs_update"
+    case macDaemonStatusUnavailable = "mac.daemon.status.unavailable"
+    case macDaemonActionInstall = "mac.daemon.action.install"
+    case macDaemonActionUpdate = "mac.daemon.action.update"
+    case macDaemonActionRemove = "mac.daemon.action.remove"
+    case macDaemonRemoveConfirmTitle = "mac.daemon.remove.confirm_title"
+    case macDaemonRemoveConfirmAction = "mac.daemon.remove.confirm_action"
+    case macDaemonRemoveConfirmMessage = "mac.daemon.remove.confirm_message"
+    case macDaemonAuthCancelledKeptSystemProxy = "mac.daemon.auth.cancelled_kept_system_proxy"
+    case macDaemonAuthCancelled = "mac.daemon.auth.cancelled"
 }
 
 public enum AppStrings {
@@ -94,6 +106,19 @@ public enum AppStrings {
         .nodeLookTLSPrefix: "TLS 伪装",
         .protocolUDPOverStreamHint: "仅适用于服务端无法转发 UDP 的场景（需 v313+ 服务端）；开启后游戏与语音通话直连可能受限。",
         .telemetryLookCutSitesTitle: "已规避拦截站点",
+        .macDaemonStatusNotInstalled: "未安装（按需启用）",
+        .macDaemonStatusInstalled: "已安装",
+        .macDaemonStatusNeedsUpdate: "需要更新（与当前版本不一致）",
+        .macDaemonStatusUnavailable: "不可用（缺少内置组件）",
+        .macDaemonActionInstall: "安装服务",
+        .macDaemonActionUpdate: "更新服务",
+        .macDaemonActionRemove: "移除服务",
+        .macDaemonRemoveConfirmTitle: "确认移除系统特权服务？",
+        .macDaemonRemoveConfirmAction: "停止代理并移除服务",
+        .macDaemonRemoveConfirmMessage:
+            "将停止代理核心、恢复系统网络设置，并经管理员授权彻底删除系统 LaunchDaemon、特权组件、Socket 与状态目录。移除后可直接将应用移入废纸篓卸载。",
+        .macDaemonAuthCancelledKeptSystemProxy: "已取消管理员授权，当前保持系统代理模式",
+        .macDaemonAuthCancelled: "已取消管理员授权",
     ]
 
     private static let enTable: [AppStringKey: String] = [
@@ -146,6 +171,22 @@ public enum AppStrings {
             "Use only when the server cannot forward UDP (requires v313+ server); "
             + "enabling may restrict direct gaming or voice/video calls.",
         .telemetryLookCutSitesTitle: "Avoided Blocked Sites",
+        .macDaemonStatusNotInstalled: "Not installed (on demand)",
+        .macDaemonStatusInstalled: "Installed",
+        .macDaemonStatusNeedsUpdate: "Update required (mismatch with app version)",
+        .macDaemonStatusUnavailable: "Unavailable (missing bundled binary)",
+        .macDaemonActionInstall: "Install Service",
+        .macDaemonActionUpdate: "Update Service",
+        .macDaemonActionRemove: "Remove Service",
+        .macDaemonRemoveConfirmTitle: "Remove System Privileged Service?",
+        .macDaemonRemoveConfirmAction: "Stop Proxy and Remove Service",
+        .macDaemonRemoveConfirmMessage:
+            "This stops the proxy core, restores system network settings, and removes the LaunchDaemon, "
+            + "privileged helper tools, socket, and state directory with administrator privileges. "
+            + "Afterward, you can move the app to the Trash to uninstall.",
+        .macDaemonAuthCancelledKeptSystemProxy:
+            "Administrator authorization cancelled; staying in System Proxy mode",
+        .macDaemonAuthCancelled: "Administrator authorization cancelled",
     ]
 
     private static let jaTable: [AppStringKey: String] = [
@@ -191,6 +232,20 @@ public enum AppStrings {
         .protocolUDPOverStreamHint:
             "サーバーが UDP を転送できない環境向け（v313+ サーバーが必要）。有効にするとゲームや通話の直接接続が制限される場合があります。",
         .telemetryLookCutSitesTitle: "回避中の遮断サイト",
+        .macDaemonStatusNotInstalled: "未インストール（必要時に有効化）",
+        .macDaemonStatusInstalled: "インストール済み",
+        .macDaemonStatusNeedsUpdate: "更新が必要（アプリバージョンと不一致）",
+        .macDaemonStatusUnavailable: "利用不可（同梱バイナリ不足）",
+        .macDaemonActionInstall: "サービスをインストール",
+        .macDaemonActionUpdate: "サービスを更新",
+        .macDaemonActionRemove: "サービスを削除",
+        .macDaemonRemoveConfirmTitle: "システム特権サービスを削除しますか？",
+        .macDaemonRemoveConfirmAction: "プロキシを停止してサービスを削除",
+        .macDaemonRemoveConfirmMessage:
+            "プロキシコアを停止してシステムネットワーク設定を復元し、管理者認証で LaunchDaemon・特権バイナリ・"
+            + "ソケット・状態ディレクトリを完全に削除します。削除後はアプリをゴミ箱へ移動してアンインストールできます。",
+        .macDaemonAuthCancelledKeptSystemProxy: "管理者認証がキャンセルされました。システムプロキシモードを維持します",
+        .macDaemonAuthCancelled: "管理者認証がキャンセルされました",
     ]
 }
 

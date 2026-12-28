@@ -172,6 +172,10 @@ check_exact_line '  name "TsubasaX"'
 check_exact_line "  homepage \"https://github.com/${repo_slug}\""
 check_exact_line '  app "TsubasaX.app"'
 check_exact_line '  uninstall launchctl: "io.github.shiyang1026.tsubasax.helper",'
+check_exact_line '              "/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist",'
+check_exact_line '              "/Library/PrivilegedHelperTools/io.github.shiyang1026.tsubasax.helper",'
+check_exact_line '              "/Library/PrivilegedHelperTools/io.github.shiyang1026.tsubasax.core",'
+check_exact_line '              "/var/run/tsubasax",'
 check_exact_line "            quit:      \"${bundle_id}\""
 check_exact_line '        "/Library/Application Support/TsubasaX",'
 check_exact_line '        "~/Library/Application Support/TsubasaX",'

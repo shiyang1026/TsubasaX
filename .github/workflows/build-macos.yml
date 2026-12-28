@@ -275,50 +275,14 @@ jobs:
           cargo build --release --target aarch64-apple-darwin -p tsubasax-helper
           test -s target/aarch64-apple-darwin/release/tsubasax-helper
 
-      - name: Stage embedded binaries and configure LaunchDaemon code requirements
+      - name: Stage embedded binaries
         shell: bash
-        env:
-          SIGNED: ${{ steps.cfg.outputs.signed }}
-          BUNDLE_ID: ${{ steps.cfg.outputs.bundle_id }}
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           mkdir -p apple/dist/macos-stage
           cp -f core/dist/tsubasax-core-darwin-arm64 apple/dist/macos-stage/tsubasax-core
           cp -f desktop/target/aarch64-apple-darwin/release/tsubasax-helper apple/dist/macos-stage/tsubasax-helper
           chmod 755 apple/dist/macos-stage/tsubasax-core apple/dist/macos-stage/tsubasax-helper
-
-          if [ "$SIGNED" = "true" ]; then
-            python3 - <<'PY'
-          import os
-          import plistlib
-
-          plist_path = "apple/Apps/macOS/Resources/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist"
-          with open(plist_path, "rb") as f:
-              pl = plistlib.load(f)
-          team_id = os.environ["TEAM_ID"].strip()
-          bundle_id = os.environ["BUNDLE_ID"].strip()
-          peer_req = (
-              f'identifier "{bundle_id}" '
-              f'and anchor apple generic '
-              f'and certificate leaf[subject.OU] = "{team_id}"'
-          )
-          core_req = (
-              f'anchor apple generic '
-              f'and certificate leaf[subject.OU] = "{team_id}"'
-          )
-          args = list(pl.get("ProgramArguments", []))
-          for flag, value in (
-              ("--macos-peer-requirement", peer_req),
-              ("--macos-core-requirement", core_req),
-          ):
-              if flag not in args:
-                  args.extend([flag, value])
-          pl["ProgramArguments"] = args
-          with open(plist_path, "wb") as f:
-              plistlib.dump(pl, f, fmt=plistlib.FMT_XML, sort_keys=False)
-          PY
-          fi
 
       - name: Install XcodeGen and generate macOS Xcode project
         shell: bash
@@ -454,7 +418,6 @@ jobs:
 
           test -x "$app_bundle/Contents/MacOS/tsubasax-core"
           test -x "$app_bundle/Contents/MacOS/tsubasax-helper"
-          test -f "$app_bundle/Contents/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist"
 
           # Bundle PolyForm-Noncommercial license notice only in noncommercial builds.
           if [ "$WITHOUT_TSUBASA" != "true" ]; then
@@ -474,7 +437,7 @@ jobs:
               --hardened-runtime \
               --timestamp
           else
-            # SMAppService and Security.framework peer validation require sealed CodeResources
+            # Security.framework SecCodeCheckValidity peer validation requires sealed CodeResources
             # and a valid nested Sparkle.framework signature even for ad-hoc open-source builds.
             bash deploy/scripts/sign-macos-app.sh \
               --app "$app_bundle" \

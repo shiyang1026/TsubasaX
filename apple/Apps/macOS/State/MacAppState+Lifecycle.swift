@@ -37,8 +37,6 @@ extension MacAppState {
             return MacLifecycleGuardError.cannotStartCore
         }
 
-        approvalPollTask?.cancel()
-        approvalPollTask = nil
         isTransitioning = true
         lifecycleState = .connecting
         actionBanner = nil
@@ -99,23 +97,34 @@ extension MacAppState {
             showToast("代理已启动", style: .success)
             return nil
         } catch {
-            var liveStatus: HelperStatus?
-            if let liveClient = await resolveLiveHelperClient() {
-                liveStatus = await syncFromHelperStatus(client: liveClient)
-            }
-            let backendStillActive = switch liveStatus?.coreState {
-            case .running, .starting, .stopping:
-                true
-            default:
-                false
-            }
-            if !backendStillActive {
-                cleanupRenderedCoreBaseConfig()
-                lifecycleState = .disconnected
-            }
-            handleLifecycleError(error, requestedMode: targetInbound)
+            await handleStartProxyFailure(error, targetInbound: targetInbound)
             return error
         }
+    }
+
+    private func handleStartProxyFailure(_ error: Error, targetInbound: DesktopInboundMode) async {
+        var liveStatus: HelperStatus?
+        if let liveClient = await resolveLiveHelperClient() {
+            liveStatus = await syncFromHelperStatus(client: liveClient)
+        }
+        let backendStillActive = switch liveStatus?.coreState {
+        case .running, .starting, .stopping:
+            true
+        default:
+            false
+        }
+        if !backendStillActive {
+            cleanupRenderedCoreBaseConfig()
+            lifecycleState = .disconnected
+        }
+        if targetInbound == .tun,
+           let helperErr = error as? HelperLifecycleError,
+           case .authorizationCancelled = helperErr
+        {
+            config.settings.desktopNetwork.inboundMode = .systemProxy
+            persistConfig()
+        }
+        handleLifecycleError(error, requestedMode: targetInbound)
     }
 
     func stopProxy() async {
@@ -159,14 +168,15 @@ extension MacAppState {
     }
 
     func switchInboundMode(_ newMode: DesktopInboundMode) async {
-        guard newMode != activeInboundMode || !isActive else { return }
+        let previousMode = activeInboundMode
+        guard newMode != previousMode || !isActive else { return }
         config.settings.desktopNetwork.inboundMode = newMode
         persistConfig()
 
         guard isActive, !isTransitioning else { return }
 
         if newMode == .tun, helperMode != .privilegedDaemon {
-            await elevateAndSwitchToTUN()
+            await elevateAndSwitchToTUN(previousMode: previousMode)
             return
         }
 
@@ -186,6 +196,10 @@ extension MacAppState {
             }
             showToast(toastMsg, style: .success)
         } catch {
+            if newMode == .tun {
+                config.settings.desktopNetwork.inboundMode = previousMode
+                persistConfig()
+            }
             handleLifecycleError(error, requestedMode: newMode)
         }
     }
@@ -263,87 +277,6 @@ extension MacAppState {
         }
     }
 
-    func handleBannerAction() async {
-        guard let banner = actionBanner else { return }
-        switch banner.kind {
-        case .adminPrivilegeRequired:
-            await enablePrivilegedServiceAndRetry()
-        case .daemonApprovalRequired:
-            helperManager.openLoginItemsSettings()
-            startPollingDaemonApproval()
-        case .daemonVersionMismatch:
-            await updatePrivilegedDaemonVersion()
-        case let .forceSwitchOutbound(groupTag, memberTag):
-            actionBanner = nil
-            recordAppLog(
-                level: "info",
-                message: "用户确认强制切换出口（group=\(groupTag)，target=\(memberTag)）",
-                event: "selector_switch_force_requested"
-            )
-            await selectGroupMember(groupTag: groupTag, memberTag: memberTag, force: true)
-        case .generalError:
-            actionBanner = nil
-        }
-    }
-
-    func enablePrivilegedServiceAndRetry() async {
-        guard !isTransitioning else { return }
-        approvalPollTask?.cancel()
-        approvalPollTask = nil
-        isTransitioning = true
-        defer { isTransitioning = false }
-
-        do {
-            let wasRunning = isActive
-            if wasRunning {
-                stopAllLiveSubscriptions()
-                if let client = await resolveLiveHelperClient() {
-                    _ = try? await client.stopCore()
-                }
-                await helperManager.disconnectClientOnly()
-                cleanupRenderedCoreBaseConfig()
-                controlClient = nil
-                connectionsStore.clear()
-                connectedSince = nil
-                lifecycleState = .disconnected
-            }
-            let conn = try await helperManager.ensureClient(preferPrivileged: true)
-            helperMode = conn.mode
-            daemonState = helperManager.queryDaemonState()
-            actionBanner = nil
-            showToast("已启用后台特权服务", style: .success)
-            if wasRunning || config.canStartCore {
-                isTransitioning = false
-                await startProxy()
-            }
-        } catch {
-            handleLifecycleError(error, requestedMode: config.settings.desktopNetwork.inboundMode)
-        }
-    }
-
-    func removePrivilegedService() async {
-        stopAllLiveSubscriptions()
-        do {
-            try await helperManager.removePrivilegedService()
-            cleanupRenderedCoreBaseConfig()
-            controlClient = nil
-            helperStatus = nil
-            lifecycleState = .disconnected
-            helperMode = .userMode
-            daemonState = helperManager.queryDaemonState()
-            config.settings.desktopPreferences.launchAtLogin = false
-            if config.settings.desktopNetwork.inboundMode == .tun {
-                config.settings.desktopNetwork.inboundMode = .systemProxy
-            }
-            persistConfig()
-            actionBanner = nil
-            showToast("已停止代理并移除后台特权服务", style: .success)
-            recordAppLog(level: "info", message: "用户已移除后台特权服务并关闭开机启动")
-        } catch {
-            presentError(error, context: "移除服务失败")
-        }
-    }
-
     func handleSystemWillSleep() {
         isSystemAsleep = true
         cancelSubscriptionAutoRefresh()
@@ -378,8 +311,6 @@ extension MacAppState {
         }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            approvalPollTask?.cancel()
-            approvalPollTask = nil
             credentialRefreshTask?.cancel()
             credentialRefreshTask = nil
             cancelSubscriptionAutoRefresh()
@@ -442,55 +373,5 @@ extension MacAppState {
             return active
         }
         return await helperManager.probeExistingHelperIfAvailable()?.client
-    }
-
-    private func elevateAndSwitchToTUN() async {
-        await stopProxy()
-        await startProxy(inboundOverride: .tun)
-    }
-
-    private func updatePrivilegedDaemonVersion() async {
-        guard !isTransitioning else { return }
-        approvalPollTask?.cancel()
-        approvalPollTask = nil
-        isTransitioning = true
-        defer { isTransitioning = false }
-        do {
-            let conn = try await helperManager.reregisterPrivilegedDaemon()
-            helperMode = conn.mode
-            daemonState = helperManager.queryDaemonState()
-            actionBanner = nil
-            await syncFromHelperStatus(client: conn.client)
-            showToast("后台特权服务已更新", style: .success)
-        } catch {
-            handleLifecycleError(error, requestedMode: config.settings.desktopNetwork.inboundMode)
-        }
-    }
-
-    private func startPollingDaemonApproval() {
-        approvalPollTask?.cancel()
-        approvalPollTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let conn = try await helperManager.waitForDaemonApprovalAndConnect()
-                helperMode = conn.mode
-                daemonState = helperManager.queryDaemonState()
-                actionBanner = nil
-                showToast("后台特权服务已获批准", style: .success)
-                if config.canStartCore {
-                    await startProxy()
-                }
-            } catch {
-                daemonState = helperManager.queryDaemonState()
-            }
-        }
-    }
-
-    private func handleLifecycleError(_ error: Error, requestedMode: DesktopInboundMode) {
-        daemonState = helperManager.queryDaemonState()
-        presentError(error, requestedMode: requestedMode)
-        if actionBanner?.kind == .daemonApprovalRequired {
-            startPollingDaemonApproval()
-        }
     }
 }

@@ -1,23 +1,29 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Reference template for the traditional macOS /Library/LaunchDaemons unit.
+     At runtime the macOS app generates this plist with PropertyListSerialization
+     and appends either:
+       - Signed build (with TeamIdentifier):
+           --macos-peer-requirement / --macos-core-requirement
+       - Open-source unsigned build (from /Applications/TsubasaX.app):
+           --macos-allowed-bundle-dir /Applications/TsubasaX.app/Contents/MacOS
+-->
 <plist version="1.0">
 <dict>
     <key>Label</key>
     <string>io.github.shiyang1026.tsubasax.helper</string>
-    <key>BundleProgram</key>
-    <string>Contents/Library/HelperTools/tsubasax-helper</string>
     <key>ProgramArguments</key>
     <array>
-        <string>Contents/Library/HelperTools/tsubasax-helper</string>
+        <string>/Library/PrivilegedHelperTools/io.github.shiyang1026.tsubasax.helper</string>
         <string>--service</string>
         <string>--endpoint</string>
         <string>/var/run/tsubasax/tsubasax-helper.sock</string>
+        <string>--core-binary</string>
+        <string>/Library/PrivilegedHelperTools/io.github.shiyang1026.tsubasax.core</string>
         <string>--state-dir</string>
         <string>/Library/Application Support/TsubasaX/state</string>
-        <string>--allowed-root</string>
-        <string>/Library/Application Support/TsubasaX</string>
-        <string>--log-format</string>
-        <string>json</string>
+        <string>--ui-crash-policy</string>
+        <string>rollback:15</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -26,10 +32,6 @@
         <key>SuccessfulExit</key>
         <false/>
     </dict>
-    <key>AssociatedBundleIdentifiers</key>
-    <array>
-        <string>io.github.shiyang1026.tsubasax</string>
-    </array>
     <key>StandardErrorPath</key>
     <string>/Library/Logs/TsubasaX/tsubasax-helper.log</string>
 </dict>
