@@ -20,6 +20,12 @@ cask "tsubasax" do
   app "TsubasaX.app"
 
   uninstall launchctl: "io.github.shiyang1026.tsubasax.helper",
+            delete:    [
+              "/Library/LaunchDaemons/io.github.shiyang1026.tsubasax.helper.plist",
+              "/Library/PrivilegedHelperTools/io.github.shiyang1026.tsubasax.helper",
+              "/Library/PrivilegedHelperTools/io.github.shiyang1026.tsubasax.core",
+              "/var/run/tsubasax",
+            ],
             quit:      "{{BUNDLE_ID}}"
 
   zap delete: [

@@ -34,6 +34,22 @@ enum MoveToApplicationsPrompt {
         }
     }
 
+    static func promptAndMoveNow() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "请从「应用程序」文件夹运行"
+            alert.informativeText = "请将打包后的 TsubasaX.app 放入 /Applications 目录后再启用系统特权服务。"
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
+        Task {
+            await performMoveAndRelaunch(from: bundleURL)
+        }
+    }
+
     private static func performMoveAndRelaunch(from sourceURL: URL) async {
         let applicationsDir = URL(fileURLWithPath: "/Applications", isDirectory: true)
         let targetURL = applicationsDir.appendingPathComponent(sourceURL.lastPathComponent)

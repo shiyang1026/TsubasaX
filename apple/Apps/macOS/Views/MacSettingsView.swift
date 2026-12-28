@@ -170,7 +170,7 @@ struct NetworkSettingsTab: View {
             Section("TUN 增强模式") {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("后台特权服务")
+                        Text("系统特权服务")
                         HStack(spacing: 5) {
                             Circle()
                                 .fill(daemonStatusDotColor)
@@ -181,21 +181,31 @@ struct NetworkSettingsTab: View {
                         }
                     }
                     Spacer()
+                    let lang = appState.config.settings.language
                     switch appState.daemonState {
-                    case .requiresApproval:
-                        Button("前往批准") {
-                            appState.helperManager.openLoginItemsSettings()
-                        }
-                    case .notRegistered:
-                        Button("启用服务") {
+                    case .notInstalled:
+                        Button(AppStrings.text(.macDaemonActionInstall, language: lang)) {
                             Task { await appState.enablePrivilegedServiceAndRetry() }
                         }
-                    case .enabled:
-                        Button("移除服务", role: .destructive) {
+                        .disabled(appState.isTransitioning)
+                    case .installed:
+                        Button(AppStrings.text(.macDaemonActionRemove, language: lang), role: .destructive) {
                             showRemoveServiceConfirm = true
                         }
-                    case .notFound:
-                        Text("不可用")
+                        .disabled(appState.isTransitioning)
+                    case .needsUpdate:
+                        HStack(spacing: 6) {
+                            Button(AppStrings.text(.macDaemonActionUpdate, language: lang)) {
+                                Task { await appState.updatePrivilegedDaemonVersion() }
+                            }
+                            .disabled(appState.isTransitioning)
+                            Button(AppStrings.text(.macDaemonActionRemove, language: lang), role: .destructive) {
+                                showRemoveServiceConfirm = true
+                            }
+                            .disabled(appState.isTransitioning)
+                        }
+                    case .unavailable:
+                        Text(AppStrings.text(.macDaemonStatusUnavailable, language: lang))
                             .font(.caption)
                             .foregroundStyle(.tertiary)
                     }
@@ -231,33 +241,42 @@ struct NetworkSettingsTab: View {
             BypassListEditorSheet(appState: appState)
         }
         .confirmationDialog(
-            "确认移除后台特权服务？",
+            AppStrings.text(.macDaemonRemoveConfirmTitle, language: appState.config.settings.language),
             isPresented: $showRemoveServiceConfirm,
             titleVisibility: .visible
         ) {
-            Button("停止代理并移除服务", role: .destructive) {
+            Button(
+                AppStrings.text(.macDaemonRemoveConfirmAction, language: appState.config.settings.language),
+                role: .destructive
+            ) {
                 Task { await appState.removePrivilegedService() }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将停止代理核心、恢复系统网络设置，并注销后台特权服务与开机启动。移除后可直接将应用移入废纸篓卸载。")
+            Text(AppStrings.text(.macDaemonRemoveConfirmMessage, language: appState.config.settings.language))
         }
     }
 
     private var daemonStatusDotColor: Color {
         switch appState.daemonState {
-        case .enabled: return TsubasaXPalette.connected(for: colorScheme)
-        case .requiresApproval: return TsubasaXPalette.warning(for: colorScheme)
-        case .notRegistered, .notFound: return .secondary
+        case .installed: return TsubasaXPalette.connected(for: colorScheme)
+        case .needsUpdate: return TsubasaXPalette.warning(for: colorScheme)
+        case .notInstalled, .unavailable: return .secondary
         }
     }
 
     private var daemonSubtitle: String {
-        if appState.daemonState == .enabled {
-            let ver = appState.helperStatus?.helperVersion ?? "0.1.0"
-            return "运行中 · Helper v\(ver)"
+        let lang = appState.config.settings.language
+        if appState.daemonState == .installed {
+            if appState.helperMode == .privilegedDaemon,
+               let ver = appState.helperStatus?.helperVersion,
+               !ver.isEmpty
+            {
+                return "\(AppStrings.text(.macDaemonStatusInstalled, language: lang)) · Helper v\(ver)"
+            }
+            return AppStrings.text(.macDaemonStatusInstalled, language: lang)
         }
-        return appState.daemonState.displayLabel
+        return appState.daemonState.displayLabel(language: lang)
     }
 
     private func applyPortChange() {

@@ -10,7 +10,7 @@ import TsubasaXShared
 struct MacActionBanner: Identifiable, Equatable {
     enum Kind: Equatable {
         case adminPrivilegeRequired
-        case daemonApprovalRequired
+        case moveToApplicationsRequired
         case daemonVersionMismatch
         case forceSwitchOutbound(groupTag: String, memberTag: String)
         case generalError
@@ -53,7 +53,7 @@ final class MacAppState {
     var lifecycleState: ConnectionLifecycleState = .disconnected
     var isTransitioning = false
     var helperMode: HelperRunMode = .userMode
-    var daemonState: HelperDaemonState = .notRegistered
+    var daemonState: HelperDaemonState = .notInstalled
     var helperStatus: HelperStatus?
     var resolvedMixedAddr = "127.0.0.1:7890"
     var connectedSince: Date?
@@ -125,7 +125,6 @@ final class MacAppState {
     var telemetryPollTask: Task<Void, Never>?
     var groupsPollTask: Task<Void, Never>?
     var meshPollTask: Task<Void, Never>?
-    var approvalPollTask: Task<Void, Never>?
     var toastDismissTask: Task<Void, Never>?
     var credentialRefreshTask: Task<Void, Never>?
     var subscriptionRefreshTask: Task<Void, Never>?
@@ -240,12 +239,20 @@ extension MacAppState {
                 actionBanner = MacActionBanner(
                     kind: .daemonVersionMismatch,
                     style: .warning,
-                    title: "后台特权服务版本不一致",
-                    detail: "当前服务版本 \(conn.handshake.helperVersion)，建议立即更新以匹配客户端。",
-                    actionTitle: "更新服务"
+                    title: "系统特权服务需要更新",
+                    detail: "已安装的系统服务与当前客户端组件不一致，建议立即更新。",
+                    actionTitle: AppStrings.text(.macDaemonActionUpdate, language: config.settings.language)
                 )
             }
             await syncFromHelperStatus(client: conn.client)
+        } else if daemonState == .needsUpdate {
+            actionBanner = MacActionBanner(
+                kind: .daemonVersionMismatch,
+                style: .warning,
+                title: "系统特权服务需要更新",
+                detail: "已安装的系统服务与当前客户端组件不一致，建议立即更新。",
+                actionTitle: AppStrings.text(.macDaemonActionUpdate, language: config.settings.language)
+            )
         }
         scheduleSubscriptionAutoRefresh()
     }
@@ -334,8 +341,21 @@ extension MacAppState {
         context: String? = nil,
         requestedMode: DesktopInboundMode? = nil
     ) {
-        recordAppLog(level: "error", message: error.localizedDescription)
-        switch MacErrorPresenter.classify(error, context: context, requestedMode: requestedMode) {
+        let isAuthCancelled = if let helperErr = error as? HelperLifecycleError,
+                                 case .authorizationCancelled = helperErr
+        {
+            true
+        } else {
+            false
+        }
+        recordAppLog(level: isAuthCancelled ? "info" : "error", message: error.localizedDescription)
+        let disposition = MacErrorPresenter.classify(
+            error,
+            context: context,
+            requestedMode: requestedMode,
+            language: config.settings.language
+        )
+        switch disposition {
         case let .toast(style, message):
             showToast(message, style: style)
         case let .floatingAction(banner):
