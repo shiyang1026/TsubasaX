@@ -32,14 +32,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.AppNodeInput
 import io.github.shiyang1026.tsubasax.model.AppProtocolOptions
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
 import java.util.Locale
 
-private data class NodeFormDraft(
+internal fun isLookAutoSiteEnabled(look: String): Boolean {
+    val normalized = look.trim().lowercase(Locale.ROOT)
+    return normalized == "quic" || normalized == "tls"
+}
+
+internal data class NodeFormDraft(
     val name: String = "",
     val server: String = "",
     val tcpServer: String = "",
@@ -144,7 +151,13 @@ fun NodeEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "新增节点" else "编辑节点") },
+        title = {
+            Text(
+                stringResource(
+                    if (initial == null) R.string.node_editor_add_title else R.string.node_editor_edit_title,
+                ),
+            )
+        },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
@@ -161,7 +174,10 @@ fun NodeEditorDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("高级协议参数（单节点覆盖）", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = stringResource(R.string.node_editor_advanced_title),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
                     Icon(
                         imageVector = if (showAdvanced) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
                         contentDescription = null,
@@ -184,10 +200,10 @@ fun NodeEditorDialog(
                     onSave(built, initial?.name)
                 },
             ) {
-                Text("保存")
+                Text(stringResource(R.string.action_save))
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
     )
 }
 
@@ -200,28 +216,28 @@ private fun NodeBasicFields(
     OutlinedTextField(
         value = draft.name,
         onValueChange = { onDraftChange(draft.copy(name = it)) },
-        label = { Text("节点名称") },
+        label = { Text(stringResource(R.string.node_editor_name_label)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
     OutlinedTextField(
         value = draft.server,
         onValueChange = { onDraftChange(draft.copy(server = it)) },
-        label = { Text("服务器地址（host:port）") },
+        label = { Text(stringResource(R.string.node_editor_server_label)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
     OutlinedTextField(
         value = draft.tcpServer,
         onValueChange = { onDraftChange(draft.copy(tcpServer = it)) },
-        label = { Text("TCP 备用地址（可选）") },
+        label = { Text(stringResource(R.string.node_editor_tcp_server_label)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
     OutlinedTextField(
         value = draft.password,
         onValueChange = { onDraftChange(draft.copy(password = it)) },
-        label = { Text("密码") },
+        label = { Text(stringResource(R.string.node_editor_password_label)) },
         singleLine = true,
         visualTransformation = PasswordVisualTransformation(),
         modifier = Modifier.fillMaxWidth(),
@@ -229,12 +245,17 @@ private fun NodeBasicFields(
     OutlinedTextField(
         value = draft.viaPassword,
         onValueChange = { onDraftChange(draft.copy(viaPassword = it)) },
-        label = { Text("中继密码 via（可选）") },
+        label = { Text(stringResource(R.string.node_editor_via_password_label)) },
         singleLine = true,
         visualTransformation = PasswordVisualTransformation(),
         modifier = Modifier.fillMaxWidth(),
     )
-    val transports = listOf("udp" to "UDP", "auto" to "自动回退", "tcp" to "TCP (AnyTLS)")
+    val transports =
+        listOf(
+            "udp" to "UDP",
+            "auto" to stringResource(R.string.node_editor_transport_auto),
+            "tcp" to "TCP (AnyTLS)",
+        )
     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
         transports.forEachIndexed { idx, (key, label) ->
             SegmentedButton(
@@ -253,12 +274,13 @@ private fun NodeObfsAndTlsFields(
     draft: NodeFormDraft,
     onDraftChange: (NodeFormDraft) -> Unit,
 ) {
+    val autoSiteEnabled = isLookAutoSiteEnabled(draft.look)
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text("启用混淆（obfs）", style = MaterialTheme.typography.bodyMedium)
+        Text(stringResource(R.string.node_editor_obfs_label), style = MaterialTheme.typography.bodyMedium)
         Switch(checked = draft.obfs, onCheckedChange = { onDraftChange(draft.copy(obfs = it)) })
     }
     if (draft.obfs) {
@@ -267,14 +289,27 @@ private fun NodeObfsAndTlsFields(
     OutlinedTextField(
         value = draft.sni,
         onValueChange = { onDraftChange(draft.copy(sni = it)) },
-        label = { Text("SNI（可选）") },
+        label = { Text(stringResource(R.string.node_editor_sni_label)) },
+        placeholder =
+            if (autoSiteEnabled) {
+                { Text(stringResource(R.string.node_editor_sni_auto_placeholder)) }
+            } else {
+                null
+            },
+        supportingText =
+            if (autoSiteEnabled) {
+                { Text(stringResource(R.string.node_editor_sni_look_hint)) }
+            } else {
+                null
+            },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
     OutlinedTextField(
         value = draft.look,
         onValueChange = { onDraftChange(draft.copy(look = it)) },
-        label = { Text("伪装特征 look（可选）") },
+        label = { Text(stringResource(R.string.node_editor_look_label)) },
+        placeholder = { Text(stringResource(R.string.node_editor_look_placeholder)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
@@ -282,21 +317,21 @@ private fun NodeObfsAndTlsFields(
     OutlinedTextField(
         value = draft.ip,
         onValueChange = { onDraftChange(draft.copy(ip = it)) },
-        label = { Text("隧道内网段 ip（可选，如 10.9.0.5/24）") },
+        label = { Text(stringResource(R.string.node_editor_ip_label)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
     OutlinedTextField(
         value = draft.pin,
         onValueChange = { onDraftChange(draft.copy(pin = it)) },
-        label = { Text("证书指纹 pin（可选）") },
+        label = { Text(stringResource(R.string.node_editor_pin_label)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
     OutlinedTextField(
         value = draft.alsoText,
         onValueChange = { onDraftChange(draft.copy(alsoText = it)) },
-        label = { Text("附加路径 also（逗号分隔，可选）") },
+        label = { Text(stringResource(R.string.node_editor_also_label)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
@@ -308,8 +343,13 @@ private fun ObfsPrefixSelector(
     draft: NodeFormDraft,
     onDraftChange: (NodeFormDraft) -> Unit,
 ) {
-    val prefixes = listOf("" to "自动", "none" to "无前缀", "tls" to "TLS")
-    Text("混淆前缀（obfs_prefix）", style = MaterialTheme.typography.labelMedium)
+    val prefixes =
+        listOf(
+            "" to stringResource(R.string.node_editor_obfs_prefix_auto),
+            "none" to stringResource(R.string.node_editor_obfs_prefix_none),
+            "tls" to stringResource(R.string.node_editor_obfs_prefix_tls),
+        )
+    Text(stringResource(R.string.node_editor_obfs_prefix_title), style = MaterialTheme.typography.labelMedium)
     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
         prefixes.forEachIndexed { idx, (key, label) ->
             SegmentedButton(
@@ -324,11 +364,13 @@ private fun ObfsPrefixSelector(
     val warnTlsOnUdp = draft.obfsPrefix == "tls" && draft.transport != "faketcp"
     Text(
         text =
-            if (warnTlsOnUdp) {
-                "警告：UDP 路径手动指定 tls 前缀会暴露固定 TLS 记录头特征，建议改为自动。"
-            } else {
-                "默认自动：UDP 无前缀，FakeTCP 自动附加 TLS 头。"
-            },
+            stringResource(
+                if (warnTlsOnUdp) {
+                    R.string.node_editor_obfs_prefix_warn_udp
+                } else {
+                    R.string.node_editor_obfs_prefix_hint
+                },
+            ),
         style = MaterialTheme.typography.bodySmall,
         color =
             if (warnTlsOnUdp) {
@@ -345,8 +387,12 @@ private fun HelloModeSelector(
     draft: NodeFormDraft,
     onDraftChange: (NodeFormDraft) -> Unit,
 ) {
-    val helloModes = listOf("" to "默认", "browser" to "浏览器 (browser)")
-    Text("握手模拟（hello）", style = MaterialTheme.typography.labelMedium)
+    val helloModes =
+        listOf(
+            "" to stringResource(R.string.node_editor_hello_default),
+            "browser" to stringResource(R.string.node_editor_hello_browser),
+        )
+    Text(stringResource(R.string.node_editor_hello_title), style = MaterialTheme.typography.labelMedium)
     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
         helloModes.forEachIndexed { idx, (key, label) ->
             SegmentedButton(
@@ -359,7 +405,7 @@ private fun HelloModeSelector(
         }
     }
     Text(
-        text = "配合 look 伪装与 v313+ 服务端启用浏览器握手模拟，未启用 look 时自动忽略。",
+        text = stringResource(R.string.node_editor_hello_hint),
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -439,53 +485,67 @@ fun ProtocolOptionsEditorFields(
         OutlinedTextField(
             value = draft.paths,
             onValueChange = { onDraftChange(draft.copy(paths = it)) },
-            label = { Text("并行路径数 paths（整数）") },
+            label = { Text(stringResource(R.string.protocol_paths_label)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = draft.hop,
             onValueChange = { onDraftChange(draft.copy(hop = it)) },
-            label = { Text("中继跳配置 hop") },
+            label = { Text(stringResource(R.string.protocol_hop_label)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         ProtocolFecAndAutotuneFields(draft = draft, onDraftChange = onDraftChange)
-        TriStateToggleRow("UDP over Stream", draft.udpOverStream) {
+        TriStateToggleRow(
+            label = stringResource(R.string.protocol_udp_over_stream_label),
+            value = draft.udpOverStream,
+        ) {
             onDraftChange(draft.copy(udpOverStream = it))
         }
+        Text(
+            text = stringResource(R.string.protocol_udp_over_stream_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         OutlinedTextField(
             value = draft.maxRate,
             onValueChange = { onDraftChange(draft.copy(maxRate = it)) },
-            label = { Text("最大速率限制 max_rate（如 200Mbps）") },
+            label = { Text(stringResource(R.string.protocol_max_rate_label)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = draft.connWindow,
             onValueChange = { onDraftChange(draft.copy(connWindow = it)) },
-            label = { Text("连接窗口 conn_window") },
+            label = { Text(stringResource(R.string.protocol_conn_window_label)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = draft.mtu,
             onValueChange = { onDraftChange(draft.copy(mtu = it)) },
-            label = { Text("协议 MTU（如 1280）") },
+            label = { Text(stringResource(R.string.protocol_mtu_label)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = draft.fallbackTimeout,
             onValueChange = { onDraftChange(draft.copy(fallbackTimeout = it)) },
-            label = { Text("回退超时 fallback_timeout（如 3s）") },
+            label = { Text(stringResource(R.string.protocol_fallback_timeout_label)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
-        TriStateToggleRow("HTTP/3 降级 http3_downgrade", draft.http3Downgrade) {
+        TriStateToggleRow(
+            label = stringResource(R.string.protocol_http3_downgrade_label),
+            value = draft.http3Downgrade,
+        ) {
             onDraftChange(draft.copy(http3Downgrade = it))
         }
-        TriStateToggleRow("静默休眠 rests", draft.rests) { onDraftChange(draft.copy(rests = it)) }
+        TriStateToggleRow(
+            label = stringResource(R.string.protocol_rests_label),
+            value = draft.rests,
+        ) { onDraftChange(draft.copy(rests = it)) }
     }
 }
 
@@ -495,36 +555,37 @@ private fun ProtocolFecAndAutotuneFields(
     onDraftChange: (ProtocolDraft) -> Unit,
 ) {
     Text(
-        text =
-            "传统 FEC / HARQ 参数（fec_max_gen、fec_min_redundancy、" +
-                "fec_residual_target、harq）仅适用于 <= v312 服务端；" +
-                "v313+ 自动启用流式内联 FEC。",
+        text = stringResource(R.string.protocol_fec_legacy_hint),
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-    TriStateToggleRow("前向纠错 fec", draft.fec) { onDraftChange(draft.copy(fec = it)) }
+    TriStateToggleRow(stringResource(R.string.protocol_fec_label), draft.fec) {
+        onDraftChange(draft.copy(fec = it))
+    }
     OutlinedTextField(
         value = draft.fecMinRedundancy,
         onValueChange = { onDraftChange(draft.copy(fecMinRedundancy = it)) },
-        label = { Text("FEC 最小冗余 fec_min_redundancy") },
+        label = { Text(stringResource(R.string.protocol_fec_min_redundancy_label)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
     OutlinedTextField(
         value = draft.fecResidualTarget,
         onValueChange = { onDraftChange(draft.copy(fecResidualTarget = it)) },
-        label = { Text("FEC 残余丢包目标 fec_residual_target") },
+        label = { Text(stringResource(R.string.protocol_fec_residual_target_label)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
-    TriStateToggleRow("混合重传 harq", draft.harq) { onDraftChange(draft.copy(harq = it)) }
-    TriStateToggleRow("禁用尾包修复 no_tail_repair", draft.noTailRepair) {
+    TriStateToggleRow(stringResource(R.string.protocol_harq_label), draft.harq) {
+        onDraftChange(draft.copy(harq = it))
+    }
+    TriStateToggleRow(stringResource(R.string.protocol_no_tail_repair_label), draft.noTailRepair) {
         onDraftChange(draft.copy(noTailRepair = it))
     }
     OutlinedTextField(
         value = draft.autotune,
         onValueChange = { onDraftChange(draft.copy(autotune = it)) },
-        label = { Text("混淆前缀寻优 autotune（如 30m，仅混淆模式生效）") },
+        label = { Text(stringResource(R.string.protocol_autotune_label)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
@@ -537,11 +598,13 @@ private fun TriStateToggleRow(
     onChange: (Boolean?) -> Unit,
 ) {
     val stateLabel =
-        when (value) {
-            null -> "默认"
-            true -> "开启"
-            false -> "关闭"
-        }
+        stringResource(
+            when (value) {
+                null -> R.string.tristate_default
+                true -> R.string.tristate_on
+                false -> R.string.tristate_off
+            },
+        )
     Row(
         modifier =
             Modifier
@@ -559,7 +622,7 @@ private fun TriStateToggleRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(text = label, style = MaterialTheme.typography.bodyMedium)
+        Text(text = label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = stateLabel,
@@ -584,11 +647,11 @@ fun BulkImportDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("批量导入节点") },
+        title = { Text(stringResource(R.string.bulk_import_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
                 Text(
-                    text = "粘贴一条或多条 tsubasa:// 链接，或 Base64 编码的订阅内容。",
+                    text = stringResource(R.string.bulk_import_desc),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -604,7 +667,7 @@ fun BulkImportDialog(
                     onClick = onScanQr,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("改为扫描二维码")
+                    Text(stringResource(R.string.bulk_import_scan_qr))
                 }
             }
         },
@@ -613,12 +676,12 @@ fun BulkImportDialog(
                 enabled = rawText.isNotBlank(),
                 onClick = { onImport(rawText) },
             ) {
-                Text("导入")
+                Text(stringResource(R.string.bulk_import_confirm))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消")
+                Text(stringResource(R.string.action_cancel))
             }
         },
     )

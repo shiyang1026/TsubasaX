@@ -77,6 +77,7 @@ fun HomeScreen(
     onDismissRecoveryBanner: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val telemetry = remember(uiState.statusSnapshot) { uiState.statusSnapshot?.tsubasaTelemetry() }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = TsubasaXSpacing.Lg, vertical = TsubasaXSpacing.Md),
@@ -112,7 +113,6 @@ fun HomeScreen(
             RealtimeActivityCard(uiState = uiState)
         }
 
-        val telemetry = uiState.statusSnapshot?.tsubasaTelemetry()
         if (telemetry != null && telemetry.outbounds.isNotEmpty()) {
             item(key = "tsubasa_telemetry") {
                 TsubasaTelemetryCard(telemetry = telemetry)

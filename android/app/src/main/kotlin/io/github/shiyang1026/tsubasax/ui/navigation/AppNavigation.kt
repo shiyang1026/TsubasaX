@@ -50,6 +50,7 @@ import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.ui.home.HomeScreen
 import io.github.shiyang1026.tsubasax.ui.machines.MachinesScreen
 import io.github.shiyang1026.tsubasax.ui.nodes.NodesScreen
+import io.github.shiyang1026.tsubasax.ui.nodes.formatNodeLookSummary
 import io.github.shiyang1026.tsubasax.ui.observability.ObservabilityScreen
 import io.github.shiyang1026.tsubasax.ui.settings.BackupMigrationScreen
 import io.github.shiyang1026.tsubasax.ui.settings.KeepAliveAndMaintenanceScreen
@@ -442,16 +443,34 @@ private fun UriImportConfirmDialog(
     val parsed = pending.parsedNode
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("确认导入外部节点链接") },
+        title = { Text(stringResource(R.string.uri_import_title)) },
         text = {
             if (parsed != null) {
+                val lookSummary = formatNodeLookSummary(look = parsed.look, sni = parsed.sni)
+                val lookLine =
+                    if (lookSummary != null) {
+                        stringResource(R.string.uri_import_look_line, lookSummary)
+                    } else {
+                        ""
+                    }
                 Text(
-                    text = "名称：${parsed.name}\n服务器：${parsed.server}\n传输：${parsed.transport}\n\n确认将该节点导入本地配置吗？",
+                    text =
+                        stringResource(
+                            R.string.uri_import_detail,
+                            parsed.name,
+                            parsed.server,
+                            parsed.transport,
+                            lookLine,
+                        ),
                     style = MaterialTheme.typography.bodyMedium,
                 )
             } else {
                 Text(
-                    text = "无法解析该 tsubasa:// 链接：${pending.parseError ?: "格式无效"}",
+                    text =
+                        stringResource(
+                            R.string.uri_import_parse_error,
+                            pending.parseError ?: stringResource(R.string.uri_import_invalid_format),
+                        ),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -460,13 +479,13 @@ private fun UriImportConfirmDialog(
         confirmButton = {
             if (parsed != null) {
                 TextButton(onClick = onConfirm) {
-                    Text("确认导入")
+                    Text(stringResource(R.string.uri_import_confirm))
                 }
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text(if (parsed != null) "取消" else "关闭")
+                Text(stringResource(if (parsed != null) R.string.action_cancel else R.string.action_close))
             }
         },
     )

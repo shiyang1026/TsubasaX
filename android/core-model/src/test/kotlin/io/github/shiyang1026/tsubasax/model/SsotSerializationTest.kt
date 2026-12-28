@@ -219,6 +219,63 @@ class SsotSerializationTest {
     }
 
     @Test
+    fun lookQuicAndTlsAllowEmptySniAndOmitSniInSsotJson() {
+        val quicRaw =
+            """
+            {
+              "name": "JP-QUIC-Auto",
+              "server": "198.51.100.10:443",
+              "password": "secret",
+              "transport": "udp",
+              "look": "quic",
+              "hello": "browser"
+            }
+            """.trimIndent()
+        val parsedQuic = TsubasaJson.codec.decodeFromString<TsubasaParsedNode>(quicRaw)
+        assertNull(parsedQuic.sni)
+        assertEquals("quic", parsedQuic.look)
+        val quicInput = parsedQuic.toAppNodeInput()
+        assertNull(quicInput.sni)
+        assertEquals("quic", quicInput.look)
+        assertEquals("browser", quicInput.hello)
+
+        val tlsRaw =
+            """
+            {
+              "name": "JP-TLS-Auto",
+              "server": "198.51.100.11:443",
+              "password": "secret",
+              "transport": "faketcp",
+              "sni": "   ",
+              "look": " tls "
+            }
+            """.trimIndent()
+        val tlsInput = TsubasaJson.codec.decodeFromString<TsubasaParsedNode>(tlsRaw).toAppNodeInput()
+        assertNull(tlsInput.sni)
+        assertEquals("tls", tlsInput.look)
+
+        val profileJson =
+            AppProfileRequestBuilder.buildProfileRequestJson(
+                config = AppConfig(manualNodes = listOf(quicInput, tlsInput)),
+                context = ProfileBuildContext("io.pkg"),
+            )
+        val nodesArray =
+            TsubasaJson.codec
+                .parseToJsonElement(profileJson)
+                .jsonObject["nodes"]!!
+                .jsonArray
+        assertEquals(2, nodesArray.size)
+        val quicObj = nodesArray[0].jsonObject
+        assertEquals("quic", quicObj["look"]?.jsonPrimitive?.content)
+        assertEquals("browser", quicObj["hello"]?.jsonPrimitive?.content)
+        assertNull(quicObj["sni"])
+
+        val tlsObj = nodesArray[1].jsonObject
+        assertEquals("tls", tlsObj["look"]?.jsonPrimitive?.content)
+        assertNull(tlsObj["sni"])
+    }
+
+    @Test
     fun appProfileRequestBuilderPreservesAutoMtuForConservativeMode() {
         val config = AppConfig(conservativeMtu = true)
         val req = AppProfileRequestBuilder.buildProfileRequest(config, ProfileBuildContext("io.pkg"))

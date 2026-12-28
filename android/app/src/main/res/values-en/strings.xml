@@ -228,6 +228,72 @@
     <string name="nodes_cadence_manual">Manual</string>
     <string name="nodes_cadence_weekly">Weekly</string>
     <string name="nodes_cadence_daily">Daily</string>
+    <string name="nodes_look_quic_auto">QUIC camouflage (auto site)</string>
+    <string name="nodes_look_quic_sni">QUIC camouflage (%1$s)</string>
+    <string name="nodes_look_tls_auto">TLS camouflage (auto site)</string>
+    <string name="nodes_look_tls_sni">TLS camouflage (%1$s)</string>
+
+    <string name="node_editor_add_title">Add Node</string>
+    <string name="node_editor_edit_title">Edit Node</string>
+    <string name="node_editor_advanced_title">Advanced Protocol Options (Node Override)</string>
+    <string name="node_editor_name_label">Node Name</string>
+    <string name="node_editor_server_label">Server Address (host:port)</string>
+    <string name="node_editor_tcp_server_label">TCP Fallback Address (optional)</string>
+    <string name="node_editor_password_label">Password</string>
+    <string name="node_editor_via_password_label">Relay Password via (optional)</string>
+    <string name="node_editor_transport_auto">Auto</string>
+    <string name="node_editor_obfs_label">Enable Obfuscation (obfs)</string>
+    <string name="node_editor_sni_label">SNI (optional)</string>
+    <string name="node_editor_sni_auto_placeholder">Leave blank to auto-select</string>
+    <string name="node_editor_sni_look_hint">Leave blank to auto-select; switches automatically when blocked.</string>
+    <string name="node_editor_look_label">Camouflage look (optional)</string>
+    <string name="node_editor_look_placeholder">quic / tls</string>
+    <string name="node_editor_ip_label">Tunnel IP CIDR ip (optional, e.g. 10.9.0.5/24)</string>
+    <string name="node_editor_pin_label">Certificate Pin pin (optional)</string>
+    <string name="node_editor_also_label">Additional Paths also (comma-separated, optional)</string>
+    <string name="node_editor_obfs_prefix_title">Obfuscation Prefix (obfs_prefix)</string>
+    <string name="node_editor_obfs_prefix_auto">Auto</string>
+    <string name="node_editor_obfs_prefix_none">None</string>
+    <string name="node_editor_obfs_prefix_tls">TLS</string>
+    <string name="node_editor_obfs_prefix_warn_udp">Warning: forcing tls prefix on UDP exposes a fixed TLS record header; Auto is recommended.</string>
+    <string name="node_editor_obfs_prefix_hint">Default Auto: no prefix on UDP, automatic TLS header on FakeTCP.</string>
+    <string name="node_editor_hello_title">Handshake Mimic (hello)</string>
+    <string name="node_editor_hello_default">Default</string>
+    <string name="node_editor_hello_browser">Browser (browser)</string>
+    <string name="node_editor_hello_hint">Enables browser handshake mimic with look camouflage on v313+ servers; ignored when look is unset.</string>
+
+    <string name="protocol_paths_label">Parallel Paths paths (integer)</string>
+    <string name="protocol_hop_label">Relay Hop hop</string>
+    <string name="protocol_fec_legacy_hint">Legacy FEC/HARQ options (fec_max_gen, fec_min_redundancy, fec_residual_target, harq) apply only to &lt;= v312 servers; v313+ enables streaming inline FEC automatically.</string>
+    <string name="protocol_fec_label">Forward Error Correction (fec)</string>
+    <string name="protocol_fec_min_redundancy_label">FEC Min Redundancy (fec_min_redundancy)</string>
+    <string name="protocol_fec_residual_target_label">FEC Residual Target (fec_residual_target)</string>
+    <string name="protocol_harq_label">Hybrid ARQ (harq)</string>
+    <string name="protocol_no_tail_repair_label">Disable Tail Repair (no_tail_repair)</string>
+    <string name="protocol_autotune_label">Obfuscation Autotune (e.g. 30m, obfs mode only)</string>
+    <string name="protocol_udp_over_stream_label">UDP over Stream (udp_over_stream)</string>
+    <string name="protocol_udp_over_stream_hint">For servers that cannot forward UDP (requires v313+ server); enabling may restrict direct gaming or call connections.</string>
+    <string name="protocol_max_rate_label">Max Rate Limit max_rate (e.g. 200Mbps)</string>
+    <string name="protocol_conn_window_label">Connection Window (conn_window)</string>
+    <string name="protocol_mtu_label">Protocol MTU (e.g. 1280)</string>
+    <string name="protocol_fallback_timeout_label">Fallback Timeout fallback_timeout (e.g. 3s)</string>
+    <string name="protocol_http3_downgrade_label">HTTP/3 Downgrade (http3_downgrade)</string>
+    <string name="protocol_rests_label">Idle Quiesce (rests)</string>
+    <string name="tristate_default">Default</string>
+    <string name="tristate_on">On</string>
+    <string name="tristate_off">Off</string>
+
+    <string name="bulk_import_title">Bulk Import Nodes</string>
+    <string name="bulk_import_desc">Paste one or more tsubasa:// links or Base64-encoded subscription content.</string>
+    <string name="bulk_import_scan_qr">Scan QR Code Instead</string>
+    <string name="bulk_import_confirm">Import</string>
+
+    <string name="uri_import_title">Confirm Node Link Import</string>
+    <string name="uri_import_detail">Name: %1$s\nServer: %2$s\nTransport: %3$s%4$s\n\nImport this node into local config?</string>
+    <string name="uri_import_look_line">\nCamouflage: %1$s</string>
+    <string name="uri_import_parse_error">Unable to parse this tsubasa:// link: %1$s</string>
+    <string name="uri_import_invalid_format">Invalid format</string>
+    <string name="uri_import_confirm">Import</string>
 
     <string name="mesh_invite_temp_share">Temporary Share</string>
     <string name="mesh_invite_device">Device Invitation</string>
@@ -316,6 +382,7 @@
     <string name="telemetry_score_cd_collapse">Collapse link scorecard</string>
     <string name="telemetry_score_cd_expand">Expand link scorecard</string>
     <string name="telemetry_score_updated">Updated: %1$s</string>
+    <string name="telemetry_look_cut_sites_title">Avoided Blocked Sites (%1$d)</string>
 
     <string name="logs_search_hint">Search logs by module or keyword</string>
     <string name="logs_level_all">All</string>

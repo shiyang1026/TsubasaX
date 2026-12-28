@@ -392,9 +392,9 @@ data class TsubasaParsedNode(
             transport = transport.ifBlank { null },
             obfs = obfs,
             obfsPrefix = obfsPrefix.ifBlank { null },
-            sni = sni?.ifBlank { null },
-            pin = pin?.ifBlank { null },
-            look = look?.ifBlank { null },
+            sni = sni?.trim()?.ifEmpty { null },
+            pin = pin?.trim()?.ifEmpty { null },
+            look = look?.trim()?.ifEmpty { null },
             hello = hello?.trim()?.ifEmpty { null },
             ip = ip?.trim()?.ifEmpty { null },
             also =

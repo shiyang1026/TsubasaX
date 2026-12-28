@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -108,6 +109,17 @@ private fun OutboundTelemetryBlock(outbound: OutboundTelemetry) {
         }
 
         TelemetryMetricGrid(outbound = outbound)
+
+        if (outbound.lookCutSites.isNotEmpty()) {
+            val normalizedCutSites = remember(outbound.lookCutSites) { normalizeLookCutSites(outbound.lookCutSites) }
+            if (normalizedCutSites.isNotEmpty()) {
+                val sitesSummary = remember(normalizedCutSites) { normalizedCutSites.joinToString(", ") }
+                LookCutSitesNotice(
+                    siteCount = normalizedCutSites.size,
+                    sitesSummary = sitesSummary,
+                )
+            }
+        }
 
         if (outbound.scoreAvailable || outbound.scorecard.isNotBlank()) {
             ScorecardSection(outbound = outbound)
@@ -483,6 +495,38 @@ private fun ScorecardRawBody(
         )
     }
 }
+
+@Composable
+private fun LookCutSitesNotice(
+    siteCount: Int,
+    sitesSummary: String,
+) {
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .background(
+                    MaterialTheme.colorScheme.surfaceContainer,
+                    RoundedCornerShape(TsubasaXRadius.Sm),
+                ).padding(horizontal = TsubasaXSpacing.Sm, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.telemetry_look_cut_sites_title, siteCount),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.tsubasaColors.warning,
+            fontWeight = FontWeight.Medium,
+        )
+        Text(
+            text = sitesSummary,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+internal fun normalizeLookCutSites(sites: List<String>): List<String> =
+    sites.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
 internal fun computeWeightedActiveLoss(outbound: OutboundTelemetry): Double {
     val activePaths = outbound.paths.filter { it.active && !it.dead }

@@ -141,6 +141,93 @@ class MainViewModelAndGuardTest {
             assertEquals("不支持的链接协议", host.lastMessage)
         }
 
+    @Test
+    fun saveManualNodeAndUriImportAllowEmptySniForLookQuicAndTls() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val host = FakeActionHost()
+            val validatedInputs = mutableListOf<AppNodeInput>()
+            val ssot =
+                object : FallbackCoreSsotGateway() {
+                    override suspend fun validateNode(node: AppNodeInput): Result<AppNodeInput> {
+                        validatedInputs.add(node)
+                        return Result.success(node)
+                    }
+
+                    override suspend fun parseTsubasaUri(uri: String): Result<TsubasaParsedNode> =
+                        Result.success(
+                            TsubasaParsedNode(
+                                name = "QUIC-Auto",
+                                server = "198.51.100.10:443",
+                                password = "secret",
+                                transport = "udp",
+                                sni = null,
+                                look = "quic",
+                                hello = "browser",
+                            ),
+                        )
+
+                    override suspend fun derivePsk(password: String): Result<String> = Result.success("psk-hex")
+                }
+
+            val actions =
+                NodeAndSubscriptionActions(
+                    scope = this,
+                    vpnBridge = VpnRuntimeBridge(FallbackTunnelGateway(), FallbackObservabilityGateway(), ssot),
+                    subscriptionFetcher = SubscriptionFetcher(),
+                    host = host,
+                    ioDispatcher = dispatcher,
+                )
+
+            actions.saveManualNode(
+                AppNodeInput(
+                    name = "TLS-Auto",
+                    server = "198.51.100.11:443",
+                    password = "secret",
+                    transport = "faketcp",
+                    sni = null,
+                    look = "tls",
+                ),
+            )
+            advanceUntilIdle()
+
+            assertEquals(1, validatedInputs.size)
+            assertEquals("tls", validatedInputs[0].look)
+            assertNull(validatedInputs[0].sni)
+            assertEquals(
+                "TLS-Auto",
+                host.state.config.manualNodes[0]
+                    .name,
+            )
+            assertNull(
+                host.state.config.manualNodes[0]
+                    .sni,
+            )
+
+            actions.requestUriImportConfirmation("tsubasa://secret@198.51.100.10:443?look=quic&hello=browser#QUIC-Auto")
+            advanceUntilIdle()
+            assertEquals(
+                "quic",
+                host.state.pendingUriImport
+                    ?.parsedNode
+                    ?.look,
+            )
+            assertNull(
+                host.state.pendingUriImport
+                    ?.parsedNode
+                    ?.sni,
+            )
+
+            actions.confirmPendingUriImport()
+            advanceUntilIdle()
+            assertEquals(2, host.state.config.manualNodes.size)
+            val imported = host.state.config.manualNodes[1]
+            assertEquals("QUIC-Auto", imported.name)
+            assertEquals("quic", imported.look)
+            assertEquals("browser", imported.hello)
+            assertNull(imported.sni)
+        }
+
     private class FakeActionHost : ViewModelActionHost {
         var state: MainUiState = MainUiState(configLoaded = true, config = AppConfig())
         var lastMessage: String? = null
