@@ -130,8 +130,8 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemDefaultIdleTimeout, rc.idleTimeout)
 		assert.Equal(t, lowMemDefaultKeepalive, rc.keepalive)
 		assert.Equal(t, time.Duration(0), rc.hop)
-		assert.Equal(t, uint64(2<<20), rc.streamWindow)
-		assert.Equal(t, uint64(4<<20), rc.connWindow)
+		assert.Equal(t, uint64(1536<<10), rc.streamWindow)
+		assert.Equal(t, uint64(3<<20), rc.connWindow)
 		assert.Equal(t, 64<<10, rc.streamSendBuffer)
 		assert.Equal(t, time.Duration(-1), rc.buildRelayConfig(make([]byte, 32), "udp", nil).Hop)
 	})
@@ -256,12 +256,12 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		rcMaxStream, warningsMaxStream, err := resolveOptions(Options{
 			Server:       "198.51.100.10:15300",
 			PSK:          pskHex,
-			StreamWindow: 3 << 20,
+			StreamWindow: 2 << 20,
 		})
 		require.NoError(t, err)
 		assert.Empty(t, warningsMaxStream)
-		assert.Equal(t, uint64(3<<20), rcMaxStream.streamWindow)
-		assert.Equal(t, uint64(4<<20), rcMaxStream.connWindow)
+		assert.Equal(t, uint64(2<<20), rcMaxStream.streamWindow)
+		assert.Equal(t, uint64(3<<20), rcMaxStream.connWindow)
 
 		rcExplicit, warningsExplicit, err := resolveOptions(Options{
 			Server:       "198.51.100.10:15300",
