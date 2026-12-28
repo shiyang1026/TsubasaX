@@ -222,7 +222,7 @@ type OutboundPlugin struct {
 2. **iOS 50 MiB Jetsam 预算分配与保护**：
    - Consumer 模式不启动 `netstack.Engine`；iOS 平台默认关闭 `enable_dht`（`false`，桌面与 Android 保持 `true`，显式开启仍保留生效），避免无公网节点时激活 DHT 路由表造成内存与耗电上升。
    - 低内存模式下 `MeshEndpoint` 采用独立收缩窗口（`ConnWindow = 1 MiB`、`StreamWindow = 512 KiB`、`StreamSendBuffer = 32 KiB`、`Paths = 1`、`Measure = false`、`Hop = -1`），`MeshExitOutbound` 接入 `uploadPacer`、`16 KiB` `copyMTU` 与 `adapter.IdleConnectionKeeper`。
-   - 复用 `OnMemoryPressure` 钩子：收到 `MemoryPressureWarning` / `Critical` 时清理过期 guest shares、调用 `e.remote.closeAll()` 释放远端 HTTP 连接池、回收已注册空闲 `MeshExitOutbound` 并触发 GC 回收；配合 Core 与 Apple 统一 `safety_margin = 8 MiB`、warning/critical `32/36 MiB`、`GOMEMLIMIT = 22 MiB` / `GOGC = 30`。
+   - 复用 `OnMemoryPressure` 钩子：收到 `MemoryPressureWarning` / `Critical` 时清理过期 guest shares、调用 `e.remote.closeAll()` 释放远端 HTTP 连接池、回收已注册空闲 `MeshExitOutbound` 并触发 GC 回收；配合 Core 与 Apple 统一 `safety_margin = 8 MiB`、warning/critical `32/36 MiB`、`GOMEMLIMIT = 26 MiB` / `GOGC = 50`。
    - 验收门禁：需在真机下对已加入 Mesh 的 PacketTunnel 执行压力测试，验证 `phys_footprint` 稳态 `< 32 MiB`、峰值 `< 40 MiB`。
 
 ### 5.7 四端 UI/UX 信息架构与设计规范（M2.3 / M2.4 验收红线）
