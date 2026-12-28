@@ -430,6 +430,12 @@ impl TsubasaXAppView {
             if let Some(tray) = self.tray.as_mut() {
                 tray.sync(&self.snapshot);
             }
+            if let Some((old_name, new_name)) = self.snapshot.mesh_last_renamed.as_ref()
+                && let Some((_, selected_name)) = self.selected_machine.as_mut()
+                && selected_name == old_name
+            {
+                selected_name.clone_from(new_name);
+            }
             if !self.window_minimized {
                 self.flush_pending_notice(window, cx);
                 if let Some((node_name, owner_key)) = self.snapshot.mesh_last_owner_key.clone() {

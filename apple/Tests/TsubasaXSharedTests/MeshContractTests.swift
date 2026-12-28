@@ -275,6 +275,129 @@ final class MeshContractTests: XCTestCase {
     }
 }
 
+extension MeshContractTests {
+    func testMeshNodeNameValidatorAndNormalizationMatchesContract() {
+        XCTAssertTrue(MeshNodeNameValidator.isValid("a"))
+        XCTAssertTrue(MeshNodeNameValidator.isValid("macbook-pro-1"))
+        XCTAssertTrue(MeshNodeNameValidator.isValid(String(repeating: "a", count: 63)))
+
+        XCTAssertEqual(MeshNodeNameValidator.validate(""), .empty)
+        XCTAssertEqual(MeshNodeNameValidator.validate(String(repeating: "a", count: 64)), .tooLong(max: 63))
+        XCTAssertEqual(MeshNodeNameValidator.validate("iPhone"), .invalidCharacters)
+        XCTAssertEqual(MeshNodeNameValidator.validate("Sia的 MacBook Pro"), .invalidCharacters)
+        XCTAssertEqual(MeshNodeNameValidator.validate("sia_mac"), .invalidCharacters)
+        XCTAssertEqual(MeshNodeNameValidator.validate("-mac"), .invalidHyphenBoundary)
+        XCTAssertEqual(MeshNodeNameValidator.validate("mac-"), .invalidHyphenBoundary)
+
+        XCTAssertEqual(MeshNodeNameValidator.normalize("Sia的 MacBook Pro", fallback: "mac"), "sia-macbook-pro")
+        XCTAssertEqual(MeshNodeNameValidator.normalize("Sia 's iPhone 17", fallback: "iphone"), "sia-s-iphone-17")
+        XCTAssertEqual(MeshNodeNameValidator.normalize("iPhone", fallback: "iphone"), "iphone")
+        XCTAssertEqual(
+            MeshNodeNameValidator.normalize("vps-01.example.com", fallback: "mac", stripFQDN: true),
+            "vps-01"
+        )
+        XCTAssertEqual(MeshNodeNameValidator.normalize("我的设备", fallback: "ipad"), "ipad")
+
+        let overlong = String(repeating: "a", count: 62) + "-bb"
+        let trimmedOverlong = MeshNodeNameValidator.normalize(overlong, fallback: "mac")
+        XCTAssertEqual(trimmedOverlong, String(repeating: "a", count: 62))
+        XCTAssertTrue(MeshNodeNameValidator.isValid(trimmedOverlong))
+        XCTAssertTrue(MeshNodeNameValidator.isValid(MeshNodeNameValidator.defaultMacOSHostName()))
+    }
+
+    func testMeshControlErrorParserHandlesContractCodesAndLegacyStrings() {
+        let invalidPayload = Data(
+            #"{"code":"invalid_node_name","message":"invalid mesh node name","suggestion":"sia-macbook-pro"}"#.utf8
+        )
+        let invalidErr = MeshControlErrorParser.parseHTTPResponse(statusCode: 400, data: invalidPayload)
+        XCTAssertEqual(invalidErr.apiCode, "invalid_node_name")
+        XCTAssertEqual(invalidErr.suggestedNodeName, "sia-macbook-pro")
+        let invalidDesc = invalidErr.localizedDescription
+        XCTAssertTrue(invalidDesc.contains("sia-macbook-pro"))
+        XCTAssertFalse(invalidDesc.contains("HTTP"))
+        XCTAssertFalse(invalidDesc.contains("{"))
+
+        let codes = [
+            "name_conflict",
+            "already_joined",
+            "not_joined",
+            "network_not_found",
+            "invalid_join_line",
+            "mesh_not_configured",
+            "owner_key_required",
+            "invalid_request",
+            "io_error",
+        ]
+        for code in codes {
+            let body = Data("{\"code\":\"\(code)\",\"message\":\"raw\"}".utf8)
+            let parsed = MeshControlErrorParser.parseHTTPResponse(statusCode: 400, data: body)
+            XCTAssertEqual(parsed.apiCode, code)
+            XCTAssertFalse(parsed.localizedDescription.contains("HTTP"))
+            XCTAssertFalse(parsed.localizedDescription.contains("{"))
+        }
+
+        let legacyDesktopBody = Data(#"{"message":"invalid mesh node name \"Sia的 MacBook Pro\""}"#.utf8)
+        let legacyErr = MeshControlErrorParser.parseHTTPResponse(statusCode: 400, data: legacyDesktopBody)
+        XCTAssertEqual(legacyErr.apiCode, "invalid_node_name")
+        XCTAssertEqual(legacyErr.suggestedNodeName, "sia-macbook-pro")
+
+        let iosRouteErr = MeshControlErrorParser.classify(
+            NSError(
+                domain: "test",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "control route POST \"/tsubasax/mesh/create\" failed with status 400: "
+                        + #"{"code":"invalid_node_name","message":"bad","suggestion":"sia-s-iphone-17"}"#,
+                ]
+            )
+        )
+        XCTAssertEqual(iosRouteErr.apiCode, "invalid_node_name")
+        XCTAssertEqual(iosRouteErr.suggestedNodeName, "sia-s-iphone-17")
+        XCTAssertFalse(iosRouteErr.localizedDescription.contains("control route"))
+    }
+
+    func testMeshEnabledRemoves10Slash8FromTUNExcludedRoutes() throws {
+        let tunSubnet = try XCTUnwrap(IPv4CIDR.parse(TsubasaXConstants.defaultTunIPv4))
+        let withoutMesh = IPv4RoutePlanner.excludedPrivateRoutes(
+            excludingTunSubnets: [tunSubnet],
+            includeMeshSubnet: false
+        )
+        XCTAssertTrue(withoutMesh.contains(IPv4RoutePlanner.meshInternalSubnet))
+
+        let withMesh = IPv4RoutePlanner.excludedPrivateRoutes(
+            excludingTunSubnets: [tunSubnet],
+            includeMeshSubnet: true
+        )
+        XCTAssertFalse(withMesh.contains(IPv4RoutePlanner.meshInternalSubnet))
+        XCTAssertTrue(withMesh.contains(IPv4CIDR(network: 0xC0A8_0000, prefixLength: 16)))
+
+        // macOS fallback CoreProfileGenerator must also omit 10.0.0.0/8 when mesh is enabled.
+        var config = AppConfig()
+        config.settings.mesh.enabled = true
+        config.settings.desktopNetwork.excludeLocalAndContinuityInTUN = true
+        let rendered = try CoreProfileGenerator.generate(
+            config: config,
+            options: ProfileRenderOptions(isIOS: false, meshStateDirectory: "/tmp/mesh")
+        )
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rendered.json.utf8)) as? [String: Any])
+        let inbounds = try XCTUnwrap(root["inbounds"] as? [[String: Any]])
+        let tun = try XCTUnwrap(inbounds.first(where: { ($0["type"] as? String) == "tun" }))
+        let excludes = try XCTUnwrap(tun["route_exclude_address"] as? [String])
+        XCTAssertFalse(excludes.contains("10.0.0.0/8"))
+        XCTAssertTrue(excludes.contains("192.168.0.0/16"))
+
+        // Legacy SharedRuntimeMetadata omitting meshEnabled must decode as false.
+        let legacyMetaJSON = """
+        {"generatedAt":0,"outboundMode":"rule","enableIPv6":false,"conservativeMTU":false,
+         "includeAllNetworks":false,"excludeLocalNetworks":true,"excludeAPNs":true,
+         "excludeCellularServices":true,"serverHosts":[],"tunIPv4":"172.19.0.1/30","tunIPv6":"fdfe:dcba:9876::1/126"}
+        """
+        let decodedMeta = try JSONDecoder().decode(SharedRuntimeMetadata.self, from: Data(legacyMetaJSON.utf8))
+        XCTAssertFalse(decodedMeta.meshEnabled)
+    }
+}
+
 private final class RecordingMeshTransport: MeshControlTransport, @unchecked Sendable {
     var lastMethod = ""
     var lastPath = ""

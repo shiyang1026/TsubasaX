@@ -8,10 +8,12 @@ import android.os.IBinder
 import android.os.RemoteException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import timber.log.Timber
+import java.io.IOException
 
 internal class VpnServiceConnectionManager(
     private val appContext: Context,
@@ -83,9 +85,12 @@ internal class VpnServiceConnectionManager(
             }
         val requested = appContext.bindService(bindIntent, connection, Context.BIND_AUTO_CREATE)
         if (!requested) {
-            synchronized(bindLock) {
-                bindInProgress = false
-            }
+            val failedSignal =
+                synchronized(bindLock) {
+                    bindInProgress = false
+                    bindSignal
+                }
+            failedSignal.completeExceptionally(IOException("Unable to bind TsubasaVpnService"))
             Timber.tag(TAG).w("bindService returned false for TsubasaVpnService")
         }
     }
@@ -121,8 +126,12 @@ internal class VpnServiceConnectionManager(
         service?.let { return it }
         bind()
         val deferred = synchronized(bindLock) { bindSignal }
-        return withTimeout(BIND_TIMEOUT_MS) {
-            deferred.await()
+        return try {
+            withTimeout(BIND_TIMEOUT_MS) {
+                deferred.await()
+            }
+        } catch (ex: TimeoutCancellationException) {
+            throw IOException("Timed out binding TsubasaVpnService", ex)
         }
     }
 

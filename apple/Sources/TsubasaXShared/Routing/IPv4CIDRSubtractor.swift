@@ -85,8 +85,10 @@ public struct IPv4CIDR: Sendable, Equatable, Hashable {
 
 public enum IPv4RoutePlanner {
     // Omit 127.0.0.0/8 because Darwin NESMVPNSession rejects loopback routes in NEIPv4Settings.excludedRoutes.
+    public static let meshInternalSubnet = IPv4CIDR(network: 0x0A00_0000, prefixLength: 8) // 10.0.0.0/8
+
     public static let standardPrivateSubnets: [IPv4CIDR] = [
-        IPv4CIDR(network: 0x0A00_0000, prefixLength: 8), // 10.0.0.0/8
+        meshInternalSubnet,
         IPv4CIDR(network: 0xA9FE_0000, prefixLength: 16), // 169.254.0.0/16
         IPv4CIDR(network: 0xAC10_0000, prefixLength: 12), // 172.16.0.0/12
         IPv4CIDR(network: 0xC0A8_0000, prefixLength: 16), // 192.168.0.0/16
@@ -117,8 +119,15 @@ public enum IPv4RoutePlanner {
         return result
     }
 
-    public static func excludedPrivateRoutes(excludingTunSubnets tunSubnets: [IPv4CIDR]) -> [IPv4CIDR] {
-        var current = standardPrivateSubnets
+    public static func excludedPrivateRoutes(
+        excludingTunSubnets tunSubnets: [IPv4CIDR],
+        includeMeshSubnet: Bool = false
+    ) -> [IPv4CIDR] {
+        // Mesh node inside IPs live in 10.0.0.0/8; when mesh is enabled, let 10.0.0.0/8 enter utun
+        // so sing-box routes mesh peers via preferred_by and non-mesh LAN peers via ip_is_private -> direct.
+        var current = includeMeshSubnet
+            ? standardPrivateSubnets.filter { $0 != meshInternalSubnet }
+            : standardPrivateSubnets
         for tun in tunSubnets {
             var next: [IPv4CIDR] = []
             for block in current {

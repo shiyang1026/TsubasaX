@@ -375,6 +375,30 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Enabling serverless discovery (DHT) increases Extension memory and battery usage; enable only when direct traversal is restricted." } },
         "ja" : { "stringUnit" : { "state" : "translated", "value" : "サーバーレス探索（DHT）を有効にすると拡張機能のメモリとバッテリー消費が増加します。直接接続が制限される環境でのみ有効にしてください。" } }
       }
+    },
+    "仅支持小写英文字母（a-z）、数字（0-9）与连字符（-），1–63 个字符，首尾不能为连字符。" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Use lowercase ASCII letters (a-z), digits (0-9), and hyphens (-), 1–63 characters, not starting or ending with a hyphen." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "小文字の英字（a-z）、数字（0-9）、ハイフン（-）のみ 1〜63 文字。先頭と末尾にハイフンは使えません。" } }
+      }
+    },
+    "使用建议名称" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Use Suggested Name" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "推奨名を使用" } }
+      }
+    },
+    "当前处于系统代理模式，仅浏览器等代理应用可访问 *.internal；SSH、SMB、Ping 与内网 IP 互访需切换至 TUN 增强模式。" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "System Proxy mode only routes *.internal for proxy-aware apps; switch to TUN mode for SSH, SMB, ping, and direct 10.x mesh IP access." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "システムプロキシモードではプロキシ対応アプリからの *.internal のみ到達可能です。SSH・SMB・Ping や内網 IP への直接アクセスには TUN モードへ切り替えてください。" } }
+      }
+    },
+    "切换 TUN 模式" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Switch to TUN" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "TUN モードに切替" } }
+      }
     }
   },
   "version" : "1.0"

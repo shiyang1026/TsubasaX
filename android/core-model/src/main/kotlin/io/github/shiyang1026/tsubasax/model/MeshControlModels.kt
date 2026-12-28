@@ -322,10 +322,14 @@ data class MeshNodeThingsResponse(
 
 @Serializable
 data class MeshControlErrorResponse(
+    @SerialName("code")
+    val code: String? = null,
     @SerialName("error")
     val error: String? = null,
     @SerialName("message")
     val message: String? = null,
+    @SerialName("suggestion")
+    val suggestion: String? = null,
     @SerialName("rolled_back")
     val rolledBack: Boolean? = null,
 )

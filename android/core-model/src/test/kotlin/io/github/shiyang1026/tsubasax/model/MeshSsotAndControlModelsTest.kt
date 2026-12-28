@@ -382,4 +382,50 @@ class MeshSsotAndControlModelsTest {
         val relays = net.eligibleRelayPeers(target)
         assertEquals(listOf("hk"), relays.map { it.name })
     }
+
+    @Test
+    fun meshNodeNameValidatorEnforcesGoodNameContractAndNormalizesEdgeCases() {
+        assertTrue(MeshNodeNameValidator.isValid("a"))
+        assertTrue(MeshNodeNameValidator.isValid("pixel-9"))
+        assertTrue(MeshNodeNameValidator.isValid("a".repeat(63)))
+
+        assertFalse(MeshNodeNameValidator.isValid(""))
+        assertFalse(MeshNodeNameValidator.isValid("-abc"))
+        assertFalse(MeshNodeNameValidator.isValid("abc-"))
+        assertFalse(MeshNodeNameValidator.isValid("Pixel"))
+        assertFalse(MeshNodeNameValidator.isValid("a_b"))
+        assertFalse(MeshNodeNameValidator.isValid("a.b"))
+        assertFalse(MeshNodeNameValidator.isValid("Sia的手机"))
+        assertFalse(MeshNodeNameValidator.isValid("a".repeat(64)))
+
+        assertEquals("sia-macbook-pro", MeshNodeNameValidator.normalize("Sia的 MacBook Pro", fallback = "mac"))
+        assertEquals("sia-s-iphone-17", MeshNodeNameValidator.normalize("Sia 's iPhone 17", fallback = "iphone"))
+        assertEquals("vps", MeshNodeNameValidator.normalize("vps.example.com", fallback = "machine", stripFqdn = true))
+        assertEquals("android", MeshNodeNameValidator.normalize("纯中文!!!", fallback = "android"))
+
+        val truncated24 = MeshNodeNameValidator.normalize("abcdefghijklmnopqrstuvw-xyz", maxLength = 24)
+        assertEquals("abcdefghijklmnopqrstuvw", truncated24)
+        assertTrue(MeshNodeNameValidator.isValid(truncated24))
+
+        val truncated63 = MeshNodeNameValidator.normalize("${"a".repeat(62)}-bbb", maxLength = 63)
+        assertEquals("a".repeat(62), truncated63)
+        assertTrue(MeshNodeNameValidator.isValid(truncated63))
+
+        val invalid = MeshNodeNameValidator.validate("Sia 's Pixel")
+        assertFalse(invalid.isValid)
+        assertEquals(MeshNodeNameError.INVALID_CHAR, invalid.error)
+        assertEquals("sia-s-pixel", invalid.suggestion)
+
+        val hyphenErr = MeshNodeNameValidator.validate("-bad-")
+        assertEquals(MeshNodeNameError.LEADING_OR_TRAILING_HYPHEN, hyphenErr.error)
+        assertEquals("bad", hyphenErr.suggestion)
+
+        val structuredErr =
+            TsubasaJson.codec.decodeFromString<MeshControlErrorResponse>(
+                """{"code":"invalid_node_name","message":"invalid mesh node name","suggestion":"sia-phone"}""",
+            )
+        assertEquals("invalid_node_name", structuredErr.code)
+        assertEquals("invalid mesh node name", structuredErr.message)
+        assertEquals("sia-phone", structuredErr.suggestion)
+    }
 }

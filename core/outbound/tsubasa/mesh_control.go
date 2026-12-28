@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -12,10 +13,36 @@ import (
 	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/sagernet/sing-box/adapter"
 
+	"github.com/shiyang1026/TsubasaX/core/profile"
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
 
-const maxMeshControlBodyBytes = 64 << 10
+const (
+	maxMeshControlBodyBytes = 64 << 10
+
+	meshErrCodeInvalidNodeName   = "invalid_node_name"
+	meshErrCodeNameConflict      = "name_conflict"
+	meshErrCodeAlreadyJoined     = "already_joined"
+	meshErrCodeNotJoined         = "not_joined"
+	meshErrCodeNetworkNotFound   = "network_not_found"
+	meshErrCodeInvalidJoinLine   = "invalid_join_line"
+	meshErrCodeMeshNotConfigured = "mesh_not_configured"
+	meshErrCodeOwnerKeyRequired  = "owner_key_required"
+	meshErrCodeInvalidRequest    = "invalid_request"
+	meshErrCodeIOError           = "io_error"
+	meshErrCodeMethodNotAllowed  = "method_not_allowed"
+	meshErrCodeNotFound          = "not_found"
+	meshErrCodeForbidden         = "forbidden"
+	meshErrCodeConflict          = "conflict"
+	meshErrCodeUpstreamFailed    = "upstream_failed"
+	meshErrCodeRemoteRolledBack  = "remote_rolled_back"
+)
+
+type meshAPIErrorResponse struct {
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	Suggestion string `json:"suggestion,omitempty"`
+}
 
 type meshCreateRequest struct {
 	Name string `json:"name,omitempty"`
@@ -83,7 +110,7 @@ func MeshControlHandler(endpoints adapter.EndpointManager) http.Handler {
 			return
 		}
 		if ep == nil {
-			writeMeshJSONError(w, http.StatusServiceUnavailable, "tsubasa-mesh endpoint is not configured")
+			writeMeshCodedError(w, http.StatusServiceUnavailable, meshErrCodeMeshNotConfigured, "tsubasa-mesh endpoint is not configured", "")
 			return
 		}
 
@@ -108,7 +135,7 @@ func MeshControlHandler(endpoints adapter.EndpointManager) http.Handler {
 			rawName := strings.TrimSuffix(strings.TrimPrefix(rel, "nodes/"), "/things")
 			nodeName, err := url.PathUnescape(rawName)
 			if err != nil || strings.TrimSpace(nodeName) == "" || strings.Contains(nodeName, "/") {
-				writeMeshJSONError(w, http.StatusBadRequest, "invalid mesh node name")
+				writeMeshCodedError(w, http.StatusBadRequest, meshErrCodeInvalidNodeName, "invalid mesh node name", profile.NormalizeMeshNodeName(nodeName, profile.DefaultMeshNodeName))
 				return
 			}
 			handleMeshNodeThings(w, r, ep, nodeName)
@@ -238,16 +265,14 @@ func handleMeshCreate(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) 
 	}
 	ownerKey, networkID, nodeName, selfID, err := ep.CreateNetwork(req.Name, req.Can)
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, errMeshAlreadyJoined) {
-			status = http.StatusConflict
-		}
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh network create failed",
 			logging.KeyEvent, "mesh_network_create_failed",
 			"status", status,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, status, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	ep.logInfo("mesh network created",
@@ -281,16 +306,14 @@ func handleMeshJoin(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
 	}
 	kind, id, nodeName, err := ep.Join(req.Line, req.Name)
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, errMeshAlreadyJoined) {
-			status = http.StatusConflict
-		}
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh network join failed",
 			logging.KeyEvent, "mesh_network_join_failed",
 			"status", status,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, status, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	ep.logInfo("mesh network joined",
@@ -323,12 +346,14 @@ func handleMeshInvite(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) 
 	}
 	inst, err := ep.primaryInstance()
 	if err != nil {
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh invite failed",
 			logging.KeyEvent, "mesh_invite_failed",
-			"status", http.StatusConflict,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"status", status,
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, http.StatusConflict, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	ans, err := inst.mesh.Do(mesh.Ask{
@@ -338,12 +363,14 @@ func handleMeshInvite(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) 
 		Key: strings.TrimSpace(req.OwnerKey),
 	})
 	if err != nil {
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh invite failed",
 			logging.KeyEvent, "mesh_invite_failed",
-			"status", http.StatusBadRequest,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"status", status,
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	ep.refreshRouteSnapshot()
@@ -373,12 +400,14 @@ func handleMeshShare(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
 	}
 	inst, err := ep.primaryInstance()
 	if err != nil {
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh share failed",
 			logging.KeyEvent, "mesh_share_failed",
-			"status", http.StatusConflict,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"status", status,
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, http.StatusConflict, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	only, err := buildMeshGivenList(req.Targets, req.Only)
@@ -388,7 +417,7 @@ func handleMeshShare(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
 			"status", http.StatusBadRequest,
 			logging.KeyErr, logging.RedactURI(err.Error()),
 		)
-		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		writeMeshCodedError(w, http.StatusBadRequest, meshErrCodeInvalidRequest, err.Error(), "")
 		return
 	}
 	if len(only) == 0 {
@@ -396,7 +425,7 @@ func handleMeshShare(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
 			logging.KeyEvent, "mesh_share_failed",
 			"status", http.StatusBadRequest,
 		)
-		writeMeshJSONError(w, http.StatusBadRequest, "at least one share target is required")
+		writeMeshCodedError(w, http.StatusBadRequest, meshErrCodeInvalidRequest, "at least one share target is required", "")
 		return
 	}
 	ans, err := inst.mesh.Do(mesh.Ask{
@@ -405,12 +434,14 @@ func handleMeshShare(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
 		Key:  strings.TrimSpace(req.OwnerKey),
 	})
 	if err != nil {
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh share failed",
 			logging.KeyEvent, "mesh_share_failed",
-			"status", http.StatusBadRequest,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"status", status,
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	ep.refreshRouteSnapshot()
@@ -440,18 +471,36 @@ func handleMeshChange(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) 
 	}
 	who := strings.TrimSpace(req.Who)
 	if who == "" {
-		writeMeshJSONError(w, http.StatusBadRequest, "who is required")
+		writeMeshCodedError(w, http.StatusBadRequest, meshErrCodeInvalidRequest, "who is required", "")
 		return
+	}
+	trimmedName := strings.TrimSpace(req.Name)
+	if trimmedName != "" {
+		if err := profile.ValidateMeshNodeName(trimmedName); err != nil {
+			invalidErr := newInvalidMeshNodeNameError(trimmedName)
+			status, code, msg, suggestion := classifyMeshError(invalidErr)
+			ep.logWarn("mesh node change rejected: invalid name",
+				logging.KeyEvent, "mesh_node_change_failed",
+				"who", who,
+				"status", status,
+				"code", code,
+				logging.KeyErr, logging.RedactURI(msg),
+			)
+			writeMeshCodedError(w, status, code, msg, suggestion)
+			return
+		}
 	}
 	inst, err := ep.primaryInstance()
 	if err != nil {
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh node change failed",
 			logging.KeyEvent, "mesh_node_change_failed",
 			"who", who,
-			"status", http.StatusConflict,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"status", status,
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, http.StatusConflict, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	var only []mesh.Given
@@ -464,7 +513,7 @@ func handleMeshChange(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) 
 	_, err = inst.mesh.Do(mesh.Ask{
 		Do:     "change",
 		Who:    who,
-		Name:   strings.TrimSpace(req.Name),
+		Name:   trimmedName,
 		Can:    strings.TrimSpace(req.Can),
 		Behind: req.Behind,
 		At:     req.At,
@@ -472,20 +521,22 @@ func handleMeshChange(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) 
 		Key:    strings.TrimSpace(req.OwnerKey),
 	})
 	if err != nil {
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh node change failed",
 			logging.KeyEvent, "mesh_node_change_failed",
 			"who", who,
-			"status", http.StatusBadRequest,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"status", status,
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	ep.refreshRouteSnapshot()
 	ep.logInfo("mesh node changed",
 		logging.KeyEvent, "mesh_node_changed",
 		"who", who,
-		"name", strings.TrimSpace(req.Name),
+		"name", trimmedName,
 		"can", strings.TrimSpace(req.Can),
 	)
 	writeMeshJSONOK(w, map[string]any{"ok": true})
@@ -513,14 +564,16 @@ func handleMeshRevoke(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) 
 	}
 	inst, err := ep.primaryInstance()
 	if err != nil {
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh revoke failed",
 			logging.KeyEvent, "mesh_revoke_failed",
 			"who", who,
 			"dry_run", req.DryRun,
-			"status", http.StatusConflict,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"status", status,
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, http.StatusConflict, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	action := "out"
@@ -534,14 +587,16 @@ func handleMeshRevoke(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) 
 		Key:  strings.TrimSpace(req.OwnerKey),
 	})
 	if err != nil {
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh revoke failed",
 			logging.KeyEvent, "mesh_revoke_failed",
 			"who", who,
 			"dry_run", req.DryRun,
-			"status", http.StatusBadRequest,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"status", status,
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, http.StatusBadRequest, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	ep.refreshRouteSnapshot()
@@ -577,13 +632,15 @@ func handleMeshLeave(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
 		targetID = meshPrimaryDirName
 	}
 	if err := ep.Leave(targetID); err != nil {
+		status, code, msg, suggestion := classifyMeshError(err)
 		ep.logWarn("mesh leave failed",
 			logging.KeyEvent, "mesh_leave_failed",
 			"id", targetID,
-			"status", http.StatusNotFound,
-			logging.KeyErr, logging.RedactURI(err.Error()),
+			"status", status,
+			"code", code,
+			logging.KeyErr, logging.RedactURI(msg),
 		)
-		writeMeshJSONError(w, http.StatusNotFound, err.Error())
+		writeMeshCodedError(w, status, code, msg, suggestion)
 		return
 	}
 	ep.logInfo("mesh network left",
@@ -604,13 +661,18 @@ func handleMeshNodeThings(w http.ResponseWriter, r *http.Request, ep *MeshEndpoi
 	}
 	inst, nodeID, err := ep.findNodeInInstances(nodeName, r.URL.Query().Get("network"))
 	if err != nil {
+		code := meshErrCodeNetworkNotFound
+		if errors.Is(err, errMeshNotJoined) {
+			code = meshErrCodeNotJoined
+		}
 		ep.logWarn("mesh node things query failed: node not found",
 			logging.KeyEvent, "mesh_things_query_failed",
 			"node", nodeName,
 			"status", http.StatusNotFound,
+			"code", code,
 			logging.KeyErr, logging.RedactURI(err.Error()),
 		)
-		writeMeshJSONError(w, http.StatusNotFound, err.Error())
+		writeMeshCodedError(w, http.StatusNotFound, code, err.Error(), "")
 		return
 	}
 	things, err := inst.mesh.ThingsOf(r.Context(), nodeID)
@@ -718,6 +780,84 @@ func writeMeshJSONOK(w http.ResponseWriter, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func writeMeshJSONError(w http.ResponseWriter, code int, message string) {
-	writeJSONError(w, code, logging.RedactURI(message))
+func writeMeshJSONError(w http.ResponseWriter, status int, message string) {
+	writeMeshCodedError(w, status, defaultMeshErrorCode(status), message, "")
+}
+
+func writeMeshCodedError(w http.ResponseWriter, status int, code, message, suggestion string) {
+	if code == "" {
+		code = defaultMeshErrorCode(status)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(meshAPIErrorResponse{
+		Code:       code,
+		Message:    logging.RedactURI(message),
+		Suggestion: suggestion,
+	})
+}
+
+func defaultMeshErrorCode(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return meshErrCodeInvalidRequest
+	case http.StatusForbidden:
+		return meshErrCodeForbidden
+	case http.StatusNotFound:
+		return meshErrCodeNotFound
+	case http.StatusMethodNotAllowed:
+		return meshErrCodeMethodNotAllowed
+	case http.StatusConflict:
+		return meshErrCodeConflict
+	case http.StatusBadGateway:
+		return meshErrCodeUpstreamFailed
+	case http.StatusServiceUnavailable:
+		return meshErrCodeMeshNotConfigured
+	case http.StatusInternalServerError:
+		return meshErrCodeIOError
+	default:
+		return meshErrCodeInvalidRequest
+	}
+}
+
+func classifyMeshError(err error) (status int, code, message, suggestion string) {
+	if err == nil {
+		return http.StatusOK, "", "", ""
+	}
+	if invalidNameErr, ok := errors.AsType[*invalidMeshNodeNameError](err); ok {
+		return http.StatusBadRequest, meshErrCodeInvalidNodeName, invalidNameErr.Error(), invalidNameErr.suggestion
+	}
+	switch {
+	case errors.Is(err, mesh.ErrName):
+		return http.StatusConflict, meshErrCodeNameConflict, err.Error(), ""
+	case errors.Is(err, errMeshAlreadyJoined):
+		return http.StatusConflict, meshErrCodeAlreadyJoined, err.Error(), ""
+	case errors.Is(err, errMeshNotJoined):
+		return http.StatusNotFound, meshErrCodeNotJoined, err.Error(), ""
+	case errors.Is(err, errMeshNetworkNotFound):
+		return http.StatusNotFound, meshErrCodeNetworkNotFound, err.Error(), ""
+	case errors.Is(err, errMeshInvalidJoinLine), errors.Is(err, errMeshInvalidShareLine):
+		return http.StatusBadRequest, meshErrCodeInvalidJoinLine, err.Error(), ""
+	case errors.Is(err, net.ErrClosed):
+		return http.StatusServiceUnavailable, meshErrCodeMeshNotConfigured, "tsubasa-mesh endpoint is closed", ""
+	case errors.Is(err, errMeshIO), isMeshIOError(err):
+		return http.StatusInternalServerError, meshErrCodeIOError, err.Error(), ""
+	}
+	msg := err.Error()
+	if isMeshOwnerKeyError(msg) {
+		return http.StatusBadRequest, meshErrCodeOwnerKeyRequired, msg, ""
+	}
+	if strings.Contains(msg, "the network has no machine") {
+		return http.StatusNotFound, meshErrCodeNetworkNotFound, msg, ""
+	}
+	return http.StatusBadRequest, meshErrCodeInvalidRequest, msg, ""
+}
+
+func isMeshOwnerKeyError(msg string) bool {
+	return strings.Contains(msg, "came before this machine") ||
+		strings.Contains(msg, "for one that came before it to say") ||
+		strings.Contains(msg, "may not say who is in the network") ||
+		strings.Contains(msg, "another network's key") ||
+		strings.Contains(msg, `begins with "tsubasa-owner`) ||
+		strings.Contains(msg, "network's key is cut short")
 }

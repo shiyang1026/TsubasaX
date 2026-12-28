@@ -520,33 +520,61 @@ func (i *Instance) invokeControlRoute(ctx context.Context, method, pathAndQuery 
 }
 
 func extractControlRouteErrorDetail(body []byte) string {
-	const maxDetailLen = 256
+	const (
+		maxDetailLen         = 256
+		maxStructuredCodeLen = 64
+		maxStructuredMsgLen  = 256
+		maxStructuredSugLen  = 63
+	)
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return ""
 	}
 	var payload struct {
-		Error   string `json:"error"`
-		Message string `json:"message"`
+		Code       string `json:"code"`
+		Error      string `json:"error"`
+		Message    string `json:"message"`
+		Suggestion string `json:"suggestion"`
 	}
 	if err := json.Unmarshal(trimmed, &payload); err == nil {
-		msg := strings.TrimSpace(payload.Error)
+		code := strings.TrimSpace(payload.Code)
+		msg := strings.TrimSpace(payload.Message)
 		if msg == "" {
-			msg = strings.TrimSpace(payload.Message)
+			msg = strings.TrimSpace(payload.Error)
+		}
+		if code != "" {
+			structured := struct {
+				Code       string `json:"code"`
+				Message    string `json:"message,omitempty"`
+				Suggestion string `json:"suggestion,omitempty"`
+			}{
+				Code:       truncateUTF8(logging.RedactURI(code), maxStructuredCodeLen),
+				Message:    truncateUTF8(logging.RedactURI(msg), maxStructuredMsgLen),
+				Suggestion: truncateUTF8(logging.RedactURI(strings.TrimSpace(payload.Suggestion)), maxStructuredSugLen),
+			}
+			if encoded, mErr := json.Marshal(structured); mErr == nil {
+				return string(encoded)
+			}
 		}
 		if msg != "" {
-			detail := logging.RedactURI(msg)
-			if len(detail) > maxDetailLen {
-				return detail[:maxDetailLen]
-			}
-			return detail
+			return truncateUTF8(logging.RedactURI(msg), maxDetailLen)
 		}
 	}
-	detail := logging.RedactURI(string(trimmed))
-	if len(detail) > maxDetailLen {
-		return detail[:maxDetailLen]
+	return truncateUTF8(logging.RedactURI(string(trimmed)), maxDetailLen)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
-	return detail
+	end := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		end = i
+	}
+	return s[:end]
 }
 
 func (i *Instance) URLTestOutbound(tag, testURL string, timeout time.Duration) (uint16, error) {

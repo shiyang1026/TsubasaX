@@ -59,6 +59,7 @@ import io.github.shiyang1026.tsubasax.ui.theme.tsubasaColors
 import io.github.shiyang1026.tsubasax.ui.viewmodel.MainUiState
 import io.github.shiyang1026.tsubasax.ui.viewmodel.MeshActions
 import io.github.shiyang1026.tsubasax.ui.viewmodel.RemoteMachineSnapshot
+import io.github.shiyang1026.tsubasax.vpn.VpnLifecycleState
 import kotlin.math.roundToInt
 
 private data class MachinesModalState(
@@ -71,13 +72,14 @@ private data class MachinesModalState(
     val editTarget: MeshPeerNode? = null,
     val revokeTarget: Pair<String, String>? = null,
     val leaveTarget: Pair<String, String>? = null,
+    val modalError: MeshModalError? = null,
 )
 
 @Composable
 fun MachinesScreen(
     uiState: MainUiState,
     actions: MeshActions,
-    onToggleConnection: () -> Unit,
+    onEnableMeshAndConnect: () -> Unit,
     onVisibilityChanged: (Boolean) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -92,7 +94,7 @@ fun MachinesScreen(
     MachinesScreenContent(
         uiState = uiState,
         actions = actions,
-        onToggleConnection = onToggleConnection,
+        onEnableMeshAndConnect = onEnableMeshAndConnect,
         onUpdateModals = { modals = it },
         currentModals = { modals },
         modifier = modifier,
@@ -110,27 +112,27 @@ fun MachinesScreen(
 private fun MachinesScreenContent(
     uiState: MainUiState,
     actions: MeshActions,
-    onToggleConnection: () -> Unit,
+    onEnableMeshAndConnect: () -> Unit,
     currentModals: () -> MachinesModalState,
     onUpdateModals: (MachinesModalState) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val status = uiState.meshStatus
     val isJoined = status != null && (status.primary != null || status.shares.isNotEmpty())
+    val isReloadingWithSnapshot =
+        uiState.runtimeStatus.state == VpnLifecycleState.CONNECTING && status != null
+    val isConnectedOrReloading = uiState.runtimeStatus.isConnected || isReloadingWithSnapshot
     Column(modifier = modifier.fillMaxSize()) {
-        if (uiState.isMeshLoading || uiState.isMeshMutating) {
+        if (uiState.isMeshLoading || uiState.isMeshMutating || isReloadingWithSnapshot) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
         when {
-            !uiState.runtimeStatus.isConnected ->
+            !isConnectedOrReloading ->
                 MachinesDisconnectedView(
                     meshEnabled = uiState.config.mesh.enabled,
                     enableDht = uiState.config.mesh.enableDht,
                     exits = uiState.config.mesh.exits,
-                    onEnableAndConnect = {
-                        if (!uiState.config.mesh.enabled) actions.setMeshEnabled(true)
-                        onToggleConnection()
-                    },
+                    onEnableAndConnect = onEnableMeshAndConnect,
                     onToggleDht = actions::setEnableDht,
                     onToggleExit = actions::toggleMeshExit,
                     onRemoveExit = actions::removeMeshExit,
@@ -140,8 +142,12 @@ private fun MachinesScreenContent(
                 MachinesUnjoinedView(
                     meshError = uiState.meshError,
                     enableDht = uiState.config.mesh.enableDht,
-                    onCreateNetwork = { onUpdateModals(currentModals().copy(showCreate = true)) },
-                    onJoinOrReceiveShare = { onUpdateModals(currentModals().copy(showJoin = true)) },
+                    onCreateNetwork = {
+                        onUpdateModals(currentModals().copy(showCreate = true, modalError = null))
+                    },
+                    onJoinOrReceiveShare = {
+                        onUpdateModals(currentModals().copy(showJoin = true, modalError = null))
+                    },
                     onToggleDht = actions::setEnableDht,
                 )
 
@@ -151,14 +157,20 @@ private fun MachinesScreenContent(
                     enableDht = uiState.config.mesh.enableDht,
                     exits = uiState.config.mesh.exits,
                     onRefresh = { actions.refreshStatus(silent = false) },
-                    onInvite = { onUpdateModals(currentModals().copy(showInvite = true)) },
-                    onJoin = { onUpdateModals(currentModals().copy(showJoin = true)) },
-                    onSelectMachine = { onUpdateModals(currentModals().copy(selectedMachine = it)) },
+                    onInvite = { onUpdateModals(currentModals().copy(showInvite = true, modalError = null)) },
+                    onJoin = { onUpdateModals(currentModals().copy(showJoin = true, modalError = null)) },
+                    onSelectMachine = {
+                        onUpdateModals(currentModals().copy(selectedMachine = it, modalError = null))
+                    },
                     onRevokeInvitation = { inv ->
-                        onUpdateModals(currentModals().copy(revokeTarget = inv.id to inv.id))
+                        onUpdateModals(
+                            currentModals().copy(revokeTarget = inv.id to inv.id, modalError = null),
+                        )
                     },
                     onLeaveNetwork = { netId, label ->
-                        onUpdateModals(currentModals().copy(leaveTarget = netId to label))
+                        onUpdateModals(
+                            currentModals().copy(leaveTarget = netId to label, modalError = null),
+                        )
                     },
                     onToggleExit = actions::toggleMeshExit,
                     onRemoveExit = actions::removeMeshExit,
@@ -615,29 +627,53 @@ private fun MachinesModalHost(
 ) {
     if (modals.showCreate) {
         CreateNetworkDialog(
-            onDismiss = { onUpdateModals(modals.copy(showCreate = false)) },
+            isSubmitting = uiState.isMeshMutating,
+            error = modals.modalError,
+            onDismiss = { onUpdateModals(modals.copy(showCreate = false, modalError = null)) },
             onCreate = { name ->
-                onUpdateModals(modals.copy(showCreate = false))
-                actions.createNetwork(deviceName = name)
+                onUpdateModals(modals.copy(modalError = null))
+                actions.createNetwork(deviceName = name) { result ->
+                    result
+                        .onSuccess { onUpdateModals(modals.copy(showCreate = false, modalError = null)) }
+                        .onFailure { err ->
+                            onUpdateModals(modals.copy(modalError = MeshModalError.fromThrowable(err)))
+                        }
+                }
             },
         )
     }
     if (modals.showJoin) {
         JoinMeshDialog(
-            onDismiss = { onUpdateModals(modals.copy(showJoin = false)) },
+            isSubmitting = uiState.isMeshMutating,
+            error = modals.modalError,
+            onDismiss = { onUpdateModals(modals.copy(showJoin = false, modalError = null)) },
             onJoin = { line, name ->
-                onUpdateModals(modals.copy(showJoin = false))
-                actions.joinNetwork(line = line, deviceName = name)
+                onUpdateModals(modals.copy(modalError = null))
+                actions.joinNetwork(line = line, deviceName = name) { result ->
+                    result
+                        .onSuccess { onUpdateModals(modals.copy(showJoin = false, modalError = null)) }
+                        .onFailure { err ->
+                            onUpdateModals(modals.copy(modalError = MeshModalError.fromThrowable(err)))
+                        }
+                }
             },
             onShowMessage = onShowMessage,
         )
     }
     if (modals.showInvite) {
         InviteDeviceDialog(
-            onDismiss = { onUpdateModals(modals.copy(showInvite = false)) },
+            isSubmitting = uiState.isMeshMutating,
+            error = modals.modalError,
+            onDismiss = { onUpdateModals(modals.copy(showInvite = false, modalError = null)) },
             onInvite = { role, key ->
-                onUpdateModals(modals.copy(showInvite = false))
-                actions.inviteDevice(role = role, ownerKey = key)
+                onUpdateModals(modals.copy(modalError = null))
+                actions.inviteDevice(role = role, ownerKey = key) { result ->
+                    result
+                        .onSuccess { onUpdateModals(modals.copy(showInvite = false, modalError = null)) }
+                        .onFailure { err ->
+                            onUpdateModals(modals.copy(modalError = MeshModalError.fromThrowable(err)))
+                        }
+                }
             },
         )
     }
@@ -671,7 +707,11 @@ private fun MachinesSelectedSheetDialog(
     onUpdateModals: (MachinesModalState) -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
-    val selected = modals.selectedMachine ?: return
+    val baseSelected = modals.selectedMachine ?: return
+    val selected =
+        remember(baseSelected, uiState.meshStatus) {
+            resolveLiveSelectedMachine(baseSelected, uiState.meshStatus)
+        }
     val remoteSnapshot =
         uiState.remoteMachinesByName[selected.node.name] ?: RemoteMachineSnapshot()
     val tempShareLabel = stringResource(R.string.mesh_invite_temp_share)
@@ -683,7 +723,7 @@ private fun MachinesSelectedSheetDialog(
         isLoadingThings = uiState.loadingThingsNode == selected.node.name,
         thingsError = uiState.nodeThingsError,
         remoteSnapshot = remoteSnapshot,
-        onDismiss = { onUpdateModals(modals.copy(selectedMachine = null)) },
+        onDismiss = { onUpdateModals(modals.copy(selectedMachine = null, modalError = null)) },
         onLoadThings = { actions.loadNodeThings(selected.node.name, selected.networkId) },
         onRefreshRemote = {
             actions.remote.loadRemoteSnapshot(selected.node.name, selected.networkId)
@@ -704,16 +744,24 @@ private fun MachinesSelectedSheetDialog(
                     modals.copy(
                         selectedMachine = null,
                         addExitTarget = selected.node to selected.relayPeers,
+                        modalError = null,
                     ),
                 )
             }
         },
         onRequestShare = { initial ->
-            onUpdateModals(modals.copy(selectedMachine = null, shareTarget = selected.node to initial))
+            onUpdateModals(
+                modals.copy(selectedMachine = null, shareTarget = selected.node to initial, modalError = null),
+            )
         },
-        onRequestEdit = { onUpdateModals(modals.copy(selectedMachine = null, editTarget = selected.node)) },
+        onRequestEdit = {
+            onUpdateModals(modals.copy(selectedMachine = null, editTarget = selected.node, modalError = null))
+        },
         onRequestRevokeOrLeave = {
-            onUpdateModals(resolveDestructiveModalState(modals, selected, tempShareLabel, currentNetLabel))
+            onUpdateModals(
+                resolveDestructiveModalState(modals, selected, tempShareLabel, currentNetLabel)
+                    .copy(modalError = null),
+            )
         },
         onShowMessage = onShowMessage,
     )
@@ -763,20 +811,42 @@ private fun MachinesNodeActionDialogs(
             node = node,
             discoveredThings = uiState.nodeThingsByName[node.name].orEmpty(),
             initialTarget = initialTarget,
-            onDismiss = { onUpdateModals(modals.copy(shareTarget = null)) },
+            isSubmitting = uiState.isMeshMutating,
+            error = modals.modalError,
+            onDismiss = { onUpdateModals(modals.copy(shareTarget = null, modalError = null)) },
             onConfirm = { targets, title, key ->
-                onUpdateModals(modals.copy(shareTarget = null))
-                actions.shareNodeTargets(targets = targets, title = title, ownerKey = key)
+                onUpdateModals(modals.copy(modalError = null))
+                actions.shareNodeTargets(targets = targets, title = title, ownerKey = key) { result ->
+                    result
+                        .onSuccess { onUpdateModals(modals.copy(shareTarget = null, modalError = null)) }
+                        .onFailure { err ->
+                            onUpdateModals(modals.copy(modalError = MeshModalError.fromThrowable(err)))
+                        }
+                }
             },
         )
     }
     modals.editTarget?.let { node ->
         EditMeshNodeDialog(
             node = node,
-            onDismiss = { onUpdateModals(modals.copy(editTarget = null)) },
+            isSubmitting = uiState.isMeshMutating,
+            error = modals.modalError,
+            onDismiss = { onUpdateModals(modals.copy(editTarget = null, modalError = null)) },
             onSave = { name, role, behind, key ->
-                onUpdateModals(modals.copy(editTarget = null))
-                actions.changeNode(who = node.id, name = name, can = role, behindCidrs = behind, ownerKey = key)
+                onUpdateModals(modals.copy(modalError = null))
+                actions.changeNode(
+                    who = node.id,
+                    name = name,
+                    can = role,
+                    behindCidrs = behind,
+                    ownerKey = key,
+                ) { result ->
+                    result
+                        .onSuccess { onUpdateModals(modals.copy(editTarget = null, modalError = null)) }
+                        .onFailure { err ->
+                            onUpdateModals(modals.copy(modalError = MeshModalError.fromThrowable(err)))
+                        }
+                }
             },
         )
     }
@@ -791,15 +861,20 @@ private fun MachinesConfirmAndRevealDialogs(
     onShowMessage: (String) -> Unit,
 ) {
     modals.revokeTarget?.let { (who, label) ->
-        ConfirmActionDialog(
-            title = stringResource(R.string.mesh_revoke_title),
-            message = stringResource(R.string.mesh_revoke_msg, label),
-            confirmText = stringResource(R.string.mesh_action_revoke),
-            isDestructive = true,
-            onDismiss = { onUpdateModals(modals.copy(revokeTarget = null)) },
-            onConfirm = {
-                onUpdateModals(modals.copy(revokeTarget = null))
-                actions.revokeTarget(who = who)
+        RevokeMeshNodeDialog(
+            targetLabel = label,
+            isSubmitting = uiState.isMeshMutating,
+            error = modals.modalError,
+            onDismiss = { onUpdateModals(modals.copy(revokeTarget = null, modalError = null)) },
+            onConfirm = { ownerKey ->
+                onUpdateModals(modals.copy(modalError = null))
+                actions.revokeTarget(who = who, ownerKey = ownerKey) { result ->
+                    result
+                        .onSuccess { onUpdateModals(modals.copy(revokeTarget = null, modalError = null)) }
+                        .onFailure { err ->
+                            onUpdateModals(modals.copy(modalError = MeshModalError.fromThrowable(err)))
+                        }
+                }
             },
         )
     }

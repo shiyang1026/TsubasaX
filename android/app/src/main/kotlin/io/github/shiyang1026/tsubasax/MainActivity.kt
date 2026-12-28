@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
                 container = appContainer,
                 widthSizeClass = windowSizeClass.widthSizeClass,
                 onToggleConnection = ::handleToggleConnection,
+                onEnableMeshAndConnect = ::handleEnableMeshAndConnect,
                 onRetryVpnPermission = ::launchVpnPermissionPrompt,
             )
         }
@@ -58,6 +59,18 @@ class MainActivity : ComponentActivity() {
     private fun handleToggleConnection() {
         val prepareIntent = VpnService.prepare(this)
         viewModel.requestStartOrStop(
+            isVpnPrepared = prepareIntent == null,
+            onNeedVpnPermission = {
+                if (prepareIntent != null) {
+                    vpnPermissionLauncher.launch(prepareIntent)
+                }
+            },
+        )
+    }
+
+    private fun handleEnableMeshAndConnect() {
+        val prepareIntent = VpnService.prepare(this)
+        viewModel.enableMeshAndConnect(
             isVpnPrepared = prepareIntent == null,
             onNeedVpnPermission = {
                 if (prepareIntent != null) {

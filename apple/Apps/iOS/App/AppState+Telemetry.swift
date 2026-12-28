@@ -19,6 +19,9 @@ extension AppState {
             if isForeground {
                 startPollingIfNeeded()
                 Task { await refreshGroups() }
+                if config.settings.mesh.enabled {
+                    Task { await refreshMeshStatus(silent: true) }
+                }
             }
         case .connecting:
             if lifecycleState != .authorizing {

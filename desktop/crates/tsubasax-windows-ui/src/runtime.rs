@@ -38,7 +38,8 @@ use crate::model::{
 };
 use crate::presentation::{
     LastSessionSummary, LinkHealthEvaluator, LinkHealthStatus, SUB_OUTBOUND_SUFFIX_ANYTLS,
-    normalize_logical_node_tag, resolve_leaf_outbound, resolve_raw_leaf_outbound,
+    format_mesh_api_error, normalize_logical_node_tag, rename_mesh_exits_for_node,
+    resolve_leaf_outbound, resolve_raw_leaf_outbound,
 };
 use crate::profile_gen::ProfileRenderPaths;
 use crate::service_probe::{
@@ -104,6 +105,7 @@ pub struct TrafficSample {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RuntimeSnapshot {
     pub config: AppConfig,
     pub helper_state: UiConnectionState,
@@ -144,12 +146,14 @@ pub struct RuntimeSnapshot {
     pub link_health: LinkHealthStatus,
     pub display_loss_rate: f64,
     pub mesh_status: MeshStatusResponse,
+    pub mesh_has_local_state: bool,
     pub mesh_things: BTreeMap<String, Vec<MeshServiceThing>>,
     pub mesh_things_loading: Option<String>,
     pub mesh_remote: BTreeMap<String, MeshRemoteNodeSnapshot>,
     pub mesh_remote_loading: Option<String>,
     pub mesh_last_owner_key: Option<(String, String)>,
     pub mesh_last_generated_line: Option<(String, String)>,
+    pub mesh_last_renamed: Option<(String, String)>,
     pub revision: u64,
 }
 
@@ -197,12 +201,14 @@ impl RuntimeSnapshot {
             link_health: LinkHealthStatus::Healthy,
             display_loss_rate: 0.0,
             mesh_status: MeshStatusResponse::default(),
+            mesh_has_local_state: false,
             mesh_things: BTreeMap::new(),
             mesh_things_loading: None,
             mesh_remote: BTreeMap::new(),
             mesh_remote_loading: None,
             mesh_last_owner_key: None,
             mesh_last_generated_line: None,
+            mesh_last_renamed: None,
             revision: 0,
         }
     }
@@ -467,6 +473,7 @@ impl AppController {
         let mut initial = RuntimeSnapshot::initial(loaded.config);
         initial.log_dir_bytes = dir_size_bytes(&paths.log_dir);
         initial.ruleset_dir_bytes = dir_size_bytes(&paths.ruleset_dir);
+        initial.mesh_has_local_state = has_persisted_mesh_state(&paths.mesh_state_dir());
         if let Some(warn) = loaded.warning {
             initial.last_notice = Some((false, warn));
             initial.notice_seq = 1;
@@ -1240,18 +1247,20 @@ impl ControllerState {
     async fn refresh_disk_and_service_state(&mut self) {
         let log_dir = self.paths.log_dir.clone();
         let rs_dir = self.paths.ruleset_dir.clone();
+        let mesh_dir = self.paths.mesh_state_dir();
         let res = tokio::task::spawn_blocking(move || {
             let log_b = dir_size_bytes(&log_dir);
             let rs_b = dir_size_bytes(&rs_dir);
+            let mesh_local = has_persisted_mesh_state(&mesh_dir);
             #[cfg(target_os = "windows")]
             let svc_running = crate::platform_win::is_helper_service_running();
             #[cfg(not(target_os = "windows"))]
             let svc_running = false;
-            (log_b, rs_b, svc_running)
+            (log_b, rs_b, mesh_local, svc_running)
         })
         .await;
 
-        if let Ok((log_b, rs_b, svc_running)) = res {
+        if let Ok((log_b, rs_b, mesh_local, svc_running)) = res {
             self.service_running = svc_running;
             let wd_status = detect_windivert_status(&self.paths.data_dir, svc_running);
             let uses_faketcp = config_uses_faketcp(&self.current_config());
@@ -1274,6 +1283,7 @@ impl ControllerState {
             self.update_snapshot(|s| {
                 s.log_dir_bytes = log_b;
                 s.ruleset_dir_bytes = rs_b;
+                s.mesh_has_local_state = mesh_local;
                 s.helper_service_running = svc_running;
                 s.windivert_status = wd_status;
             });
@@ -1690,6 +1700,15 @@ impl ControllerState {
     }
 
     async fn mutate_config_and_reload(&mut self, mutate: impl FnOnce(&mut AppConfig)) {
+        let _ = self.mutate_config_and_reload_checked(mutate, true).await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn mutate_config_and_reload_checked(
+        &mut self,
+        mutate: impl FnOnce(&mut AppConfig),
+        emit_notice: bool,
+    ) -> Result<(), String> {
         let prev_cfg = self.current_config();
         let prev_rendered = self.render_profile_json(&prev_cfg).ok();
         let prev_inbound = build_ipc_inbound(&prev_cfg);
@@ -1703,27 +1722,35 @@ impl ControllerState {
         let next_rendered = match self.render_profile_json(&cfg) {
             Ok(json) => json,
             Err(err) => {
-                self.push_log(LogLevel::Error, "storage", format!("保存配置失败: {err}"));
-                self.set_notice(false, format!("保存配置失败: {err}"));
-                return;
+                let msg = format!("保存配置失败: {err}");
+                self.push_log(LogLevel::Error, "storage", msg.clone());
+                if emit_notice {
+                    self.set_notice(false, msg.clone());
+                }
+                return Err(msg);
             }
         };
         if let Err(err) = save_config(&self.paths, &cfg) {
-            self.push_log(LogLevel::Error, "storage", format!("保存配置失败: {err}"));
-            self.set_notice(false, format!("保存配置失败: {err}"));
-            return;
+            let msg = format!("保存配置失败: {err}");
+            self.push_log(LogLevel::Error, "storage", msg.clone());
+            if emit_notice {
+                self.set_notice(false, msg.clone());
+            }
+            return Err(msg);
         }
         self.update_snapshot(|s| s.config = cfg);
         if disabled_rules > 0 {
             let msg = format!("已自动禁用 {disabled_rules} 条引用已移除节点的自定义规则");
             self.push_log(LogLevel::Warning, "rules", msg.clone());
-            self.set_notice(true, msg);
+            if emit_notice {
+                self.set_notice(true, msg);
+            }
         }
 
         let profile_changed = prev_rendered.as_deref() != Some(next_rendered.as_str());
         let inbound_changed = prev_inbound != next_inbound;
         if !profile_changed && !inbound_changed {
-            return;
+            return Ok(());
         }
 
         let mut written_profile: Option<PathBuf> = None;
@@ -1732,20 +1759,19 @@ impl ControllerState {
             match self.write_rendered_profile(&next_rendered) {
                 Ok(path) => written_profile = Some(path),
                 Err(err) => {
-                    self.push_log(
-                        LogLevel::Error,
-                        "storage",
-                        format!("写入核心配置失败: {err}"),
-                    );
-                    self.set_notice(false, format!("写入核心配置失败: {err}"));
-                    return;
+                    let msg = format!("写入核心配置失败: {err}");
+                    self.push_log(LogLevel::Error, "storage", msg.clone());
+                    if emit_notice {
+                        self.set_notice(false, msg.clone());
+                    }
+                    return Err(msg);
                 }
             }
         }
 
         let running = self.snapshot.read().is_ok_and(|g| g.proxy_running);
         if !running {
-            return;
+            return Ok(());
         }
 
         if inbound_changed {
@@ -1766,28 +1792,43 @@ impl ControllerState {
                 }
                 Err(err) => {
                     self.drop_ipc_session();
+                    let msg = format!("同步网络设置失败: {err}");
                     self.push_log(
                         LogLevel::Warning,
                         "inbound",
                         format!("同步入站参数失败: {err}"),
                     );
-                    self.set_notice(false, format!("同步网络设置失败: {err}"));
-                    return;
+                    if emit_notice {
+                        self.set_notice(false, msg.clone());
+                    }
+                    return Err(msg);
                 }
             }
         }
 
         if let Some(profile_path) = written_profile {
-            self.reload_rendered_profile(profile_path).await;
+            self.reload_rendered_profile_checked(profile_path, emit_notice)
+                .await
         } else {
             self.poll_live_state().await;
+            Ok(())
         }
     }
 
     async fn reload_rendered_profile(&mut self, profile_path: PathBuf) {
+        let _ = self
+            .reload_rendered_profile_checked(profile_path, true)
+            .await;
+    }
+
+    async fn reload_rendered_profile_checked(
+        &mut self,
+        profile_path: PathBuf,
+        emit_notice: bool,
+    ) -> Result<(), String> {
         let running = self.snapshot.read().is_ok_and(|g| g.proxy_running);
         if !running {
-            return;
+            return Ok(());
         }
         let path_str = profile_path.to_string_lossy().into_owned();
         let res = match self.ensure_ipc_session().await {
@@ -1806,38 +1847,31 @@ impl ControllerState {
                 self.apply_helper_status(status).await;
                 self.push_log(LogLevel::Info, "core", "已热重载核心配置");
                 self.poll_live_state().await;
+                Ok(())
             }
             Err(err) => {
                 self.drop_ipc_session();
+                let msg = format!("重载配置失败: {err}");
                 self.push_log(
                     LogLevel::Warning,
                     "core",
                     format!("重载核心配置失败: {err}"),
                 );
-                self.set_notice(false, format!("重载配置失败: {err}"));
+                if emit_notice {
+                    self.set_notice(false, msg.clone());
+                }
+                Err(msg)
             }
         }
     }
 
-    async fn cmd_start_proxy(&mut self) {
+    async fn start_core_for_mesh(&mut self) -> Result<(), String> {
         self.invalidate_delay_tests();
-        self.set_busy(Some("正在启动代理核心..."));
         let cfg = self.current_config();
-        let profile_path = match self.persist_and_render_profile(&cfg) {
-            Ok(p) => p,
-            Err(err) => {
-                self.push_log(LogLevel::Error, "profile", format!("配置渲染失败: {err}"));
-                self.set_notice(false, format!("配置生成失败: {err}"));
-                self.set_busy(None);
-                return;
-            }
-        };
-        if let Err(err) = self.ensure_helper_available().await {
-            self.push_log(LogLevel::Error, "helper", err.clone());
-            self.set_notice(false, err);
-            self.set_busy(None);
-            return;
-        }
+        let profile_path = self
+            .persist_and_render_profile(&cfg)
+            .map_err(|err| format!("配置生成失败: {err}"))?;
+        self.ensure_helper_available().await?;
         let inbound = build_ipc_inbound(&cfg);
         let outbound: OutboundMode = cfg.settings.outbound_mode.into();
         let path_str = profile_path.to_string_lossy().into_owned();
@@ -1856,13 +1890,25 @@ impl ControllerState {
                 self.invalidate_control_client();
                 self.apply_helper_status(status).await;
                 self.push_log(LogLevel::Info, "core", "代理核心已启动");
-                self.set_notice(true, "代理已开启");
                 self.poll_live_state().await;
+                Ok(())
             }
             Err(err) => {
                 self.drop_ipc_session();
-                self.push_log(LogLevel::Error, "core", format!("启动代理失败: {err}"));
-                self.set_notice(false, format!("启动失败: {err}"));
+                Err(format!("启动失败: {err}"))
+            }
+        }
+    }
+
+    async fn cmd_start_proxy(&mut self) {
+        self.set_busy(Some("正在启动代理核心..."));
+        match self.start_core_for_mesh().await {
+            Ok(()) => {
+                self.set_notice(true, "代理已开启");
+            }
+            Err(err) => {
+                self.push_log(LogLevel::Error, "core", err.clone());
+                self.set_notice(false, err);
             }
         }
         self.set_busy(None);
@@ -3161,48 +3207,101 @@ impl ControllerState {
         self.terminate_local_helper().await;
     }
 
-    async fn ensure_mesh_control_client(&mut self) -> Result<ControlApiClient, String> {
+    fn current_language(&self) -> Language {
+        self.snapshot
+            .read()
+            .map_or(Language::ZhCn, |s| s.config.settings.language)
+    }
+
+    async fn rollback_auto_enabled_mesh(&mut self, started_for_mesh: bool) {
+        if has_persisted_mesh_state(&self.paths.mesh_state_dir()) {
+            return;
+        }
         let mut cfg = self.current_config();
-        if !cfg.mesh.enabled {
-            cfg.mesh.enabled = true;
+        let had_nodes = cfg.has_nodes();
+        if !had_nodes {
+            cfg.mesh.enabled = false;
+            let _ = save_config(&self.paths, &cfg);
+            self.update_snapshot(|s| {
+                s.config.mesh.enabled = false;
+                s.mesh_has_local_state = false;
+            });
+            if started_for_mesh || self.snapshot.read().is_ok_and(|s| s.proxy_running) {
+                self.stop_core_internal(false).await;
+            }
+            return;
+        }
+        let _ = self
+            .mutate_config_and_reload_checked(|c| c.mesh.enabled = false, false)
+            .await;
+        self.update_snapshot(|s| s.mesh_has_local_state = false);
+    }
+
+    async fn ensure_mesh_control_client(
+        &mut self,
+    ) -> Result<(ControlApiClient, bool, bool), String> {
+        let cfg = self.current_config();
+        let was_mesh_enabled = cfg.mesh.enabled;
+        let auto_enabled_mesh = !was_mesh_enabled;
+        let mut started_for_mesh = false;
+
+        if auto_enabled_mesh {
             let _ = std::fs::create_dir_all(self.paths.mesh_state_dir());
-            self.mutate_config_and_reload(|c| c.mesh.enabled = true)
-                .await;
+            if let Err(err) = self
+                .mutate_config_and_reload_checked(|c| c.mesh.enabled = true, false)
+                .await
+            {
+                self.rollback_auto_enabled_mesh(false).await;
+                return Err(err);
+            }
         }
         let running = self.snapshot.read().is_ok_and(|s| s.proxy_running);
         if !running {
-            self.cmd_start_proxy().await;
+            started_for_mesh = true;
+            if let Err(err) = self.start_core_for_mesh().await {
+                if auto_enabled_mesh {
+                    self.rollback_auto_enabled_mesh(true).await;
+                }
+                return Err(err);
+            }
         }
         if let Some(client) = self.control_client.clone() {
-            return Ok(client);
+            return Ok((client, auto_enabled_mesh, started_for_mesh));
+        }
+        if auto_enabled_mesh {
+            self.rollback_auto_enabled_mesh(started_for_mesh).await;
         }
         Err("核心服务未运行，请先启动连接后再操作组网".to_string())
     }
 
     async fn cmd_refresh_mesh_status(&mut self) {
+        let has_local = has_persisted_mesh_state(&self.paths.mesh_state_dir());
         let Some(client) = self.control_client.clone() else {
             self.update_snapshot(|s| {
                 s.mesh_status = MeshStatusResponse::default();
+                s.mesh_has_local_state = has_local;
             });
             return;
         };
         if let Ok(status) = client.get_mesh_status().await {
             self.update_snapshot(|s| {
                 s.mesh_status = status;
+                s.mesh_has_local_state = has_local;
             });
         }
     }
 
     async fn cmd_mesh_create(&mut self, name: String) {
         self.set_busy(Some("正在创建组网..."));
-        let client = match self.ensure_mesh_control_client().await {
-            Ok(c) => c,
-            Err(err) => {
-                self.set_notice(false, err);
-                self.set_busy(None);
-                return;
-            }
-        };
+        let (client, auto_enabled_mesh, started_for_mesh) =
+            match self.ensure_mesh_control_client().await {
+                Ok(res) => res,
+                Err(err) => {
+                    self.set_notice(false, err);
+                    self.set_busy(None);
+                    return;
+                }
+            };
         let req = MeshCreateRequest {
             name: name.trim().to_string(),
             can: String::new(),
@@ -3211,6 +3310,7 @@ impl ControllerState {
             Ok(resp) => {
                 self.update_snapshot(|s| {
                     s.mesh_last_owner_key = Some((resp.name.clone(), resp.owner_key.clone()));
+                    s.mesh_has_local_state = true;
                 });
                 tracing::info!(
                     component = "windows_ui",
@@ -3228,15 +3328,19 @@ impl ControllerState {
                 self.cmd_refresh_mesh_status().await;
             }
             Err(err) => {
-                let safe = crate::diagnostics::redact_text(&err.to_string());
+                let raw_safe = crate::diagnostics::redact_text(&err.to_string());
+                let user_msg = format_mesh_api_error(&err, self.current_language());
                 tracing::warn!(
                     component = "windows_ui",
                     event = "mesh_network_create_failed",
-                    err = %safe,
+                    err = %raw_safe,
                     "failed to create mesh network"
                 );
-                self.push_log(LogLevel::Error, "mesh", format!("创建网络失败: {safe}"));
-                self.set_notice(false, format!("创建网络失败: {safe}"));
+                if auto_enabled_mesh {
+                    self.rollback_auto_enabled_mesh(started_for_mesh).await;
+                }
+                self.push_log(LogLevel::Error, "mesh", format!("创建网络失败：{user_msg}"));
+                self.set_notice(false, format!("创建网络失败：{user_msg}"));
             }
         }
         self.set_busy(None);
@@ -3249,14 +3353,15 @@ impl ControllerState {
             return;
         }
         self.set_busy(Some("正在加入网络..."));
-        let client = match self.ensure_mesh_control_client().await {
-            Ok(c) => c,
-            Err(err) => {
-                self.set_notice(false, err);
-                self.set_busy(None);
-                return;
-            }
-        };
+        let (client, auto_enabled_mesh, started_for_mesh) =
+            match self.ensure_mesh_control_client().await {
+                Ok(res) => res,
+                Err(err) => {
+                    self.set_notice(false, err);
+                    self.set_busy(None);
+                    return;
+                }
+            };
         let req = MeshJoinRequest {
             line: trimmed_line,
             name: name.trim().to_string(),
@@ -3268,6 +3373,7 @@ impl ControllerState {
                 } else {
                     "已加入组网"
                 };
+                self.update_snapshot(|s| s.mesh_has_local_state = true);
                 tracing::info!(
                     component = "windows_ui",
                     event = "mesh_network_joined",
@@ -3281,15 +3387,19 @@ impl ControllerState {
                 self.cmd_refresh_mesh_status().await;
             }
             Err(err) => {
-                let safe = crate::diagnostics::redact_text(&err.to_string());
+                let raw_safe = crate::diagnostics::redact_text(&err.to_string());
+                let user_msg = format_mesh_api_error(&err, self.current_language());
                 tracing::warn!(
                     component = "windows_ui",
                     event = "mesh_network_join_failed",
-                    err = %safe,
+                    err = %raw_safe,
                     "failed to join mesh network"
                 );
-                self.push_log(LogLevel::Error, "mesh", format!("加入网络失败: {safe}"));
-                self.set_notice(false, format!("加入网络失败: {safe}"));
+                if auto_enabled_mesh {
+                    self.rollback_auto_enabled_mesh(started_for_mesh).await;
+                }
+                self.push_log(LogLevel::Error, "mesh", format!("加入网络失败：{user_msg}"));
+                self.set_notice(false, format!("加入网络失败：{user_msg}"));
             }
         }
         self.set_busy(None);
@@ -3321,15 +3431,20 @@ impl ControllerState {
                 self.cmd_refresh_mesh_status().await;
             }
             Err(err) => {
-                let safe = crate::diagnostics::redact_text(&err.to_string());
+                let raw_safe = crate::diagnostics::redact_text(&err.to_string());
+                let user_msg = format_mesh_api_error(&err, self.current_language());
                 tracing::warn!(
                     component = "windows_ui",
                     event = "mesh_invite_failed",
-                    err = %safe,
+                    err = %raw_safe,
                     "failed to issue mesh invite"
                 );
-                self.push_log(LogLevel::Error, "mesh", format!("生成邀请码失败: {safe}"));
-                self.set_notice(false, format!("生成邀请码失败: {safe}"));
+                self.push_log(
+                    LogLevel::Error,
+                    "mesh",
+                    format!("生成邀请码失败：{user_msg}"),
+                );
+                self.set_notice(false, format!("生成邀请码失败：{user_msg}"));
             }
         }
     }
@@ -3359,15 +3474,20 @@ impl ControllerState {
                 self.cmd_refresh_mesh_status().await;
             }
             Err(err) => {
-                let safe = crate::diagnostics::redact_text(&err.to_string());
+                let raw_safe = crate::diagnostics::redact_text(&err.to_string());
+                let user_msg = format_mesh_api_error(&err, self.current_language());
                 tracing::warn!(
                     component = "windows_ui",
                     event = "mesh_share_failed",
-                    err = %safe,
+                    err = %raw_safe,
                     "failed to issue mesh share"
                 );
-                self.push_log(LogLevel::Error, "mesh", format!("生成临时分享失败: {safe}"));
-                self.set_notice(false, format!("生成临时分享失败: {safe}"));
+                self.push_log(
+                    LogLevel::Error,
+                    "mesh",
+                    format!("生成临时分享失败：{user_msg}"),
+                );
+                self.set_notice(false, format!("生成临时分享失败：{user_msg}"));
             }
         }
     }
@@ -3384,9 +3504,11 @@ impl ControllerState {
             self.set_notice(false, "请先启动连接后再修改设备设置");
             return;
         };
+        let trimmed_who = who.trim().to_string();
+        let trimmed_name = name.trim().to_string();
         let req = MeshChangeRequest {
-            who: who.trim().to_string(),
-            name: name.trim().to_string(),
+            who: trimmed_who.clone(),
+            name: trimmed_name.clone(),
             can: can.trim().to_string(),
             behind,
             at: Vec::new(),
@@ -3398,25 +3520,62 @@ impl ControllerState {
                 tracing::info!(
                     component = "windows_ui",
                     event = "mesh_node_changed",
-                    target = %who,
+                    target = %trimmed_who,
+                    new_name = %trimmed_name,
                     behind_count = req.behind.len(),
                     "updated mesh node settings"
                 );
-                self.push_log(LogLevel::Info, "mesh", format!("已更新设备设置：{who}"));
+                if !trimmed_name.is_empty() && trimmed_name != trimmed_who {
+                    let old_for_exits = trimmed_who.clone();
+                    let new_for_exits = trimmed_name.clone();
+                    let exits_changed = self
+                        .current_config()
+                        .mesh
+                        .exits
+                        .iter()
+                        .any(|e| e.exit_node == old_for_exits || e.via_node == old_for_exits);
+                    if exits_changed {
+                        let _ = self
+                            .mutate_config_and_reload_checked(
+                                move |cfg| {
+                                    let _ = rename_mesh_exits_for_node(
+                                        &mut cfg.mesh.exits,
+                                        &old_for_exits,
+                                        &new_for_exits,
+                                    );
+                                },
+                                false,
+                            )
+                            .await;
+                    }
+                    self.update_snapshot(|s| {
+                        s.mesh_last_renamed = Some((trimmed_who.clone(), trimmed_name.clone()));
+                    });
+                }
+                self.push_log(
+                    LogLevel::Info,
+                    "mesh",
+                    format!("已更新设备设置：{trimmed_who}"),
+                );
                 self.set_notice(true, "已更新设备权限与子网配置");
                 self.cmd_refresh_mesh_status().await;
             }
             Err(err) => {
-                let safe = crate::diagnostics::redact_text(&err.to_string());
+                let raw_safe = crate::diagnostics::redact_text(&err.to_string());
+                let user_msg = format_mesh_api_error(&err, self.current_language());
                 tracing::warn!(
                     component = "windows_ui",
                     event = "mesh_node_change_failed",
-                    target = %who,
-                    err = %safe,
+                    target = %trimmed_who,
+                    err = %raw_safe,
                     "failed to update mesh node settings"
                 );
-                self.push_log(LogLevel::Error, "mesh", format!("更新设备设置失败: {safe}"));
-                self.set_notice(false, format!("更新设备设置失败: {safe}"));
+                self.push_log(
+                    LogLevel::Error,
+                    "mesh",
+                    format!("更新设备设置失败：{user_msg}"),
+                );
+                self.set_notice(false, format!("更新设备设置失败：{user_msg}"));
             }
         }
     }
@@ -3445,16 +3604,17 @@ impl ControllerState {
                 self.cmd_refresh_mesh_status().await;
             }
             Err(err) => {
-                let safe = crate::diagnostics::redact_text(&err.to_string());
+                let raw_safe = crate::diagnostics::redact_text(&err.to_string());
+                let user_msg = format_mesh_api_error(&err, self.current_language());
                 tracing::warn!(
                     component = "windows_ui",
                     event = "mesh_revoke_failed",
                     target = %who,
-                    err = %safe,
+                    err = %raw_safe,
                     "failed to revoke mesh peer"
                 );
-                self.push_log(LogLevel::Error, "mesh", format!("吊销失败: {safe}"));
-                self.set_notice(false, format!("吊销失败: {safe}"));
+                self.push_log(LogLevel::Error, "mesh", format!("吊销失败：{user_msg}"));
+                self.set_notice(false, format!("吊销失败：{user_msg}"));
             }
         }
     }
@@ -3480,19 +3640,57 @@ impl ControllerState {
                     "mesh",
                     format!("已退出组网实例：{}", resp.id),
                 );
-                self.set_notice(true, "已退出所选网络");
                 self.cmd_refresh_mesh_status().await;
+                let (no_primary, no_shares) = self.snapshot.read().map_or((true, true), |s| {
+                    (
+                        s.mesh_status.primary.is_none(),
+                        s.mesh_status.shares.is_empty(),
+                    )
+                });
+                let has_local = has_persisted_mesh_state(&self.paths.mesh_state_dir());
+                self.update_snapshot(|s| s.mesh_has_local_state = has_local);
+
+                if no_primary && no_shares && !has_local {
+                    let mut cfg = self.current_config();
+                    if cfg.has_nodes() {
+                        let _ = self
+                            .mutate_config_and_reload_checked(
+                                |c| {
+                                    c.mesh.exits.clear();
+                                    c.mesh.enabled = false;
+                                },
+                                false,
+                            )
+                            .await;
+                    } else {
+                        cfg.mesh.exits.clear();
+                        cfg.mesh.enabled = false;
+                        let _ = save_config(&self.paths, &cfg);
+                        self.update_snapshot(|s| {
+                            s.config.mesh.exits.clear();
+                            s.config.mesh.enabled = false;
+                            s.mesh_has_local_state = false;
+                        });
+                        self.stop_core_internal(false).await;
+                    }
+                } else if no_primary && !self.current_config().mesh.exits.is_empty() {
+                    let _ = self
+                        .mutate_config_and_reload_checked(|c| c.mesh.exits.clear(), false)
+                        .await;
+                }
+                self.set_notice(true, "已退出所选网络");
             }
             Err(err) => {
-                let safe = crate::diagnostics::redact_text(&err.to_string());
+                let raw_safe = crate::diagnostics::redact_text(&err.to_string());
+                let user_msg = format_mesh_api_error(&err, self.current_language());
                 tracing::warn!(
                     component = "windows_ui",
                     event = "mesh_leave_failed",
-                    err = %safe,
+                    err = %raw_safe,
                     "failed to leave mesh instance"
                 );
-                self.push_log(LogLevel::Error, "mesh", format!("退出网络失败: {safe}"));
-                self.set_notice(false, format!("退出网络失败: {safe}"));
+                self.push_log(LogLevel::Error, "mesh", format!("退出网络失败：{user_msg}"));
+                self.set_notice(false, format!("退出网络失败：{user_msg}"));
             }
         }
     }
@@ -3679,13 +3877,14 @@ impl ControllerState {
                     }
                     Err(srv_err) => {
                         let forbidden = srv_err.is_forbidden();
-                        let safe = redact_text(&srv_err.to_string());
+                        let raw_safe = redact_text(&srv_err.to_string());
+                        let user_msg = format_mesh_api_error(&srv_err, self.current_language());
                         tracing::warn!(
                             component = "windows_ui",
                             event = "mesh_remote_query_failed",
                             node = %target,
                             forbidden = forbidden,
-                            err = %safe,
+                            err = %raw_safe,
                             "failed to fetch remote mesh peer or server summary"
                         );
                         self.update_snapshot(|s| {
@@ -3701,7 +3900,7 @@ impl ControllerState {
                                     error: Some(if forbidden {
                                         "对方未开启远程管理".to_string()
                                     } else {
-                                        safe.clone()
+                                        user_msg
                                     }),
                                 },
                             );
@@ -3711,13 +3910,14 @@ impl ControllerState {
             }
             Err(err) => {
                 let forbidden = err.is_forbidden();
-                let safe = redact_text(&err.to_string());
+                let raw_safe = redact_text(&err.to_string());
+                let user_msg = format_mesh_api_error(&err, self.current_language());
                 tracing::warn!(
                     component = "windows_ui",
                     event = "mesh_remote_query_failed",
                     node = %target,
                     forbidden = forbidden,
-                    err = %safe,
+                    err = %raw_safe,
                     "failed to fetch remote mesh peer status"
                 );
                 self.update_snapshot(|s| {
@@ -3733,7 +3933,7 @@ impl ControllerState {
                             error: Some(if forbidden {
                                 "对方未开启远程管理".to_string()
                             } else {
-                                safe.clone()
+                                user_msg
                             }),
                         },
                     );
@@ -3794,10 +3994,11 @@ impl ControllerState {
                 );
             }
             Err(err) => {
+                let raw_safe = redact_text(&err.to_string());
                 let msg = if err.is_forbidden() {
                     "对方未开启远程管理".to_string()
                 } else {
-                    redact_text(&err.to_string())
+                    format_mesh_api_error(&err, self.current_language())
                 };
                 tracing::warn!(
                     component = "windows_ui",
@@ -3806,7 +4007,7 @@ impl ControllerState {
                     group = %group,
                     target = %target,
                     forbidden = err.is_forbidden(),
-                    err = %msg,
+                    err = %raw_safe,
                     "remote mesh peer switch request failed"
                 );
                 self.set_notice(false, format!("远端切换失败：{msg}"));
@@ -4013,6 +4214,28 @@ fn clear_live_session_state(s: &mut RuntimeSnapshot) {
     s.control_api_metrics_url = None;
     s.pending_force_switch = None;
     s.telemetry.clear();
+}
+
+fn dir_has_entries(path: &std::path::Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+#[must_use]
+pub fn has_persisted_mesh_state(mesh_state_dir: &std::path::Path) -> bool {
+    let primary = mesh_state_dir.join("primary");
+    if primary.join("network").is_file() || dir_has_entries(&primary) {
+        return true;
+    }
+    let shares = mesh_state_dir.join("shares");
+    if let Ok(entries) = std::fs::read_dir(shares) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && dir_has_entries(&path) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn local_month_day_time() -> String {

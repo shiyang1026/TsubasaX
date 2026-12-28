@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"log/slog"
 	"net"
@@ -44,6 +45,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/shiyang1026/TsubasaX/core/engine"
+	"github.com/shiyang1026/TsubasaX/core/profile"
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
 
@@ -1435,8 +1437,8 @@ func (e *MeshEndpoint) CreateNetwork(name, can string) (ownerKey, networkID, nod
 	if nodeName == "" {
 		nodeName = defaultMeshNodeName()
 	}
-	if !mesh.GoodName(nodeName) {
-		return "", "", "", "", fmt.Errorf("invalid mesh node name %q", nodeName)
+	if nameErr := profile.ValidateMeshNodeName(nodeName); nameErr != nil {
+		return "", "", "", "", newInvalidMeshNodeNameError(nodeName)
 	}
 	rights := mesh.Own
 	if trimmedCan := strings.TrimSpace(can); trimmedCan != "" {
@@ -1450,12 +1452,21 @@ func (e *MeshEndpoint) CreateNetwork(name, can string) (ownerKey, networkID, nod
 	dir := mesh.Dir(filepath.Join(e.stateDir, meshPrimaryDirName))
 	owner, err := dir.Found(nodeName, rights, time.Now())
 	if err != nil {
+		if isMeshAlreadyJoinedDirError(err) {
+			return "", "", "", "", errMeshAlreadyJoined
+		}
+		if isMeshIOError(err) {
+			return "", "", "", "", fmt.Errorf("%w: %w", errMeshIO, err)
+		}
 		return "", "", "", "", err
 	}
 
 	inst, err := e.startInstance(meshPrimaryDirName, false, dir)
 	if err != nil {
 		_ = e.removeSubdir(meshPrimaryDirName)
+		if isMeshIOError(err) {
+			return "", "", "", "", fmt.Errorf("%w: %w", errMeshIO, err)
+		}
 		return "", "", "", "", err
 	}
 	st := inst.mesh.State()
@@ -1465,14 +1476,14 @@ func (e *MeshEndpoint) CreateNetwork(name, can string) (ownerKey, networkID, nod
 func (e *MeshEndpoint) Join(line, name string) (kind, id, nodeName string, err error) {
 	trimmedLine := strings.TrimSpace(line)
 	if trimmedLine == "" {
-		return "", "", "", errors.New("join line must not be empty")
+		return "", "", "", errMeshInvalidJoinLine
 	}
 	nodeName = strings.TrimSpace(name)
 	if nodeName == "" {
 		nodeName = defaultMeshNodeName()
 	}
-	if !mesh.GoodName(nodeName) {
-		return "", "", "", fmt.Errorf("invalid mesh node name %q", nodeName)
+	if nameErr := profile.ValidateMeshNodeName(nodeName); nameErr != nil {
+		return "", "", "", newInvalidMeshNodeNameError(nodeName)
 	}
 
 	isShare := mesh.IsShare(trimmedLine)
@@ -1493,27 +1504,49 @@ func (e *MeshEndpoint) Join(line, name string) (kind, id, nodeName string, err e
 
 		dir := mesh.Dir(filepath.Join(e.stateDir, meshPrimaryDirName))
 		if joinErr := dir.Join(trimmedLine, nodeName); joinErr != nil {
-			return "", "", "", errors.New("invalid mesh invitation line")
+			if isMeshAlreadyJoinedDirError(joinErr) {
+				return "", "", "", errMeshAlreadyJoined
+			}
+			if isMeshIOError(joinErr) {
+				return "", "", "", fmt.Errorf("%w: %w", errMeshIO, joinErr)
+			}
+			return "", "", "", errMeshInvalidJoinLine
 		}
 		if _, startErr := e.startInstance(meshPrimaryDirName, false, dir); startErr != nil {
 			_ = e.removeSubdir(meshPrimaryDirName)
+			if isMeshIOError(startErr) {
+				return "", "", "", fmt.Errorf("%w: %w", errMeshIO, startErr)
+			}
 			return "", "", "", startErr
 		}
 		return meshPrimaryDirName, meshPrimaryDirName, nodeName, nil
 	}
 
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return "", "", "", net.ErrClosed
+	}
+	e.mu.Unlock()
+
 	shareID, err := generateShareID()
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", fmt.Errorf("%w: %w", errMeshIO, err)
 	}
 	shareRel := filepath.Join(meshSharesDirName, shareID)
 	dir := mesh.Dir(filepath.Join(e.stateDir, shareRel))
 	if joinErr := dir.Join(trimmedLine, nodeName); joinErr != nil {
 		_ = e.removeSubdir(shareRel)
-		return "", "", "", errors.New("invalid mesh share line")
+		if isMeshIOError(joinErr) {
+			return "", "", "", fmt.Errorf("%w: %w", errMeshIO, joinErr)
+		}
+		return "", "", "", errMeshInvalidShareLine
 	}
 	if _, startErr := e.startInstance(shareID, true, dir); startErr != nil {
 		_ = e.removeSubdir(shareRel)
+		if isMeshIOError(startErr) {
+			return "", "", "", fmt.Errorf("%w: %w", errMeshIO, startErr)
+		}
 		return "", "", "", startErr
 	}
 	return "share", shareID, nodeName, nil
@@ -1541,7 +1574,7 @@ func (e *MeshEndpoint) Leave(id string) error {
 	e.mu.Unlock()
 
 	if inst == nil {
-		return fmt.Errorf("mesh network %q not found", targetID)
+		return fmt.Errorf("%w: %q", errMeshNetworkNotFound, targetID)
 	}
 	e.remote.evictNetwork(targetID)
 	inst.cancel()
@@ -1551,7 +1584,7 @@ func (e *MeshEndpoint) Leave(id string) error {
 		rel = filepath.Join(meshSharesDirName, inst.id)
 	}
 	if err := e.removeSubdir(rel); err != nil {
-		return fmt.Errorf("remove mesh state directory: %w", err)
+		return fmt.Errorf("%w: remove mesh state directory: %w", errMeshIO, err)
 	}
 	e.refreshRouteSnapshot()
 	return nil
@@ -1682,24 +1715,7 @@ func (e *MeshEndpoint) logWarn(msg string, args ...any) {
 
 func defaultMeshNodeName() string {
 	host, _ := os.Hostname()
-	host = strings.SplitN(host, ".", 2)[0]
-	var b strings.Builder
-	for _, r := range strings.ToLower(host) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('-')
-		}
-	}
-	name := strings.Trim(b.String(), "-")
-	if len(name) > 63 {
-		name = strings.Trim(name[:63], "-")
-	}
-	if name == "" {
-		return "machine"
-	}
-	return name
+	return profile.NormalizeMeshNodeName(host, profile.DefaultMeshNodeName)
 }
 
 func generateShareID() (string, error) {
@@ -1710,10 +1726,51 @@ func generateShareID() (string, error) {
 	return "share-" + hex.EncodeToString(raw[:]), nil
 }
 
+type invalidMeshNodeNameError struct {
+	raw        string
+	suggestion string
+}
+
+func newInvalidMeshNodeNameError(raw string) error {
+	return &invalidMeshNodeNameError{
+		raw:        raw,
+		suggestion: profile.NormalizeMeshNodeName(raw, profile.DefaultMeshNodeName),
+	}
+}
+
+func (e *invalidMeshNodeNameError) Error() string {
+	return fmt.Sprintf("invalid mesh node name %q", e.raw)
+}
+
+func isMeshIOError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return true
+	}
+	if _, ok := errors.AsType[*os.PathError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*os.LinkError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[*os.SyscallError](err)
+	return ok
+}
+
+func isMeshAlreadyJoinedDirError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "has a network already")
+}
+
 var (
-	errMeshNotJoined      = errors.New("tsubasa-mesh: primary mesh network is not initialized")
-	errMeshAlreadyJoined  = errors.New("tsubasa-mesh: primary mesh network is already initialized")
-	errMeshPortNotExposed = errors.New("tsubasa-mesh: port is not exposed on a non-loopback local listener")
+	errMeshNotJoined        = errors.New("tsubasa-mesh: primary mesh network is not initialized")
+	errMeshAlreadyJoined    = errors.New("tsubasa-mesh: primary mesh network is already initialized")
+	errMeshNetworkNotFound  = errors.New("tsubasa-mesh: mesh network not found")
+	errMeshInvalidJoinLine  = errors.New("invalid mesh invitation line")
+	errMeshInvalidShareLine = errors.New("invalid mesh share line")
+	errMeshIO               = errors.New("tsubasa-mesh: state storage error")
+	errMeshPortNotExposed   = errors.New("tsubasa-mesh: port is not exposed on a non-loopback local listener")
 )
 
 type meshPacketConn struct {

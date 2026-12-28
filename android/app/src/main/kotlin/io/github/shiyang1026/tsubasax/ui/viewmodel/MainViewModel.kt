@@ -162,11 +162,11 @@ class MainViewModel(
         startVpnAfterPermissionGranted()
     }
 
-    fun startVpnAfterPermissionGranted() {
+    fun startVpnAfterPermissionGranted(configOverride: AppConfig? = null) {
         _uiState.update { it.copy(vpnPermissionDenied = false) }
         viewModelScope.launch {
             try {
-                val cfg = _uiState.value.config
+                val cfg = configOverride ?: _uiState.value.config
                 vpnBridge.tunnel.startVpn(cfg).onFailure { err ->
                     Timber.tag(LOG_TAG).w("Start VPN failed: %s", err.message)
                     showMessage("启动隧道失败: ${err.message ?: "未知错误"}")
@@ -174,6 +174,42 @@ class MainViewModel(
             } finally {
                 actionGuard.release()
             }
+        }
+    }
+
+    fun enableMeshAndConnect(
+        isVpnPrepared: Boolean,
+        onNeedVpnPermission: () -> Unit,
+    ) {
+        val current = _uiState.value
+        val state = current.runtimeStatus.state
+        if (!actionGuard.tryAcquire(state)) return
+        if (current.runtimeStatus.isConnected) {
+            actionGuard.release()
+            return
+        }
+        viewModelScope.launch {
+            val targetConfig =
+                try {
+                    if (!current.config.mesh.enabled) {
+                        val updated = configStore.update { cfg -> cfg.copy(mesh = cfg.mesh.copy(enabled = true)) }
+                        _uiState.update { it.copy(configLoaded = true, config = updated) }
+                        updated
+                    } else {
+                        current.config
+                    }
+                } catch (ex: Exception) {
+                    actionGuard.release()
+                    Timber.tag(LOG_TAG).w("Enable mesh before connect failed: %s", ex.message)
+                    showMessage("启用组网配置失败: ${ex.message ?: "未知错误"}")
+                    return@launch
+                }
+            if (!isVpnPrepared) {
+                actionGuard.release()
+                onNeedVpnPermission()
+                return@launch
+            }
+            startVpnAfterPermissionGranted(configOverride = targetConfig)
         }
     }
 
@@ -280,8 +316,11 @@ class MainViewModel(
 
     private fun observeRuntimeStatus() {
         viewModelScope.launch {
+            var previousState = _uiState.value.runtimeStatus.state
             vpnBridge.tunnel.runtimeStatus.collect { status ->
-                if (status.state == VpnLifecycleState.DISCONNECTED) {
+                val isDisconnected = status.state == VpnLifecycleState.DISCONNECTED
+                val isReloading = status.state == VpnLifecycleState.CONNECTING
+                if (isDisconnected) {
                     speedHistoryBuffer.reset()
                 }
                 _uiState.update { cur ->
@@ -295,11 +334,20 @@ class MainViewModel(
                         speedHistory = if (status.isConnected) cur.speedHistory else emptyList(),
                         currentUploadBps = if (status.isConnected) cur.currentUploadBps else 0L,
                         currentDownloadBps = if (status.isConnected) cur.currentDownloadBps else 0L,
-                        meshStatus = if (status.isConnected) cur.meshStatus else null,
+                        meshStatus =
+                            when {
+                                status.isConnected || isReloading -> cur.meshStatus
+                                else -> null
+                            },
                         nodeThingsByName = if (status.isConnected) cur.nodeThingsByName else emptyMap(),
                         remoteMachinesByName = if (status.isConnected) cur.remoteMachinesByName else emptyMap(),
                         pendingForceSwitch = if (status.isConnected) cur.pendingForceSwitch else null,
                     )
+                }
+                val becameConnected = status.isConnected && previousState != VpnLifecycleState.CONNECTED
+                previousState = status.state
+                if (becameConnected && (machinesTabVisible || _uiState.value.config.mesh.enabled)) {
+                    meshActions.refreshStatus(silent = true)
                 }
             }
         }

@@ -18,6 +18,10 @@ public enum AppStringKey: String, CaseIterable, Sendable {
     case meshRemoteAllowToggle = "mesh.remote.allow_toggle"
     case meshRemoteRefresh = "mesh.remote.refresh"
     case meshDHTMemoryHint = "mesh.dht.memory_hint"
+    case meshNameRuleHint = "mesh.name.rule_hint"
+    case meshNameApplySuggestion = "mesh.name.apply_suggestion"
+    case meshSystemProxyNotice = "mesh.system_proxy.notice"
+    case meshSwitchToTUNAction = "mesh.system_proxy.switch_tun"
     case connectionsDetail = "connections.detail"
     case connectionsByApp = "connections.by_app"
     case connectionsHoverPaused = "connections.hover_paused"
@@ -68,6 +72,10 @@ public enum AppStrings {
         .meshRemoteAllowToggle: "允许网内管理设备远程控制本机",
         .meshRemoteRefresh: "刷新远端状态",
         .meshDHTMemoryHint: "开启无服务器穿透（DHT）会增加扩展内存占用与电量消耗，仅在直连穿透受限时建议开启。",
+        .meshNameRuleHint: "仅支持小写英文字母（a-z）、数字（0-9）与连字符（-），1–63 个字符，首尾不能为连字符。",
+        .meshNameApplySuggestion: "使用建议名称",
+        .meshSystemProxyNotice: "当前处于系统代理模式，仅浏览器等代理应用可访问 *.internal；SSH、SMB、Ping 与内网 IP 互访需切换至 TUN 增强模式。",
+        .meshSwitchToTUNAction: "切换 TUN 模式",
         .connectionsDetail: "明细",
         .connectionsByApp: "按应用",
         .connectionsHoverPaused: "已暂停排序",
@@ -108,6 +116,14 @@ public enum AppStrings {
         .meshDHTMemoryHint:
             "Enabling serverless discovery (DHT) increases Extension memory and battery usage; "
             + "enable only when direct traversal is restricted.",
+        .meshNameRuleHint:
+            "Use lowercase ASCII letters (a-z), digits (0-9), and hyphens (-), "
+            + "1–63 characters, not starting or ending with a hyphen.",
+        .meshNameApplySuggestion: "Use Suggested Name",
+        .meshSystemProxyNotice:
+            "System Proxy mode only routes *.internal for proxy-aware apps; "
+            + "switch to TUN mode for SSH, SMB, ping, and direct 10.x mesh IP access.",
+        .meshSwitchToTUNAction: "Switch to TUN",
         .connectionsDetail: "Detail",
         .connectionsByApp: "By App",
         .connectionsHoverPaused: "Sorting Paused",
@@ -150,6 +166,12 @@ public enum AppStrings {
         .meshRemoteAllowToggle: "ネットワーク内の管理デバイスからの遠隔操作を許可",
         .meshRemoteRefresh: "リモート状態を更新",
         .meshDHTMemoryHint: "サーバーレス探索（DHT）を有効にすると拡張機能のメモリとバッテリー消費が増加します。直接接続が制限される環境でのみ有効にしてください。",
+        .meshNameRuleHint: "小文字の英字（a-z）、数字（0-9）、ハイフン（-）のみ 1〜63 文字。先頭と末尾にハイフンは使えません。",
+        .meshNameApplySuggestion: "推奨名を使用",
+        .meshSystemProxyNotice:
+            "システムプロキシモードではプロキシ対応アプリからの *.internal のみ到達可能です。"
+            + "SSH・SMB・Ping や内網 IP への直接アクセスには TUN モードへ切り替えてください。",
+        .meshSwitchToTUNAction: "TUN モードに切替",
         .connectionsDetail: "詳細",
         .connectionsByApp: "アプリ別",
         .connectionsHoverPaused: "並び替え一時停止中",

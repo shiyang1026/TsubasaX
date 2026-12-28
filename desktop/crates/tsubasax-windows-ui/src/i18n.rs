@@ -122,6 +122,28 @@ pub enum TextKey {
     ProtocolUdpOverStreamLabel,
     ProtocolUdpOverStreamHint,
     TelemetryLookCutSitesLabel,
+    MeshNodeNameRuleHint,
+    MeshNodeNameInvalidEmpty,
+    MeshNodeNameInvalidTooLong,
+    MeshNodeNameInvalidChars,
+    MeshNodeNameInvalidHyphen,
+    MeshNodeNameApplySuggestion,
+    MeshErrInvalidNodeName,
+    MeshErrNameConflict,
+    MeshErrAlreadyJoined,
+    MeshErrNotJoined,
+    MeshErrInvalidJoinLine,
+    MeshErrNotConfigured,
+    MeshErrOwnerKeyRequired,
+    MeshErrInvalidRequest,
+    MeshErrIo,
+    MeshErrConnectionFailed,
+    MeshCoreStoppedTitle,
+    MeshCoreStoppedDesc,
+    MeshCoreStoppedAction,
+    MeshSystemProxyBannerTitle,
+    MeshSystemProxyBannerDesc,
+    MeshSystemProxyBannerSwitchTun,
 }
 
 #[must_use]
@@ -546,6 +568,160 @@ pub const fn t(lang: Language, key: TextKey) -> &'static str {
         (Language::ZhCn, TextKey::TelemetryLookCutSitesLabel) => "已规避拦截站点",
         (Language::En, TextKey::TelemetryLookCutSitesLabel) => "Bypassed Blocked Sites",
         (Language::Ja, TextKey::TelemetryLookCutSitesLabel) => "回避済みの遮断サイト",
+        (Language::ZhCn, TextKey::MeshNodeNameRuleHint) => {
+            "仅支持小写英文字母、数字与连字符（1–63 字符，首尾不能为连字符），将作为 <名称>.internal 访问。"
+        }
+        (Language::En, TextKey::MeshNodeNameRuleHint) => {
+            "Lowercase letters, digits, and hyphens only (1-63 chars, cannot start or end with a hyphen). Used as <name>.internal."
+        }
+        (Language::Ja, TextKey::MeshNodeNameRuleHint) => {
+            "小文字英数字とハイフンのみ（1〜63 文字、先頭・末尾のハイフン不可）。<名前>.internal として使用されます。"
+        }
+        (Language::ZhCn, TextKey::MeshNodeNameInvalidEmpty) => "请输入设备名称",
+        (Language::En, TextKey::MeshNodeNameInvalidEmpty) => "Please enter a device name",
+        (Language::Ja, TextKey::MeshNodeNameInvalidEmpty) => "デバイス名を入力してください",
+        (Language::ZhCn, TextKey::MeshNodeNameInvalidTooLong) => "设备名称不能超过 63 个字符",
+        (Language::En, TextKey::MeshNodeNameInvalidTooLong) => {
+            "Device name must be 63 characters or fewer"
+        }
+        (Language::Ja, TextKey::MeshNodeNameInvalidTooLong) => {
+            "デバイス名は 63 文字以内にしてください"
+        }
+        (Language::ZhCn, TextKey::MeshNodeNameInvalidChars) => {
+            "设备名称仅允许小写字母（a-z）、数字（0-9）与连字符（-）"
+        }
+        (Language::En, TextKey::MeshNodeNameInvalidChars) => {
+            "Device name may only contain lowercase letters (a-z), digits (0-9), and hyphens (-)"
+        }
+        (Language::Ja, TextKey::MeshNodeNameInvalidChars) => {
+            "デバイス名は小文字英字（a-z）、数字（0-9）、ハイフン（-）のみ使用できます"
+        }
+        (Language::ZhCn, TextKey::MeshNodeNameInvalidHyphen) => {
+            "设备名称不能以连字符（-）开头或结尾"
+        }
+        (Language::En, TextKey::MeshNodeNameInvalidHyphen) => {
+            "Device name cannot start or end with a hyphen (-)"
+        }
+        (Language::Ja, TextKey::MeshNodeNameInvalidHyphen) => {
+            "デバイス名の先頭および末尾にハイフン（-）は使用できません"
+        }
+        (Language::ZhCn, TextKey::MeshNodeNameApplySuggestion) => "使用建议名称",
+        (Language::En, TextKey::MeshNodeNameApplySuggestion) => "Use suggested name",
+        (Language::Ja, TextKey::MeshNodeNameApplySuggestion) => "推奨名を適用",
+        (Language::ZhCn, TextKey::MeshErrInvalidNodeName) => {
+            "设备名称格式无效：仅支持小写字母、数字和连字符（1–63 字符，首尾不能为连字符）"
+        }
+        (Language::En, TextKey::MeshErrInvalidNodeName) => {
+            "Invalid device name: use 1-63 lowercase letters, digits, and hyphens without leading or trailing hyphens"
+        }
+        (Language::Ja, TextKey::MeshErrInvalidNodeName) => {
+            "デバイス名の形式が無効です：小文字英数字とハイフン（1〜63 文字、先頭・末尾のハイフン不可）を使用してください"
+        }
+        (Language::ZhCn, TextKey::MeshErrNameConflict) => {
+            "设备名称已被网络中其他设备占用，请更换其他名称"
+        }
+        (Language::En, TextKey::MeshErrNameConflict) => {
+            "This device name is already in use on the network; choose another name"
+        }
+        (Language::Ja, TextKey::MeshErrNameConflict) => {
+            "このデバイス名はネットワーク内で既に使用されています。別の名前を指定してください"
+        }
+        (Language::ZhCn, TextKey::MeshErrAlreadyJoined) => {
+            "本机已加入主设备网络，如需切换请先退出当前网络"
+        }
+        (Language::En, TextKey::MeshErrAlreadyJoined) => {
+            "This device has already joined a primary network; leave it first before switching"
+        }
+        (Language::Ja, TextKey::MeshErrAlreadyJoined) => {
+            "このデバイスは既にメインネットワークに参加しています。切り替えるには先に退出してください"
+        }
+        (Language::ZhCn, TextKey::MeshErrNotJoined) => "当前未加入目标设备网络或该网络不存在",
+        (Language::En, TextKey::MeshErrNotJoined) => {
+            "Not joined to the target network, or the network no longer exists"
+        }
+        (Language::Ja, TextKey::MeshErrNotJoined) => {
+            "対象のデバイスネットワークに参加していないか、存在しません"
+        }
+        (Language::ZhCn, TextKey::MeshErrInvalidJoinLine) => {
+            "邀请码或临时分享链接无效、已过期或格式不正确"
+        }
+        (Language::En, TextKey::MeshErrInvalidJoinLine) => {
+            "Invitation or temporary share link is invalid, expired, or malformed"
+        }
+        (Language::Ja, TextKey::MeshErrInvalidJoinLine) => {
+            "招待コードまたは一時共有リンクが無効、期限切れ、または形式が正しくありません"
+        }
+        (Language::ZhCn, TextKey::MeshErrNotConfigured) => {
+            "设备组网模块尚未就绪，请重新开启连接后再试"
+        }
+        (Language::En, TextKey::MeshErrNotConfigured) => {
+            "Mesh networking module is not ready; restart the connection and try again"
+        }
+        (Language::Ja, TextKey::MeshErrNotConfigured) => {
+            "デバイスネットワーク機能が未準備です。接続を再起動してからお試しください"
+        }
+        (Language::ZhCn, TextKey::MeshErrOwnerKeyRequired) => {
+            "本机当前无管理员权限，请填写所有者根密钥后重试"
+        }
+        (Language::En, TextKey::MeshErrOwnerKeyRequired) => {
+            "This device lacks admin rights; provide the owner key and try again"
+        }
+        (Language::Ja, TextKey::MeshErrOwnerKeyRequired) => {
+            "このデバイスには管理者権限がありません。所有者ルートキーを入力して再試行してください"
+        }
+        (Language::ZhCn, TextKey::MeshErrInvalidRequest) => "请求参数无效，请检查输入内容后重试",
+        (Language::En, TextKey::MeshErrInvalidRequest) => {
+            "Invalid request parameters; check your input and try again"
+        }
+        (Language::Ja, TextKey::MeshErrInvalidRequest) => {
+            "リクエストパラメータが無効です。入力内容を確認して再試行してください"
+        }
+        (Language::ZhCn, TextKey::MeshErrIo) => "读写本地组网状态失败，请检查磁盘空间与目录权限",
+        (Language::En, TextKey::MeshErrIo) => {
+            "Failed to read or write local mesh state; check disk space and permissions"
+        }
+        (Language::Ja, TextKey::MeshErrIo) => {
+            "ローカルのネットワーク状態の読み書きに失敗しました。空き容量と権限を確認してください"
+        }
+        (Language::ZhCn, TextKey::MeshErrConnectionFailed) => {
+            "无法连接本地核心控制接口，请确认代理核心已启动"
+        }
+        (Language::En, TextKey::MeshErrConnectionFailed) => {
+            "Unable to reach the local core control API; ensure the core is running"
+        }
+        (Language::Ja, TextKey::MeshErrConnectionFailed) => {
+            "ローカルコア制御 API に接続できません。コアが起動しているか確認してください"
+        }
+        (Language::ZhCn, TextKey::MeshCoreStoppedTitle) => "核心未启动",
+        (Language::En, TextKey::MeshCoreStoppedTitle) => "Core Not Running",
+        (Language::Ja, TextKey::MeshCoreStoppedTitle) => "コア停止中",
+        (Language::ZhCn, TextKey::MeshCoreStoppedDesc) => {
+            "检测到本地已加入的设备网络，开启连接后将自动恢复设备组网与在线状态。"
+        }
+        (Language::En, TextKey::MeshCoreStoppedDesc) => {
+            "A saved local mesh network was detected. Start the connection to restore mesh connectivity and peer status."
+        }
+        (Language::Ja, TextKey::MeshCoreStoppedDesc) => {
+            "保存済みのデバイスネットワークが検出されました。接続を開始するとメッシュ通信とオンライン状態が復元されます。"
+        }
+        (Language::ZhCn, TextKey::MeshCoreStoppedAction) => "开启连接并恢复组网",
+        (Language::En, TextKey::MeshCoreStoppedAction) => "Start Connection & Restore Mesh",
+        (Language::Ja, TextKey::MeshCoreStoppedAction) => "接続を開始して復元",
+        (Language::ZhCn, TextKey::MeshSystemProxyBannerTitle) => "当前为系统代理模式",
+        (Language::En, TextKey::MeshSystemProxyBannerTitle) => "System Proxy Mode Active",
+        (Language::Ja, TextKey::MeshSystemProxyBannerTitle) => "システムプロキシモードで動作中",
+        (Language::ZhCn, TextKey::MeshSystemProxyBannerDesc) => {
+            "仅遵守系统代理的 HTTP/SOCKS 应用可访问 *.internal；SSH、SMB、RDP 及 10.x.x.x 内网直连需切换至 TUN 模式。"
+        }
+        (Language::En, TextKey::MeshSystemProxyBannerDesc) => {
+            "Only proxy-aware HTTP/SOCKS apps can reach *.internal. Switch to TUN mode for SSH, SMB, RDP, and direct 10.x.x.x mesh IP access."
+        }
+        (Language::Ja, TextKey::MeshSystemProxyBannerDesc) => {
+            "プロキシ対応の HTTP/SOCKS アプリのみ *.internal に到達できます。SSH・SMB・RDP や 10.x.x.x 直結には TUN モードへの切替が必要です。"
+        }
+        (Language::ZhCn, TextKey::MeshSystemProxyBannerSwitchTun) => "切换至 TUN 模式",
+        (Language::En, TextKey::MeshSystemProxyBannerSwitchTun) => "Switch to TUN Mode",
+        (Language::Ja, TextKey::MeshSystemProxyBannerSwitchTun) => "TUN モードに切替",
     }
 }
 

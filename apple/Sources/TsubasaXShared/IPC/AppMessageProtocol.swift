@@ -189,6 +189,7 @@ public struct SharedRuntimeMetadata: Codable, Sendable, Equatable {
     public let serverHosts: [String]
     public let tunIPv4: String
     public let tunIPv6: String
+    public let meshEnabled: Bool
 
     public init(
         generatedAt: Date = Date(),
@@ -201,7 +202,8 @@ public struct SharedRuntimeMetadata: Codable, Sendable, Equatable {
         excludeCellularServices: Bool,
         serverHosts: [String],
         tunIPv4: String,
-        tunIPv6: String
+        tunIPv6: String,
+        meshEnabled: Bool = false
     ) {
         self.generatedAt = generatedAt
         self.outboundMode = outboundMode
@@ -214,5 +216,22 @@ public struct SharedRuntimeMetadata: Codable, Sendable, Equatable {
         self.serverHosts = serverHosts
         self.tunIPv4 = tunIPv4
         self.tunIPv6 = tunIPv6
+        self.meshEnabled = meshEnabled
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        generatedAt = try container.decode(Date.self, forKey: .generatedAt)
+        outboundMode = try container.decode(OutboundMode.self, forKey: .outboundMode)
+        enableIPv6 = try container.decode(Bool.self, forKey: .enableIPv6)
+        conservativeMTU = try container.decode(Bool.self, forKey: .conservativeMTU)
+        includeAllNetworks = try container.decode(Bool.self, forKey: .includeAllNetworks)
+        excludeLocalNetworks = try container.decode(Bool.self, forKey: .excludeLocalNetworks)
+        excludeAPNs = try container.decode(Bool.self, forKey: .excludeAPNs)
+        excludeCellularServices = try container.decode(Bool.self, forKey: .excludeCellularServices)
+        serverHosts = try container.decode([String].self, forKey: .serverHosts)
+        tunIPv4 = try container.decode(String.self, forKey: .tunIPv4)
+        tunIPv6 = try container.decode(String.self, forKey: .tunIPv6)
+        meshEnabled = try container.decodeIfPresent(Bool.self, forKey: .meshEnabled) ?? false
     }
 }

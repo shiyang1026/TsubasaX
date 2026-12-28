@@ -6,13 +6,30 @@ public protocol MeshControlTransport: Sendable {
     func sendMeshControl(method: String, path: String, body: Data?) async throws -> Data
 }
 
-public enum MeshControlClientError: LocalizedError, Sendable {
+public enum MeshControlClientError: LocalizedError, Sendable, Equatable {
     case invalidPath
     case remoteManageDisabled
     case remoteRouteNotFound
     case remoteSwitchAutoRollback
+    case apiError(code: String, message: String, suggestion: String?, statusCode: Int? = nil)
     case transport(String)
     case decoding(String)
+
+    public var suggestedNodeName: String? {
+        if case let .apiError(_, _, suggestion, _) = self,
+           let suggestion, !suggestion.isEmpty
+        {
+            return suggestion
+        }
+        return nil
+    }
+
+    public var apiCode: String? {
+        if case let .apiError(code, _, _, _) = self, !code.isEmpty {
+            return code
+        }
+        return nil
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -24,6 +41,8 @@ public enum MeshControlClientError: LocalizedError, Sendable {
             return "远端节点不支持该观测路由"
         case .remoteSwitchAutoRollback:
             return "远端切换后失联，对端将在 1 分钟内自动回滚"
+        case let .apiError(code, message, suggestion, _):
+            return MeshControlErrorParser.friendlyDescription(code: code, message: message, suggestion: suggestion)
         case let .transport(message):
             return TsubasaXLogging.redactText(message)
         case let .decoding(message):
@@ -181,6 +200,23 @@ public struct MeshControlClient: Sendable {
     }
 
     private static func classifyRemoteError(_ message: String, original: any Error) -> any Error {
+        if case let MeshControlClientError.apiError(_, rawMessage, _, statusCode) = original {
+            if statusCode == 403 {
+                return MeshControlClientError.remoteManageDisabled
+            }
+            if statusCode == 404 {
+                return MeshControlClientError.remoteRouteNotFound
+            }
+            let rawLower = rawMessage.lowercased()
+            if rawLower.contains("forbidden") || rawLower.contains("remote_manage") || rawLower
+                .contains("remote manage")
+            {
+                return MeshControlClientError.remoteManageDisabled
+            }
+            if rawLower.contains("not found") {
+                return MeshControlClientError.remoteRouteNotFound
+            }
+        }
         let lower = message.lowercased()
         if lower.contains("403")
             || lower.contains("forbidden")
@@ -228,10 +264,11 @@ public struct MeshControlClient: Sendable {
             Self.logger.error("event=mesh_control_failed \(detail, privacy: .public)")
             throw err
         } catch {
-            let safeErr = TsubasaXLogging.redactText(error.localizedDescription)
+            let classified = MeshControlErrorParser.classify(error)
+            let safeErr = TsubasaXLogging.redactText(classified.localizedDescription)
             let detail = "method=\(method) path=\(safePath) err=\(safeErr)"
             Self.logger.error("event=mesh_control_failed \(detail, privacy: .public)")
-            throw MeshControlClientError.transport(safeErr)
+            throw classified
         }
     }
 

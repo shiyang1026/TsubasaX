@@ -23,6 +23,12 @@ public enum TunnelManagerError: LocalizedError {
     }
 }
 
+public enum TunnelConnectWaitResult: Sendable, Equatable {
+    case connected
+    case failed
+    case timedOut
+}
+
 @MainActor
 final class TunnelManagerClient {
     private var manager: NETunnelProviderManager?
@@ -129,6 +135,60 @@ final class TunnelManagerClient {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while currentStatus != .disconnected, currentStatus != .invalid, Date() < deadline {
             try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    func waitUntilConnected(timeoutSeconds: Double = 15.0) async -> TunnelConnectWaitResult {
+        if currentStatus == .connected {
+            return .connected
+        }
+        guard manager != nil else {
+            return .failed
+        }
+        let deadline = Date().addingTimeInterval(max(1.0, timeoutSeconds))
+        let gate = TunnelStatusWaitGate(
+            initialConnecting: currentStatus == .connecting || currentStatus == .reasserting
+        )
+        let observer = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange,
+            object: manager?.connection,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    gate.resolve(.failed)
+                    return
+                }
+                gate.observeStatus(self.currentStatus)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let remaining = max(0.1, deadline.timeIntervalSinceNow)
+        let watchdog = Task { @MainActor [weak self] in
+            while !Task.isCancelled, Date() < deadline {
+                guard let self else {
+                    gate.resolve(.failed)
+                    return
+                }
+                if gate.observeStatus(currentStatus) {
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            if !Task.isCancelled {
+                gate.resolve(self?.currentStatus == .connected ? .connected : .timedOut)
+            }
+        }
+        defer { watchdog.cancel() }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.arm(continuation: continuation, timeoutSeconds: remaining)
+                gate.observeStatus(self.currentStatus)
+            }
+        } onCancel: {
+            gate.resolve(.failed)
         }
     }
 
@@ -253,5 +313,87 @@ private final class IPCResponseGate: @unchecked Sendable {
         lock.unlock()
         activeTimer?.cancel()
         cont?.resume(with: result)
+    }
+}
+
+private final class TunnelStatusWaitGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sawConnecting: Bool
+    private var continuation: CheckedContinuation<TunnelConnectWaitResult, Never>?
+    private var timer: DispatchSourceTimer?
+    private var resolvedValue: TunnelConnectWaitResult?
+
+    init(initialConnecting: Bool) {
+        sawConnecting = initialConnecting
+    }
+
+    func arm(continuation: CheckedContinuation<TunnelConnectWaitResult, Never>, timeoutSeconds: Double) {
+        lock.lock()
+        if let already = resolvedValue {
+            lock.unlock()
+            continuation.resume(returning: already)
+            return
+        }
+        self.continuation = continuation
+        let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        source.schedule(deadline: .now() + max(0.2, timeoutSeconds))
+        source.setEventHandler { [weak self] in
+            self?.resolve(.timedOut)
+        }
+        timer = source
+        lock.unlock()
+        source.resume()
+    }
+
+    @discardableResult
+    func observeStatus(_ status: NEVPNStatus) -> Bool {
+        let outcome: TunnelConnectWaitResult?
+        lock.lock()
+        if resolvedValue != nil {
+            lock.unlock()
+            return true
+        }
+        switch status {
+        case .connected:
+            outcome = .connected
+        case .connecting, .reasserting:
+            sawConnecting = true
+            outcome = nil
+        case .disconnected, .invalid:
+            outcome = sawConnecting ? .failed : nil
+        case .disconnecting:
+            outcome = nil
+        @unknown default:
+            outcome = nil
+        }
+        guard let outcome else {
+            lock.unlock()
+            return false
+        }
+        resolvedValue = outcome
+        let cont = continuation
+        let activeTimer = timer
+        continuation = nil
+        timer = nil
+        lock.unlock()
+        activeTimer?.cancel()
+        cont?.resume(returning: outcome)
+        return true
+    }
+
+    func resolve(_ value: TunnelConnectWaitResult) {
+        lock.lock()
+        guard resolvedValue == nil else {
+            lock.unlock()
+            return
+        }
+        resolvedValue = value
+        let cont = continuation
+        let activeTimer = timer
+        continuation = nil
+        timer = nil
+        lock.unlock()
+        activeTimer?.cancel()
+        cont?.resume(returning: value)
     }
 }

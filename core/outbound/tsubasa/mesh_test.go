@@ -975,12 +975,19 @@ func TestMeshInProcessInvokeControlRouteAndErrorRedaction(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(statusRaw), `"mobile-node"`)
 
-	// Duplicate create must surface the HTTP 409 status and unwrapped JSON message detail.
+	// Duplicate create must surface HTTP 409 and lossless structured JSON error payload.
 	_, err = inst.InvokeControlRoute(http.MethodPost, "/tsubasax/mesh/create", []byte(`{"name":"second-node"}`))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "status 409")
+	assert.Contains(t, err.Error(), `"code":"already_joined"`)
 	assert.Contains(t, err.Error(), "primary mesh network is already initialized")
-	assert.NotContains(t, err.Error(), `{"message"`)
+
+	// Invalid node name on change must preserve code and suggestion across InvokeControlRoute.
+	_, err = inst.InvokeControlRoute(http.MethodPost, "/tsubasax/mesh/change", []byte(`{"who":"mobile-node","name":"Sia的 MacBook Pro"}`))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "status 400")
+	assert.Contains(t, err.Error(), `"code":"invalid_node_name"`)
+	assert.Contains(t, err.Error(), `"suggestion":"sia-macbook-pro"`)
 
 	// Invalid join must redact tsubasa-join secret in the returned error.
 	_, err = inst.InvokeControlRoute(http.MethodPost, "/tsubasax/mesh/join", []byte(`{"line":"tsubasa-join:super-secret-payload","name":"dup"}`))
@@ -1078,4 +1085,242 @@ func TestMeshThingsDiscoveryProviderVsConsumer(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rawConsumerThings, &consumerResp))
 	assert.Equal(t, "consumer-b", consumerResp.Node)
 	assert.Empty(t, consumerResp.Things, "consumer node must return empty things list")
+}
+
+func TestProfileMeshNodeNameMatchesUpstreamGoodName(t *testing.T) {
+	samples := []string{
+		"",
+		"-",
+		"a",
+		"9",
+		"-abc",
+		"abc-",
+		"a-b",
+		"a--b",
+		"MacBook",
+		"Sia的 MacBook Pro",
+		"Sia 's iPhone 17",
+		"my_host",
+		"vps.example.com",
+		"node-01",
+		strings.Repeat("a", 63),
+		strings.Repeat("a", 64),
+		strings.Repeat("a", 62) + "-",
+		"a\x00b",
+		"café",
+	}
+	for _, sample := range samples {
+		assert.Equal(t, mesh.GoodName(sample), profile.IsValidMeshNodeName(sample), "mismatch for %q", sample)
+		normalized := profile.NormalizeMeshNodeName(sample, "machine")
+		assert.True(t, mesh.GoodName(normalized), "normalized %q -> %q must satisfy upstream mesh.GoodName", sample, normalized)
+	}
+}
+
+func TestMeshControlStructuredErrorContract(t *testing.T) {
+	type apiErr struct {
+		Code       string `json:"code"`
+		Message    string `json:"message"`
+		Suggestion string `json:"suggestion"`
+	}
+	decodeErr := func(t *testing.T, raw []byte) apiErr {
+		t.Helper()
+		var out apiErr
+		require.NoError(t, json.Unmarshal(raw, &out), "raw=%s", string(raw))
+		return out
+	}
+
+	t.Run("mesh_not_configured returns 503 when endpoint is absent", func(t *testing.T) {
+		h := tsubasa.MeshControlHandler(nil)
+		req := httptest.NewRequest(http.MethodPost, "/tsubasax/mesh/create", strings.NewReader(`{"name":"node-a"}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		e := decodeErr(t, rec.Body.Bytes())
+		assert.Equal(t, "mesh_not_configured", e.Code)
+		assert.NotEmpty(t, e.Message)
+	})
+
+	inst := startPureMeshCoreInstance(t, t.TempDir(), false)
+
+	t.Run("not_joined and network_not_found return 404", func(t *testing.T) {
+		for _, ep := range []struct {
+			path string
+			body map[string]any
+		}{
+			{path: "/tsubasax/mesh/invite", body: map[string]any{}},
+			{path: "/tsubasax/mesh/share", body: map[string]any{"targets": []string{"nas:8096"}}},
+			{path: "/tsubasax/mesh/change", body: map[string]any{"who": "node-a", "name": "node-b"}},
+			{path: "/tsubasax/mesh/revoke", body: map[string]any{"who": "node-a"}},
+		} {
+			code, raw := meshControlRequest(t, inst, http.MethodPost, ep.path, ep.body)
+			assert.Equal(t, http.StatusNotFound, code, "%s: %s", ep.path, string(raw))
+			assert.Equal(t, "not_joined", decodeErr(t, raw).Code)
+		}
+
+		code, raw := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/leave", map[string]any{"id": "primary"})
+		assert.Equal(t, http.StatusNotFound, code, string(raw))
+		assert.Equal(t, "network_not_found", decodeErr(t, raw).Code)
+	})
+
+	t.Run("invalid_node_name returns 400 with suggestion on create, join, and InvokeControlRoute", func(t *testing.T) {
+		code, raw := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/create", map[string]any{
+			"name": "Sia的 MacBook Pro",
+		})
+		assert.Equal(t, http.StatusBadRequest, code, string(raw))
+		e := decodeErr(t, raw)
+		assert.Equal(t, "invalid_node_name", e.Code)
+		assert.Equal(t, "sia-macbook-pro", e.Suggestion)
+
+		_, invokeErr := inst.InvokeControlRoute(http.MethodPost, "/tsubasax/mesh/create", []byte(`{"name":"Sia 's iPhone 17"}`))
+		require.Error(t, invokeErr)
+		assert.Contains(t, invokeErr.Error(), "status 400")
+		assert.Contains(t, invokeErr.Error(), `"code":"invalid_node_name"`)
+		assert.Contains(t, invokeErr.Error(), `"suggestion":"sia-s-iphone-17"`)
+
+		code, raw = meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+			"line": "tsubasa-join:dummy",
+			"name": "Bad Name!",
+		})
+		assert.Equal(t, http.StatusBadRequest, code, string(raw))
+		e = decodeErr(t, raw)
+		assert.Equal(t, "invalid_node_name", e.Code)
+		assert.Equal(t, "bad-name", e.Suggestion)
+	})
+
+	t.Run("invalid_join_line returns 400 and redacts secret", func(t *testing.T) {
+		const secret = "MY_PRIVATE_JOIN_SECRET_123"
+		code, raw := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+			"line": "tsubasa-join:" + secret,
+			"name": "valid-name",
+		})
+		assert.Equal(t, http.StatusBadRequest, code, string(raw))
+		assert.NotContains(t, string(raw), secret)
+		assert.Equal(t, "invalid_join_line", decodeErr(t, raw).Code)
+	})
+
+	// Create primary network to test change/rename/owner_key/already_joined errors.
+	code, rawCreate := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/create", map[string]any{
+		"name": "node-alpha",
+		"can":  "own,relay",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawCreate))
+	var created struct {
+		OwnerKey string `json:"owner_key"`
+	}
+	require.NoError(t, json.Unmarshal(rawCreate, &created))
+
+	t.Run("already_joined returns 409", func(t *testing.T) {
+		code, raw := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/create", map[string]any{
+			"name": "node-beta",
+		})
+		assert.Equal(t, http.StatusConflict, code, string(raw))
+		assert.Equal(t, "already_joined", decodeErr(t, raw).Code)
+	})
+
+	t.Run("handleMeshChange validates node name with suggestion and maps owner_key_required", func(t *testing.T) {
+		code, raw := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/change", map[string]any{
+			"who":  "node-alpha",
+			"name": "Invalid Name",
+		})
+		assert.Equal(t, http.StatusBadRequest, code, string(raw))
+		e := decodeErr(t, raw)
+		assert.Equal(t, "invalid_node_name", e.Code)
+		assert.Equal(t, "invalid-name", e.Suggestion)
+
+		code, raw = meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/change", map[string]any{
+			"who":       "node-alpha",
+			"can":       "own",
+			"owner_key": "tsubasa-owner:invalid-short-key",
+		})
+		assert.Equal(t, http.StatusBadRequest, code, string(raw))
+		assert.NotContains(t, string(raw), "invalid-short-key")
+		assert.Equal(t, "owner_key_required", decodeErr(t, raw).Code)
+	})
+
+	t.Run("handleMeshChange returns 409 name_conflict when renaming to existing peer name", func(t *testing.T) {
+		instB := startPureMeshCoreInstance(t, t.TempDir(), false)
+		portA := reserveFreeLoopbackUDPPort(t)
+		code, raw := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/change", map[string]any{
+			"who":       "node-alpha",
+			"owner_key": created.OwnerKey,
+			"at":        []string{fmt.Sprintf("127.0.0.1:%d", portA)},
+		})
+		require.Equal(t, http.StatusOK, code, string(raw))
+
+		code, rawInv := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/invite", map[string]any{
+			"owner_key": created.OwnerKey,
+			"can":       "own,relay",
+		})
+		require.Equal(t, http.StatusOK, code, string(rawInv))
+		var inv struct {
+			Line string `json:"line"`
+		}
+		require.NoError(t, json.Unmarshal(rawInv, &inv))
+
+		code, rawJoin := meshControlRequest(t, instB, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+			"line": inv.Line,
+			"name": "node-beta",
+		})
+		require.Equal(t, http.StatusOK, code, string(rawJoin))
+
+		require.Eventually(t, func() bool {
+			_, nodes := meshStatusNodes(t, inst)
+			_, hasBeta := nodes["node-beta"]
+			return hasBeta
+		}, 15*time.Second, 100*time.Millisecond)
+
+		code, rawConflict := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/change", map[string]any{
+			"who":       "node-beta",
+			"name":      "node-alpha",
+			"owner_key": created.OwnerKey,
+		})
+		assert.Equal(t, http.StatusConflict, code, string(rawConflict))
+		assert.Equal(t, "name_conflict", decodeErr(t, rawConflict).Code)
+	})
+
+	t.Run("invalid_request returns 400 for missing required fields", func(t *testing.T) {
+		code, raw := meshControlRequest(t, inst, http.MethodPost, "/tsubasax/mesh/change", map[string]any{
+			"name": "node-gamma",
+		})
+		assert.Equal(t, http.StatusBadRequest, code, string(raw))
+		assert.Equal(t, "invalid_request", decodeErr(t, raw).Code)
+	})
+
+	t.Run("io_error returns 500 on leave storage failure and on create/join storage failure without echoing secrets", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "mesh-state")
+		require.NoError(t, os.MkdirAll(stateDir, 0o700))
+		ioInst := startPureMeshCoreInstance(t, stateDir, false)
+
+		code, raw := meshControlRequest(t, ioInst, http.MethodPost, "/tsubasax/mesh/create", map[string]any{
+			"name": "io-node",
+		})
+		require.Equal(t, http.StatusOK, code, string(raw))
+
+		// Replace stateDir with a regular file so os.OpenRoot(stateDir) deterministically returns ENOTDIR (*os.PathError).
+		require.NoError(t, os.RemoveAll(stateDir))
+		require.NoError(t, os.WriteFile(stateDir, []byte("not-a-directory"), 0o600))
+
+		code, rawLeave := meshControlRequest(t, ioInst, http.MethodPost, "/tsubasax/mesh/leave", map[string]any{
+			"id": "primary",
+		})
+		assert.Equal(t, http.StatusInternalServerError, code, string(rawLeave))
+		assert.Equal(t, "io_error", decodeErr(t, rawLeave).Code)
+
+		// Subsequent create against the blocked stateDir path must also map to 500 io_error.
+		code, rawCreate := meshControlRequest(t, ioInst, http.MethodPost, "/tsubasax/mesh/create", map[string]any{
+			"name": "io-node-2",
+		})
+		assert.Equal(t, http.StatusInternalServerError, code, string(rawCreate))
+		assert.Equal(t, "io_error", decodeErr(t, rawCreate).Code)
+
+		// Subsequent join against the blocked stateDir path must map to 500 io_error and never echo credentials.
+		const secret = "TOP_SECRET_JOIN_CREDENTIAL_999"
+		code, rawJoin := meshControlRequest(t, ioInst, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+			"line": "tsubasa-join:" + secret,
+			"name": "io-node-3",
+		})
+		assert.Equal(t, http.StatusInternalServerError, code, string(rawJoin))
+		assert.NotContains(t, string(rawJoin), secret)
+		assert.Equal(t, "io_error", decodeErr(t, rawJoin).Code)
+	})
 }

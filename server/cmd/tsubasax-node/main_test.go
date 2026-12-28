@@ -176,18 +176,28 @@ func TestInstallOptsFromEnvFakeTCPAndSharedCDNOverride(t *testing.T) {
 }
 
 func TestCLIMeshWrapperAndInstallMeshFlags(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
+
 	dir := t.TempDir()
 	cfgDir := filepath.Join(dir, "etc")
 	stateDir := filepath.Join(dir, "var")
 	meshDir := filepath.Join(stateDir, "mesh")
 
-	// 1. mesh --help lists all supported subcommands.
+	// 1. mesh --help and subcommand --help list supported subcommands and node name rules.
 	var stdout, stderr bytes.Buffer
 	code := runCLI([]string{"mesh", "--help"}, &stdout, &stderr)
 	require.Equal(t, 0, code)
 	for _, sub := range []string{"new", "join", "invite", "share", "show", "change", "out"} {
 		assert.Contains(t, stdout.String(), sub)
 	}
+	assert.Contains(t, stdout.String(), "[a-z0-9-]")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"mesh", "new", "--help"}, &stdout, &stderr)
+	require.Equal(t, 0, code)
+	assert.Contains(t, stdout.String(), "tsubasax-node mesh new")
+	assert.Contains(t, stdout.String(), "[a-z0-9-]")
 
 	// 2. Unknown mesh subcommand exits 2.
 	stdout.Reset()
@@ -255,6 +265,32 @@ printf 'ARGS:%s\n' "$*"
 	assert.NotContains(t, stderr.String(), "SECRET_JOIN_XYZ")
 	assert.NotContains(t, stderr.String(), "SECRET_OWNER_ABC")
 	assert.Contains(t, stderr.String(), "tsubasa-owner:[REDACTED]")
+
+	// 4b. mesh new omitting NAME derives a valid hostname automatically; invalid explicit NAME fails with suggestion.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"mesh", "new",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--tsubasa-bin", fakeTS,
+		"-can", "server",
+	}, &stdout, &stderr)
+	require.Equal(t, 0, code, "stderr: %s", stderr.String())
+	assert.Contains(t, stderr.String(), "Using derived mesh node name:")
+	assert.Contains(t, stdout.String(), "ARGS:mesh new "+meshDir+" ")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"mesh", "new",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--tsubasa-bin", fakeTS,
+		"Bad_Host.example.com",
+	}, &stdout, &stderr)
+	require.Equal(t, 1, code)
+	assert.Contains(t, stderr.String(), `suggestion: "bad-host"`)
 
 	// 5. Docker env bootstrap reads TSUBASAX_MESH_DIR and TSUBASAX_MESH_OUT.
 	t.Setenv("TSUBASAX_PUBLIC_HOST", "203.0.113.10")

@@ -52,6 +52,29 @@ pub enum ControlApiError {
     WebSocket(String),
 }
 
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct StructuredApiError {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub code: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub message: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub error: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub suggestion: String,
+}
+
+impl StructuredApiError {
+    #[must_use]
+    pub fn primary_message(&self) -> &str {
+        let msg = self.message.trim();
+        if !msg.is_empty() {
+            return msg;
+        }
+        self.error.trim()
+    }
+}
+
 impl ControlApiError {
     #[must_use]
     pub const fn is_unauthorized(&self) -> bool {
@@ -66,6 +89,25 @@ impl ControlApiError {
     #[must_use]
     pub const fn is_not_found(&self) -> bool {
         matches!(self, Self::Status { status: 404, .. })
+    }
+
+    #[must_use]
+    pub fn parse_structured_error(&self) -> Option<StructuredApiError> {
+        let Self::Status { body, .. } = self else {
+            return None;
+        };
+        let trimmed = body.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        let parsed: StructuredApiError = serde_json::from_str(trimmed).ok()?;
+        if parsed.code.trim().is_empty()
+            && parsed.message.trim().is_empty()
+            && parsed.error.trim().is_empty()
+        {
+            return None;
+        }
+        Some(parsed)
     }
 }
 

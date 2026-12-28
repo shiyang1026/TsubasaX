@@ -64,21 +64,38 @@ func (a *App) Mesh(ctx context.Context, opts MeshOptions, stdout, stderr io.Writ
 		return err
 	}
 
+	forwardArgs, derivedName, err := a.prepareMeshCommandArgs(sub, opts.Args)
+	if err != nil {
+		return err
+	}
+
 	if sub == "new" || sub == "join" {
-		if err := system.EnsureDir(meshDir, 0o700); err != nil {
-			return fmt.Errorf("prepare mesh directory %s: %w", meshDir, err)
+		if derr := system.EnsureDir(meshDir, 0o700); derr != nil {
+			return fmt.Errorf("prepare mesh directory %s: %w", meshDir, derr)
 		}
 	}
 
-	cmdArgs := make([]string, 0, 2+len(opts.Args))
+	cmdArgs := make([]string, 0, 3+len(forwardArgs))
 	cmdArgs = append(cmdArgs, "mesh", sub, meshDir)
-	cmdArgs = append(cmdArgs, opts.Args...)
+	cmdArgs = append(cmdArgs, forwardArgs...)
+
+	if derivedName != "" {
+		a.logger().Info("derived default mesh node name from hostname",
+			logging.KeyEvent, "mesh_node_name_derived",
+			"subcommand", sub,
+			"node_name", derivedName,
+		)
+		// Write to stderr so stdout stays strictly the raw owner key output for scripting.
+		if stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "Using derived mesh node name: %s\n", derivedName)
+		}
+	}
 
 	a.logger().Info("executing tsubasa-tun mesh command",
 		logging.KeyEvent, "mesh_command_started",
 		"subcommand", sub,
 		"mesh_dir", meshDir,
-		"arg_count", len(opts.Args),
+		"arg_count", len(forwardArgs),
 	)
 
 	res, err := a.Runner.Run(ctx, tsubasaBin, cmdArgs...)
@@ -118,6 +135,72 @@ func (a *App) Mesh(ctx context.Context, opts MeshOptions, stdout, stderr io.Writ
 		"mesh_dir", meshDir,
 	)
 	return nil
+}
+
+func (a *App) hostName() string {
+	fn := a.Hostname
+	if fn == nil {
+		fn = os.Hostname
+	}
+	host, _ := fn()
+	return host
+}
+
+// prepareMeshCommandArgs handles default hostname derivation for `mesh new` when
+// NAME is omitted and fail-closed validation with normalized suggestions for
+// explicitly provided node names in `new`, `join -name`, and `change -name`.
+func (a *App) prepareMeshCommandArgs(sub string, args []string) (forward []string, derivedName string, err error) {
+	switch sub {
+	case "new":
+		if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+			derivedName = config.NormalizeMeshNodeName(a.hostName(), config.DefaultMeshNodeFallback)
+			forward = make([]string, 0, 1+len(args))
+			forward = append(forward, derivedName)
+			forward = append(forward, args...)
+			return forward, derivedName, nil
+		}
+		if verr := config.ValidateMeshNodeName(args[0]); verr != nil {
+			return nil, "", verr
+		}
+		return args, "", nil
+
+	case "join", "change":
+		if explicit, ok := extractMeshNameFlag(args); ok {
+			if verr := config.ValidateMeshNodeName(explicit); verr != nil {
+				return nil, "", verr
+			}
+		}
+		return args, "", nil
+
+	default:
+		return args, "", nil
+	}
+}
+
+func extractMeshNameFlag(args []string) (string, bool) {
+	// Skip leading positional argument (LINE for join, MACHINE for change) when present.
+	start := 0
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		start = 1
+	}
+	for i := start; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "-name" || arg == "--name":
+			if i+1 < len(args) {
+				return args[i+1], true
+			}
+			return "", false
+		case strings.HasPrefix(arg, "-name="):
+			return strings.TrimPrefix(arg, "-name="), true
+		case strings.HasPrefix(arg, "--name="):
+			return strings.TrimPrefix(arg, "--name="), true
+		}
+	}
+	return "", false
 }
 
 // RedactMeshSecrets masks tsubasa-owner:, tsubasa-join:, tsubasa-share: (case-insensitively
@@ -252,6 +335,10 @@ func (a *App) appendMeshDoctorCheck(cfg config.NodeConfig, add func(name string,
 	if meshDir == "" {
 		return
 	}
+	if err := config.ValidateMeshDir(meshDir); err != nil {
+		add("mesh_dir", false, err.Error())
+		return
+	}
 	info, err := os.Stat(meshDir)
 	if err != nil {
 		add("mesh_dir", false, fmt.Sprintf("%s unavailable: %v", meshDir, err))
@@ -296,19 +383,48 @@ func (a *App) appendMeshDoctorCheck(cfg config.NodeConfig, add func(name string,
 		if out := strings.TrimSpace(cfg.MeshOut); out != "" {
 			meshDirDetail += fmt.Sprintf(", out=%s", out)
 		}
+		if !fileExists(filepath.Join(meshDir, "network")) {
+			meshDirDetail = fmt.Sprintf("warning: %s; mesh network not initialized (run `tsubasax-node mesh new` or `tsubasax-node mesh join`)", meshDirDetail)
+		}
 	}
 	add("mesh_dir", meshDirOK, meshDirDetail)
 	a.appendMeshRemoteBoundaryDoctorCheck(cfg, meshDir, add)
 }
 
 func (a *App) appendMeshRemoteBoundaryDoctorCheck(cfg config.NodeConfig, meshDir string, add func(name string, ok bool, detail string)) {
-	sockPath := filepath.Join(meshDir, "control.sock")
+	sockPath := filepath.Join(filepath.Clean(meshDir), "control.sock")
 	sockActive := false
-	if fi, err := os.Lstat(sockPath); err == nil && fi.Mode()&os.ModeSocket != 0 {
-		sockActive = true
+	var sockIssues []string
+	if len(sockPath) > config.MaxControlSocketPathLen {
+		sockIssues = append(sockIssues, fmt.Sprintf("%s length %d exceeds Unix socket limit (%d bytes)", sockPath, len(sockPath), config.MaxControlSocketPathLen))
+	} else if fi, err := os.Lstat(sockPath); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			sockIssues = append(sockIssues, fmt.Sprintf("%s exists and is not a Unix domain socket", sockPath))
+		} else {
+			sockActive = true
+			if perm := fi.Mode().Perm(); runtime.GOOS != "windows" && perm&0o007 != 0 {
+				sockIssues = append(sockIssues, fmt.Sprintf("%s has overly broad mode %04o (world access must be disabled; expected 0600 or 0660)", sockPath, perm))
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		sockIssues = append(sockIssues, fmt.Sprintf("stat %s failed: %v", sockPath, err))
 	}
 
 	if cfg.DeployMode != config.DeployModeSystemd {
+		ok := len(sockIssues) == 0
+		if !ok {
+			a.logger().Warn("mesh remote observation boundary check found control.sock issues",
+				logging.KeyEvent, "doctor_mesh_remote_boundary_checked",
+				"ok", false,
+				"deploy_mode", cfg.DeployMode,
+				"mesh_dir", meshDir,
+				"control_socket_active", sockActive,
+				"protect_system_strict", false,
+				"issues", sockIssues,
+			)
+			add("mesh_remote_boundary", false, strings.Join(sockIssues, "; "))
+			return
+		}
 		a.logger().Info("checked mesh remote observation boundary",
 			logging.KeyEvent, "doctor_mesh_remote_boundary_checked",
 			"ok", true,
@@ -364,7 +480,7 @@ func (a *App) appendMeshRemoteBoundaryDoctorCheck(cfg config.NodeConfig, meshDir
 		}
 	}
 
-	var issues []string
+	issues := append([]string(nil), sockIssues...)
 	if !protectStrict {
 		issues = append(issues, fmt.Sprintf("%s missing ProtectSystem=strict (remote Keeper write routes are not sandboxed)", system.UnitMainService))
 	}

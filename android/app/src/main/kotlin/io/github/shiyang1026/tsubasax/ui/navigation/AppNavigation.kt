@@ -83,6 +83,7 @@ fun TsubasaXAppRoot(
     container: AppContainer,
     widthSizeClass: WindowWidthSizeClass,
     onToggleConnection: () -> Unit,
+    onEnableMeshAndConnect: () -> Unit,
     onRetryVpnPermission: () -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -127,6 +128,7 @@ fun TsubasaXAppRoot(
             container = container,
             widthSizeClass = widthSizeClass,
             onToggleConnection = onToggleConnection,
+            onEnableMeshAndConnect = onEnableMeshAndConnect,
             onRetryVpnPermission = onRetryVpnPermission,
             onUpdateAppLanguage = { targetLanguage ->
                 AppLocaleManager.applyLanguage(
@@ -148,6 +150,7 @@ private fun TsubasaXAppThemedContent(
     container: AppContainer,
     widthSizeClass: WindowWidthSizeClass,
     onToggleConnection: () -> Unit,
+    onEnableMeshAndConnect: () -> Unit,
     onRetryVpnPermission: () -> Unit,
     onUpdateAppLanguage: (String) -> Unit,
 ) {
@@ -176,6 +179,7 @@ private fun TsubasaXAppThemedContent(
                 container = container,
                 useNavigationRail = widthSizeClass != WindowWidthSizeClass.Compact,
                 onToggleConnection = onToggleConnection,
+                onEnableMeshAndConnect = onEnableMeshAndConnect,
                 onRetryVpnPermission = onRetryVpnPermission,
                 onUpdateAppLanguage = onUpdateAppLanguage,
             )
@@ -209,6 +213,7 @@ private fun MainAppShell(
     container: AppContainer,
     useNavigationRail: Boolean,
     onToggleConnection: () -> Unit,
+    onEnableMeshAndConnect: () -> Unit,
     onRetryVpnPermission: () -> Unit,
     onUpdateAppLanguage: (String) -> Unit,
 ) {
@@ -258,6 +263,7 @@ private fun MainAppShell(
                 onSelectTab = onSelectTab,
                 onNavigateSettingsSub = { settingsSubPage = it },
                 onToggleConnection = onToggleConnection,
+                onEnableMeshAndConnect = onEnableMeshAndConnect,
                 onRetryVpnPermission = onRetryVpnPermission,
                 onUpdateAppLanguage = onUpdateAppLanguage,
                 modifier = contentModifier,
@@ -324,6 +330,7 @@ private fun TopLevelTabContent(
     onSelectTab: (TopLevelTab) -> Unit,
     onNavigateSettingsSub: (SettingsDestination) -> Unit,
     onToggleConnection: () -> Unit,
+    onEnableMeshAndConnect: () -> Unit,
     onRetryVpnPermission: () -> Unit,
     onUpdateAppLanguage: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -356,7 +363,7 @@ private fun TopLevelTabContent(
             MachinesScreen(
                 uiState = uiState,
                 actions = viewModel.meshActions,
-                onToggleConnection = onToggleConnection,
+                onEnableMeshAndConnect = onEnableMeshAndConnect,
                 onVisibilityChanged = viewModel::setMachinesTabVisible,
                 onShowMessage = viewModel::showMessage,
                 modifier = modifier,

@@ -24,6 +24,9 @@ const (
 	DefaultStateDir         = "/var/lib/tsubasax-node"
 	DefaultControlSocket    = "/run/tsubasax-node/control.sock"
 	MaxControlSocketPathLen = 107
+	MaxMeshNodeNameLen      = 63
+	DefaultMeshNodeFallback = "machine"
+	meshControlSocketName   = "control.sock"
 	DefaultTsubasaBin       = "/usr/local/bin/tsubasa-tun"
 	DefaultNodeBin          = "/usr/local/bin/tsubasax-node"
 	DefaultUDPPort          = 443
@@ -564,8 +567,9 @@ func (c NodeConfig) validateOrchestration() error {
 }
 
 // ValidateMeshDir validates a tsubasa-tun -mesh state directory path.
-// Spaces and root "/" are rejected so systemd ReadWritePaths=<MeshDir> stays
-// strictly scoped under ProtectSystem=strict.
+// Spaces, root "/", and paths whose control.sock would exceed Unix sun_path
+// (107 bytes) are rejected so systemd ReadWritePaths=<MeshDir> stays scoped
+// under ProtectSystem=strict and local.Listen can bind <MeshDir>/control.sock.
 func ValidateMeshDir(raw string) error {
 	if raw == "" || raw != strings.TrimSpace(raw) || strings.ContainsAny(raw, " \t\r\n\x00") {
 		return fmt.Errorf("invalid mesh_dir %q: must be an absolute path without whitespace or control characters", raw)
@@ -578,10 +582,73 @@ func ValidateMeshDir(raw string) error {
 			return fmt.Errorf("invalid mesh_dir %q: must not contain '..'", raw)
 		}
 	}
-	if filepath.Clean(raw) == "/" {
+	clean := filepath.Clean(raw)
+	if clean == "/" {
 		return fmt.Errorf("invalid mesh_dir %q: must not be filesystem root", raw)
 	}
+	sockPath := filepath.Join(clean, meshControlSocketName)
+	if len(sockPath) > MaxControlSocketPathLen {
+		return fmt.Errorf("invalid mesh_dir %q: control socket path %q length %d exceeds Unix socket limit (%d bytes)", raw, sockPath, len(sockPath), MaxControlSocketPathLen)
+	}
 	return nil
+}
+
+// NormalizeMeshNodeName normalizes an arbitrary hostname or device label into a
+// valid Mesh node name matching upstream mesh.GoodName ([a-z0-9-], 1..63 bytes,
+// no leading/trailing '-'). FQDN suffixes after the first '.' are stripped,
+// consecutive non-[a-z0-9] runes collapse into a single '-', and empty results
+// fall back to fallback (or "machine").
+func NormalizeMeshNodeName(raw, fallback string) string {
+	if name := normalizeMeshCandidate(raw); name != "" {
+		return name
+	}
+	if name := normalizeMeshCandidate(fallback); name != "" {
+		return name
+	}
+	return DefaultMeshNodeFallback
+}
+
+func normalizeMeshCandidate(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if host, _, ok := strings.Cut(trimmed, "."); ok {
+		trimmed = host
+	}
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), MaxMeshNodeNameLen))
+	prevDash := false
+	for _, r := range trimmed {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + ('a' - 'A'))
+			prevDash = false
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		default:
+			if b.Len() > 0 && !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+	}
+	name := strings.Trim(b.String(), "-")
+	if len(name) > MaxMeshNodeNameLen {
+		name = strings.TrimRight(name[:MaxMeshNodeNameLen], "-")
+	}
+	return name
+}
+
+// ValidateMeshNodeName validates a single Mesh node name against upstream
+// mesh.GoodName and returns an error with a normalized suggestion on failure.
+func ValidateMeshNodeName(name string) error {
+	if isValidMeshNodeName(name) {
+		return nil
+	}
+	suggestion := NormalizeMeshNodeName(name, DefaultMeshNodeFallback)
+	return fmt.Errorf("invalid mesh node name %q: must match [a-z0-9-], 1..63 chars, without leading/trailing '-' (suggestion: %q)", name, suggestion)
 }
 
 // ValidateMeshOut validates a tsubasa-tun -out route (NAME or BY>NAME) matching
@@ -595,6 +662,11 @@ func ValidateMeshOut(raw string) error {
 			return fmt.Errorf("invalid mesh_out %q: expected NAME or BY>NAME", raw)
 		}
 		if !isValidMeshNodeName(first) || !isValidMeshNodeName(last) {
+			suggFirst := NormalizeMeshNodeName(first, DefaultMeshNodeFallback)
+			suggLast := NormalizeMeshNodeName(last, DefaultMeshNodeFallback)
+			if suggFirst != suggLast {
+				return fmt.Errorf("invalid mesh_out %q: node names must match [a-z0-9-], 1..63 chars, without leading/trailing '-' (suggestion: %q)", raw, suggFirst+">"+suggLast)
+			}
 			return fmt.Errorf("invalid mesh_out %q: node names must match [a-z0-9-], 1..63 chars, without leading/trailing '-'", raw)
 		}
 		if first == last {
@@ -603,13 +675,14 @@ func ValidateMeshOut(raw string) error {
 		return nil
 	}
 	if !isValidMeshNodeName(raw) {
-		return fmt.Errorf("invalid mesh_out %q: node name must match [a-z0-9-], 1..63 chars, without leading/trailing '-'", raw)
+		suggestion := NormalizeMeshNodeName(raw, DefaultMeshNodeFallback)
+		return fmt.Errorf("invalid mesh_out %q: node name must match [a-z0-9-], 1..63 chars, without leading/trailing '-' (suggestion: %q)", raw, suggestion)
 	}
 	return nil
 }
 
 func isValidMeshNodeName(s string) bool {
-	if len(s) == 0 || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+	if len(s) == 0 || len(s) > MaxMeshNodeNameLen || s[0] == '-' || s[len(s)-1] == '-' {
 		return false
 	}
 	for i := 0; i < len(s); i++ {

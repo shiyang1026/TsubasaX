@@ -87,7 +87,12 @@ enum TunnelNetworkSettingsBuilder {
 
             var rawExcluded: [IPv4CIDR] = []
             if !metadata.includeAllNetworks {
-                rawExcluded.append(contentsOf: IPv4RoutePlanner.excludedPrivateRoutes(excludingTunSubnets: tunSubnets))
+                rawExcluded.append(
+                    contentsOf: IPv4RoutePlanner.excludedPrivateRoutes(
+                        excludingTunSubnets: tunSubnets,
+                        includeMeshSubnet: metadata.meshEnabled
+                    )
+                )
             }
             for host in metadata.serverHosts {
                 let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)

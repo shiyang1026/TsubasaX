@@ -48,6 +48,7 @@ type App struct {
 	HTTPClient            *http.Client
 	Logger                *slog.Logger
 	Now                   func() time.Time
+	Hostname              func() (string, error)
 	TotalRAMBytes         func() uint64
 	BBRAvailable          func() bool
 	TryLoadBBR            func(context.Context) bool
@@ -81,6 +82,7 @@ func New(paths config.Paths, logger *slog.Logger) *App {
 		HTTPClient:            &http.Client{Timeout: 60 * time.Second},
 		Logger:                logger,
 		Now:                   func() time.Time { return time.Now().UTC() },
+		Hostname:              os.Hostname,
 		TotalRAMBytes:         netops.ReadHostTotalMemoryBytes,
 		BBRAvailable:          netops.DetectBBRAvailable,
 		CurrentSysctl:         netops.ReadCurrentSysctl,

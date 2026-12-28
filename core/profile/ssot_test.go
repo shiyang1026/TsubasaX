@@ -1122,3 +1122,107 @@ func TestBuildAppProfileMeshAndPureMeshMode(t *testing.T) {
 		assert.Equal(t, "node.tsubasax.local", tlsCfg["server_name"])
 	})
 }
+
+func TestBuildAppProfileTUNExcludeTenSlashEightWithMesh(t *testing.T) {
+	extractTUNExcludes := func(t *testing.T, configJSON string) []string {
+		t.Helper()
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(configJSON), &doc))
+		inbounds, ok := doc["inbounds"].([]any)
+		require.True(t, ok)
+		for _, item := range inbounds {
+			inb, _ := item.(map[string]any)
+			if inb["type"] == "tun" {
+				rawList, ok := inb["route_exclude_address"].([]any)
+				require.True(t, ok, "expected route_exclude_address on tun inbound")
+				out := make([]string, 0, len(rawList))
+				for _, v := range rawList {
+					out = append(out, v.(string))
+				}
+				return out
+			}
+		}
+		t.Fatal("tun inbound not found")
+		return nil
+	}
+
+	dummyNodes := []profile.AppNodeInput{
+		{
+			Name:     "Edge-1",
+			Server:   "198.51.100.10:443",
+			Password: "secret-password",
+		},
+	}
+
+	tests := []struct {
+		name              string
+		platform          string
+		meshEnabled       bool
+		wantExcludesTen8  bool
+		wantStillExcludes []string
+	}{
+		{
+			name:              "macOS TUN without Mesh excludes 10.0.0.0/8",
+			platform:          profile.AppPlatformMacOS,
+			meshEnabled:       false,
+			wantExcludesTen8:  true,
+			wantStillExcludes: []string{"127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"},
+		},
+		{
+			name:              "macOS TUN with Mesh omits 10.0.0.0/8 and preserves other private excludes",
+			platform:          profile.AppPlatformMacOS,
+			meshEnabled:       true,
+			wantExcludesTen8:  false,
+			wantStillExcludes: []string{"127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"},
+		},
+		{
+			name:              "Android TUN without Mesh excludes 10.0.0.0/8",
+			platform:          profile.AppPlatformAndroid,
+			meshEnabled:       false,
+			wantExcludesTen8:  true,
+			wantStillExcludes: []string{"127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/15", "192.168.0.0/16", "100.64.0.0/10"},
+		},
+		{
+			name:              "Android TUN with Mesh omits 10.0.0.0/8 and preserves other private excludes",
+			platform:          profile.AppPlatformAndroid,
+			meshEnabled:       true,
+			wantExcludesTen8:  false,
+			wantStillExcludes: []string{"127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/15", "192.168.0.0/16", "100.64.0.0/10"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := profile.AppProfileRequest{
+				Platform:    tc.platform,
+				InboundMode: "tun",
+				LogDisabled: true,
+				RulesetDir:  t.TempDir(),
+				Nodes:       dummyNodes,
+				TUN: profile.AppTUNInput{
+					ExcludeLocalAndContinuity: true,
+				},
+			}
+			if tc.meshEnabled {
+				req.Mesh = &profile.AppMeshInput{
+					Enabled:  true,
+					StateDir: t.TempDir(),
+				}
+			}
+			resp, err := profile.BuildAppProfile(req)
+			require.NoError(t, err)
+
+			excludes := extractTUNExcludes(t, resp.ConfigJSON)
+			if tc.wantExcludesTen8 {
+				assert.Contains(t, excludes, "10.0.0.0/8")
+			} else {
+				for _, cidr := range excludes {
+					assert.False(t, strings.HasPrefix(cidr, "10."), "unexpected 10.x exclusion %q when mesh is enabled", cidr)
+				}
+			}
+			for _, keep := range tc.wantStillExcludes {
+				assert.Contains(t, excludes, keep)
+			}
+		})
+	}
+}

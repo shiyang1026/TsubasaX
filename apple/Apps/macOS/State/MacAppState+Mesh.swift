@@ -37,21 +37,67 @@ extension MacAppState {
     }
 
     func ensureMeshControlClient() async throws -> MeshControlClient {
-        if !config.settings.mesh.enabled {
+        let transitionDeadline = Date().addingTimeInterval(8.0)
+        while isTransitioning, Date() < transitionDeadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+
+        let didAutoEnable = !config.settings.mesh.enabled
+        if didAutoEnable {
             config.settings.mesh.enabled = true
             persistConfig()
-            if isActive {
+            let err: (any Error)? = if isActive {
                 await reloadRunningCoreIfNeeded()
             } else {
                 await startProxy()
             }
+            if let err {
+                rollbackAutoEnabledMesh(didAutoEnable)
+                throw err
+            }
         } else if !isActive {
-            await startProxy()
+            if let err = await startProxy() {
+                throw err
+            }
         }
+
         guard let client = controlClient else {
+            rollbackAutoEnabledMesh(didAutoEnable)
             throw MeshControlClientError.transport("核心服务未运行，无法连接设备组网接口")
         }
-        return client.makeMeshClient()
+
+        let meshClient = client.makeMeshClient()
+        do {
+            try await probeMeshControlReady(meshClient)
+            return meshClient
+        } catch {
+            rollbackAutoEnabledMesh(didAutoEnable)
+            throw error
+        }
+    }
+
+    private func rollbackAutoEnabledMesh(_ didAutoEnable: Bool) {
+        guard didAutoEnable else { return }
+        config.settings.mesh.enabled = false
+        persistConfig()
+    }
+
+    private func probeMeshControlReady(_ client: MeshControlClient) async throws {
+        var lastError: (any Error)?
+        for attempt in 0..<4 {
+            do {
+                _ = try await client.fetchStatus()
+                return
+            } catch {
+                lastError = error
+                if attempt < 3 {
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+            }
+        }
+        if let lastError {
+            throw lastError
+        }
     }
 
     func refreshMeshStatus(silent: Bool = false) async {

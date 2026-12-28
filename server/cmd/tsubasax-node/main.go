@@ -931,8 +931,17 @@ func cmdMesh(args []string, stdout, stderr io.Writer) int {
 	i := 0
 	for i < len(args) {
 		arg := args[i]
-		if arg == "-h" || arg == "--help" || (subcommand == "" && arg == "help") {
+		if subcommand == "" && (arg == "-h" || arg == "--help" || arg == "help") {
 			printMeshUsage(stdout)
+			return 0
+		}
+		if subcommand != "" && (arg == "-h" || arg == "--help") {
+			if !app.IsValidMeshSubcommand(subcommand) {
+				fmt.Fprintf(stderr, "unknown mesh subcommand %q\n", subcommand)
+				printMeshUsage(stderr)
+				return 2
+			}
+			printMeshSubcommandUsage(stdout, subcommand)
 			return 0
 		}
 		if arg == "--" {
@@ -1000,13 +1009,44 @@ func printMeshUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --log-format <fmt>    log format (auto|json|pretty)")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Subcommands (forwarded to `tsubasa-tun mesh <cmd> <DIR> ...`):")
-	fmt.Fprintln(w, "  new NAME [-can RIGHTS]                                     create a new Mesh network and print owner key")
-	fmt.Fprintln(w, "  join LINE [-name NAME]                                     join a Mesh network by invitation/share line")
+	fmt.Fprintln(w, "  new [NAME] [-can RIGHTS]                                   create a new Mesh network and print owner key (NAME defaults to normalized hostname)")
+	fmt.Fprintln(w, "  join LINE [-name NAME]                                     join a Mesh network by invitation/share line (NAME defaults to normalized hostname)")
 	fmt.Fprintln(w, "  invite [-can RIGHTS] [-at ADDR:PORT] [-key KEY]            issue a 24h one-time invitation line")
 	fmt.Fprintln(w, "  share THING,... [-key KEY]                                 issue a 24h scoped share line")
 	fmt.Fprintln(w, "  show                                                       list nodes in the Mesh network")
 	fmt.Fprintln(w, "  change MACHINE [-name ...] [-can ...] [-behind ...] ...    update node name, rights, subnets, or endpoints")
 	fmt.Fprintln(w, "  out MACHINE [-stay MACHINE,...] [-key KEY]                 remove/revoke a node from the Mesh network")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Node name rules: lowercase ASCII letters, digits, and '-' only ([a-z0-9-]), 1..63 characters, without leading or trailing '-'.")
+}
+
+func printMeshSubcommandUsage(w io.Writer, sub string) {
+	switch sub {
+	case "new":
+		fmt.Fprintln(w, "Usage: tsubasax-node mesh new [wrapper flags] [NAME] [-can RIGHTS]")
+		fmt.Fprintln(w, "Creates a new Mesh network in DIR and prints the one-time owner key to stdout.")
+		fmt.Fprintln(w, "When NAME is omitted, a valid node name is derived from the host's hostname.")
+	case "join":
+		fmt.Fprintln(w, "Usage: tsubasax-node mesh join [wrapper flags] LINE [-name NAME]")
+		fmt.Fprintln(w, "Joins a Mesh network using a tsubasa-join: or tsubasa-share: line.")
+		fmt.Fprintln(w, "When -name is omitted, a valid node name is derived from the host's hostname.")
+	case "invite":
+		fmt.Fprintln(w, "Usage: tsubasax-node mesh invite [wrapper flags] [-can RIGHTS] [-at ADDR:PORT] [-key KEY]")
+		fmt.Fprintln(w, "Issues a 24h one-time invitation line for another machine to join the network.")
+	case "share":
+		fmt.Fprintln(w, "Usage: tsubasax-node mesh share [wrapper flags] THING,... [-key KEY]")
+		fmt.Fprintln(w, "Issues a 24h scoped share line (e.g. MACHINE:PORT, MACHINE:udp:PORT, MACHINE:*).")
+	case "show":
+		fmt.Fprintln(w, "Usage: tsubasax-node mesh show [wrapper flags]")
+		fmt.Fprintln(w, "Lists nodes currently known in the Mesh network.")
+	case "change":
+		fmt.Fprintln(w, "Usage: tsubasax-node mesh change [wrapper flags] MACHINE [-name NAME] [-can RIGHTS] [-only THING,...] [-behind NETWORK,...] [-at ADDR:PORT,...] [-key KEY]")
+		fmt.Fprintln(w, "Updates a Mesh node's name, rights, advertised subnets, or endpoints.")
+	case "out":
+		fmt.Fprintln(w, "Usage: tsubasax-node mesh out [wrapper flags] MACHINE [-stay MACHINE,...] [-key KEY]")
+		fmt.Fprintln(w, "Removes/revokes a node from the Mesh network.")
+	}
+	fmt.Fprintln(w, "Node name rules: [a-z0-9-], 1..63 characters, without leading or trailing '-'.")
 }
 
 func cmdCert(args []string, stdout, stderr io.Writer) int {

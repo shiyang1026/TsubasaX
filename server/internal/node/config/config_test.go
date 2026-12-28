@@ -215,6 +215,12 @@ func TestNodeConfigRejectsInvalidFields(t *testing.T) {
 			},
 		},
 		{
+			name: "mesh_dir whose control.sock exceeds Unix socket path limit rejected",
+			mutate: func(c *config.NodeConfig) {
+				c.MeshDir = "/" + strings.Repeat("m", config.MaxControlSocketPathLen-len("/control.sock"))
+			},
+		},
+		{
 			name: "mesh_out without mesh_dir rejected",
 			mutate: func(c *config.NodeConfig) {
 				c.MeshOut = "tokyo"
@@ -461,4 +467,71 @@ func TestParseHopRange(t *testing.T) {
 	require.Error(t, err)
 	_, err = config.ParseHopRange("invalid")
 	require.Error(t, err)
+}
+
+func TestNormalizeAndValidateMeshNodeName(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		fallback string
+		want     string
+	}{
+		{name: "already valid", raw: "tokyo-01", fallback: "machine", want: "tokyo-01"},
+		{name: "fqdn strips domain", raw: "vps.example.com", fallback: "machine", want: "vps"},
+		{name: "fqdn uppercase and underscore", raw: "VPS_01.Example.COM", fallback: "machine", want: "vps-01"},
+		{name: "chinese apostrophe and spaces", raw: "张三's iPhone 16 Pro", fallback: "iphone", want: "s-iphone-16-pro"},
+		{name: "consecutive non-alnum collapse", raw: "---a___b   c---", fallback: "machine", want: "a-b-c"},
+		{name: "all non-ascii falls back to custom fallback", raw: "张三的服务器", fallback: "linux-vps", want: "linux-vps"},
+		{name: "empty and invalid fallback falls back to machine", raw: "中文", fallback: "!!!", want: "machine"},
+		{name: "leading dot empty host falls back", raw: ".example.com", fallback: "machine", want: "machine"},
+		{name: "63-byte truncation strips trailing dash", raw: strings.Repeat("a", 62) + "-bbb", fallback: "machine", want: strings.Repeat("a", 62)},
+		{name: "overlong label truncates to 63", raw: strings.Repeat("x", 80), fallback: "machine", want: strings.Repeat("x", 63)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := config.NormalizeMeshNodeName(tc.raw, tc.fallback)
+			assert.Equal(t, tc.want, got)
+			assert.NoError(t, config.ValidateMeshNodeName(got))
+		})
+	}
+
+	t.Run("ValidateMeshNodeName rejects invalid names with suggestion", func(t *testing.T) {
+		require.NoError(t, config.ValidateMeshNodeName("a"))
+		require.NoError(t, config.ValidateMeshNodeName("edge-01"))
+
+		err := config.ValidateMeshNodeName("VPS_01.example.com")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `suggestion: "vps-01"`)
+
+		errLeading := config.ValidateMeshNodeName("-bad-")
+		require.Error(t, errLeading)
+		assert.Contains(t, errLeading.Error(), `suggestion: "bad"`)
+
+		errLong := config.ValidateMeshNodeName(strings.Repeat("a", 64))
+		require.Error(t, errLong)
+		assert.Contains(t, errLong.Error(), `suggestion: "`+strings.Repeat("a", 63)+`"`)
+	})
+
+	t.Run("ValidateMeshOut includes normalized suggestion", func(t *testing.T) {
+		err := config.ValidateMeshOut("Tokyo_01")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `suggestion: "tokyo-01"`)
+
+		errChain := config.ValidateMeshOut("HK_1>Tokyo_2")
+		require.Error(t, errChain)
+		assert.Contains(t, errChain.Error(), `suggestion: "hk-1>tokyo-2"`)
+	})
+
+	t.Run("ValidateMeshDir enforces 107-byte control.sock boundary", func(t *testing.T) {
+		maxDirLen := config.MaxControlSocketPathLen - len("/control.sock")
+		exact := "/" + strings.Repeat("m", maxDirLen-1)
+		require.Equal(t, config.MaxControlSocketPathLen, len(exact+"/control.sock"))
+		require.NoError(t, config.ValidateMeshDir(exact))
+
+		tooLong := "/" + strings.Repeat("m", maxDirLen)
+		err := config.ValidateMeshDir(tooLong)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds Unix socket limit")
+	})
 }

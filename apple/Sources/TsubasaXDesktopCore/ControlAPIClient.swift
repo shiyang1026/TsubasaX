@@ -411,13 +411,18 @@ extension ControlAPIClient {
     }
 
     private func extractErrorMessage(from data: Data) -> String? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let message = obj["error"] as? String,
-              !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        return message
+        for key in ["error", "message"] {
+            if let value = obj[key] as? String {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        return nil
     }
 
     private func decode<T: Decodable>(
@@ -445,6 +450,15 @@ extension ControlAPIClient: MeshControlTransport {
     }
 
     public func sendMeshControl(method: String, path: String, body: Data?) async throws -> Data {
-        try await request(method: method, path: path, body: body, timeout: 15)
+        let (data, statusCode) = try await rawRequest(
+            method: method,
+            path: path,
+            body: body,
+            timeout: 15
+        )
+        guard (200...299).contains(statusCode) else {
+            throw MeshControlErrorParser.parseHTTPResponse(statusCode: statusCode, data: data)
+        }
+        return data
     }
 }
