@@ -5,6 +5,7 @@ import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -214,5 +215,43 @@ class ObservabilityAndSelectorModelsTest {
         val noPlugin = StatusSnapshot(mode = "rule")
         assertTrue(noPlugin.decodeTsubasaTelemetry().isSuccess)
         assertNull(noPlugin.decodeTsubasaTelemetry().getOrNull())
+    }
+
+    @Test
+    fun deserializesOutboundTelemetryLookCutSitesAndCachesSnapshotDecode() {
+        val rawSnapshot =
+            """
+            {
+              "mode": "rule",
+              "plugins": {
+                "tsubasa": {
+                  "outbounds": [
+                    {
+                      "tag": "Tokyo-QUIC",
+                      "active_transport": "udp",
+                      "look_cut_sites": ["alpha.example", "beta.example"]
+                    },
+                    {
+                      "tag": "Null-Cut-Sites",
+                      "active_transport": "udp",
+                      "look_cut_sites": null
+                    },
+                    {
+                      "tag": "Legacy-No-Cut-Sites",
+                      "active_transport": "udp"
+                    }
+                  ]
+                }
+              }
+            }
+            """.trimIndent()
+        val snapshot = TsubasaJson.codec.decodeFromString<StatusSnapshot>(rawSnapshot)
+        val first = snapshot.tsubasaTelemetry()
+        val second = snapshot.tsubasaTelemetry()
+        assertSame(first, second)
+        assertEquals(3, first!!.outbounds.size)
+        assertEquals(listOf("alpha.example", "beta.example"), first.outbounds[0].lookCutSites)
+        assertTrue(first.outbounds[1].lookCutSites.isEmpty())
+        assertTrue(first.outbounds[2].lookCutSites.isEmpty())
     }
 }

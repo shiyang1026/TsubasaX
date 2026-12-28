@@ -14,7 +14,13 @@ import io.github.shiyang1026.tsubasax.model.PerAppProxyMode
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.model.TsubasaParsedNode
 import io.github.shiyang1026.tsubasax.ui.home.computeWeightedActiveLoss
+import io.github.shiyang1026.tsubasax.ui.home.normalizeLookCutSites
+import io.github.shiyang1026.tsubasax.ui.nodes.NodeFormDraft
+import io.github.shiyang1026.tsubasax.ui.nodes.NodeLookDisplay
+import io.github.shiyang1026.tsubasax.ui.nodes.formatManualNodeSubtitle
+import io.github.shiyang1026.tsubasax.ui.nodes.isLookAutoSiteEnabled
 import io.github.shiyang1026.tsubasax.ui.nodes.isSelectablePolicyGroup
+import io.github.shiyang1026.tsubasax.ui.nodes.resolveNodeLookDisplay
 import io.github.shiyang1026.tsubasax.ui.nodes.sortDisplayGroups
 import io.github.shiyang1026.tsubasax.ui.observability.filterConnections
 import io.github.shiyang1026.tsubasax.ui.observability.filterLogEntries
@@ -29,6 +35,7 @@ import io.github.shiyang1026.tsubasax.vpn.toTsubasaParsedNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -291,5 +298,78 @@ class ConfigMutationAndTelemetryTest {
             "2026-12-26 10:00",
             formatRulesetUpdatedAt("2026-12-26T10:00:57.987654321Z", ZoneOffset.UTC),
         )
+    }
+
+    @Test
+    fun nodeFormDraftAllowsEmptySniForLookQuicAndTlsAndPassesThroughSsotMapping() {
+        assertTrue(isLookAutoSiteEnabled("quic"))
+        assertTrue(isLookAutoSiteEnabled(" QUIC "))
+        assertTrue(isLookAutoSiteEnabled("tls"))
+        assertFalse(isLookAutoSiteEnabled(""))
+        assertFalse(isLookAutoSiteEnabled("none"))
+
+        val quicDraft =
+            NodeFormDraft(
+                name = "JP-Auto-QUIC",
+                server = "198.51.100.10:443",
+                password = "secret",
+                transport = "udp",
+                sni = "   ",
+                look = " QUIC ",
+                hello = "browser",
+            )
+        val quicNode = quicDraft.toNodeInput(initial = null, protocol = null)
+        assertEquals("quic", quicNode.look)
+        assertNull(quicNode.sni)
+        assertEquals("browser", quicNode.hello)
+
+        val quicParsed = quicNode.toTsubasaParsedNode()
+        assertEquals("quic", quicParsed.look)
+        assertNull(quicParsed.sni)
+        val mergedQuic = quicNode.mergeValidatedNode(quicParsed)
+        assertEquals("quic", mergedQuic.look)
+        assertNull(mergedQuic.sni)
+
+        val tlsDraft =
+            NodeFormDraft(
+                name = "JP-Auto-TLS",
+                server = "198.51.100.11:443",
+                password = "secret",
+                transport = "faketcp",
+                sni = "",
+                look = "TLS",
+            )
+        val tlsNode = tlsDraft.toNodeInput(initial = null, protocol = null)
+        assertEquals("tls", tlsNode.look)
+        assertNull(tlsNode.sni)
+        assertEquals("faketcp", tlsNode.transport)
+        assertNull(tlsNode.toTsubasaParsedNode().sni)
+    }
+
+    @Test
+    fun nodeSummaryResolvesAutoSiteAndExplicitSniForLookModes() {
+        assertEquals(NodeLookDisplay.QuicAuto, resolveNodeLookDisplay("quic", null))
+        assertEquals(NodeLookDisplay.QuicAuto, resolveNodeLookDisplay(" QUIC ", "  "))
+        assertEquals(NodeLookDisplay.QuicWithSni("cdn.example"), resolveNodeLookDisplay("quic", " cdn.example "))
+        assertEquals(NodeLookDisplay.TlsAuto, resolveNodeLookDisplay("tls", ""))
+        assertEquals(NodeLookDisplay.TlsWithSni("tls.example"), resolveNodeLookDisplay("TLS", "tls.example"))
+        assertNull(resolveNodeLookDisplay("", "cdn.example"))
+        assertNull(resolveNodeLookDisplay(null, null))
+
+        val node = AppNodeInput(name = "JP-1", server = "198.51.100.10:443", transport = "udp", look = "quic")
+        assertEquals(
+            "198.51.100.10:443 · UDP · QUIC 伪装（自动选站）",
+            formatManualNodeSubtitle(node, "QUIC 伪装（自动选站）"),
+        )
+        assertEquals("198.51.100.10:443 · UDP", formatManualNodeSubtitle(node, null))
+    }
+
+    @Test
+    fun normalizeLookCutSitesTrimsFiltersBlanksAndDeduplicates() {
+        assertEquals(
+            listOf("site-a.example", "site-b.example"),
+            normalizeLookCutSites(listOf(" site-a.example ", "", "  ", "site-b.example", "site-a.example")),
+        )
+        assertTrue(normalizeLookCutSites(emptyList()).isEmpty())
     }
 }

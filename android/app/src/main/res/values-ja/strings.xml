@@ -228,6 +228,72 @@
     <string name="nodes_cadence_manual">手動</string>
     <string name="nodes_cadence_weekly">毎週</string>
     <string name="nodes_cadence_daily">毎日</string>
+    <string name="nodes_look_quic_auto">QUIC 偽装（自動選択）</string>
+    <string name="nodes_look_quic_sni">QUIC 偽装（%1$s）</string>
+    <string name="nodes_look_tls_auto">TLS 偽装（自動選択）</string>
+    <string name="nodes_look_tls_sni">TLS 偽装（%1$s）</string>
+
+    <string name="node_editor_add_title">ノードを追加</string>
+    <string name="node_editor_edit_title">ノードを編集</string>
+    <string name="node_editor_advanced_title">高度なプロトコル設定（ノード個別上書き）</string>
+    <string name="node_editor_name_label">ノード名</string>
+    <string name="node_editor_server_label">サーバーアドレス（host:port）</string>
+    <string name="node_editor_tcp_server_label">TCP 予備アドレス（任意）</string>
+    <string name="node_editor_password_label">パスワード</string>
+    <string name="node_editor_via_password_label">中継パスワード via（任意）</string>
+    <string name="node_editor_transport_auto">自動フォールバック</string>
+    <string name="node_editor_obfs_label">難読化を有効化（obfs）</string>
+    <string name="node_editor_sni_label">SNI（任意）</string>
+    <string name="node_editor_sni_auto_placeholder">空欄で自動選択</string>
+    <string name="node_editor_sni_look_hint">空欄で自動選択し、遮断時は自動で切り替えます。</string>
+    <string name="node_editor_look_label">偽装方式 look（任意）</string>
+    <string name="node_editor_look_placeholder">quic / tls</string>
+    <string name="node_editor_ip_label">トンネル内 IP 帯 ip（任意、例: 10.9.0.5/24）</string>
+    <string name="node_editor_pin_label">証明書フィンガープリント pin（任意）</string>
+    <string name="node_editor_also_label">追加経路 also（カンマ区切り、任意）</string>
+    <string name="node_editor_obfs_prefix_title">難読化プレフィックス（obfs_prefix）</string>
+    <string name="node_editor_obfs_prefix_auto">自動</string>
+    <string name="node_editor_obfs_prefix_none">なし</string>
+    <string name="node_editor_obfs_prefix_tls">TLS</string>
+    <string name="node_editor_obfs_prefix_warn_udp">警告: UDP 経路で tls プレフィックスを手動指定すると固定 TLS ヘッダが露出します。自動を推奨します。</string>
+    <string name="node_editor_obfs_prefix_hint">既定の自動: UDP はプレフィックスなし、FakeTCP は TLS ヘッダを自動付与します。</string>
+    <string name="node_editor_hello_title">ハンドシェイク模倣（hello）</string>
+    <string name="node_editor_hello_default">既定</string>
+    <string name="node_editor_hello_browser">ブラウザ (browser)</string>
+    <string name="node_editor_hello_hint">look 偽装と v313+ サーバーの併用でブラウザハンドシェイクを模倣します。look 未設定時は無視されます。</string>
+
+    <string name="protocol_paths_label">並列経路数 paths（整数）</string>
+    <string name="protocol_hop_label">リレーホップ設定 hop</string>
+    <string name="protocol_fec_legacy_hint">従来の FEC / HARQ パラメータ（fec_max_gen、fec_min_redundancy、fec_residual_target、harq）は &lt;= v312 サーバー向けです。v313+ ではストリームインライン FEC が自動有効化されます。</string>
+    <string name="protocol_fec_label">前方誤り訂正 (fec)</string>
+    <string name="protocol_fec_min_redundancy_label">FEC 最小冗長度 (fec_min_redundancy)</string>
+    <string name="protocol_fec_residual_target_label">FEC 残留損失目標 (fec_residual_target)</string>
+    <string name="protocol_harq_label">ハイブリッド再送 (harq)</string>
+    <string name="protocol_no_tail_repair_label">末尾パケット修復を無効化 (no_tail_repair)</string>
+    <string name="protocol_autotune_label">難読化自動最適化 autotune（例: 30m、obfs 時のみ）</string>
+    <string name="protocol_udp_over_stream_label">ストリーム経由 UDP (udp_over_stream)</string>
+    <string name="protocol_udp_over_stream_hint">サーバーが UDP を転送できない環境向け（v313+ サーバーが必要）。有効にするとゲームや通話の直接接続が制限される場合があります。</string>
+    <string name="protocol_max_rate_label">最大レート制限 max_rate（例: 200Mbps）</string>
+    <string name="protocol_conn_window_label">接続ウィンドウ (conn_window)</string>
+    <string name="protocol_mtu_label">プロトコル MTU（例: 1280）</string>
+    <string name="protocol_fallback_timeout_label">フォールバック待機時間 fallback_timeout（例: 3s）</string>
+    <string name="protocol_http3_downgrade_label">HTTP/3 ダウングレード (http3_downgrade)</string>
+    <string name="protocol_rests_label">アイドル休止 (rests)</string>
+    <string name="tristate_default">既定</string>
+    <string name="tristate_on">オン</string>
+    <string name="tristate_off">オフ</string>
+
+    <string name="bulk_import_title">ノード一括インポート</string>
+    <string name="bulk_import_desc">1 件以上の tsubasa:// リンク、または Base64 形式の購読内容を貼り付けてください。</string>
+    <string name="bulk_import_scan_qr">QR コードを読み取る</string>
+    <string name="bulk_import_confirm">インポート</string>
+
+    <string name="uri_import_title">外部ノードリンクのインポート確認</string>
+    <string name="uri_import_detail">名前: %1$s\nサーバー: %2$s\nトランスポート: %3$s%4$s\n\nこのノードをローカル設定にインポートしますか？</string>
+    <string name="uri_import_look_line">\n偽装: %1$s</string>
+    <string name="uri_import_parse_error">この tsubasa:// リンクを解析できません: %1$s</string>
+    <string name="uri_import_invalid_format">形式が無効です</string>
+    <string name="uri_import_confirm">インポート</string>
 
     <string name="mesh_invite_temp_share">一時共有</string>
     <string name="mesh_invite_device">デバイス招待</string>
@@ -316,6 +382,7 @@
     <string name="telemetry_score_cd_collapse">リンクスコアカードを折りたたむ</string>
     <string name="telemetry_score_cd_expand">リンクスコアカードを展開</string>
     <string name="telemetry_score_updated">更新時刻: %1$s</string>
+    <string name="telemetry_look_cut_sites_title">回避中の遮断サイト（%1$d）</string>
 
     <string name="logs_search_hint">モジュールまたはキーワードで検索</string>
     <string name="logs_level_all">すべて</string>

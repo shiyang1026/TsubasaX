@@ -228,6 +228,72 @@
     <string name="nodes_cadence_manual">手动</string>
     <string name="nodes_cadence_weekly">每周</string>
     <string name="nodes_cadence_daily">每日</string>
+    <string name="nodes_look_quic_auto">QUIC 伪装（自动选站）</string>
+    <string name="nodes_look_quic_sni">QUIC 伪装（%1$s）</string>
+    <string name="nodes_look_tls_auto">TLS 伪装（自动选站）</string>
+    <string name="nodes_look_tls_sni">TLS 伪装（%1$s）</string>
+
+    <string name="node_editor_add_title">新增节点</string>
+    <string name="node_editor_edit_title">编辑节点</string>
+    <string name="node_editor_advanced_title">高级协议参数（单节点覆盖）</string>
+    <string name="node_editor_name_label">节点名称</string>
+    <string name="node_editor_server_label">服务器地址（host:port）</string>
+    <string name="node_editor_tcp_server_label">TCP 备用地址（可选）</string>
+    <string name="node_editor_password_label">密码</string>
+    <string name="node_editor_via_password_label">中继密码 via（可选）</string>
+    <string name="node_editor_transport_auto">自动回退</string>
+    <string name="node_editor_obfs_label">启用混淆（obfs）</string>
+    <string name="node_editor_sni_label">SNI（可选）</string>
+    <string name="node_editor_sni_auto_placeholder">留空自动选站</string>
+    <string name="node_editor_sni_look_hint">留空自动选择，被拦截时自动更换。</string>
+    <string name="node_editor_look_label">伪装特征 look（可选）</string>
+    <string name="node_editor_look_placeholder">quic / tls</string>
+    <string name="node_editor_ip_label">隧道内网段 ip（可选，如 10.9.0.5/24）</string>
+    <string name="node_editor_pin_label">证书指纹 pin（可选）</string>
+    <string name="node_editor_also_label">附加路径 also（逗号分隔，可选）</string>
+    <string name="node_editor_obfs_prefix_title">混淆前缀（obfs_prefix）</string>
+    <string name="node_editor_obfs_prefix_auto">自动</string>
+    <string name="node_editor_obfs_prefix_none">无前缀</string>
+    <string name="node_editor_obfs_prefix_tls">TLS</string>
+    <string name="node_editor_obfs_prefix_warn_udp">警告：UDP 路径手动指定 tls 前缀会暴露固定 TLS 记录头特征，建议改为自动。</string>
+    <string name="node_editor_obfs_prefix_hint">默认自动：UDP 无前缀，FakeTCP 自动附加 TLS 头。</string>
+    <string name="node_editor_hello_title">握手模拟（hello）</string>
+    <string name="node_editor_hello_default">默认</string>
+    <string name="node_editor_hello_browser">浏览器 (browser)</string>
+    <string name="node_editor_hello_hint">配合 look 伪装与 v313+ 服务端启用浏览器握手模拟，未启用 look 时自动忽略。</string>
+
+    <string name="protocol_paths_label">并行路径数 paths（整数）</string>
+    <string name="protocol_hop_label">中继跳配置 hop</string>
+    <string name="protocol_fec_legacy_hint">传统 FEC / HARQ 参数（fec_max_gen、fec_min_redundancy、fec_residual_target、harq）仅适用于 &lt;= v312 服务端；v313+ 自动启用流式内联 FEC。</string>
+    <string name="protocol_fec_label">前向纠错 fec</string>
+    <string name="protocol_fec_min_redundancy_label">FEC 最小冗余 fec_min_redundancy</string>
+    <string name="protocol_fec_residual_target_label">FEC 残余丢包目标 fec_residual_target</string>
+    <string name="protocol_harq_label">混合重传 harq</string>
+    <string name="protocol_no_tail_repair_label">禁用尾包修复 no_tail_repair</string>
+    <string name="protocol_autotune_label">混淆前缀寻优 autotune（如 30m，仅混淆模式生效）</string>
+    <string name="protocol_udp_over_stream_label">UDP 经流传输 (udp_over_stream)</string>
+    <string name="protocol_udp_over_stream_hint">适用于服务端无法转发 UDP 的场景（需 v313+ 服务端）；开启后游戏或通话直连可能受限。</string>
+    <string name="protocol_max_rate_label">最大速率限制 max_rate（如 200Mbps）</string>
+    <string name="protocol_conn_window_label">连接窗口 conn_window</string>
+    <string name="protocol_mtu_label">协议 MTU（如 1280）</string>
+    <string name="protocol_fallback_timeout_label">回退超时 fallback_timeout（如 3s）</string>
+    <string name="protocol_http3_downgrade_label">HTTP/3 降级 http3_downgrade</string>
+    <string name="protocol_rests_label">静默休眠 rests</string>
+    <string name="tristate_default">默认</string>
+    <string name="tristate_on">开启</string>
+    <string name="tristate_off">关闭</string>
+
+    <string name="bulk_import_title">批量导入节点</string>
+    <string name="bulk_import_desc">粘贴一条或多条 tsubasa:// 链接，或 Base64 编码的订阅内容。</string>
+    <string name="bulk_import_scan_qr">改为扫描二维码</string>
+    <string name="bulk_import_confirm">导入</string>
+
+    <string name="uri_import_title">确认导入外部节点链接</string>
+    <string name="uri_import_detail">名称：%1$s\n服务器：%2$s\n传输：%3$s%4$s\n\n确认将该节点导入本地配置吗？</string>
+    <string name="uri_import_look_line">\n伪装：%1$s</string>
+    <string name="uri_import_parse_error">无法解析该 tsubasa:// 链接：%1$s</string>
+    <string name="uri_import_invalid_format">格式无效</string>
+    <string name="uri_import_confirm">确认导入</string>
 
     <string name="mesh_invite_temp_share">临时分享</string>
     <string name="mesh_invite_device">设备邀请</string>
@@ -316,6 +382,7 @@
     <string name="telemetry_score_cd_collapse">收起链路评分卡</string>
     <string name="telemetry_score_cd_expand">展开链路评分卡</string>
     <string name="telemetry_score_updated">更新时间：%1$s</string>
+    <string name="telemetry_look_cut_sites_title">已规避拦截站点（%1$d）</string>
 
     <string name="logs_search_hint">按模块或关键字搜索日志</string>
     <string name="logs_level_all">全部</string>

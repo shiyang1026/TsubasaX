@@ -867,6 +867,8 @@ private fun ManualNodeCard(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                val lookSummary = formatNodeLookSummary(look = node.look, sni = node.sni)
+                val subtitle = formatManualNodeSubtitle(node = node, lookSummary = lookSummary)
                 Text(
                     text = node.name,
                     style = MaterialTheme.typography.titleSmall,
@@ -875,10 +877,10 @@ private fun ManualNodeCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${node.server} · ${(node.transport ?: "udp").uppercase(Locale.ROOT)}",
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

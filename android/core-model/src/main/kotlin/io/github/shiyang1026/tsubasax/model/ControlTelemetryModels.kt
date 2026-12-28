@@ -55,16 +55,18 @@ data class StatusSnapshot(
     @SerialName("traffic_history")
     val trafficHistory: TrafficHistorySnapshot? = null,
 ) {
-    fun decodeTsubasaTelemetry(): Result<TelemetryResponse?> {
-        val raw = plugins["tsubasa"] ?: return Result.success(null)
-        return try {
+    private val cachedTelemetryResult: Result<TelemetryResponse?> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val raw = plugins["tsubasa"] ?: return@lazy Result.success(null)
+        try {
             Result.success(TsubasaJson.codec.decodeFromJsonElement<TelemetryResponse>(raw))
         } catch (ex: SerializationException) {
             Result.failure(ex)
         }
     }
 
-    fun tsubasaTelemetry(): TelemetryResponse? = decodeTsubasaTelemetry().getOrNull()
+    fun decodeTsubasaTelemetry(): Result<TelemetryResponse?> = cachedTelemetryResult
+
+    fun tsubasaTelemetry(): TelemetryResponse? = cachedTelemetryResult.getOrNull()
 }
 
 @Serializable
@@ -363,6 +365,8 @@ data class OutboundTelemetry(
     val scorecard: String = "",
     @SerialName("scorecard_updated_at")
     val scorecardUpdatedAt: String = "",
+    @SerialName("look_cut_sites")
+    val lookCutSites: List<String> = emptyList(),
     @SerialName("paths")
     val paths: List<PathTelemetry> = emptyList(),
     @SerialName("hops")
