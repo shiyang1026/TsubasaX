@@ -1,4 +1,6 @@
-# AFK-in-RL/yamabiko 及 tsubasa (v1.312.25) 与 TsubasaX 全维度对比及进度跟踪报告
+# AFK-in-RL/yamabiko 及 tsubasa 与 TsubasaX 全维度对比及进度跟踪报告
+
+> 当前已对齐上游基线：`AFK-in-RL/tsubasa v313.33`（Go 模块 `v1.313.33`，commit `58b7241f1b`）与 `AFK-in-RL/yamabiko v313.33`（commit `b1fcffbec8`）；第 1–5 节保留初始 `v1.312.25` 对标基线记录，第 6 节记录 `v313.05` 与 Mesh/加固交付，第 7–8 节记录 `v313.33` 全栈对齐与 iOS 50 MiB Jetsam 内存治理结果。
 
 ## 0. 进度跟踪总表（GitHub Issues 同步）
 
@@ -267,3 +269,86 @@
 | **`apple/`** | 消除 `Dictionary(uniqueKeysWithValues:)` 重复 ID 崩溃隐患；macOS `MacConnectionsStore` 单次缓存分组与 $O(1)$ 子连接查表；UTF-8 零分配脱敏、`getifaddrs` 缓存与字符串切片替代 `NSURL`；macOS/iOS 三语本地化全场景接入与远端服务端 `/v1/{users,flows}` 回退 | 消除主线程每秒 $(2+E) \cdot O(N \log N)$ 重算，三语实时生效 |
 | **`desktop/`** | `connections_group.rs` 接收 `&[&ActiveConnection]` 并全面改用 `HashMap` + 借用 `Cow` 键；`ui/connections.rs` 仅在按应用模式聚合、以 `HashMap` $O(1)$ 渲染展开子行且消除每行 `ActiveConnection` 深拷贝；`tsubasax-logging` 零分配 `Cow` 脱敏与 `&'static str` 字段收集；`profile_gen.rs` 对齐 `lan_no_key_cidrs` fail-fast；远端查看支持 `/v1/{users,flows}` 服务端回退与版本/默认出口展示；核心页面接入中/英/日三语 | 连接页消除 $O(N^2)$ 线性查找与每帧深拷贝；脱敏热路径无命中零分配 |
 | **`android/`** | `MeshCredentialRedactor` 改用零分配 `indexOf(..., ignoreCase = true)`；`ConnectionsTab` 展开子连接打平至 `LazyColumn` 独立 `items(...)` 并消除排序/搜索中的 `lowercase()` 分配；核心页面高频中文迁入三语 `strings.xml`；远端查看兼容 `/v1/{users,flows}` 服务端回退 | 消除千级连接展开卡顿与 $O(N \log N)$ 字符串分配，三语核心界面全面生效 |
+
+---
+
+## 7. `tsubasa v313.33`（`v1.313.33`）与 `yamabiko v313.33` 全栈对齐交付记录
+
+### 7.1 上游基线升级与自动继承能力
+
+- **模块与镜像基线**：`core/go.mod` 将 `github.com/AFK-in-RL/tsubasa` 从 `3d48354744da` 升级至 `v1.313.33`（上游 commit `58b7241f1b`，对应 `AFK-in-RL/yamabiko v313.33` commit `b1fcffbec8`），同步升级传递依赖 `github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.3`、`golang.org/x/crypto v0.62.0`、`golang.org/x/net v0.65.0`、`golang.org/x/sys v0.51.0`（Go 版本保持 `1.27.5`）；`deploy/docker/Dockerfile` 同步更新 `ARG TSUBASA_VERSION=v1.313.33`，`deploy/scripts/build-server-artifacts.sh` 从 `core/go.mod` 自动读取版本并维持 `server/go.mod` 零 `AFK-in-RL/tsubasa` 依赖隔离。
+- **自动继承的底层能力**：
+  1. **上下行互不干扰 BBR 流控**：`tsubasa` `internal/cc/rate.go` 分离回程排队延迟（`back = max(rs.rtt - rs.out, 0)`、`cwnd = out + unheard`），将独立 ACK 报告纳入 pacing，接收端数据量低于 `3200 B` 时不早于 `250 ms` 发送报告，客户端与服务端各自生效。
+  2. **流层 CPU 优化（PR #60 / #61）**：`internal/stream/conn.go` 单次遍历完成窗口更新与 `finished` 收集（64 并发下载降低约 `9%` CPU）；`forgotten` 改为 `goneOrder` FIFO 队列淘汰（保留最近 `1024` 条，超限且超 `1` 分钟按队首淘汰，`40 stream/s` 场景 CPU 降至约 `1/5`）。
+  3. **协议前向兼容与换站能力**：`link/link.go` 遇到未知帧 `frame.ErrType` 时跳过该帧并继续处理尾随控制与 `EventAnswer`；引入能力位 `CapElsewhere = 1 << 22` 与握手字段 `fieldSpare = 6`，支撑 SNI 截断场景下的多站点与备用端口切换。
+  4. **服务端陌生包 `8 MB` 内存上限与 TUN 读错退出**：上游 `tsubasa-tun` 将 16 站点独立 `ProbeRelay` 合并为全局单个（上限 `1024` 流、读缓冲由 `65535 B` 降至 `2048 B`），陌生包内存上限由约 `1.1 GB` 降至约 `8 MB`；单客户端模式 TUN 读错误自动退出。
+
+### 7.2 全栈对齐交付明细
+
+| 模块范围 | 核心对齐改动 | 关键源码位置 | 验证状态与边界 |
+| :--- | :--- | :--- | :--- |
+| **Go Core (`core/`)** | 1）`ParseURI` / `ValidateNode` / `resolveOptions` 解除 `look=quic` 与 `look=tls` 的强制非空 `sni` 校验（保留 `obfs` 互斥、`tls_pin` 互斥与 `transport` 兼容性检查）；`sni` 为空时由上游按 `HMAC-SHA256(PSK, "site " + server + " " + name)` 在内置 16 个 HTTP/3 站点中排序轮换，检测到 SNI 截断或连续 3 次无应答时自动换站/换备用端口并拉黑原站点 24 小时；`FormatURIJSON` 在 `sni` 为空时省略 `sni` 参数；`transport=auto` + `look=quic` + 空 `sni` 展开兼容（`::tsubasa` 省略 `sni` 保留 `look`/`hello`，`::anytls` 域名沿用域名、IP 回落 `node.tsubasax.local` 或 `tls_pin`）。<br>2）新增跨会话持久化 `relay.Sites` 缓存：包级 `sharedRelaySites` 经 `filemanager.BasePath(ctx, "tsubasa-sites.json")` 原子读写（`0700`/`0600`、temp+Sync+Rename），过滤超 24 小时 `Cut` 与端口 0，端口表上限 256 个服务端，目录不可写时降级内存缓存，整体仅数 KB 且无周期轮询，并注入 `buildRelayConfig()`。<br>3）遥测向后兼容扩展：`OutboundTelemetry` 新增可选字段 `LookCutSites []string`（`json:"look_cut_sites,omitempty"`），仅在启用 `look != ""` 且存在未过期 24 小时拉黑站点时按字典序输出（含 quiesced 与 `auto` 回退至 `::anytls` 态）。 | `core/go.mod`、`core/outbound/tsubasa/options.go`、`core/outbound/tsubasa/subscribe.go`、`core/outbound/tsubasa/ssot.go`、`core/outbound/tsubasa/sites.go`、`core/outbound/tsubasa/telemetry.go`、`core/profile/profile.go` | `gofmt`、`golangci-lint`（桌面全标签与低内存标签均 `0 issues`）、`!with_tsubasa` 洁净隔离构建及 `-race` 单元测试通过；独立评审提出 2 处 iOS 低内存并发/切换边界项待 `core-dev` 收口复验 |
+| **Server / Deploy 与 Control Web UI (`server/`、`deploy/`)** | 1）`-control` 安全收口与 systemd 权限：新增 `MaxControlSocketPathLen = 107` 路径校验；Unix socket HTTP 客户端请求主机统一为 `http://localhost/...`；`doctor` 新增 `control_socket` 检查（长度 `<= 107` 字节、socket 类型及非 Windows 禁止 world 读写 `mode & 0007 == 0`）；`CapabilityBoundingSet` 补充 `CAP_CHOWN`（不加入 `AmbientCapabilities`）。<br>2）`look=quic`/`tls` 免 SNI 与 `CapElsewhere` 备用端口：解除节点配置、分享链接与控制面模型强制 SNI 校验并阻止 `node.tsubasax.local` 占位符泄漏；放宽 `free_port_fallback` 允许 `transport=udp\|auto` 与 `look=quic`（单 UDP 端口且无 `hop_range`），启用时渲染 `firewall = true` 交由 `tsubasa-tun` 自建 `table inet tsubasa_<port>` 激活 `SparePorts`/`FreePorts` 通告；`doctor` 新增 `look_quic_spare_ports` 提示项与委托表状态检测，FakeTCP 提示更新至 `v313+`。<br>3）CVE-2021-3773 NAT 源端口防碰撞：在 `table inet tsubasax_node` 新增动态集合 `lent_hosts`、prerouting `-94` `lent_asked` 与 postrouting `99` `lent_lends`，按 `/proc/sys/net/ipv4/ip_local_port_range`（回落 `32768-60999`）剔除监听端口；委托 `firewall = true` 时跳过重复 `udp_flood_in` 与 `free_port_fallback`，并对隧道出向 `udp sport 10000-32767` 执行源端口改写（下界 `>= 32768`）避免与 `SparePorts` 冲突；缺失 `nft_socket` 时自动降级为 `postrouting` 静态源端口改写。<br>4）Control Web UI 与 CLI：Web 表单补齐 `transport` / `look` 选择器，启用 `look` 时自动关闭 `obfs` 且允许 `sni` 留空；CLI 帮助文案补充 `--client-to-client` 配合 `yamabiko v313.33+` 需对方开启 `let-in = true` 说明。 | `deploy/docker/Dockerfile`、`deploy/systemd/tsubasax-node.service`、`server/internal/node/config/{state,tsubasa}.go`、`server/internal/node/link/link.go`、`server/internal/node/netops/nftables.go`、`server/internal/node/app/{app,observe}.go`、`server/internal/node/system/systemd.go`、`server/internal/control/model/validate.go`、`server/internal/control/sshops/ops.go`、`server/internal/control/web/assets/{index.html,app.js}`、`server/cmd/{tsubasax-node,tsubasax-ctl}/main.go` | `gofmt`、`go vet`、`golangci-lint`（`0 issues`）、`shellcheck`、21 个测试包 `-race` 及 `linux/{amd64,arm64}` 零 `tsubasa` 依赖交叉构建通过；Linux 内核 `nft -c -f` 与双表协同待 Linux Runner 实机复验 |
+| **Apple 双端 (`apple/`)** | 1）解除 `TsubasaURIParser.validateLook` 对 `quic`/`tls` 的非空 SNI 拦截，`formatURI` 在 `sni` 为空时省略 `sni` query。<br>2）双端节点表单、列表/网格摘要与中/英/日三语对齐：启用 `look=quic`/`tls` 时 SNI 提示留空自动选站且拦截自动更换，空 SNI 摘要显示“QUIC/TLS 伪装（自动选站）”；更新 `udp_over_stream` 提示（适用于服务端无法转发 UDP 的场景，需 `v313+` 服务端，开启后游戏与通话直连可能受限）。<br>3）`TsubasaOutboundTelemetry` 与 `TsubasaLinkDetails` 兼容可选 `look_cut_sites`（未拦截时零额外堆分配），双端拓扑详情视图在非空时轻量展示已规避拦截站点；`MacTelemetryStore` 补充相等性守卫避免多余重绘。 | `apple/Sources/TsubasaXShared/Parser/TsubasaURIParser.swift`、`apple/Sources/TsubasaXShared/Localization/AppStrings.swift`、`apple/Apps/iOS/Resources/Localizable.xcstrings`、`apple/Sources/TsubasaXShared/Models/TsubasaOutboundTelemetry.swift`、`apple/Sources/TsubasaXShared/Presentation/TsubasaLinkDetails.swift`、`apple/Sources/TsubasaXDesignSystem/Components/TsubasaLinkTelemetryDetailsView.swift`、`apple/Apps/iOS/Views/{NodeImportSheets,NodeManagementSheets,ProtocolOptionsDisclosureSection,NodeListRows,HomeSupportingViews}.swift`、`apple/Apps/macOS/Views/{PolicyEditorSheets,MacProtocolOptionsSection,PoliciesSubscriptionsSection,PolicyNodeGrid,MacTsubasaTelemetryDetailsView,MacOverviewCharts}.swift`、`apple/Apps/macOS/State/MacTelemetryStore.swift` | `swiftformat --lint`、`swiftlint --strict`、`swift build`、macOS App 全量 Swift 6 `swiftc -typecheck`、独立运行期断言及三语校验通过；`swift test`（`XCTest`）与 `xcodebuild` 归档待完整 Xcode 的 macOS Runner 复验 |
+| **Windows (`desktop/`)** | 1）移除 `TsubasaUriError::LookRequiresSni` 与表单 SNI 必填拦截，`format_tsubasa_uri` 自动省略空 `sni`，`profile_gen.rs` 与 Go Core 展开一致。<br>2）`i18n.rs` 新增 9 项中/英/日三语 `TextKey`，`presentation.rs` 抽取跨平台摘要与拦截站点格式化逻辑，节点编辑器、节点列表/策略组磁贴副标题、深度链接导入框与全局协议参数对齐自动选站及 `udp_over_stream` 提示。<br>3）`OutboundTelemetry` 兼容 `look_cut_sites`（字段缺失与 `null` 均反序列化为零容量 `Vec::new()`），概览拓扑胶囊区与详情抽屉在非空时轻量渲染。 | `desktop/crates/tsubasax-windows-ui/src/{tsubasa_uri,i18n,presentation,control_api}.rs`、`desktop/crates/tsubasax-windows-ui/src/ui/{nodes,mod,settings,dashboard}.rs`、`desktop/crates/tsubasax-windows-ui/tests/{client_core_tests,core_ssot_integration}.rs` | `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 10/10 真实 Go Core SSOT 联调测试）通过；`#[cfg(target_os = "windows")]` UI 模块编译待 Windows Runner 复验 |
+| **Android (`android/`)** | 1）全链路确认前端不对 `look=quic`/`tls` 强制校验 SNI，`TsubasaParsedNode.toAppNodeInput()` 将空白 `sni`/`pin`/`look` 规整为 `null` 并透传 Go Core SSOT。<br>2）新增 `NodeSummaryFormatter.kt` 对齐节点列表与 URI 导入确认框伪装摘要；编辑器与高级协议字段全部接入三语资源（`values/`、`values-en/`、`values-ja/` 各新增 67 项，总计 535 键全对齐），同步 SNI 自动选站与 `udp_over_stream` 提示。<br>3）`ControlTelemetryModels.kt` 兼容 `look_cut_sites` 并以 `by lazy(PUBLICATION)` 缓存解码结果，`TsubasaTelemetryCard.kt` 在非空时以稳定原始参数轻量渲染已规避站点。 | `android/core-model/src/main/kotlin/io/github/shiyang1026/tsubasax/model/{ProfileSsotModels,ControlTelemetryModels}.kt`、`android/app/src/main/kotlin/io/github/shiyang1026/tsubasax/ui/nodes/{NodeEditorSheets,NodeSummaryFormatter,NodesScreen}.kt`、`android/app/src/main/kotlin/io/github/shiyang1026/tsubasax/ui/home/TsubasaTelemetryCard.kt`、`android/app/src/main/kotlin/io/github/shiyang1026/tsubasax/ui/navigation/AppNavigation.kt`、`android/app/src/main/res/values{,-en,-ja}/strings.xml` | `./gradlew spotlessCheck detekt :core-model:test testDebugUnitTest assembleDebug` 通过（113 passed / 0 failed）；携带新版 `libtsubasax.aar` 的真机集成待 `core-mobile-android` 产物复验 |
+
+### 7.3 明确不适用的上游项及原因
+
+| 上游项（`yamabiko v313.33` / `tsubasa v313.33`） | 不适用或无需移植的原因 |
+| :--- | :--- |
+| **`yamabiko` 离线只读配置（`-fields` / `ReadOnly`）** | TsubasaX 四端本地独立持久化配置文件，停止隧道后原本即可完整读写编辑。 |
+| **`yamabiko` 配置热生效（`effect.go` / `Status.settings` / `relay.Client.Take`）** | TsubasaX 节点切换通过 Clash API 预检热切完成，全局配置变更由 `sing-box` 原子重启生效，架构生命周期边界清晰。 |
+| **`yamabiko` `let-in` 开关（`onlyAnswers`）** | TsubasaX 代理出站仅提供单向出站（`DialContext`/`ListenPacket` 无服务端反向建连监听，`packetOriginator` 独立 gVisor 栈不向宿主机转发）；Mesh 入站访问已由 `expose_local_ports`（默认 `false`、移动端强制 `false`）与证书权限双重隔离。 |
+| **`yamabiko` 控制套接字（`yamabiko.sock` / Program Files ACL）** | TsubasaX 桌面端采用 `tsubasax-helper` 专属 IPC/ACL（Windows Named Pipe ACL、macOS `audit_token_t`）以及随机 Bearer Secret 鉴权的本地 Clash API。 |
+| **`yamabiko` DNS 修复（`streams.udp` DNS 走流层、`10.9.0.1` 隧道 DNS、`internal/names`）** | TsubasaX DNS 解析与分流统一由 `sing-box` DNS 引擎接管，不引入 `yamabiko/internal/names`。 |
+| **TunnelVision（`CVE-2024-3661`，`netcfg/around*.go`）与 `CVE-2019-14899`（`netcfg/shelter*.go`）** | 上游修复作用于直接管理宿主机路由表的 `tsubasa/netcfg`；TsubasaX 客户端 TUN 由 `sing-tun`（`auto_route` + `strict_route`）及移动操作系统原生 VPN API 接管，未调用 `tsubasa/netcfg`。 |
+| **`yamabiko` `mobile/vpn` 图标与 TrollStore 打包** | TsubasaX 已具备独立完整的原生 iOS 工程、隐私清单与 GitHub Actions `ad-hoc` / TestFlight 发布流水线。 |
+
+### 7.4 附注：上游 `yamabiko v313.33` iOS ARM64 AES `-overlay` 发现与独立评估项
+
+- **上游发现**：`yamabiko v313.33` 在 `mobile/bind.sh` 中通过 Go 编译参数 `-overlay` 覆写标准库 `internal/cpu/cpu_arm64_other.go`，强制置位 `ARM64.HasAES = true`、`HasPMULL = true`、`HasSHA1 = true`、`HasSHA2 = true`；实测核查 Go `1.27.5` 标准库源码确认 `internal/cpu/cpu_arm64_other.go` 在 `ios` 目标下仍为空函数，启用硬件指令标志可使 iOS 端 AES 加密吞吐提升约 40 倍。
+- **当前工具链限制**：核查 TsubasaX 移动构建工具 `github.com/sagernet/gomobile v0.1.13`（`cmd/gomobile/build.go`、`bind.go`）确认其未支持 `-overlay` 参数，且其内部 `goCommandEnv` 会将全局 `GOFLAGS` 透传给 `go mod tidy`（全局注入 `GOFLAGS=-overlay=...` 会导致 `go mod tidy` 失败）。
+- **处理结论**：本轮对齐未在 `core/cmd/build-libtsubasax/main.go` 盲加 `-overlay`，该优化项留待后续独立立项评估（可选方向包括升级/补丁 `gomobile`、分步构建绕过 `go mod tidy` 透传或追踪上游 Go 标准库 iOS ARM64 特性探测修复）。
+
+---
+
+## 8. iOS `PacketTunnelExtension` 50 MiB Jetsam 爆内存专项根因排查与治理记录
+
+### 8.1 排查基线与内存预算拆解
+
+- **治理前基线**：`apple/Sources/TsubasaXShared/Constants/TsubasaXConstants.swift` 设定硬限 `50 MiB`、`safety_margin = 5 MiB`（`45 MiB` 熔断）、warning/critical `35 MiB / 39 MiB`；`core/libtsubasax/setup.go` 默认 `GOMEMLIMIT = 26 MiB`、`GOGC = 65`、`GOMAXPROCS = 1`；`core/cmd/build-libtsubasax/main.go` 移动端构建标签包含未注册的 `with_wireguard`。
+- **实机预算约束**：iOS NE 原生 Swift/Mach/系统框架基础占用约 `12–16 MiB`，Go 运行时、完整远端 `.srs` 规则集、`bbolt` `cache.db` mmap 与 `sing-box` `trafficcontrol` 1000 条已关闭连接历史合计约 `8–14 MiB`，留给数据面（`tsubasa` + `Mesh` + 探活）的有效安全余量仅约 `15–22 MiB`。
+- **治理前 `with_low_memory` `pprof` 基线热点**：最小化 `libtsubasax` 空载 `inuse_space = 2.05 MiB`；单 `tsubasa` 高并发流回收（`TestLazyOriginatorAndHighConcurrencyStreamReclaim`）`inuse_space = 5.17 MiB`（`alloc_space = 15.05 MiB`）；最小化 Mesh 用例（`TestMeshExitOutboundEndToEndAndTelemetry`）`inuse_space = 3.59 MiB`（`alloc_space = 15.60 MiB`）。
+
+### 8.2 根因分级与治理结果
+
+全部 `core/` 侧内存收缩均受 `with_low_memory` / `C.IsIos` 门控，桌面端非低内存路径吞吐与行为保持不变。
+
+| 级别与编号 | 根因摘要 | 落地修复与参数对齐 | 源码位置 |
+| :--- | :--- | :--- | :--- |
+| **P0-1** | 多策略组（`自动选择`、`故障转移`、各 `transport=auto` 合成 `Fallback` 组及自定义组）在 `PostStart()` 与 `InterfaceUpdated` 跨组无全局并发上限引发探活风暴（单会话 `3–6 MiB`，启动/切网叠加 `+20–35 MiB`）；合成 `Fallback` 组默认选中 `::tsubasa` 绕过空闲回收；5 秒探活超时后 `15 s` 后台握手完成形成滞留游离会话。 | 1）引入进程级低内存全局探活信号量 `lowMemGlobalProbeSem`（上限 `1`）；低内存 `PostStart()` 跳过内部合成 `::tsubasa/::anytls` Fallback 组及未在激活 Selector 链路上的策略组（改为惰性按需）；`InterfaceUpdated` 跳过合成/未引用组并执行 `3 s` 节流合并；`shouldKeepIdle` 在探活后强制回收非激活组空闲会话。<br>2）`acquireSession` 跟踪等待方计数，后台握手晚于调用方超时完成且无等待/在途连接时立即拆毁（`orphaned_after_timeout`）。（注：独立审查提出 2 处 P1 边界项——按握手轮次隔离等待计数与低内存 MBB 排空检查活跃引用——正由 `core-dev` 收口复验。） | `core/internal/group/{probe,urltest,fallback,loadbalance}.go`、`core/outbound/tsubasa/outbound.go` |
+| **P0-2** | 低内存 `ConnWindow = 4 MiB` 导致单连接上游接收预算达 `16.5 MiB`；允许 `paths <= 4`、`also <= 3`、`hop >= 5m` 一旦触发 `multiWire.fan()`，入站 UDP 包全部占用 `64 KiB` 切片进入 `256` 容量通道形成最高 `16 MiB` 放大；`uploadPacer` 标称预算 `8 MiB` 与 `GOMEMLIMIT = 26 MiB` / `GOGC = 65` 偏高。 | 1）收紧低内存参数：`lowMemDefaultConnWindow = 2 MiB`（上限 `3 MiB`）、`lowMemDefaultStreamWindow = 1 MiB`（上限 `1.5 MiB`）、`lowMemMaxPaths = 1`、`lowMemMaxAlso = 0`、`hop` 收敛为 `0s` 且 `effectiveRelayHop()` 向底层传 `-1` 同步禁用上游 `lookHop`，彻底阻断 `multiWire.fan()` 16 MiB 缓冲放大并输出 `option_clamped` 告警。<br>2）`uploadPacerNominalBudgetBytes` 降至 `4 MiB`，水位偏移下调至 `GOMEMLIMIT + 2/5/8 MiB`（`24/27/30 MiB`）。<br>3）`defaultLowMemReserveBytes` 提高至 `28 MiB`（50 MiB 硬限下 `GOMEMLIMIT = 22 MiB`，`computeSoftMemoryLimit` 下界 `40%`）、`defaultLowMemGCPercent = 30`。 | `core/outbound/tsubasa/options.go`、`core/outbound/tsubasa/pacer.go`、`core/libtsubasax/setup.go` |
+| **P0-3** | iOS Mesh 运行时沿用主代理 `4 MiB / 2 MiB` 大窗口，单对端接收上限 `16 MiB`；`MeshExitOutbound` 未接入 `uploadPacer`、`16 KiB` `copyMTU` 与 `IdleConnectionKeeper`；默认开启 BitTorrent DHT 与 `Measure: true`；`OnMemoryPressure` 未关闭远端 HTTP 连接池与空闲 Mesh 出口。 | 1）`MeshEndpoint` 低内存独立窗口：`ConnWindow = 1 MiB`、`StreamWindow = 512 KiB`、`StreamSendBuffer = 32 KiB`、`Paths = 1`、`Measure = false`、`Hop = -1`；`OnMemoryPressure` 同步调用 `e.remote.closeAll()` 并回收已注册空闲 `MeshExitOutbound`。<br>2）`MeshExitOutbound` 实现 `adapter.IdleConnectionKeeper`，低内存接入 `uploadPacer` 与 `16 KiB` `copyMTU`。<br>3）Core SSOT 与 Apple 端统一 iOS 默认 `enable_dht = false`（显式配置 `true` 保留生效，桌面与 Android 保持 `true`），iOS `MachinesView` 补充开启 DHT 的三语内存与耗电提示。 | `core/outbound/tsubasa/{mesh_endpoint,mesh_exit}.go`、`core/profile/ssot.go`、`apple/Sources/TsubasaXShared/{Constants/TsubasaXConstants.swift,Models/MeshModels.swift,Models/AppModels.swift,Storage/AtomicFileStore.swift}`、`apple/Apps/iOS/App/{AppState,AppState+Maintenance}.swift`、`apple/Apps/iOS/Views/MachinesView.swift` |
+| **P1-1** | `ssot.go` `DefaultOOMSafetyMarginMB = 5` 与 `profile.go` `8 MB` 不一致且触发偏晚；`ReadMemoryStats()` 底层调用 `runtime.ReadMemStats` 引发 STW 停顿；低内存 MBB 切换期间双 `tsubasa` 会话长时间并存。 | 1）Core（`DefaultOOMSafetyMarginMB = 8`）与 Apple（`extensionMemorySafetyMarginMiB = 8`）统一安全边际 `8 MiB`（`42 MiB` 熔断）；Apple `extensionMemoryWarningBytes` 下调至 `32 MiB`、`extensionMemoryCriticalBytes` 下调至 `36 MiB`。<br>2）`ReadMemoryStats()` 改用无 STW 的 `runtime/metrics`。<br>3）低内存 MBB 切换提交后将旧 `interruptGroup` 原子换出并启动 `5 s` 短时排空定时器。 | `core/profile/ssot.go`、`core/libtsubasax/setup.go`、`core/internal/group/selector.go`、`apple/Sources/TsubasaXShared/Constants/TsubasaXConstants.swift` |
+| **P1-2** | `Instance.Start()` 在低内存模式无条件预编译常驻 `dnsDryRunRules`，且 `dnsDecisionRing.Observe` 在每条 DNS 热路径同步遍历全量路由规则拼接字符串。 | 低内存跳过启动期 `initDNSDryRunRules()`（改为首次调用 `TryRule()` 懒初始化，并在内存压力回调中释放可重建）；`dnsDecisionRing.Observe` 在低内存跳过热路径 `evaluateRouteRules`，仅在 `Snapshot()` 时按需补齐路由元数据。 | `core/engine/{engine,rule_control}.go` |
+| **P1-3** | `.srs` 规则集解压峰值（`6–12 MiB`）与启动探活重叠；`bbolt` `cache.db`（`store_fakeip`）长期使用后 mmap 膨胀；移动端构建标签携带未注册的 `with_wireguard`。 | 1）低内存模式在 `.srs` 规则集加载完成、首个探活启动前执行 `ReclaimOSMemory(0)`；`mobileBuildTags` 移除 `with_wireguard`（桌面 `desktopBuildTags` 保持不变）。<br>2）Apple 新增 `ExtensionCacheMaintenance`，在隧道启动前检查 `cache.db`（含 `-wal`/`-shm`/`.lock`）超过 `maxExtensionCacheDBBytes = 8 MiB` 时自动重置重建并记录 `cache_db_reset_oversized` 告警；`tunnel_started` 与 `memory_pressure_reclaim` 日志补充采样 `cache_db` 与 `rulesets/` 目录体积。 | `core/engine/engine.go`、`core/internal/group/probe.go`、`core/cmd/build-libtsubasax/main.go`、`apple/Sources/TsubasaXShared/Storage/ExtensionCacheMaintenance.swift`、`apple/Apps/PacketTunnelExtension/PacketTunnelProvider.swift` |
+| **P2-1** | `ensureAllActiveNodesHaveDerivedPSK()` 仅检查 `derivedPSK.isEmpty`，节点已有 `derivedPSK` 但新增 `viaPassword` 且 `derivedViaPSK.isEmpty` 时漏派生。 | 新增 `NodePSKDerivationPlanner` 下沉至 `TsubasaXShared` 并接入 `ensureAllActiveNodesHaveDerivedPSK()`（同时覆盖启动隧道与离线延迟测速），按密码去重仅补派缺失的 `viaPassword`，避免重复运行 64 MiB Argon2id。 | `apple/Sources/TsubasaXShared/Profile/NodePSKDerivationPlanner.swift`、`apple/Apps/iOS/App/AppState+Operations.swift` |
+
+- **已核查排除项与后续可选项**：
+  - 已排除：Argon2id `64 MiB` 派生仅在主 App 串行执行（Extension 在 `with_low_memory` 严格拒绝明文密码）；内层 `packetOriginator` gVisor 栈为惰性初始化；`amx_arm64.go` 构建标签为 `darwin && !ios && !purego` 未编入 iOS；默认日志级别为 `warn`；`sharedRelaySites` 仅占数 KB。
+  - 后续可选项（P2-2）：前台 1 秒轮询 IPC `.status` 经 `collectPluginTelemetry` 构造 `httptest.NewRecorder()` 进行双次 JSON 编解码，后续可在低内存模式直调插件遥测接口进一步降低短命堆分配频率。
+
+### 8.3 低内存 `pprof` 与吞吐实测数据
+
+以下数据在 Apple M5 Pro 本机基于 `with_low_memory`（不含 `with_wireguard`）执行 `pprof` 与基准测试取得，对比第 8.1 节治理前基线：
+
+| 测试项 | 指标 | 治理前基线 | 治理后实测 | 变化与结论 |
+| :--- | :--- | :--- | :--- | :--- |
+| `TestLazyOriginatorAndHighConcurrencyStreamReclaim` | `inuse_space` / `alloc_space` | `5.17 MiB` / `15.05 MiB` | `3.00 MiB`（`3077.11 kB`） / `10.57 MiB`（`10827.84 kB`） | 常驻堆下降 `42%`，累计分配下降 `30%` |
+| `TestMeshExitOutboundEndToEndAndTelemetry` | `inuse_space` / 单对端窗口预算 | `3.59 MiB` / `16 MiB` | `3.50 MiB`（`3586.23 kB`） / `7 MiB` | 常驻堆降低，单对端缓冲上限压减 `56%`，并关闭低内存 `Measure` 与默认 DHT |
+| `BenchmarkTsubasaStreamsThroughputLowMem`（`lowmem_32MiB_gc30_p2`） | 吞吐 / 堆峰值 / GC CPU | — | `494.9 Mbps` / `peak_heap_inuse = 6.41 MiB`、`peak_heap_live = 7.20 MiB` / `gc_cpu_pct = 1.56%` | 低内存水位下维持近 `500 Mbps` 吞吐与低 GC 占比 |
+| `BenchmarkTsubasaStreamsThroughputLowMem`（`lowmem_40MiB_gc50_p2`） | 吞吐 / 堆峰值 | — | `502.1 Mbps` / `peak_heap_live = 7.88 MiB` | 高水位配置表现平稳 |
+| `BenchmarkTsubasaStreamsThroughputLowMem`（`default_unbounded`） | 桌面非低内存吞吐 | — | `1425 Mbps` | 桌面端非低内存路径零退化 |
+
+- **真机终验目标**：待完整 Xcode 的 macOS Runner 通过 `build-ios.yml` `ad-hoc` 模式产出 Release 签名 `.ipa` 后，在 USB 真机复测“多节点 `transport=auto` 冷启动 + Wi-Fi/5G 切换 + 满速上下行 + 开启 Mesh”四场景，核验 `phys_footprint` 稳态 `< 32 MiB`、峰值 `< 40 MiB` 且不触发 Jetsam 强杀。

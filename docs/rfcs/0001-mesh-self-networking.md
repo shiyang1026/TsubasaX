@@ -6,7 +6,7 @@
 | **状态** | Implemented（RFC #31；M2.1–M2.4 本地实现与独立评审完成，待审核提交与 CI / 真机终验） |
 | **关联 Issues** | 总 RFC：#31；M2.1：#32；M2.2：#33；M2.3：#34；M2.4：#35 |
 | **范围** | `core/`、`server/`、`apple/`、`desktop/`、`android/` |
-| **依赖基线** | `AFK-in-RL/tsubasa v313.05`（`14fe23b6c9`）、`sagernet/sing-box v1.14.10` |
+| **依赖基线** | `AFK-in-RL/tsubasa v313.33`（Go 模块 `v1.313.33`，初始设计基于 `v313.05` `14fe23b6c9`）、`sagernet/sing-box v1.14.10` |
 | **合规边界** | `AFK-in-RL/tsubasa` 采用 `PolyForm-Noncommercial-1.0.0`，所有 Mesh 运行时须隔离于可插拔构建边界内 |
 
 ---
@@ -137,13 +137,13 @@ type OutboundPlugin struct {
 - **配置模型（中立 JSON，由 `core/profile/ssot.go` 编排）**：
   - `state_dir`：Mesh 状态根目录（内部含主网络目录 `primary/` 与访客临时分享目录 `shares/<id>/`）。
   - `transport`：节点间传输偏好（默认 `"udp"`；桌面端可选 `"auto"` 启用 FakeTCP 自动优选）。
-  - `enable_dht`：是否启用 BitTorrent DHT 惰性兜底寻址（`relay.Finder`）；全端默认 `true`（对齐上游 `yamabiko` `mesh.find = true`），并提供显式关闭开关（`false`）。源码 `relay/find.go` 保证当网络中存在可达的固定公网节点时 DHT 保持静默零发包。
+  - `enable_dht`：是否启用 BitTorrent DHT 惰性兜底寻址（`relay.Finder`）；桌面端与 Android 未显式指定时默认 `true`（对齐上游 `yamabiko` `mesh.find = true`），iOS 在 `v313.33` 周期 50 MiB Jetsam 治理后调整为未显式指定时默认 `false`（用户显式设为 `true` 时保留开启，见 `core/profile/ssot.go`、`core/outbound/tsubasa/mesh_endpoint.go` 与 `apple/Sources/TsubasaXShared/Constants/TsubasaXConstants.swift`）。
   - `expose_local_ports`：是否允许远端节点入站访问本机监听端口（桌面端默认 `false` 显式开启；移动端强制 `false`）。
-  - `paths`、`conn_window`、`stream_send_buffer`：复用现有低内存钳位策略（iOS 强制沿用 `lowMemDefaultConnWindow` / `lowMemDefaultStreamSendBuffer`）。
+  - `paths`、`conn_window`、`stream_send_buffer`：低内存模式下 `MeshEndpoint` 采用独立收缩窗口（`ConnWindow = 1 MiB`、`StreamWindow = 512 KiB`、`StreamSendBuffer = 32 KiB`、`Paths = 1`、`Measure = false`、`Hop = -1`），`MeshExitOutbound` 接入 `uploadPacer`、`16 KiB` `copyMTU` 与 `adapter.IdleConnectionKeeper`。
 - **运行时生命周期**：
   - 启动时打开主网（若已初始化）与全部已接受的访客分享目录，对每个有效网络执行 `relay.NewMesh(...).RunAlone(ctx)`，跨网络通过 `x.Taken` 避免内网地址冲突。
   - 若 `state_dir` 下尚未创建或加入任何网络，Endpoint 仍保持就绪态（零后台 UDP 监听与 goroutine），待用户通过 `/tsubasax/mesh/create` 或 `/tsubasax/mesh/join` 触发后即时热启动，无需重启整个 `sing-box` 实例。
-  - 实现 `InterfaceUpdateListener`：网卡切换时通知 Mesh 运行时刷新门户地址探测，复用底层 `v313.05` 网络切换恢复能力。
+  - 实现 `InterfaceUpdateListener`：网卡切换时通知 Mesh 运行时刷新门户地址探测，复用底层 `v313+` 网络切换恢复能力。
 - **出站拨号（零双栈）**：
   - `DialContext(ctx, network, destination)`：
     1. 若 `destination` 为 `.internal` 域名，从本地拓扑表解析对应 `(meshInstance, nodeID)` 并确定 `what = ":<port>"`。
@@ -220,9 +220,10 @@ type OutboundPlugin struct {
 1. **凭据与日志脱敏**：
    - `pkg/logging` 及四端诊断包导出器新增脱敏规则：自动遮蔽 `tsubasa-owner:`、`tsubasa-join:` 字符串；诊断包严格排除 `mesh/` 状态目录，避免泄露节点私钥与拓扑成员信息。
 2. **iOS 50 MiB Jetsam 预算分配与保护**：
-   - Consumer 模式不启动 `netstack.Engine`；DHT 采用全端默认开启（`enable_dht = true`）并提供手动关闭开关，利用 `relay/find.go` 惰性静默机制确保在存在可达公网节点时不分配 DHT 路由表内存。
-   - 复用 `OnMemoryPressure` 钩子：收到 `MemoryPressureWarning` / `Critical` 时清理非活跃临时分享缓存与触发 GC 回收。
-   - 验收门禁：需在真机/模拟器下对已加入 5–10 节点 Mesh 的 PacketTunnel 执行压力测试，验证稳态 RSS < 30 MiB、峰值 < 40 MiB。
+   - Consumer 模式不启动 `netstack.Engine`；iOS 平台默认关闭 `enable_dht`（`false`，桌面与 Android 保持 `true`，显式开启仍保留生效），避免无公网节点时激活 DHT 路由表造成内存与耗电上升。
+   - 低内存模式下 `MeshEndpoint` 采用独立收缩窗口（`ConnWindow = 1 MiB`、`StreamWindow = 512 KiB`、`StreamSendBuffer = 32 KiB`、`Paths = 1`、`Measure = false`、`Hop = -1`），`MeshExitOutbound` 接入 `uploadPacer`、`16 KiB` `copyMTU` 与 `adapter.IdleConnectionKeeper`。
+   - 复用 `OnMemoryPressure` 钩子：收到 `MemoryPressureWarning` / `Critical` 时清理过期 guest shares、调用 `e.remote.closeAll()` 释放远端 HTTP 连接池、回收已注册空闲 `MeshExitOutbound` 并触发 GC 回收；配合 Core 与 Apple 统一 `safety_margin = 8 MiB`、warning/critical `32/36 MiB`、`GOMEMLIMIT = 22 MiB` / `GOGC = 30`。
+   - 验收门禁：需在真机下对已加入 Mesh 的 PacketTunnel 执行压力测试，验证 `phys_footprint` 稳态 `< 32 MiB`、峰值 `< 40 MiB`。
 
 ### 5.7 四端 UI/UX 信息架构与设计规范（M2.3 / M2.4 验收红线）
 
@@ -263,7 +264,7 @@ type OutboundPlugin struct {
 | :--- | :--- | :--- |
 | **内网网段冲突（`10.0.0.0/8`）** | 上游 `mesh/inside.go` 将节点映射到 `10.x.x.x`（避开 `10.9.x.x`），企业内网或公司 VPN 若同样使用 `10.0.0.0/8` 可能产生个别单 IP 重叠 | 依赖 `PreferredAddress` 按已加入节点的精确 `/32` 地址（而非整段 `/8`）接管路由，仅覆盖实际存在的少量节点 IP，不劫持企业网其余 `10.0.0.0/8` 流量。 |
 | **FakeIP 与 `.internal` 冲突** | 若用户自定义 DNS 规则将所有域名强制送入 FakeIP，`.internal` 会拿到 `198.18.x.x` 而无法命中节点映射 | `core/profile/ssot.go` 强制将 `.internal -> mesh-dns` 置于 `dns.rules` 首位（高于用户规则与 `fakeip`），并在 `CheckConfig` 中校验规则顺序。 |
-| **iOS Extension 内存超限** | 节点数增多、并发流过多或无公网节点时激活 DHT 导致 PacketTunnel 触及 50 MiB Jetsam | iOS 强制 Consumer 模式（零 `netstack`）+ 沿用 `lowMem` 流控窗口上限 + 提供 DHT 手动关闭开关；上线前执行真机 Instruments / RSS 压测。 |
+| **iOS Extension 内存超限** | 节点数增多、并发流过多或无公网节点时激活 DHT 导致 PacketTunnel 触及 50 MiB Jetsam | iOS 强制 Consumer 模式（零 `netstack`）+ 独立低内存 Mesh 窗口与 `uploadPacer` / `IdleConnectionKeeper` + iOS 默认关闭 `enable_dht`；上线前执行真机 `phys_footprint` 压测。 |
 | **systemd 沙箱写盘拒绝** | `tsubasax-node.service` 默认 `ProtectSystem=strict`，启用 `-mesh` 后无法写 `map` 文件 | 仅在启用 `MeshDir` 时生成精确作用域的 `ReadWritePaths=<MeshDir>`，并在 `tsubasax-node doctor` 中增加目录可写与 `0700` 权限检查。 |
 | **无外网出口的纯 Mesh 场景** | 用户仅希望通过 Mesh 访问家中 NAS 而不配置公网代理节点 | 允许 Profile 在未配置传统代理节点但启用了 Mesh 时正常启动 `sing-box`（路由默认直连，仅 `.internal` 与 Mesh 地址走 `tsubasa-mesh`）。 |
 
@@ -276,7 +277,7 @@ type OutboundPlugin struct {
 | 阶段 | 交付范围 | 核心验收门禁 |
 | :--- | :--- | :--- |
 | **M2.1：Core 插件底座与 Mesh 运行时（#32）** | `core/internal/registry` 中立钩子扩展；`core/outbound/tsubasa` 实现 `tsubasa-mesh` Endpoint（含桌面端 `FlowOutbound` Provider 双向回注）、`tsubasa-mesh` DNS Transport、`tsubasa-mesh-exit` Outbound、`/tsubasax/mesh/*` 控制 API；`core/profile/ssot.go` 编译集成；日志脱敏规则 | `!with_tsubasa` 隔离构建通过；端到端 Go 集成测试覆盖 `create -> invite -> join -> .internal 解析与 TCP/UDP 互访 -> Desktop Provider 入站回注 -> Mesh Exit 出站 -> share/revoke`；`with_low_memory` 内存基准测试通过 |
-| **M2.2：服务端 Mesh 编排（#33）** | `server/` 新增 `MeshDir` / `MeshOut` 配置、`server.toml` 渲染、`systemd` 精确写路径授权、`tsubasax-node mesh` 子命令与 `doctor` 检查 | `server/` 全量 `-race` 单测、Linux 交叉构建及 `tsubasa-tun v313.05` 实机联调通过 |
+| **M2.2：服务端 Mesh 编排（#33）** | `server/` 新增 `MeshDir` / `MeshOut` 配置、`server.toml` 渲染、`systemd` 精确写路径授权、`tsubasax-node mesh` 子命令与 `doctor` 检查 | `server/` 全量 `-race` 单测、Linux 交叉构建及 `tsubasa-tun`（初验 `v313.05`，现已同步 `v313.33`）联调通过 |
 | **M2.3：桌面端 UI（#34，macOS & Windows）** | macOS SwiftUI 与 Windows `gpui-kit` 新增 `Machines` 页面（建网、邀请/加入、节点延迟与中继拓扑、服务清单、24h 临时分享二维码与吊销、一键添加 Mesh 出口至策略组、桌面端 Provider 端口暴露开关） | 双端 `fmt`/`lint`/单元测试通过，联调真实 `tsubasax-core` |
 | **M2.4：移动端 UI（#35，Android & iOS）** | Android Jetpack Compose 与 iOS SwiftUI 新增 `Machines` 页面（扫码加入、节点与分享列表、Mesh 出口切换，强制 Consumer 模式） | Android Gradle 全量检查通过；iOS 真机 PacketTunnel 稳态 RSS < 30 MiB / 峰值 < 40 MiB 验收通过 |
 
@@ -286,5 +287,5 @@ type OutboundPlugin struct {
 
 1. **桌面端本机端口对外暴露（Desktop Provider 模式）**：**已确认（一期做到底）**。M2.1–M2.4 同步实现基于 `sing-box` `adapter.FlowOutbound` 的桌面端 Provider 模式，移动端保持 Consumer 模式以严守 50 MiB Jetsam 边界。
 2. **纯 Mesh 无代理节点启动模式**：**已确认（允许）**。客户端在未配置传统公网代理节点但已启用 Mesh 时可直接启动，只接管 `.internal` 与 Mesh 子网流量，其余流量直连，首页需明确标识“仅组网（直连上网）”。
-3. **DHT 寻址默认策略**：**已确认（方案 B：全端默认开启，提供手动关闭开关）**。对齐上游 `yamabiko`（`mesh.find = true`），Core 层 `enable_dht` 采用 `*bool`（未显式指定时默认 `true`，可显式设为 `false` 关闭），利用 `relay/find.go` 惰性静默机制兼顾无 VPS 直连开箱体验与常规场景零发包。
+3. **DHT 寻址默认策略**：**已修订（分平台默认值，支持显式开关）**。初始设计为全端默认开启；在 `v313.33` 周期 iOS 50 MiB Jetsam 专项治理中，修订为桌面与 Android 未显式指定时默认 `true`、iOS 未显式指定时默认 `false`（用户显式开启仍保留生效，iOS 设置页补充内存与耗电提示）。
 4. **GitHub Issues 管理与推进**：**已确认**。暂不提交第一阶段工作区改动，已创建总 RFC #31 与 M2.1–M2.4 子 Issue（#32–#35）并启动 M2.1 实现。
