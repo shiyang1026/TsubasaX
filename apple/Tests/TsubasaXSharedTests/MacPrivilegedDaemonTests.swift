@@ -101,7 +101,7 @@ struct MacPrivilegedDaemonTests {
         )
         #expect(installScript.contains("set -euo pipefail"))
         #expect(installScript
-            .contains("mktemp '/Library/PrivilegedHelperTools/.io.github.shiyang1026.tsubasax.helper.XXXXXX'"))
+            .contains("mktemp '/Library/PrivilegedHelperTools/.\(MacPrivilegedDaemonConstants.label).helper.XXXXXX'"))
         #expect(installScript.contains("chown root:wheel"))
         #expect(installScript.contains("chmod 0755"))
         #expect(installScript.contains("chmod 0644"))
