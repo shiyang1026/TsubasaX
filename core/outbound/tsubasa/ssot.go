@@ -90,9 +90,6 @@ func ValidateNode(node Node) (Node, error) {
 			"quic": {TransportUDP, TransportAuto, TransportFakeTCPAuto},
 			"tls":  {TransportFakeTCP},
 		}[look]
-		if sni == "" {
-			return Node{}, fmt.Errorf("look=%s requires sni", look)
-		}
 		if !slices.Contains(allowed, transport) {
 			return Node{}, fmt.Errorf("look=%s is incompatible with transport %q", look, transport)
 		}

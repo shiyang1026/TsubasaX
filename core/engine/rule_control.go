@@ -243,6 +243,7 @@ func (i *Instance) TryRule(ctx context.Context, req RuleTryRequest) (RuleTryResu
 		return RuleTryResult{}, err
 	}
 	if res.Domain != "" {
+		//nolint:contextcheck // DNS dry-run rules are bound to instance lifecycle runCtx, not a single TryRule request
 		i.evaluateDNSDryRun(&res, req.Process)
 	}
 	return res, nil
@@ -426,14 +427,35 @@ func (i *Instance) initDNSDryRunRules() {
 
 func (i *Instance) snapshotDNSDryRunRules() []adapter.DNSRule {
 	i.dnsTryMu.Lock()
-	defer i.dnsTryMu.Unlock()
-	return slices.Clone(i.dnsTryRules)
+	ready := i.dnsTryReady
+	closed := i.dnsTryClosed
+	rules := slices.Clone(i.dnsTryRules)
+	i.dnsTryMu.Unlock()
+	if !ready && !closed {
+		i.initDNSDryRunRules()
+		i.dnsTryMu.Lock()
+		rules = slices.Clone(i.dnsTryRules)
+		i.dnsTryMu.Unlock()
+	}
+	return rules
+}
+
+func (i *Instance) releaseDNSDryRunRules() {
+	i.dnsTryMu.Lock()
+	rules := i.dnsTryRules
+	i.dnsTryRules = nil
+	i.dnsTryReady = false
+	i.dnsTryMu.Unlock()
+	for _, dr := range rules {
+		_ = dr.Close()
+	}
 }
 
 func (i *Instance) closeDNSDryRunRules() {
 	i.dnsTryMu.Lock()
 	rules := i.dnsTryRules
 	i.dnsTryRules = nil
+	i.dnsTryReady = false
 	i.dnsTryClosed = true
 	i.dnsTryMu.Unlock()
 	for _, dr := range rules {
@@ -483,11 +505,17 @@ func normalizeRuleDomain(raw string) string {
 	return strings.ToLower(trimmed)
 }
 
+type dnsDecisionEntry struct {
+	rec            DNSDecisionRecord
+	firstRealIP    string
+	routeEvaluated bool
+}
+
 type dnsDecisionRing struct {
 	mu       sync.Mutex
 	capacity int
 	lowMem   bool
-	items    []DNSDecisionRecord
+	items    []dnsDecisionEntry
 	head     int
 	count    int
 	nextID   uint64
@@ -505,7 +533,7 @@ func newDNSDecisionRing(lowMem bool) *dnsDecisionRing {
 	return &dnsDecisionRing{
 		capacity: capSize,
 		lowMem:   lowMem,
-		items:    make([]DNSDecisionRecord, capSize),
+		items:    make([]dnsDecisionEntry, capSize),
 	}
 }
 
@@ -590,30 +618,40 @@ func (r *dnsDecisionRing) Observe(ev registry.DNSExchangeEvent) {
 		Error:      errText,
 	}
 
-	r.refMu.RLock()
-	if r.box != nil {
-		mode := ""
-		if r.mode != nil {
-			mode = r.mode.Mode()
-		}
-		if evaluated, err := evaluateRouteRules(r.box, mode, RuleTryRequest{
-			Domain:  domain,
-			IP:      firstRealIP,
-			Port:    443,
-			Network: N.NetworkTCP,
-		}); err == nil {
-			rec.MatchedRule = evaluated.Rule
-			rec.Action = evaluated.Action
-			rec.Outbound = evaluated.Outbound
-			rec.ResolvedOutbound = evaluated.ResolvedOutbound
-		}
+	entry := dnsDecisionEntry{
+		rec:         rec,
+		firstRealIP: firstRealIP,
 	}
-	r.refMu.RUnlock()
+
+	// Defer per-query route evaluation off the DNS hot path in low-memory mode; Snapshot()
+	// computes routing metadata lazily only when diagnostics are explicitly inspected.
+	if !r.lowMem {
+		r.refMu.RLock()
+		if r.box != nil {
+			mode := ""
+			if r.mode != nil {
+				mode = r.mode.Mode()
+			}
+			if evaluated, err := evaluateRouteRules(r.box, mode, RuleTryRequest{
+				Domain:  domain,
+				IP:      firstRealIP,
+				Port:    443,
+				Network: N.NetworkTCP,
+			}); err == nil {
+				entry.rec.MatchedRule = evaluated.Rule
+				entry.rec.Action = evaluated.Action
+				entry.rec.Outbound = evaluated.Outbound
+				entry.rec.ResolvedOutbound = evaluated.ResolvedOutbound
+				entry.routeEvaluated = true
+			}
+		}
+		r.refMu.RUnlock()
+	}
 
 	r.mu.Lock()
 	r.nextID++
-	rec.ID = r.nextID
-	r.items[r.head] = rec
+	entry.rec.ID = r.nextID
+	r.items[r.head] = entry
 	r.head = (r.head + 1) % r.capacity
 	if r.count < r.capacity {
 		r.count++
@@ -625,21 +663,46 @@ func (r *dnsDecisionRing) Snapshot(limit int, query string) DNSDecisionsSnapshot
 	filter := strings.ToLower(strings.TrimSpace(query))
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	if limit <= 0 || limit > r.capacity {
 		limit = r.capacity
 	}
-	out := make([]DNSDecisionRecord, 0, min(r.count, limit))
-	for i := 0; i < r.count && len(out) < limit; i++ {
+	entries := make([]dnsDecisionEntry, 0, min(r.count, limit))
+	for i := 0; i < r.count && len(entries) < limit; i++ {
 		idx := (r.head - 1 - i + r.capacity) % r.capacity
-		item := r.items[idx]
-		if filter != "" && !strings.Contains(item.Domain, filter) {
+		entry := r.items[idx]
+		if filter != "" && !strings.Contains(entry.rec.Domain, filter) {
 			continue
 		}
-		item.Answers = slices.Clone(item.Answers)
-		out = append(out, item)
+		entry.rec.Answers = slices.Clone(entry.rec.Answers)
+		entries = append(entries, entry)
 	}
+	r.mu.Unlock()
+
+	r.refMu.RLock()
+	b := r.box
+	mode := ""
+	if r.mode != nil {
+		mode = r.mode.Mode()
+	}
+	out := make([]DNSDecisionRecord, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.routeEvaluated && b != nil {
+			if evaluated, err := evaluateRouteRules(b, mode, RuleTryRequest{
+				Domain:  entry.rec.Domain,
+				IP:      entry.firstRealIP,
+				Port:    443,
+				Network: N.NetworkTCP,
+			}); err == nil {
+				entry.rec.MatchedRule = evaluated.Rule
+				entry.rec.Action = evaluated.Action
+				entry.rec.Outbound = evaluated.Outbound
+				entry.rec.ResolvedOutbound = evaluated.ResolvedOutbound
+			}
+		}
+		out = append(out, entry.rec)
+	}
+	r.refMu.RUnlock()
+
 	return DNSDecisionsSnapshot{
 		Capacity:  r.capacity,
 		Count:     len(out),

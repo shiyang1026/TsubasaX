@@ -92,6 +92,13 @@ type activeSession struct {
 	archived   bool
 }
 
+type pendingStart struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	err     error
+}
+
 type Outbound struct {
 	outbound.Adapter
 	ctx        context.Context
@@ -104,9 +111,7 @@ type Outbound struct {
 	lifecycleCtx     context.Context
 	lifecycleStop    context.CancelFunc
 	session          *activeSession
-	startingCh       chan struct{}
-	startingCancel   context.CancelFunc
-	startErr         error
+	starting         *pendingStart
 	closed           bool
 	idleLoopStop     context.CancelFunc
 	bgWG             sync.WaitGroup
@@ -159,6 +164,7 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLog
 		})
 	}
 	configureSharedRelayHellos(ctx, ob.slogLogger)
+	configureSharedRelaySites(ctx, ob.slogLogger)
 	for _, w := range warnings {
 		ob.logWarn("clamped tsubasa option",
 			logging.KeyEvent, "option_clamped",
@@ -220,9 +226,8 @@ func (o *Outbound) Close() error {
 		o.idleLoopStop()
 		o.idleLoopStop = nil
 	}
-	if o.startingCancel != nil {
-		o.startingCancel()
-		o.startingCancel = nil
+	if o.starting != nil {
+		o.starting.cancel()
 	}
 	if o.lifecycleStop != nil {
 		o.lifecycleStop()
@@ -289,7 +294,10 @@ func (o *Outbound) Prewarm(ctx context.Context) error {
 	if err != nil {
 		if ctx.Err() != nil && o.activeConns.Load() == 0 && o.inFlightDials.Load() == 0 {
 			o.mu.Lock()
-			cancelStart := o.startingCancel
+			var cancelStart context.CancelFunc
+			if o.starting != nil && o.starting.waiters == 0 {
+				cancelStart = o.starting.cancel
+			}
 			o.mu.Unlock()
 			if cancelStart != nil {
 				cancelStart()
@@ -346,8 +354,10 @@ func (o *Outbound) resetSessionOnInterfaceChange() {
 		o.mu.Unlock()
 		return
 	}
-	cancelStart := o.startingCancel
-	o.startingCancel = nil
+	var cancelStart context.CancelFunc
+	if o.starting != nil {
+		cancelStart = o.starting.cancel
+	}
 	sess := o.session
 	o.setSessionLocked(nil)
 	o.mu.Unlock()
@@ -432,7 +442,7 @@ func (o *Outbound) startIdleWatcher() {
 
 func (o *Outbound) quiesceIfIdle(forceNow bool) {
 	o.mu.Lock()
-	if o.closed || o.session == nil || o.startingCh != nil {
+	if o.closed || o.session == nil || o.starting != nil {
 		o.mu.Unlock()
 		return
 	}
@@ -594,14 +604,16 @@ func (o *Outbound) acquireSession(ctx context.Context) (*activeSession, func(), 
 				})
 			}, nil
 		}
-		if o.startingCh != nil {
-			waitCh := o.startingCh
+		if o.starting != nil {
+			p := o.starting
+			p.waiters++
 			o.mu.Unlock()
 			select {
-			case <-waitCh:
+			case <-p.done:
 				o.mu.Lock()
+				p.waiters--
 				sess := o.session
-				err := o.startErr
+				err := p.err
 				if sess != nil && !o.closed {
 					o.inFlightDials.Add(1)
 					o.touchActivity()
@@ -619,6 +631,9 @@ func (o *Outbound) acquireSession(ctx context.Context) (*activeSession, func(), 
 				}
 				continue
 			case <-ctx.Done():
+				o.mu.Lock()
+				p.waiters--
+				o.mu.Unlock()
 				return nil, nil, ctx.Err()
 			}
 		}
@@ -628,52 +643,64 @@ func (o *Outbound) acquireSession(ctx context.Context) (*activeSession, func(), 
 		if parentCtx == nil {
 			parentCtx = context.WithoutCancel(ctx)
 		}
-		waitCh := make(chan struct{})
 		connectCtx, connectCancel := context.WithCancel(parentCtx)
-		o.startingCh = waitCh
-		o.startingCancel = connectCancel
-		o.startErr = nil
+		p := &pendingStart{
+			done:    make(chan struct{}),
+			cancel:  connectCancel,
+			waiters: 1,
+		}
+		o.starting = p
 		o.bgWG.Add(1)
 		o.mu.Unlock()
 
 		// Run session establishment independently of any single caller's ctx so a
 		// short-lived dialer cannot abort a shared handshake or TCP/TLS fallback,
 		// while interface switches can still interrupt a stalled dial immediately.
-		go func() {
+		go func(round *pendingStart) {
 			defer o.bgWG.Done()
 			defer connectCancel()
 			sess, err := o.connectSession(parentCtx, connectCtx)
 
 			o.mu.Lock()
-			o.startingCancel = nil
+			if o.starting == round {
+				o.starting = nil
+			}
 			if err == nil && (o.closed || connectCtx.Err() != nil) {
-				o.startingCh = nil
 				if o.closed {
-					o.startErr = net.ErrClosed
+					round.err = net.ErrClosed
 				} else {
-					o.startErr = connectCtx.Err()
+					round.err = connectCtx.Err()
 				}
-				close(waitCh)
+				close(round.done)
 				o.mu.Unlock()
 				o.teardownSession(sess, "aborted_during_start")
+				return
+			}
+			// Reclaim orphaned sessions immediately when every dialer waiting on this round
+			// already timed out and the outbound is unreferenced or in low-memory mode.
+			if err == nil && round.waiters == 0 && o.activeConns.Load() == 0 && o.inFlightDials.Load() == 0 && (o.cfg.lowMemory || !o.referenced.Load()) {
+				round.err = context.Canceled
+				close(round.done)
+				o.mu.Unlock()
+				o.teardownSession(sess, "orphaned_after_timeout")
 				return
 			}
 			if err == nil {
 				o.setSessionLocked(sess)
 				o.touchActivity()
 			} else {
-				o.startErr = err
+				round.err = err
 			}
-			o.startingCh = nil
-			close(waitCh)
+			close(round.done)
 			o.mu.Unlock()
-		}()
+		}(p)
 
 		select {
-		case <-waitCh:
+		case <-p.done:
 			o.mu.Lock()
+			p.waiters--
 			sess := o.session
-			err := o.startErr
+			err := p.err
 			if sess != nil && !o.closed {
 				o.inFlightDials.Add(1)
 				o.touchActivity()
@@ -690,6 +717,9 @@ func (o *Outbound) acquireSession(ctx context.Context) (*activeSession, func(), 
 				return nil, nil, err
 			}
 		case <-ctx.Done():
+			o.mu.Lock()
+			p.waiters--
+			o.mu.Unlock()
 			return nil, nil, ctx.Err()
 		}
 	}
@@ -1071,13 +1101,18 @@ func (o *Outbound) wrapPacketConn(pc net.PacketConn) net.PacketConn {
 	return wrapped
 }
 
+type connActivityTracker interface {
+	touchActivityOnIO(ops *atomic.Uint64)
+	onConnClosed()
+}
+
 // trackedConn stores the underlying net.Conn in an atomic pointer and clears it on Close so
 // closed handles cannot pin upstream tsubasa stream buffers or closed rstream.Conn state.
 type trackedConn struct {
 	conn          atomic.Pointer[net.Conn]
 	localAddr     net.Addr
 	remoteAddr    net.Addr
-	outbound      *Outbound
+	outbound      connActivityTracker
 	pacer         *uploadPacer
 	copyBufferMTU int
 	sessDone      <-chan struct{}
@@ -1233,7 +1268,7 @@ func (c *trackedWriteCloserConn) CloseWrite() error {
 type trackedPacketConn struct {
 	pc        atomic.Pointer[net.PacketConn]
 	localAddr net.Addr
-	outbound  *Outbound
+	outbound  connActivityTracker
 	ioOps     atomic.Uint64
 	once      sync.Once
 	closeErr  error

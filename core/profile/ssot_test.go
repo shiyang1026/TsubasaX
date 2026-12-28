@@ -108,9 +108,8 @@ func TestBuildAppProfileIOSContract(t *testing.T) {
 			IncludeAllNetworks: true,
 			ConservativeMTU:    true,
 		},
-		CacheFilePath:     "/private/caches/cache.db",
-		OOMMemoryLimitMB:  50,
-		OOMSafetyMarginMB: 5,
+		CacheFilePath:    "/private/caches/cache.db",
+		OOMMemoryLimitMB: 50,
 	}
 
 	reqBytes, err := json.Marshal(req)
@@ -142,7 +141,7 @@ func TestBuildAppProfileIOSContract(t *testing.T) {
 	require.Len(t, services, 1)
 	oom := services[0].(map[string]any)
 	assert.Equal(t, "50MB", oom["memory_limit"])
-	assert.Equal(t, "5MB", oom["safety_margin"])
+	assert.Equal(t, "8MB", oom["safety_margin"])
 
 	routeDoc := doc["route"].(map[string]any)
 	rules := routeDoc["rules"].([]any)
@@ -758,14 +757,13 @@ func TestBuildAppProfileMeshAndPureMeshMode(t *testing.T) {
 		}))
 	})
 
-	t.Run("mesh exits join policy groups, mobile forces consumer mode, and enable_dht defaults true with explicit false opt-out", func(t *testing.T) {
+	t.Run("mesh exits join policy groups, mobile forces consumer mode, and iOS defaults enable_dht false with explicit opt-in", func(t *testing.T) {
 		resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
 			Platform:    profile.AppPlatformIOS,
 			LogDisabled: true,
 			Mesh: &profile.AppMeshInput{
 				Enabled:          true,
 				StateDir:         t.TempDir(),
-				EnableDHT:        new(false),
 				ExposeLocalPorts: true,
 				Exits: []profile.AppMeshExitInput{
 					{Tag: "Tokyo-Exit", ExitNode: "tokyo", ViaNode: "hk"},
@@ -782,7 +780,22 @@ func TestBuildAppProfileMeshAndPureMeshMode(t *testing.T) {
 		assert.Equal(t, false, ep["enable_dht"])
 		assert.Equal(t, false, ep["expose_local_ports"])
 
-		// Omitting enable_dht defaults to true on mobile as well.
+		// Explicit enable_dht=true on iOS remains honored.
+		iosOptInResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:    profile.AppPlatformIOS,
+			LogDisabled: true,
+			Mesh: &profile.AppMeshInput{
+				Enabled:   true,
+				StateDir:  t.TempDir(),
+				EnableDHT: new(true),
+			},
+		})
+		require.NoError(t, err)
+		var iosOptInDoc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(iosOptInResp.ConfigJSON), &iosOptInDoc))
+		assert.Equal(t, true, iosOptInDoc["endpoints"].([]any)[0].(map[string]any)["enable_dht"])
+
+		// Omitting enable_dht defaults to true on Android.
 		defaultDHTResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
 			Platform:    profile.AppPlatformAndroid,
 			LogDisabled: true,
@@ -1022,5 +1035,53 @@ func TestBuildAppProfileMeshAndPureMeshMode(t *testing.T) {
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid CIDR")
+	})
+
+	t.Run("transport=auto with look=quic and empty sni expands cleanly", func(t *testing.T) {
+		resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:    profile.AppPlatformMacOS,
+			InboundMode: "system_proxy",
+			LogDisabled: true,
+			RulesetDir:  t.TempDir(),
+			Nodes: []profile.AppNodeInput{
+				{
+					Name:      "Auto-QUIC-NoSNI",
+					Server:    "198.51.100.40:443",
+					Password:  "secret-pw",
+					Transport: "auto",
+					Look:      "quic",
+					Hello:     "browser",
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resp.ConfigJSON), &doc))
+		outbounds, ok := doc["outbounds"].([]any)
+		require.True(t, ok)
+
+		var primary, anytlsOb map[string]any
+		for _, raw := range outbounds {
+			ob, _ := raw.(map[string]any)
+			switch ob["tag"] {
+			case "Auto-QUIC-NoSNI::tsubasa":
+				primary = ob
+			case "Auto-QUIC-NoSNI::anytls":
+				anytlsOb = ob
+			}
+		}
+		require.NotNil(t, primary)
+		require.NotNil(t, anytlsOb)
+		assert.Equal(t, "udp", primary["transport"])
+		assert.Equal(t, "quic", primary["look"])
+		assert.Equal(t, "browser", primary["hello"])
+		_, hasSNI := primary["sni"]
+		assert.False(t, hasSNI, "primary tsubasa outbound must omit sni when left empty")
+
+		tlsCfg, ok := anytlsOb["tls"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, true, tlsCfg["enabled"])
+		assert.Equal(t, "node.tsubasax.local", tlsCfg["server_name"])
 	})
 }

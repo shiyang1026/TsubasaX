@@ -31,7 +31,7 @@ const (
 	DefaultAndroidConservativeTUNMTU uint32 = 1280
 	DefaultDesktopTUNMTU             uint32 = 1500
 	DefaultOOMMemoryLimitMB          int    = 50
-	DefaultOOMSafetyMarginMB         int    = 5
+	DefaultOOMSafetyMarginMB         int    = 8
 	DefaultAndroidOOMMemoryLimitMB   int    = 256
 	DefaultAndroidOOMSafetyMarginMB  int    = 32
 
@@ -1872,7 +1872,14 @@ func buildAppMeshEndpoints(platform Platform, meshCfg *AppMeshInput) ([]map[stri
 	}
 
 	isMobile := platform == PlatformIOS || platform == PlatformAndroid
-	enableDHT := meshCfg.EnableDHT == nil || *meshCfg.EnableDHT
+	var enableDHT bool
+	if meshCfg.EnableDHT != nil {
+		enableDHT = *meshCfg.EnableDHT
+	} else {
+		// Default DHT off on iOS to stay within the 50 MiB PacketTunnel Jetsam budget;
+		// explicit EnableDHT=true remains supported.
+		enableDHT = platform != PlatformIOS
+	}
 	exposeLocal := meshCfg.ExposeLocalPorts && !isMobile
 
 	ep := map[string]any{

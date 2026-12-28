@@ -28,12 +28,12 @@ func saveAndRestoreFullRuntime(t *testing.T) {
 
 func TestComputeSoftMemoryLimitBoundaries(t *testing.T) {
 	assert.Equal(t, int64(0), computeSoftMemoryLimit(0, true))
-	assert.Equal(t, int64(26<<20), computeSoftMemoryLimit(50<<20, true))
-	assert.Equal(t, int64(24<<20), computeSoftMemoryLimit(48<<20, true))
-	assert.Equal(t, int64(40<<20), computeSoftMemoryLimit(64<<20, true))
+	assert.Equal(t, int64(22<<20), computeSoftMemoryLimit(50<<20, true))
+	assert.Equal(t, int64(20<<20), computeSoftMemoryLimit(48<<20, true))
+	assert.Equal(t, int64(36<<20), computeSoftMemoryLimit(64<<20, true))
 	assert.Equal(t, int64(40<<20), computeSoftMemoryLimit(50<<20, false))
-	assert.Equal(t, int64(10<<20), computeSoftMemoryLimit(20<<20, true))
-	assert.Equal(t, int64(12<<20), computeSoftMemoryLimit(24<<20, true))
+	assert.Equal(t, int64(8<<20), computeSoftMemoryLimit(20<<20, true))
+	assert.Equal(t, int64((24<<20)*2/5), computeSoftMemoryLimit(24<<20, true))
 
 	// Verify monotonic non-decreasing soft limits across increasing hard budgets.
 	var prev int64
@@ -79,10 +79,11 @@ func TestSetupAppliesLowMemoryDefaultsAndExplicitOverrides(t *testing.T) {
 	}))
 
 	if engine.IsLowMemory() {
-		assert.Equal(t, int64(26<<20), debug.SetMemoryLimit(-1))
+		assert.Equal(t, int64(22<<20), debug.SetMemoryLimit(-1))
 		assert.Equal(t, 1, runtime.GOMAXPROCS(0))
 		prevGC := debug.SetGCPercent(defaultLowMemGCPercent)
 		assert.Equal(t, defaultLowMemGCPercent, prevGC)
+		assert.Equal(t, 30, prevGC)
 	}
 
 	require.NoError(t, Setup(&SetupOptions{
@@ -159,6 +160,7 @@ func TestHandleMemoryPressureAndReadMemoryStats(t *testing.T) {
 	stats := ReadMemoryStats()
 	require.NotNil(t, stats)
 	assert.Positive(t, stats.HeapSys)
+	assert.Equal(t, stats.HeapInuse+stats.HeapIdle, stats.HeapSys)
 	assert.Positive(t, stats.NumGoroutine)
 	assert.Positive(t, stats.GoMaxProcs)
 	assert.GreaterOrEqual(t, ReadProcessFootprint(), int64(0))

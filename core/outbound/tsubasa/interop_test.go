@@ -912,7 +912,11 @@ func TestInteropUDPMultipathFECHARQUnderPacketLoss(t *testing.T) {
 	assert.Greater(t, snap.FECDelivered, uint64(0))
 	assert.Greater(t, snap.FECRecovered, uint64(0), "FEC must report recovered datagrams under 15% loss")
 	assert.Greater(t, snap.FECRepairRate, 0.0)
-	assert.GreaterOrEqual(t, len(snap.Paths), 2)
+	if engine.IsLowMemory() {
+		assert.Equal(t, 1, len(snap.Paths), "low-memory mode clamps paths to 1 to avoid multiWire fanout buffers")
+	} else {
+		assert.GreaterOrEqual(t, len(snap.Paths), 2)
+	}
 }
 
 func TestInteropPortRangeHopAndAutoFallbackToTCPTLS(t *testing.T) {
@@ -1360,6 +1364,70 @@ func TestInteropLookQUIC(t *testing.T) {
 		defer conn.Close()
 
 		want := []byte("look-quic-mimicry")
+		_, err = conn.Write(want)
+		require.NoError(t, err)
+		got := make([]byte, len(want))
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+		_, err = io.ReadFull(conn, got)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("look=quic over udp without sni (auto 16-site selection)", func(t *testing.T) {
+		psk, pskHex := testPSK(0x89)
+		echoAddr := startTCPEchoServer(t)
+		exitUDP := startGVisorExitBridge(t, "198.51.100.81", 9008)
+
+		srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		require.NoError(t, err)
+
+		srv := relay.NewServer(srvConn, exitUDP, relay.Config{
+			PSK:     psk,
+			MaxWire: 1452,
+			Policy:  sizing.Auto,
+			Look:    "quic",
+			Streams: true,
+			Dial: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(dialCtx, network, echoAddr)
+			},
+		})
+		runRelayServer(t, srv, srvConn)
+
+		coreCfg := fmt.Sprintf(`{
+			"log": {"disabled": true},
+			"outbounds": [{
+				"type": "tsubasa",
+				"tag": "ts-look-quic-auto",
+				"server": %q,
+				"psk": %q,
+				"transport": "udp",
+				"look": "quic",
+				"hello": "browser",
+				"calibrate": false,
+				"window": "none"
+			}],
+			"route": {"final": "ts-look-quic-auto"}
+		}`, srvConn.LocalAddr().String(), pskHex)
+
+		inst, err := engine.New(context.Background(), engine.Options{
+			ConfigJSON:           []byte(coreCfg),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		})
+		require.NoError(t, err)
+		require.NoError(t, inst.Start())
+		defer func() { assert.NoError(t, inst.Close()) }()
+
+		ob, ok := inst.Box().Outbound().Outbound("ts-look-quic-auto")
+		require.True(t, ok)
+
+		conn, err := ob.DialContext(context.Background(), "tcp", M.ParseSocksaddr("echo.test:80"))
+		require.NoError(t, err)
+		defer conn.Close()
+
+		want := []byte("look-quic-auto-site")
 		_, err = conn.Write(want)
 		require.NoError(t, err)
 		got := make([]byte, len(want))

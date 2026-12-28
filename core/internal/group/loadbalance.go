@@ -107,6 +107,7 @@ func (l *LoadBalance) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 			l.ctx,
 			l.outbound,
 			l.logger,
+			l.Tag(),
 			members,
 			l.link,
 			l.interval,
@@ -211,17 +212,7 @@ func (l *LoadBalance) InterfaceUpdated(ctx context.Context) {
 	if probe == nil {
 		return
 	}
-	if probe.pause != nil && (probe.pause.IsDevicePaused() || probe.pause.IsNetworkPaused()) {
-		return
-	}
-	go func() {
-		l.checkAccess.Lock()
-		defer l.checkAccess.Unlock()
-		if ctx.Err() != nil {
-			return
-		}
-		probe.CheckOutbounds(ctx, true)
-	}()
+	probe.scheduleInterfaceProbe(ctx, &l.checkAccess)
 }
 
 func (l *LoadBalance) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {

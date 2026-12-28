@@ -170,6 +170,14 @@ func TestTryRuleAndModeChanges(t *testing.T) {
 	assert.True(t, res.Matched)
 	assert.Equal(t, profile.GroupDefault, res.Outbound)
 
+	// ReclaimMemory releases cached DNS dry-run rules in low-memory mode and TryRule lazily rebuilds them.
+	inst.ReclaimMemory(engine.MemoryPressureWarning)
+	recAfterReclaim := doGet("/tsubasax/rules/try?domain=ads.blocked.example")
+	require.Equal(t, http.StatusOK, recAfterReclaim.Code)
+	var resAfter engine.RuleTryResult
+	require.NoError(t, json.Unmarshal(recAfterReclaim.Body.Bytes(), &resAfter))
+	assert.Equal(t, "reject", resAfter.DNSAction)
+
 	// Direct mode overrides routing
 	require.NoError(t, inst.SetOutboundMode("Direct"))
 	rec = doGet("/tsubasax/rules/try?domain=api.openai.com")

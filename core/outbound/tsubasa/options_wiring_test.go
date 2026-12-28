@@ -109,11 +109,8 @@ func TestResolveOptionsWiresV312RelayCapabilities(t *testing.T) {
 		assert.True(t, rc.rests)
 		assert.True(t, rc.http3Downgrade)
 		assert.Equal(t, int64(15_000_000), rc.maxRate)
-		assert.Equal(t, []netip.AddrPort{
-			netip.MustParseAddrPort("[2001:db8::10]:0"),
-			netip.MustParseAddrPort("198.51.100.11:15320"),
-			netip.MustParseAddrPort("198.51.100.12:0"),
-		}, rc.also)
+		assert.Empty(t, rc.also)
+		assert.Equal(t, time.Duration(-1), rc.buildRelayConfig(pskBytes, rc.relayTransport(), nil).Hop)
 
 		var sawAlsoClamp bool
 		for _, w := range warnings {
@@ -240,5 +237,40 @@ func TestResolveOptionsWiresV312RelayCapabilities(t *testing.T) {
 		require.Error(t, err)
 		_, _, err = resolveOptions(Options{Server: "198.51.100.12:15300", PSK: pskHex, Autotune: badoption.Duration(-time.Second)})
 		require.Error(t, err)
+	})
+
+	t.Run("wires sharedRelaySites and allows empty sni for look=quic and look=tls", func(t *testing.T) {
+		lowMemoryTestOverride.Store(-1)
+		defer lowMemoryTestOverride.Store(0)
+
+		rcQuic, warnings, err := resolveOptions(Options{
+			Server: "198.51.100.10:443",
+			PSK:    pskHex,
+			Look:   "quic",
+			Hello:  "browser",
+		})
+		require.NoError(t, err)
+		assert.Empty(t, warnings)
+		assert.Empty(t, rcQuic.sni)
+		assert.True(t, rcQuic.rests)
+
+		cfgQuic := rcQuic.buildRelayConfig(pskBytes, rcQuic.relayTransport(), nil)
+		assert.Equal(t, "quic", cfgQuic.Look)
+		assert.Empty(t, cfgQuic.LookName)
+		assert.True(t, cfgQuic.TwoKeys)
+		assert.Same(t, sharedRelaySites, cfgQuic.Sites)
+		assert.Same(t, sharedRelayHellos, cfgQuic.Hellos)
+
+		rcTLS, _, err := resolveOptions(Options{
+			Server:    "198.51.100.10:443",
+			PSK:       pskHex,
+			Transport: TransportFakeTCP,
+			Look:      "tls",
+		})
+		require.NoError(t, err)
+		cfgTLS := rcTLS.buildRelayConfig(pskBytes, rcTLS.relayTransport(), nil)
+		assert.Equal(t, "tls", cfgTLS.Look)
+		assert.Empty(t, cfgTLS.LookName)
+		assert.Same(t, sharedRelaySites, cfgTLS.Sites)
 	})
 }

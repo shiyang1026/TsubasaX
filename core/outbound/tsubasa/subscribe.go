@@ -160,9 +160,6 @@ func ParseURI(raw string) (Node, error) {
 			"quic": {TransportUDP, TransportAuto, TransportFakeTCPAuto},
 			"tls":  {TransportFakeTCP},
 		}[node.Look]
-		if node.SNI == "" {
-			return Node{}, fmt.Errorf("look=%s requires sni", node.Look)
-		}
 		if !slices.Contains(allowed, node.Transport) {
 			return Node{}, fmt.Errorf("look=%s is incompatible with transport %q", node.Look, node.Transport)
 		}

@@ -29,6 +29,7 @@ import (
 	"github.com/sagernet/sing/service/filemanager"
 
 	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
+	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 	"github.com/shiyang1026/TsubasaX/core/internal/registry"
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
 )
@@ -76,28 +77,29 @@ const (
 )
 
 type Instance struct {
-	mu             sync.Mutex
-	opWG           sync.WaitGroup
-	box            *box.Box
-	runCtx         context.Context
-	cancel         context.CancelFunc
-	controlAPI     *controlapi.Runtime
-	trafficHistory *trafficHistoryRing
-	trafficMgr     *trafficcontrol.Manager
-	clashMode      *clashmode.Manager
-	dnsDecisions   *dnsDecisionRing
-	routeRef       *instanceRouteRef
-	dnsRuleOpts    []option.DNSRule
-	dnsFinalServer string
-	dnsTryMu       sync.Mutex
-	dnsTryRules    []adapter.DNSRule
-	dnsTryReady    bool
-	dnsTryClosed   bool
-	extraPlugins   []OutboundPlugin
-	state          instanceState
-	startDone      chan struct{}
-	closeDone      chan struct{}
-	closeErr       error
+	mu               sync.Mutex
+	opWG             sync.WaitGroup
+	box              *box.Box
+	runCtx           context.Context
+	cancel           context.CancelFunc
+	controlAPI       *controlapi.Runtime
+	trafficHistory   *trafficHistoryRing
+	trafficMgr       *trafficcontrol.Manager
+	clashMode        *clashmode.Manager
+	dnsDecisions     *dnsDecisionRing
+	routeRef         *instanceRouteRef
+	dnsRuleOpts      []option.DNSRule
+	dnsFinalServer   string
+	dnsTryMu         sync.Mutex
+	dnsTryRules      []adapter.DNSRule
+	dnsTryReady      bool
+	dnsTryClosed     bool
+	postStartReclaim func()
+	extraPlugins     []OutboundPlugin
+	state            instanceState
+	startDone        chan struct{}
+	closeDone        chan struct{}
+	closeErr         error
 }
 
 func RegisterPlugin(plugin OutboundPlugin) error {
@@ -312,6 +314,16 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 	runCtx = service.ContextWithPtr(runCtx, historyStorage)
 	controlRuntime := controlapi.NewRuntime()
 	runCtx = controlapi.WithRuntime(runCtx, controlRuntime)
+	var postStartReclaim func()
+	if IsLowMemory() {
+		var reclaimOnce sync.Once
+		postStartReclaim = func() {
+			reclaimOnce.Do(func() {
+				ReclaimOSMemory(0)
+			})
+		}
+		runCtx = tsubasaxgroup.WithPostStartReclaim(runCtx, postStartReclaim)
+	}
 	if opts.PlatformInterface != nil {
 		runCtx = service.ContextWith[adapter.PlatformInterface](runCtx, opts.PlatformInterface)
 	}
@@ -364,19 +376,20 @@ func New(ctx context.Context, opts Options) (*Instance, error) {
 	}
 
 	inst := &Instance{
-		box:            b,
-		runCtx:         runCtx,
-		cancel:         cancel,
-		controlAPI:     controlRuntime,
-		trafficHistory: trafficHistory,
-		trafficMgr:     trafficMgr,
-		clashMode:      clashMode,
-		dnsDecisions:   dnsDecisions,
-		routeRef:       routeRef,
-		dnsRuleOpts:    dnsRuleOpts,
-		dnsFinalServer: dnsFinalServer,
-		extraPlugins:   append([]OutboundPlugin(nil), opts.ExtraOutboundPlugins...),
-		state:          stateInit,
+		box:              b,
+		runCtx:           runCtx,
+		cancel:           cancel,
+		controlAPI:       controlRuntime,
+		trafficHistory:   trafficHistory,
+		trafficMgr:       trafficMgr,
+		clashMode:        clashMode,
+		dnsDecisions:     dnsDecisions,
+		routeRef:         routeRef,
+		dnsRuleOpts:      dnsRuleOpts,
+		dnsFinalServer:   dnsFinalServer,
+		postStartReclaim: postStartReclaim,
+		extraPlugins:     append([]OutboundPlugin(nil), opts.ExtraOutboundPlugins...),
+		state:            stateInit,
 	}
 	routeRef.ptr.Store(inst)
 	return inst, nil
@@ -409,8 +422,15 @@ func (i *Instance) Start() error {
 		}
 		if i.state == stateStarting {
 			i.state = stateStarted
+			reclaim := i.postStartReclaim
 			i.mu.Unlock()
-			i.initDNSDryRunRules()
+			if IsLowMemory() {
+				if reclaim != nil {
+					reclaim()
+				}
+			} else {
+				i.initDNSDryRunRules()
+			}
 			return nil
 		}
 		// Close was requested while Start was running; Close owns box.Close once startDone closes.
@@ -523,6 +543,9 @@ func (i *Instance) ReclaimMemory(level MemoryPressureLevel) []OutboundPlugin {
 	}
 	if i.dnsDecisions != nil {
 		i.dnsDecisions.Clear()
+	}
+	if IsLowMemory() {
+		i.releaseDNSDryRunRules()
 	}
 	// Keep memory pressure reclaim non-destructive so active streams survive transient spikes;
 	// oom-killer owns the last-resort ResetNetwork near the hard Jetsam ceiling.

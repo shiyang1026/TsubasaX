@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	uploadPacerNominalBudgetBytes  = 8 << 20
+	uploadPacerNominalBudgetBytes  = 4 << 20
 	uploadPacerMinRTT              = 20 * time.Millisecond
 	uploadPacerFallbackRTT         = 120 * time.Millisecond
 	uploadPacerMaxRTT              = 2 * time.Second
@@ -25,12 +25,12 @@ const (
 	uploadPacerMidReclaimCooldown  = 5 * time.Second
 	uploadPacerHighReclaimCooldown = time.Second
 
-	// Offsets above GOMEMLIMIT (26 MiB on 50 MiB iOS NE) target total process phys_footprint:
-	// 32 MiB soft (full rate), 36 MiB mid (0.25x + async reclaim), 40 MiB high (0.04x brake,
-	// leaving 5 MiB headroom below sing-box oom-killer's 45 MiB ResetNetwork cliff).
-	uploadPacerSoftOffsetBytes uint64 = 6 << 20
-	uploadPacerMidOffsetBytes  uint64 = 10 << 20
-	uploadPacerHighOffsetBytes uint64 = 14 << 20
+	// Offsets above GOMEMLIMIT (22 MiB on 50 MiB iOS NE) target total process phys_footprint:
+	// 24 MiB soft (full rate), 27 MiB mid (0.25x + async reclaim), 30 MiB high (0.04x brake,
+	// leaving 12 MiB headroom below sing-box oom-killer's 42 MiB ResetNetwork cliff).
+	uploadPacerSoftOffsetBytes uint64 = 2 << 20
+	uploadPacerMidOffsetBytes  uint64 = 5 << 20
+	uploadPacerHighOffsetBytes uint64 = 8 << 20
 
 	uploadPacerMidScale  = 0.25
 	uploadPacerHighScale = 0.04

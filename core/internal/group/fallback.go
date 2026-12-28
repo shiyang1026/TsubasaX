@@ -97,6 +97,7 @@ func (f *Fallback) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			f.ctx,
 			f.outbound,
 			f.logger,
+			f.Tag(),
 			members,
 			f.link,
 			f.interval,
@@ -209,17 +210,7 @@ func (f *Fallback) InterfaceUpdated(ctx context.Context) {
 	if probe == nil {
 		return
 	}
-	if probe.pause != nil && (probe.pause.IsDevicePaused() || probe.pause.IsNetworkPaused()) {
-		return
-	}
-	go func() {
-		f.checkAccess.Lock()
-		defer f.checkAccess.Unlock()
-		if ctx.Err() != nil {
-			return
-		}
-		probe.CheckOutbounds(ctx, true)
-	}()
+	probe.scheduleInterfaceProbe(ctx, &f.checkAccess)
 }
 
 func (f *Fallback) dialCandidates(probe *probeScheduler, network string) []adapter.Outbound {

@@ -52,18 +52,19 @@ const (
 	TransportFakeTCP     = "faketcp"
 	TransportFakeTCPAuto = "faketcp-auto"
 
-	// Upstream v1.312.25 bounds receive store at recvCap = 2*ConnWindow + 4 MiB and adds an
-	// inbound queue c.in capped at 1*ConnWindow (total 3*ConnWindow + 4 MiB). 4 MiB ConnWindow
-	// (16 MiB total receive budget, ~178 Mbps at 180 ms RTT) and 2 MiB StreamWindow restore
-	// headroom below GOMEMLIMIT=26 MiB and the 50 MiB iOS NE Jetsam ceiling during multi-stream Speedtest.
-	lowMemDefaultStreamWindow     uint64        = 2 << 20
-	lowMemMaxStreamWindow         uint64        = 3 << 20
-	lowMemDefaultConnWindow       uint64        = 4 << 20
-	lowMemMaxConnWindow           uint64        = 5 << 20
+	// Upstream bounds receive store at recvCap = 2*ConnWindow + 4 MiB plus inbound queue
+	// c.in capped at 1*ConnWindow (total 3*ConnWindow + 4 MiB). 2 MiB ConnWindow (10 MiB total
+	// receive budget) and 1 MiB StreamWindow leave headroom below GOMEMLIMIT=22 MiB and the
+	// 50 MiB iOS NE Jetsam ceiling. Keeping lowMemMaxPaths=1 avoids triggering upstream
+	// multiWire.fan() which allocates 256*64 KiB (16 MiB) packet buffers.
+	lowMemDefaultStreamWindow     uint64        = 1 << 20
+	lowMemMaxStreamWindow         uint64        = 1536 << 10
+	lowMemDefaultConnWindow       uint64        = 2 << 20
+	lowMemMaxConnWindow           uint64        = 3 << 20
 	lowMemDefaultStreamSendBuffer int           = 64 << 10
 	lowMemMaxStreamSendBuffer     int           = 128 << 10
-	lowMemMaxPaths                int           = 4
-	lowMemMaxAlso                 int           = lowMemMaxPaths - 1
+	lowMemMaxPaths                int           = 1
+	lowMemMaxAlso                 int           = 0
 	lowMemDefaultFECMaxGen        int           = 8
 	lowMemMaxFECMaxGen            int           = 16
 	lowMemReorderDepth            int           = 64
@@ -71,7 +72,6 @@ const (
 	lowMemMaxIdleTimeout          time.Duration = 60 * time.Second
 	lowMemDefaultKeepalive        time.Duration = 25 * time.Second
 	lowMemMinKeepalive            time.Duration = 25 * time.Second
-	lowMemMinHop                  time.Duration = 5 * time.Minute
 	lowMemMinAutotune             time.Duration = 5 * time.Minute
 )
 
@@ -450,9 +450,13 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 				Field:     "also",
 				Requested: len(rc.also),
 				Applied:   lowMemMaxAlso,
-				Reason:    "bound per-address held UDP sockets in low-memory mode",
+				Reason:    "disable multi-entry fanout in low-memory mode to avoid 16 MiB multiWire buffer amplification",
 			})
-			rc.also = rc.also[:lowMemMaxAlso]
+			if lowMemMaxAlso == 0 {
+				rc.also = nil
+			} else {
+				rc.also = rc.also[:lowMemMaxAlso]
+			}
 		}
 	}
 
@@ -505,9 +509,6 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 	switch rc.look {
 	case "":
 	case "quic":
-		if rc.sni == "" {
-			return rc, nil, errors.New("look=quic requires sni")
-		}
 		if rc.obfs {
 			return rc, nil, errors.New("look=quic cannot be combined with obfs")
 		}
@@ -515,9 +516,6 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 			return rc, nil, fmt.Errorf("look=quic is incompatible with transport %q", rc.transport)
 		}
 	case "tls":
-		if rc.sni == "" {
-			return rc, nil, errors.New("look=tls requires sni")
-		}
 		if rc.obfs {
 			return rc, nil, errors.New("look=tls cannot be combined with obfs")
 		}
@@ -621,14 +619,14 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 			})
 			rc.keepalive = lowMemMinKeepalive
 		}
-		if rc.hop > 0 && rc.hop < lowMemMinHop {
+		if rc.hop > 0 {
 			warnings = append(warnings, clampWarning{
 				Field:     "hop",
 				Requested: rc.hop.String(),
-				Applied:   lowMemMinHop.String(),
-				Reason:    "avoid frequent port-hop handshakes draining mobile battery",
+				Applied:   "0s",
+				Reason:    "disable port hopping in low-memory mode to avoid multiWire fanout buffer amplification",
 			})
-			rc.hop = lowMemMinHop
+			rc.hop = 0
 		}
 	} else {
 		rc.keepalive = durationOrDefault(opts.Keepalive, defaultKeepalive)
@@ -959,6 +957,14 @@ func (rc resolvedConfig) hasVia() bool {
 	return rc.viaPassword != "" || len(rc.rawViaPSK) > 0
 }
 
+func (rc resolvedConfig) effectiveRelayHop() time.Duration {
+	if rc.lowMemory {
+		// Negative Hop disables both explicit hopping and upstream lookHop so multiWire never fans out.
+		return -1
+	}
+	return rc.hop
+}
+
 func (rc resolvedConfig) relayTransport() string {
 	switch rc.transport {
 	case TransportFakeTCP:
@@ -985,6 +991,7 @@ func (rc resolvedConfig) buildRelayConfig(psk []byte, transport string, control 
 		Autotune:         rc.autotune,
 		Look:             rc.look,
 		LookName:         "",
+		Sites:            sharedRelaySites,
 		TwoKeys:          rc.look != "" && rc.hello == "browser",
 		Hellos:           sharedRelayHellos,
 		Also:             slices.Clone(rc.also),
@@ -995,7 +1002,7 @@ func (rc resolvedConfig) buildRelayConfig(psk []byte, transport string, control 
 		ReorderHold:      rc.reorderHold,
 		Report:           rc.reportInterval,
 		Paths:            rc.paths,
-		Hop:              rc.hop,
+		Hop:              rc.effectiveRelayHop(),
 		Rests:            rc.rests,
 		MaxRate:          rc.maxRate,
 		NoTailRepair:     rc.noTailRepair,

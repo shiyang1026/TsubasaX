@@ -53,14 +53,20 @@ const (
 	MeshExitType      = "tsubasa-mesh-exit"
 	MeshControlPrefix = "/tsubasax/mesh/"
 
-	meshInternalSuffix     = ".internal"
-	meshPrimaryDirName     = "primary"
-	meshSharesDirName      = "shares"
-	defaultMeshAdapterAddr = "10.9.0.2"
-	defaultMeshAdapterMTU  = 1380
-	listenerCacheTTL       = 1500 * time.Millisecond
-	lsofCommandTimeout     = 2 * time.Second
-	maxPooledAdapterPkt    = 64 << 10
+	meshInternalSuffix                = ".internal"
+	meshPrimaryDirName                = "primary"
+	meshSharesDirName                 = "shares"
+	defaultMeshAdapterAddr            = "10.9.0.2"
+	defaultMeshAdapterMTU             = 1380
+	listenerCacheTTL                  = 1500 * time.Millisecond
+	lsofCommandTimeout                = 2 * time.Second
+	maxPooledAdapterPkt               = 64 << 10
+	lowMemMeshDefaultStreamWindow     = 512 << 10
+	lowMemMeshMaxStreamWindow         = 512 << 10
+	lowMemMeshDefaultConnWindow       = 1 << 20
+	lowMemMeshMaxConnWindow           = 1 << 20
+	lowMemMeshDefaultStreamSendBuffer = 32 << 10
+	lowMemMeshMaxStreamSendBuffer     = 32 << 10
 )
 
 var (
@@ -206,6 +212,7 @@ type MeshEndpoint struct {
 	closedFlag    atomic.Bool
 	primary       *meshInstance
 	shares        map[string]*meshInstance
+	exits         map[*MeshExitOutbound]struct{}
 	bgWG          sync.WaitGroup
 
 	providerMu     sync.Mutex
@@ -282,22 +289,22 @@ func NewMeshEndpoint(ctx context.Context, router adapter.Router, logger boxlog.C
 	sendBuf := opts.StreamSendBuffer
 	if lowMem {
 		if streamWin == 0 {
-			streamWin = lowMemDefaultStreamWindow
-		} else if streamWin > lowMemMaxStreamWindow {
-			streamWin = lowMemMaxStreamWindow
+			streamWin = lowMemMeshDefaultStreamWindow
+		} else if streamWin > lowMemMeshMaxStreamWindow {
+			streamWin = lowMemMeshMaxStreamWindow
 		}
 		if connWin == 0 {
-			connWin = lowMemDefaultConnWindow
-		} else if connWin > lowMemMaxConnWindow {
-			connWin = lowMemMaxConnWindow
+			connWin = lowMemMeshDefaultConnWindow
+		} else if connWin > lowMemMeshMaxConnWindow {
+			connWin = lowMemMeshMaxConnWindow
 		}
 		if streamWin > connWin {
 			streamWin = connWin
 		}
 		if sendBuf == 0 {
-			sendBuf = lowMemDefaultStreamSendBuffer
-		} else if sendBuf > lowMemMaxStreamSendBuffer {
-			sendBuf = lowMemMaxStreamSendBuffer
+			sendBuf = lowMemMeshDefaultStreamSendBuffer
+		} else if sendBuf > lowMemMeshMaxStreamSendBuffer {
+			sendBuf = lowMemMeshMaxStreamSendBuffer
 		}
 	}
 
@@ -310,9 +317,14 @@ func NewMeshEndpoint(ctx context.Context, router adapter.Router, logger boxlog.C
 		stateDir = abs
 	}
 
-	// Default DHT finder to enabled across all platforms (explicit false disables it);
-	// enforce Consumer mode on mobile / low-memory builds to stay under iOS 50 MiB Jetsam.
-	enableDHT := boolOrTrue(opts.EnableDHT)
+	// Default DHT finder to disabled on low-memory builds to stay under iOS 50 MiB Jetsam,
+	// while still honoring explicit user opt-in; enforce Consumer mode on mobile/low-memory builds.
+	var enableDHT bool
+	if opts.EnableDHT != nil {
+		enableDHT = *opts.EnableDHT
+	} else {
+		enableDHT = !lowMem
+	}
 	exposeLocalPorts := opts.ExposeLocalPorts && !lowMem
 
 	ep := &MeshEndpoint{
@@ -340,6 +352,7 @@ func NewMeshEndpoint(ctx context.Context, router adapter.Router, logger boxlog.C
 		connWindow:        connWin,
 		streamSendBuffer:  sendBuf,
 		shares:            make(map[string]*meshInstance),
+		exits:             make(map[*MeshExitOutbound]struct{}),
 		remote:            newMeshRemoteState(),
 	}
 	ep.routeSnap.Store(&meshRouteSnapshot{})
@@ -416,10 +429,34 @@ func (e *MeshEndpoint) InterfaceUpdated(_ context.Context) {
 	}
 }
 
+func (e *MeshEndpoint) registerExitOutbound(exitOb *MeshExitOutbound) {
+	if exitOb == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.exits == nil {
+		e.exits = make(map[*MeshExitOutbound]struct{})
+	}
+	e.exits[exitOb] = struct{}{}
+	e.mu.Unlock()
+}
+
+func (e *MeshEndpoint) unregisterExitOutbound(exitOb *MeshExitOutbound) {
+	if exitOb == nil {
+		return
+	}
+	e.mu.Lock()
+	delete(e.exits, exitOb)
+	e.mu.Unlock()
+}
+
 func (e *MeshEndpoint) OnMemoryPressure(level engine.MemoryPressureLevel) {
 	if level < engine.MemoryPressureWarning {
 		return
 	}
+	// Release idle remote-management HTTP pools and idle mesh exit sessions immediately.
+	e.remote.closeAll()
+
 	// Prune guest share instances whose invitation/grant has expired or been revoked.
 	e.mu.Lock()
 	var stale []*meshInstance
@@ -430,7 +467,15 @@ func (e *MeshEndpoint) OnMemoryPressure(level engine.MemoryPressureLevel) {
 			delete(e.shares, id)
 		}
 	}
+	exitList := make([]*MeshExitOutbound, 0, len(e.exits))
+	for exitOb := range e.exits {
+		exitList = append(exitList, exitOb)
+	}
 	e.mu.Unlock()
+
+	for _, exitOb := range exitList {
+		exitOb.CloseIdleConnections()
+	}
 
 	for _, inst := range stale {
 		inst.cancel()
@@ -502,14 +547,19 @@ func (e *MeshEndpoint) startInstance(id string, isShare bool, dir mesh.Dir) (*me
 		fecMaxGen = lowMemDefaultFECMaxGen
 	}
 	ctrl := e.socketControl()
+	var hop time.Duration
+	if e.lowMemory {
+		hop = -1
+	}
 	relayCfg := relay.Config{
 		PSK:              relay.NoClients(),
 		Win:              sizing.Window{Lo: 0, Hi: 0},
 		MaxWire:          e.mtu,
 		Policy:           sizing.Auto,
 		FEC:              relay.FECConfig{Enabled: !e.lowMemory, MaxGen: fecMaxGen},
-		Measure:          true,
+		Measure:          !e.lowMemory,
 		Paths:            e.paths,
+		Hop:              hop,
 		Transport:        e.transport,
 		Control:          ctrl,
 		Users:            relay.NewUsers(),

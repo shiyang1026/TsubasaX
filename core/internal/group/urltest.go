@@ -94,6 +94,7 @@ func (u *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			u.ctx,
 			u.outbound,
 			u.logger,
+			u.Tag(),
 			members,
 			u.link,
 			u.interval,
@@ -201,17 +202,7 @@ func (u *URLTest) InterfaceUpdated(ctx context.Context) {
 	if probe == nil {
 		return
 	}
-	if probe.pause != nil && (probe.pause.IsDevicePaused() || probe.pause.IsNetworkPaused()) {
-		return
-	}
-	go func() {
-		u.checkAccess.Lock()
-		defer u.checkAccess.Unlock()
-		if ctx.Err() != nil {
-			return
-		}
-		probe.CheckOutbounds(ctx, true)
-	}()
+	probe.scheduleInterfaceProbe(ctx, &u.checkAccess)
 }
 
 func (u *URLTest) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,10 +21,10 @@ import (
 const (
 	defaultGCPercent          = 100
 	defaultLowMemLimitBytes   = int64(oomkiller.DefaultAppleNetworkExtensionMemoryLimit)
-	defaultLowMemReserveBytes = 24 << 20
-	// GOGC=65 paired with GOMEMLIMIT=26 MiB halves minor GC frequency and GC CPU on GOMAXPROCS=1
-	// while keeping transient heap growth bounded within the 50 MiB iOS NE envelope.
-	defaultLowMemGCPercent = 65
+	defaultLowMemReserveBytes = 28 << 20
+	// GOGC=30 paired with GOMEMLIMIT=22 MiB bounds transient heap spikes within the 50 MiB
+	// iOS NE Jetsam ceiling while keeping GC CPU overhead low on GOMAXPROCS=1.
+	defaultLowMemGCPercent = 30
 	// Single Go P in low-memory NE avoids cross-core wakep() interrupt wakeups (XNU EXC_RESOURCE WAKEUPS) and stream.Conn contention.
 	defaultLowMemMaxProcs = 1
 
@@ -82,7 +83,7 @@ func computeSoftMemoryLimit(limitBytes int64, lowMem bool) int64 {
 	}
 	softLimit := (limitBytes / 5) * 4
 	if lowMem {
-		reserved := max(limitBytes-defaultLowMemReserveBytes, limitBytes/2)
+		reserved := max(limitBytes-defaultLowMemReserveBytes, (limitBytes*2)/5)
 		if reserved < softLimit {
 			softLimit = reserved
 		}
@@ -213,14 +214,36 @@ func ReadProcessFootprint() int64 {
 }
 
 func ReadMemoryStats() *MemoryStats {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	samples := [4]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	// runtime/metrics reads heap counters without the STW pause of runtime.ReadMemStats.
+	metrics.Read(samples[:])
+
+	metricUint64 := func(s metrics.Sample) uint64 {
+		if s.Value.Kind() == metrics.KindUint64 {
+			return s.Value.Uint64()
+		}
+		return 0
+	}
+
+	heapObjects := metricUint64(samples[0])
+	heapUnused := metricUint64(samples[1])
+	heapFree := metricUint64(samples[2])
+	heapReleased := metricUint64(samples[3])
+	heapInuse := heapObjects + heapUnused
+	heapIdle := heapFree + heapReleased
+	heapSys := heapInuse + heapIdle
+
 	return &MemoryStats{
-		HeapAlloc:        clampUint64ToInt64(ms.HeapAlloc),
-		HeapInuse:        clampUint64ToInt64(ms.HeapInuse),
-		HeapIdle:         clampUint64ToInt64(ms.HeapIdle),
-		HeapReleased:     clampUint64ToInt64(ms.HeapReleased),
-		HeapSys:          clampUint64ToInt64(ms.HeapSys),
+		HeapAlloc:        clampUint64ToInt64(heapObjects),
+		HeapInuse:        clampUint64ToInt64(heapInuse),
+		HeapIdle:         clampUint64ToInt64(heapIdle),
+		HeapReleased:     clampUint64ToInt64(heapReleased),
+		HeapSys:          clampUint64ToInt64(heapSys),
 		ProcessFootprint: clampUint64ToInt64(processFootprintBytes()),
 		AvailableMemory:  clampUint64ToInt64(memory.Available()),
 		NumGoroutine:     clampInt32(runtime.NumGoroutine()),

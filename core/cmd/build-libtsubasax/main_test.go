@@ -38,10 +38,12 @@ func TestResolveBuildTags(t *testing.T) {
 	mobileWithPlugin := resolveBuildTags(mobileBuildTags, true)
 	assert.True(t, slices.Contains(mobileWithPlugin, "with_low_memory"))
 	assert.True(t, slices.Contains(mobileWithPlugin, "with_tsubasa"))
+	assert.False(t, slices.Contains(mobileWithPlugin, "with_wireguard"))
 
 	mobileWithoutPlugin := resolveBuildTags(mobileBuildTags, false)
 	assert.True(t, slices.Contains(mobileWithoutPlugin, "with_low_memory"))
 	assert.False(t, slices.Contains(mobileWithoutPlugin, "with_tsubasa"))
+	assert.False(t, slices.Contains(mobileWithoutPlugin, "with_wireguard"))
 	assert.Equal(t, len(mobileBuildTags)-1, len(mobileWithoutPlugin))
 }
 

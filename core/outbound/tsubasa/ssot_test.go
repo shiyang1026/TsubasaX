@@ -151,4 +151,41 @@ func TestSSOTURISubscriptionValidateAndFormatJSON(t *testing.T) {
 		"hello": "firefox"
 	}`))
 	require.Error(t, err)
+
+	// ValidateNodeJSON and FormatURIJSON permit empty sni for look=quic and look=tls and omit sni from formatted URI.
+	autoSiteJSON, err := tsubasa.ValidateNodeJSON([]byte(`{
+		"name": "quic-auto-site",
+		"server": "198.51.100.1:443",
+		"password": "secret",
+		"transport": "udp",
+		"look": "quic",
+		"hello": "browser"
+	}`))
+	require.NoError(t, err)
+	var autoSiteNode tsubasa.Node
+	require.NoError(t, json.Unmarshal(autoSiteJSON, &autoSiteNode))
+	assert.Equal(t, "quic", autoSiteNode.Look)
+	assert.Empty(t, autoSiteNode.SNI)
+	assert.Equal(t, "browser", autoSiteNode.Hello)
+
+	fmtAutoSiteJSON, err := tsubasa.FormatURIJSON(autoSiteJSON)
+	require.NoError(t, err)
+	var fmtAutoSite tsubasa.FormatURIResponse
+	require.NoError(t, json.Unmarshal(fmtAutoSiteJSON, &fmtAutoSite))
+	assert.Contains(t, fmtAutoSite.URI, "look=quic")
+	assert.Contains(t, fmtAutoSite.URI, "hello=browser")
+	assert.NotContains(t, fmtAutoSite.URI, "sni=")
+
+	tlsAutoSiteJSON, err := tsubasa.ValidateNodeJSON([]byte(`{
+		"name": "tls-auto-site",
+		"server": "198.51.100.2:443",
+		"password": "secret",
+		"transport": "faketcp",
+		"look": "tls"
+	}`))
+	require.NoError(t, err)
+	var tlsAutoSiteNode tsubasa.Node
+	require.NoError(t, json.Unmarshal(tlsAutoSiteJSON, &tlsAutoSiteNode))
+	assert.Equal(t, "tls", tlsAutoSiteNode.Look)
+	assert.Empty(t, tlsAutoSiteNode.SNI)
 }

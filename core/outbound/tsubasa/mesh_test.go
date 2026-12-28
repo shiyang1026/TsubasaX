@@ -638,8 +638,8 @@ func TestMeshEndpointCapabilitiesAndLowMemoryGuard(t *testing.T) {
 	assert.Contains(t, caps.Endpoints, tsubasa.MeshEndpointType)
 	assert.Contains(t, caps.DNSTransports, tsubasa.MeshDNSType)
 
-	// Verify pure Mesh config on iOS defaults enable_dht=true while forcing expose_local_ports=false,
-	// and honors explicit enable_dht=false.
+	// Verify pure Mesh config on iOS defaults enable_dht=false while forcing expose_local_ports=false,
+	// and honors explicit enable_dht=true.
 	iosDefaultResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
 		Platform:    profile.AppPlatformIOS,
 		LogDisabled: true,
@@ -657,7 +657,7 @@ func TestMeshEndpointCapabilitiesAndLowMemoryGuard(t *testing.T) {
 	endpoints := doc["endpoints"].([]any)
 	require.Len(t, endpoints, 1)
 	epDoc := endpoints[0].(map[string]any)
-	assert.Equal(t, true, epDoc["enable_dht"])
+	assert.Equal(t, false, epDoc["enable_dht"])
 	assert.Equal(t, false, epDoc["expose_local_ports"])
 
 	require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
@@ -667,21 +667,21 @@ func TestMeshEndpointCapabilitiesAndLowMemoryGuard(t *testing.T) {
 		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
 	}))
 
-	iosNoDHTResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+	iosOptInDHTResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
 		Platform:    profile.AppPlatformIOS,
 		LogDisabled: true,
 		Mesh: &profile.AppMeshInput{
 			Enabled:   true,
 			StateDir:  t.TempDir(),
-			EnableDHT: new(false),
+			EnableDHT: new(true),
 		},
 	})
 	require.NoError(t, err)
-	var noDHTDoc map[string]any
-	require.NoError(t, json.Unmarshal([]byte(iosNoDHTResp.ConfigJSON), &noDHTDoc))
-	assert.Equal(t, false, noDHTDoc["endpoints"].([]any)[0].(map[string]any)["enable_dht"])
+	var optInDHTDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(iosOptInDHTResp.ConfigJSON), &optInDHTDoc))
+	assert.Equal(t, true, optInDHTDoc["endpoints"].([]any)[0].(map[string]any)["enable_dht"])
 
-	// Verify runtime endpoint honors default enable_dht=true and explicit enable_dht=false.
+	// Verify runtime endpoint defaults enable_dht=!lowMemory when omitted.
 	instDefaultDHT, err := engine.New(context.Background(), engine.Options{
 		ConfigJSON: []byte(fmt.Sprintf(`{
 			"log": {"disabled": true},
@@ -697,7 +697,7 @@ func TestMeshEndpointCapabilitiesAndLowMemoryGuard(t *testing.T) {
 	require.NoError(t, instDefaultDHT.Start())
 	defer func() { _ = instDefaultDHT.Close() }()
 	statusDefault, _ := meshStatusNodes(t, instDefaultDHT)
-	assert.Equal(t, true, statusDefault["enable_dht"])
+	assert.Equal(t, !engine.IsLowMemory(), statusDefault["enable_dht"])
 }
 
 func TestMeshConcurrentPrimaryCreateAndJoinSerializeWithoutLeak(t *testing.T) {
