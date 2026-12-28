@@ -118,21 +118,21 @@ fn tsubasa_uri_parse_format_and_validation_boundaries() {
         Err(TsubasaUriError::IncompatibleVia(_))
     ));
     assert!(matches!(
-        parse_tsubasa_uri("tsubasa://pass@host:443?look=quic"),
-        Err(TsubasaUriError::LookRequiresSni(_))
-    ));
-    assert!(matches!(
-        parse_tsubasa_uri("tsubasa://pass@host:443?look=quic&sni=a.com&obfs=tls"),
+        parse_tsubasa_uri("tsubasa://pass@host:443?look=quic&obfs=tls"),
         Err(TsubasaUriError::LookIncompatibleObfs(_))
     ));
     assert!(matches!(
         parse_tsubasa_uri(&format!(
-            "tsubasa://pass@host:443?look=quic&sni=a.com&pin={SAMPLE_PIN}"
+            "tsubasa://pass@host:443?look=quic&pin={SAMPLE_PIN}"
         )),
         Err(TsubasaUriError::LookIncompatiblePin(_))
     ));
     assert!(matches!(
-        parse_tsubasa_uri("tsubasa://pass@host:443?transport=tcp&look=tls&sni=a.com"),
+        parse_tsubasa_uri("tsubasa://pass@host:443?transport=tcp&look=quic"),
+        Err(TsubasaUriError::LookIncompatibleTransport(_, _))
+    ));
+    assert!(matches!(
+        parse_tsubasa_uri("tsubasa://pass@host:443?transport=tcp&look=tls"),
         Err(TsubasaUriError::LookIncompatibleTransport(_, _))
     ));
     assert!(
@@ -142,6 +142,49 @@ fn tsubasa_uri_parse_format_and_validation_boundaries() {
         normalize_tls_pin("not-a-sha256"),
         Err(TsubasaUriError::InvalidTlsPin)
     ));
+}
+
+#[test]
+fn tsubasa_uri_v313_33_look_without_sni_roundtrip() {
+    let Ok(quic_auto_site) = parse_tsubasa_uri("tsubasa://pass@host:443?look=quic#AutoQuic") else {
+        panic!("expected look=quic with empty SNI to parse");
+    };
+    assert_eq!(quic_auto_site.look, "quic");
+    assert_eq!(quic_auto_site.sni, "");
+    let formatted_quic_auto = format_tsubasa_uri(&quic_auto_site);
+    assert!(formatted_quic_auto.contains("look=quic"));
+    assert!(!formatted_quic_auto.contains("sni="));
+    let Ok(reparsed_quic_auto) = parse_tsubasa_uri(&formatted_quic_auto) else {
+        panic!("expected formatted look=quic without SNI to re-parse: {formatted_quic_auto}");
+    };
+    assert_eq!(reparsed_quic_auto.look, "quic");
+    assert_eq!(reparsed_quic_auto.sni, "");
+
+    let Ok(quic_browser_auto) =
+        parse_tsubasa_uri("tsubasa://pass@host:443?look=quic&hello=browser#AutoQuicBrowser")
+    else {
+        panic!("expected look=quic&hello=browser with empty SNI to parse");
+    };
+    assert_eq!(quic_browser_auto.look, "quic");
+    assert_eq!(quic_browser_auto.hello, "browser");
+    assert_eq!(quic_browser_auto.sni, "");
+    let formatted_quic_browser = format_tsubasa_uri(&quic_browser_auto);
+    assert!(formatted_quic_browser.contains("look=quic"));
+    assert!(formatted_quic_browser.contains("hello=browser"));
+    assert!(!formatted_quic_browser.contains("sni="));
+
+    let Ok(tls_auto_site) =
+        parse_tsubasa_uri("tsubasa://pass@host:443?transport=faketcp&look=tls#AutoTls")
+    else {
+        panic!("expected transport=faketcp&look=tls with empty SNI to parse");
+    };
+    assert_eq!(tls_auto_site.transport, "faketcp");
+    assert_eq!(tls_auto_site.look, "tls");
+    assert_eq!(tls_auto_site.sni, "");
+    let formatted_tls_auto = format_tsubasa_uri(&tls_auto_site);
+    assert!(formatted_tls_auto.contains("transport=faketcp"));
+    assert!(formatted_tls_auto.contains("look=tls"));
+    assert!(!formatted_tls_auto.contains("sni="));
 }
 
 #[test]
@@ -1946,6 +1989,162 @@ fn telemetry_decodes_hops_window_max_wire_and_fallback_active() {
     assert!(tele.paths[0].in_known);
     assert_eq!(tele.hops.len(), 1);
     assert_eq!(tele.hops[0].hop, 1);
+    assert_eq!(tele.look_cut_sites, Vec::<String>::new());
+
+    // Backward compatibility: null look_cut_sites and populated look_cut_sites
+    let Ok(null_cut): Result<OutboundTelemetry, _> =
+        serde_json::from_str(r#"{"tag":"JP-Null","look_cut_sites":null}"#)
+    else {
+        panic!("telemetry decode with null look_cut_sites failed");
+    };
+    assert_eq!(null_cut.look_cut_sites, Vec::<String>::new());
+    let Ok(null_encoded) = serde_json::to_string(&null_cut) else {
+        panic!("telemetry serialize failed");
+    };
+    assert!(!null_encoded.contains("look_cut_sites"));
+
+    let Ok(cut_tele): Result<OutboundTelemetry, _> = serde_json::from_str(
+        r#"{"tag":"JP-Cut","look_cut_sites":["blocked-a.example","blocked-b.example"]}"#,
+    ) else {
+        panic!("telemetry decode with look_cut_sites failed");
+    };
+    assert_eq!(
+        cut_tele.look_cut_sites,
+        vec![
+            "blocked-a.example".to_string(),
+            "blocked-b.example".to_string()
+        ]
+    );
+}
+
+#[test]
+fn profile_gen_auto_transport_with_look_quic_and_empty_sni() {
+    let mut cfg = AppConfig::default();
+
+    let mut auto_look_node = TsubasaNode::new(
+        "AutoLookNoSni".to_string(),
+        "198.51.100.42:443".to_string(),
+        "pw-auto-look".to_string(),
+    );
+    auto_look_node.transport = "auto".to_string();
+    auto_look_node.look = "quic".to_string();
+    auto_look_node.hello = "browser".to_string();
+    cfg.nodes.push(auto_look_node);
+
+    let paths = ProfileRenderPaths::default();
+    let Ok(doc) = build_core_profile_value(&cfg, &paths) else {
+        panic!("build_core_profile_value failed");
+    };
+    let Some(outbounds) = doc["outbounds"].as_array() else {
+        panic!("expected outbounds array");
+    };
+    let Some(primary) = outbounds
+        .iter()
+        .find(|o| o["tag"] == "AutoLookNoSni::tsubasa")
+    else {
+        panic!("expected ::tsubasa outbound");
+    };
+    assert_eq!(primary["look"], "quic");
+    assert_eq!(primary["hello"], "browser");
+    assert!(primary.get("sni").is_none());
+    assert!(
+        outbounds
+            .iter()
+            .any(|o| o["tag"] == "AutoLookNoSni::anytls" && o["type"] == "anytls")
+    );
+}
+
+#[test]
+fn v313_33_trilingual_i18n_and_node_look_summary_formatting() {
+    use tsubasax_windows_ui::i18n::{TextKey, t};
+    use tsubasax_windows_ui::model::Language;
+    use tsubasax_windows_ui::presentation::{
+        count_look_cut_sites, format_look_cut_sites_list, format_look_cut_sites_pill,
+        format_node_look_summary, format_node_summary_line,
+    };
+
+    let keys = [
+        TextKey::NodeEditorSniPlaceholder,
+        TextKey::NodeEditorSniLookHint,
+        TextKey::NodeSummaryLookQuicAuto,
+        TextKey::NodeSummaryLookTlsAuto,
+        TextKey::NodeSummaryLookQuic,
+        TextKey::NodeSummaryLookTls,
+        TextKey::ProtocolUdpOverStreamLabel,
+        TextKey::ProtocolUdpOverStreamHint,
+        TextKey::TelemetryLookCutSitesLabel,
+    ];
+    for lang in [Language::ZhCn, Language::En, Language::Ja] {
+        for key in keys {
+            let text = t(lang, key);
+            assert!(!text.trim().is_empty(), "empty text for {lang:?}/{key:?}");
+        }
+    }
+
+    assert_eq!(
+        format_node_look_summary("quic", "", Language::ZhCn).as_deref(),
+        Some("QUIC 伪装（自动选站）")
+    );
+    assert_eq!(
+        format_node_look_summary("quic", "", Language::En).as_deref(),
+        Some("QUIC Look (Auto Site)")
+    );
+    assert_eq!(
+        format_node_look_summary("quic", "", Language::Ja).as_deref(),
+        Some("QUIC 偽装（自動選択）")
+    );
+    assert_eq!(
+        format_node_look_summary("tls", "", Language::ZhCn).as_deref(),
+        Some("TLS 伪装（自动选站）")
+    );
+    assert_eq!(
+        format_node_look_summary("quic", "cdn.example.com", Language::ZhCn).as_deref(),
+        Some("QUIC 伪装 (cdn.example.com)")
+    );
+    assert_eq!(
+        format_node_look_summary("", "cdn.example.com", Language::ZhCn),
+        None
+    );
+
+    assert_eq!(
+        format_node_summary_line("udp", "edge.example.com:443", "quic", "", Language::ZhCn),
+        "UDP · edge.example.com:443 · QUIC 伪装（自动选站）"
+    );
+    assert_eq!(
+        format_node_summary_line("udp", "edge.example.com:443", "", "", Language::ZhCn),
+        "UDP · edge.example.com:443"
+    );
+
+    let empty_sites: Vec<String> = Vec::new();
+    assert_eq!(count_look_cut_sites(&empty_sites), 0);
+    assert_eq!(format_look_cut_sites_list(&empty_sites), None);
+
+    let blank_sites = vec!["  ".to_string(), String::new()];
+    assert_eq!(count_look_cut_sites(&blank_sites), 0);
+    assert_eq!(format_look_cut_sites_list(&blank_sites), None);
+
+    let sites = vec!["a.example".to_string(), " b.example ".to_string()];
+    assert_eq!(count_look_cut_sites(&sites), 2);
+    assert_eq!(
+        format_look_cut_sites_list(&sites).as_deref(),
+        Some("a.example, b.example")
+    );
+    assert_eq!(
+        format_look_cut_sites_pill(1, Language::En),
+        "Bypassed 1 blocked site"
+    );
+    assert_eq!(
+        format_look_cut_sites_pill(2, Language::En),
+        "Bypassed 2 blocked sites"
+    );
+    assert_eq!(
+        format_look_cut_sites_pill(2, Language::ZhCn),
+        "已规避 2 个拦截站"
+    );
+    assert_eq!(
+        format_look_cut_sites_pill(2, Language::Ja),
+        "遮断サイト 2 件回避"
+    );
 }
 
 #[test]

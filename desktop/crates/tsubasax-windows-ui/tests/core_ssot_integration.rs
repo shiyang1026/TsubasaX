@@ -556,6 +556,51 @@ async fn ssot_uri_subscription_validate_and_format_roundtrip() {
 }
 
 #[test]
+fn ssot_look_without_sni_parse_format_and_validate_roundtrip() {
+    let core_bin = build_real_tsubasax_core_binary();
+    let client = CoreSsotClient::new(core_bin.to_path_buf());
+
+    let Ok(auto_quic_node) = client.parse_uri(
+        "tsubasa://my-secret@edge.example.com:443?look=quic&hello=browser#AutoQuicNoSni",
+    ) else {
+        panic!("parse_uri with look=quic and empty SNI failed");
+    };
+    assert_eq!(auto_quic_node.look, "quic");
+    assert_eq!(auto_quic_node.hello, "browser");
+    assert_eq!(auto_quic_node.sni, "");
+    let Ok(auto_quic_formatted) = client.format_uri(&auto_quic_node) else {
+        panic!("format_uri with look=quic and empty SNI failed");
+    };
+    assert!(auto_quic_formatted.contains("look=quic"));
+    assert!(auto_quic_formatted.contains("hello=browser"));
+    assert!(!auto_quic_formatted.contains("sni="));
+    let Ok(auto_quic_validated) = client.validate_node(&auto_quic_node) else {
+        panic!("validate_node with look=quic and empty SNI failed");
+    };
+    assert_eq!(auto_quic_validated.look, "quic");
+    assert_eq!(auto_quic_validated.sni, "");
+
+    let Ok(auto_tls_node) = client.parse_uri(
+        "tsubasa://my-secret@edge.example.com:443?transport=faketcp&look=tls#AutoTlsNoSni",
+    ) else {
+        panic!("parse_uri with transport=faketcp&look=tls and empty SNI failed");
+    };
+    assert_eq!(auto_tls_node.transport, "faketcp");
+    assert_eq!(auto_tls_node.look, "tls");
+    assert_eq!(auto_tls_node.sni, "");
+    let Ok(auto_tls_formatted) = client.format_uri(&auto_tls_node) else {
+        panic!("format_uri with transport=faketcp&look=tls and empty SNI failed");
+    };
+    assert!(auto_tls_formatted.contains("look=tls"));
+    assert!(!auto_tls_formatted.contains("sni="));
+    let Ok(auto_tls_validated) = client.validate_node(&auto_tls_node) else {
+        panic!("validate_node with transport=faketcp&look=tls and empty SNI failed");
+    };
+    assert_eq!(auto_tls_validated.look, "tls");
+    assert_eq!(auto_tls_validated.sni, "");
+}
+
+#[test]
 fn ssot_missing_binary_signals_local_fallback() {
     let missing = CoreSsotClient::new(PathBuf::from(
         "nonexistent-tsubasax-core-binary-for-fallback-test.exe",

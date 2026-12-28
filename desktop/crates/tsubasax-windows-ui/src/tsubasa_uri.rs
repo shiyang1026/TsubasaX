@@ -42,8 +42,6 @@ pub enum TsubasaUriError {
     InvalidTlsPin,
     #[error("不支持的伪装模式 look={0}")]
     UnsupportedLook(String),
-    #[error("look={0} 需要配置 sni")]
-    LookRequiresSni(String),
     #[error("look={0} 与传输模式 {1} 不兼容")]
     LookIncompatibleTransport(String, String),
     #[error("look={0} 不能与 obfs 同时启用")]
@@ -264,9 +262,6 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
     match look.as_str() {
         "" => {}
         "quic" => {
-            if sni.is_empty() {
-                return Err(TsubasaUriError::LookRequiresSni(look));
-            }
             if !matches!(
                 transport.as_str(),
                 TRANSPORT_UDP | TRANSPORT_AUTO | TRANSPORT_FAKETCP_AUTO
@@ -281,9 +276,6 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, TsubasaUriError> {
             }
         }
         "tls" => {
-            if sni.is_empty() {
-                return Err(TsubasaUriError::LookRequiresSni(look));
-            }
             if transport != TRANSPORT_FAKETCP {
                 return Err(TsubasaUriError::LookIncompatibleTransport(look, transport));
             }

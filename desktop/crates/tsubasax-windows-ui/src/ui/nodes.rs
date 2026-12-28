@@ -40,8 +40,8 @@ use crate::model::{
     SubscriptionUserInfo, TsubasaNode, is_reserved_tag,
 };
 use crate::presentation::{
-    DelayRefreshTarget, is_valid_http_url, resolve_delay_refresh_target, resolve_group_members,
-    resolve_group_selection, resolve_member_chain, resolve_member_delay,
+    DelayRefreshTarget, format_node_summary_line, is_valid_http_url, resolve_delay_refresh_target,
+    resolve_group_members, resolve_group_selection, resolve_member_chain, resolve_member_delay,
 };
 use crate::qr::{
     DeepLinkPayload, decode_qr_from_file, decode_qr_from_image_bytes, generate_qr_png,
@@ -1024,6 +1024,7 @@ fn render_subscriptions_and_nodes_tab(
                 .child("暂无节点记录。"),
         );
     } else {
+        let lang = snap.config.settings.language;
         let total = snap.config.nodes.len();
         for (idx, node) in snap.config.nodes.iter().enumerate() {
             let node_id = node.id;
@@ -1032,7 +1033,13 @@ fn render_subscriptions_and_nodes_tab(
             let node_for_qr = node.clone();
             let node_for_edit = node.clone();
             let is_from_sub = node.subscription_id.is_some();
-            let meta = format!("{} · {}", node.transport.to_ascii_uppercase(), node.server);
+            let meta = format_node_summary_line(
+                &node.transport,
+                &node.server,
+                &node.look,
+                &node.sni,
+                lang,
+            );
 
             let row_id = SharedString::from(format!("all-node-row-{node_id}"));
             let check_id = SharedString::from(format!("node-toggle-{node_id}"));
@@ -2013,6 +2020,7 @@ impl TsubasaXAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.snapshot.config.settings.language;
         let is_edit = existing.is_some();
         let initial_name = existing
             .as_ref()
@@ -2094,7 +2102,7 @@ impl TsubasaXAppView {
         let hello_state = cx.new(|_| initial_hello);
         let sni_in = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("可选")
+                .placeholder(t(lang, TextKey::NodeEditorSniPlaceholder))
                 .default_value(initial_sni)
         });
         let pin_in = cx.new(|cx| {
@@ -2263,6 +2271,20 @@ impl TsubasaXAppView {
                             .text_color(pal.text_secondary)
                             .child(guidance),
                     )
+            });
+            let current_look_label = look_select
+                .read(cx)
+                .selected_value()
+                .map_or("关闭", SharedString::as_ref);
+            let current_look = LOOK_OPTIONS
+                .iter()
+                .find(|(_, label)| *label == current_look_label)
+                .map_or("", |(val, _)| *val);
+            let sni_look_hint = (!current_look.is_empty()).then(|| {
+                div()
+                    .text_size(text_size(TextRole::Caption))
+                    .text_color(pal.text_secondary)
+                    .child(t(lang, TextKey::NodeEditorSniLookHint))
             });
             let hello_val = hello_state.read(cx).clone();
             let hello_idx = usize::from(hello_val == "browser");
@@ -2596,12 +2618,23 @@ impl TsubasaXAppView {
                             )
                             .child(Input::new(&autotune_in).small()),
                     )
-                    .child(tristate_bool_row(
-                        "node-adv-uos",
-                        "UDP over Stream",
-                        &uos_tri,
-                        cx,
-                    ))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(tristate_bool_row(
+                                "node-adv-uos",
+                                t(lang, TextKey::ProtocolUdpOverStreamLabel),
+                                &uos_tri,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(text_size(TextRole::Caption))
+                                    .text_color(pal.text_secondary)
+                                    .child(t(lang, TextKey::ProtocolUdpOverStreamHint)),
+                            ),
+                    )
                     .child(tristate_bool_row(
                         "node-adv-h3",
                         "HTTP/3 主动降级",
@@ -2723,7 +2756,8 @@ impl TsubasaXAppView {
                                             v_flex()
                                                 .gap_1()
                                                 .child(Label::new("SNI").text_xs())
-                                                .child(Input::new(&sni_in).small()),
+                                                .child(Input::new(&sni_in).small())
+                                                .children(sni_look_hint),
                                         )
                                         .child(
                                             v_flex()
@@ -2974,9 +3008,6 @@ fn validate_and_build_node(
     match look.as_str() {
         "" => {}
         "quic" => {
-            if sni.is_empty() {
-                return Err("look=quic 需要配置 SNI".to_string());
-            }
             if !matches!(
                 transport,
                 TRANSPORT_UDP | TRANSPORT_AUTO | TRANSPORT_FAKETCP_AUTO
@@ -2991,9 +3022,6 @@ fn validate_and_build_node(
             }
         }
         "tls" => {
-            if sni.is_empty() {
-                return Err("look=tls 需要配置 SNI".to_string());
-            }
             if transport != TRANSPORT_FAKETCP {
                 return Err(format!("look=tls 仅兼容 faketcp 传输，不支持 {transport}"));
             }
@@ -3235,10 +3263,12 @@ fn latency_sort_key(
 
 fn member_subtitle(snap: &RuntimeSnapshot, member: &str) -> String {
     if let Some(node) = snap.config.nodes.iter().find(|n| n.name == member) {
-        return format!(
-            "{} · {}",
-            node.transport.to_ascii_uppercase(),
-            extract_host(&node.server)
+        return format_node_summary_line(
+            &node.transport,
+            extract_host(&node.server),
+            &node.look,
+            &node.sni,
+            snap.config.settings.language,
         );
     }
     if member == GROUP_AUTO {

@@ -4,8 +4,9 @@ use std::time::Duration;
 use url::Url;
 
 use crate::control_api::{GroupInfo, OutboundTelemetry, PathTelemetry};
+use crate::i18n::{TextKey, t};
 use crate::model::{
-    AppConfig, GROUP_AI, GROUP_AUTO, GROUP_DEFAULT, GROUP_DIRECT_CN, GROUP_FALLBACK,
+    AppConfig, GROUP_AI, GROUP_AUTO, GROUP_DEFAULT, GROUP_DIRECT_CN, GROUP_FALLBACK, Language,
     OUTBOUND_DIRECT, TsubasaNode,
 };
 
@@ -676,6 +677,80 @@ pub fn format_elapsed_short(elapsed: Duration) -> String {
         format!("{hours}:{:02}:{:02}", (total % 3600) / 60, total % 60)
     } else {
         format!("{:02}:{:02}", total / 60, total % 60)
+    }
+}
+
+#[must_use]
+pub fn format_node_look_summary(look: &str, sni: &str, lang: Language) -> Option<String> {
+    let look_trimmed = look.trim();
+    if look_trimmed.is_empty() {
+        return None;
+    }
+    let sni_trimmed = sni.trim();
+    if look_trimmed.eq_ignore_ascii_case("quic") {
+        return Some(if sni_trimmed.is_empty() {
+            t(lang, TextKey::NodeSummaryLookQuicAuto).to_string()
+        } else {
+            format!("{} ({sni_trimmed})", t(lang, TextKey::NodeSummaryLookQuic))
+        });
+    }
+    if look_trimmed.eq_ignore_ascii_case("tls") {
+        return Some(if sni_trimmed.is_empty() {
+            t(lang, TextKey::NodeSummaryLookTlsAuto).to_string()
+        } else {
+            format!("{} ({sni_trimmed})", t(lang, TextKey::NodeSummaryLookTls))
+        });
+    }
+    Some(format!("look={}", look_trimmed.to_ascii_lowercase()))
+}
+
+#[must_use]
+pub fn format_node_summary_line(
+    transport: &str,
+    endpoint: &str,
+    look: &str,
+    sni: &str,
+    lang: Language,
+) -> String {
+    let base = format!("{} · {endpoint}", transport.to_ascii_uppercase());
+    match format_node_look_summary(look, sni, lang) {
+        Some(look_text) => format!("{base} · {look_text}"),
+        None => base,
+    }
+}
+
+#[must_use]
+pub fn count_look_cut_sites(sites: &[String]) -> usize {
+    sites.iter().filter(|s| !s.trim().is_empty()).count()
+}
+
+#[must_use]
+pub fn format_look_cut_sites_list(sites: &[String]) -> Option<String> {
+    let mut joined = String::new();
+    for site in sites {
+        let trimmed = site.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push_str(", ");
+        }
+        joined.push_str(trimmed);
+    }
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+#[must_use]
+pub fn format_look_cut_sites_pill(count: usize, lang: Language) -> String {
+    match lang {
+        Language::ZhCn => format!("已规避 {count} 个拦截站"),
+        Language::En if count == 1 => "Bypassed 1 blocked site".to_string(),
+        Language::En => format!("Bypassed {count} blocked sites"),
+        Language::Ja => format!("遮断サイト {count} 件回避"),
     }
 }
 

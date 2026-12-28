@@ -39,7 +39,7 @@ use crate::connections_group::ConnectionOrderFreeze;
 use crate::diagnostics::redact_text;
 use crate::model::{GROUP_DEFAULT, SubscriptionCadence, SubscriptionSource, UiInboundMode};
 use crate::platform_win::{self, TrayAction, WindowsTray};
-use crate::presentation::is_valid_http_url;
+use crate::presentation::{format_node_look_summary, is_valid_http_url};
 use crate::qr::{DeepLinkPayload, parse_deep_link_url};
 use crate::runtime::{AppController, PendingForceSwitch, RuntimeSnapshot, UiCommand};
 use crate::service_probe::ServiceProbeStatus;
@@ -898,8 +898,12 @@ impl TsubasaXAppView {
                 if node.obfs {
                     detail.push_str(" · 已启用混淆");
                 }
-                if !node.look.is_empty() {
-                    let _ = write!(detail, " · 伪装：{}", node.look);
+                if let Some(look_summary) = format_node_look_summary(
+                    &node.look,
+                    &node.sni,
+                    self.snapshot.config.settings.language,
+                ) {
+                    let _ = write!(detail, " · {look_summary}");
                 }
                 detail.push_str("\n确认将此通过外部链接传入的节点添加到本地配置？");
                 let ctrl = self.controller.clone();
