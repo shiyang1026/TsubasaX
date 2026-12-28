@@ -130,8 +130,8 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemDefaultIdleTimeout, rc.idleTimeout)
 		assert.Equal(t, lowMemDefaultKeepalive, rc.keepalive)
 		assert.Equal(t, time.Duration(0), rc.hop)
-		assert.Equal(t, uint64(1<<20), rc.streamWindow)
-		assert.Equal(t, uint64(2<<20), rc.connWindow)
+		assert.Equal(t, uint64(2<<20), rc.streamWindow)
+		assert.Equal(t, uint64(4<<20), rc.connWindow)
 		assert.Equal(t, 64<<10, rc.streamSendBuffer)
 		assert.Equal(t, time.Duration(-1), rc.buildRelayConfig(make([]byte, 32), "udp", nil).Hop)
 	})
@@ -256,12 +256,12 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		rcMaxStream, warningsMaxStream, err := resolveOptions(Options{
 			Server:       "198.51.100.10:15300",
 			PSK:          pskHex,
-			StreamWindow: 1536 << 10,
+			StreamWindow: 3 << 20,
 		})
 		require.NoError(t, err)
 		assert.Empty(t, warningsMaxStream)
-		assert.Equal(t, uint64(1536<<10), rcMaxStream.streamWindow)
-		assert.Equal(t, uint64(2<<20), rcMaxStream.connWindow)
+		assert.Equal(t, uint64(3<<20), rcMaxStream.streamWindow)
+		assert.Equal(t, uint64(4<<20), rcMaxStream.connWindow)
 
 		rcExplicit, warningsExplicit, err := resolveOptions(Options{
 			Server:       "198.51.100.10:15300",
@@ -734,13 +734,13 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	// With unbounded GOMEMLIMIT, phys_footprint throttling is disabled and full RTT-derived rate applies.
 	rateUnbounded, cdUnbounded := pacer.rateBytesPerSec(200*time.Millisecond, 90<<20, math.MaxInt64)
 	assert.Zero(t, cdUnbounded)
-	assert.InDelta(t, float64(6<<20)/0.4, rateUnbounded, 1.0)
+	assert.InDelta(t, float64(8<<20)/0.4, rateUnbounded, 1.0)
 
 	// With 32 MiB GOMEMLIMIT (50 MiB iOS NE), watermarks are 34/38/41 MiB so normal traffic stays fast
 	// while two-stage taper brakes before oom-killer (42 MiB).
 	rateClean, cdClean := pacer.rateBytesPerSec(200*time.Millisecond, 32<<20, 32<<20)
 	assert.Zero(t, cdClean)
-	assert.InDelta(t, float64(6<<20)/0.4, rateClean, 1.0)
+	assert.InDelta(t, float64(8<<20)/0.4, rateClean, 1.0)
 	rateSoftEdge, cdSoftEdge := pacer.rateBytesPerSec(200*time.Millisecond, 34<<20, 32<<20)
 	assert.Zero(t, cdSoftEdge)
 	assert.InDelta(t, rateClean, rateSoftEdge, 1.0)
@@ -759,7 +759,7 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 
 	// Equal mid and high watermarks must select high scale cleanly without dividing by zero.
 	equalMidHigh := newUploadPacer(uploadPacerConfig{
-		nominalBudgetBytes: 6 << 20,
+		nominalBudgetBytes: 8 << 20,
 		softMemBytes:       34 << 20,
 		midMemBytes:        38 << 20,
 		highMemBytes:       38 << 20,
@@ -804,7 +804,7 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	reclaimStarted := make(chan struct{}, 4)
 	var gatedCalls atomic.Int32
 	gatedPacer := newUploadPacer(uploadPacerConfig{
-		nominalBudgetBytes: 6 << 20,
+		nominalBudgetBytes: 8 << 20,
 		burstBytes:         256 << 10,
 		sampleInterval:     time.Millisecond,
 		now:                nowFn,
