@@ -35,6 +35,7 @@ const (
 	defaultSelectorPrewarmURL     = "https://www.gstatic.com/generate_204"
 	desktopStartupRaceConcurrency = 4
 	lowMemStartupRaceConcurrency  = 2
+	lowMemMBBDrainTimeout         = 5 * time.Second
 	maxPrewarmUnwrapDepth         = 4
 )
 
@@ -70,11 +71,13 @@ type Selector struct {
 	outbounds                    map[string]adapter.Outbound
 	selected                     common.TypedValue[adapter.Outbound]
 	history                      *urltest.HistoryStorage
-	interruptGroup               *interrupt.Group
+	interruptGroup               atomic.Pointer[interrupt.Group]
 	interruptExternalConnections bool
+	lowMemDrainTimeout           time.Duration
 
 	selectMu       sync.Mutex
 	manualSelected atomic.Bool
+	lifecycleCtx   context.Context
 	raceCancel     context.CancelFunc
 	raceWG         sync.WaitGroup
 }
@@ -83,7 +86,7 @@ func NewSelector(ctx context.Context, _ adapter.Router, boxLogger log.ContextLog
 	if err := validateGroupTags(options.Outbounds); err != nil {
 		return nil, err
 	}
-	return &Selector{
+	sel := &Selector{
 		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, nil, options.Outbounds),
 		ctx:                          ctx,
 		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
@@ -93,9 +96,11 @@ func NewSelector(ctx context.Context, _ adapter.Router, boxLogger log.ContextLog
 		defaultTag:                   options.Default,
 		outbounds:                    make(map[string]adapter.Outbound, len(options.Outbounds)),
 		history:                      service.PtrFromContext[urltest.HistoryStorage](ctx),
-		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: options.InterruptExistConnections,
-	}, nil
+		lowMemDrainTimeout:           lowMemMBBDrainTimeout,
+	}
+	sel.interruptGroup.Store(interrupt.NewGroup())
+	return sel, nil
 }
 
 func (s *Selector) Network() []string {
@@ -144,16 +149,19 @@ func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		s.selected.Store(s.outbounds[s.tags[0]])
 		return nil
 	case adapter.StartStateStarted:
+		lifecycleCtx, cancel := context.WithCancel(scope.Context())
+		s.selectMu.Lock()
+		s.lifecycleCtx = lifecycleCtx
+		s.raceCancel = cancel
+		s.selectMu.Unlock()
+		scope.Add(func() error {
+			cancel()
+			s.raceWG.Wait()
+			return nil
+		})
 		if !s.manualSelected.Load() && len(s.startupRaceCandidates()) >= 2 {
-			raceCtx, cancel := context.WithCancel(scope.Context())
-			s.raceCancel = cancel
-			scope.Add(func() error {
-				cancel()
-				s.raceWG.Wait()
-				return nil
-			})
 			s.raceWG.Go(func() {
-				ctx, timeoutCancel := context.WithTimeout(raceCtx, defaultSelectorPrewarmTimeout)
+				ctx, timeoutCancel := context.WithTimeout(lifecycleCtx, defaultSelectorPrewarmTimeout)
 				defer timeoutCancel()
 				_, _ = s.RaceStartup(ctx)
 			})
@@ -173,7 +181,7 @@ func (s *Selector) Selected(_ string) adapter.Outbound {
 }
 
 func (s *Selector) AttachConnection(closer io.Closer) func() {
-	return s.interruptGroup.Add(closer, true)
+	return s.interruptGroup.Load().Add(closer, true)
 }
 
 func (s *Selector) References() ([]string, []string) {
@@ -267,15 +275,33 @@ func (s *Selector) SelectOutboundWithPrewarm(ctx context.Context, tag string, pr
 		prevTag = prev.Tag()
 		result.Previous = prevTag
 	}
+	var drainGroup *interrupt.Group
 	if changed {
 		s.persistSelected(trimmedTag)
+		if !s.interruptExternalConnections && isLowMemory() && prev != nil {
+			drainGroup = s.interruptGroup.Swap(interrupt.NewGroup())
+		}
 	}
 	s.selectMu.Unlock()
 
 	if changed {
+		setKeepIdleRecursive(target, true, 0)
 		// Preserve in-flight connections for Make-Before-Break drain unless explicit interruption is enabled.
 		if s.interruptExternalConnections {
-			s.interruptGroup.Interrupt(true)
+			s.interruptGroup.Load().Interrupt(true)
+			if prev != nil && !s.isOutboundStillActive(prev) {
+				closeIdleRecursive(prev, 0)
+			}
+		} else if prev != nil {
+			if isLowMemory() {
+				if !s.isOutboundStillActive(prev) {
+					setKeepIdleRecursive(prev, false, 0)
+				}
+				if drainGroup != nil {
+					//nolint:contextcheck // drain timer is bound to selector lifecycleCtx, not the switch request ctx
+					s.scheduleLowMemDrain(drainGroup, prev)
+				}
+			}
 		}
 		if s.history != nil {
 			s.history.NotifyUpdated()
@@ -314,7 +340,7 @@ func (s *Selector) RaceStartup(ctx context.Context) (string, error) {
 	defer cancel()
 
 	concurrency := desktopStartupRaceConcurrency
-	if lowMemoryBuild || C.IsIos {
+	if isLowMemory() {
 		concurrency = lowMemStartupRaceConcurrency
 	}
 	concurrency = min(concurrency, len(candidates))
@@ -418,7 +444,7 @@ func (s *Selector) DialContext(ctx context.Context, network string, destination 
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	return s.interruptGroup.Load().NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 }
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -426,7 +452,78 @@ func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	return s.interruptGroup.Load().NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+}
+
+func (s *Selector) isOutboundStillActive(ob adapter.Outbound) bool {
+	if ob == nil {
+		return false
+	}
+	if s.selected.Load() == ob {
+		return true
+	}
+	return isTagReferencedByAnySelector(s.outbound, ob.Tag())
+}
+
+func (s *Selector) scheduleLowMemDrain(oldGroup *interrupt.Group, prev adapter.Outbound) {
+	timeout := s.lowMemDrainTimeout
+	if timeout <= 0 {
+		timeout = lowMemMBBDrainTimeout
+	}
+	s.selectMu.Lock()
+	ctx := s.lifecycleCtx
+	s.selectMu.Unlock()
+	if ctx == nil {
+		ctx = s.ctx
+	}
+	s.raceWG.Go(func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			oldGroup.Interrupt(true)
+			closeIdleRecursive(prev, 0)
+		case <-timer.C:
+			oldGroup.Interrupt(true)
+			if !s.isOutboundStillActive(prev) {
+				closeIdleRecursive(prev, 0)
+			}
+		}
+	})
+}
+
+func setKeepIdleRecursive(ob adapter.Outbound, keep bool, depth int) {
+	if ob == nil || depth > maxPrewarmUnwrapDepth {
+		return
+	}
+	if keeper, ok := ob.(adapter.IdleConnectionKeeper); ok {
+		keeper.SetKeepIdleConnections(keep)
+	}
+	if grp, ok := ob.(adapter.OutboundGroup); ok {
+		if sel := grp.Selected(N.NetworkTCP); sel != nil && sel != ob {
+			setKeepIdleRecursive(sel, keep, depth+1)
+		}
+		if selUDP := grp.Selected(N.NetworkUDP); selUDP != nil && selUDP != ob {
+			setKeepIdleRecursive(selUDP, keep, depth+1)
+		}
+	}
+}
+
+func closeIdleRecursive(ob adapter.Outbound, depth int) {
+	if ob == nil || depth > maxPrewarmUnwrapDepth {
+		return
+	}
+	if keeper, ok := ob.(adapter.IdleConnectionKeeper); ok {
+		keeper.CloseIdleConnections()
+	}
+	if grp, ok := ob.(adapter.OutboundGroup); ok {
+		if sel := grp.Selected(N.NetworkTCP); sel != nil && sel != ob {
+			closeIdleRecursive(sel, depth+1)
+		}
+		if selUDP := grp.Selected(N.NetworkUDP); selUDP != nil && selUDP != ob {
+			closeIdleRecursive(selUDP, depth+1)
+		}
+	}
 }
 
 func prewarmOutbound(ctx context.Context, target adapter.Outbound, depth int) error {

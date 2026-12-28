@@ -8,11 +8,15 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	C "github.com/sagernet/sing-box/constant"
 	boxlog "github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/memory"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -21,9 +25,10 @@ import (
 )
 
 var (
-	_ adapter.Outbound  = (*MeshExitOutbound)(nil)
-	_ adapter.Lifecycle = (*MeshExitOutbound)(nil)
-	_ adapter.Referrer  = (*MeshExitOutbound)(nil)
+	_ adapter.Outbound             = (*MeshExitOutbound)(nil)
+	_ adapter.Lifecycle            = (*MeshExitOutbound)(nil)
+	_ adapter.Referrer             = (*MeshExitOutbound)(nil)
+	_ adapter.IdleConnectionKeeper = (*MeshExitOutbound)(nil)
 )
 
 type MeshExitOptions struct {
@@ -46,13 +51,18 @@ type MeshExitOutbound struct {
 	boxLogger       boxlog.ContextLogger
 	slogLogger      *slog.Logger
 	lowMemory       bool
+	pacer           *uploadPacer
 
 	mu            sync.Mutex
 	lifecycleCtx  context.Context
 	lifecycleStop context.CancelFunc
 	closed        bool
 	exit          *relay.NodeExit
+	exitCtx       context.Context
 	exitCancel    context.CancelFunc
+	referenced    atomic.Bool
+	activeConns   atomic.Int64
+	inFlightDials atomic.Int64
 }
 
 func NewMeshExitOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLogger, tag string, opts MeshExitOptions) (adapter.Outbound, error) {
@@ -64,7 +74,8 @@ func NewMeshExitOutbound(ctx context.Context, _ adapter.Router, logger boxlog.Co
 	if exitNode == "" {
 		return nil, fmt.Errorf("tsubasa-mesh-exit[%s]: exit_node is required", tag)
 	}
-	return &MeshExitOutbound{
+	lowMem := isLowMemoryMode()
+	ob := &MeshExitOutbound{
 		Adapter:         outbound.NewAdapter(MeshExitType, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
 		endpointTag:     epTag,
 		exitNode:        exitNode,
@@ -72,8 +83,20 @@ func NewMeshExitOutbound(ctx context.Context, _ adapter.Router, logger boxlog.Co
 		endpointManager: service.FromContext[adapter.EndpointManager](ctx),
 		boxLogger:       logger,
 		slogLogger:      slog.Default().With(logging.KeyComponent, "outbound/tsubasa-mesh-exit", "tag", tag),
-		lowMemory:       isLowMemoryMode(),
-	}, nil
+		lowMemory:       lowMem,
+	}
+	if lowMem {
+		memProvider := memory.Total
+		if C.IsAndroid {
+			memProvider = memory.Inuse
+		}
+		ob.pacer = newUploadPacer(uploadPacerConfig{
+			rttProvider: ob.currentRTT,
+			memProvider: memProvider,
+		})
+	}
+	ob.referenced.Store(true)
+	return ob, nil
 }
 
 func (o *MeshExitOutbound) References() ([]string, []string) {
@@ -101,6 +124,7 @@ func (o *MeshExitOutbound) Start(stage adapter.StartStage, scope *adapter.Scope)
 	o.lifecycleCtx, o.lifecycleStop = context.WithCancel(scope.Context())
 	o.closed = false
 	o.mu.Unlock()
+	ep.registerExitOutbound(o)
 	scope.Add(o.Close)
 	o.logInfo("mesh exit outbound bound to endpoint",
 		logging.KeyEvent, "mesh_exit_started",
@@ -123,10 +147,15 @@ func (o *MeshExitOutbound) Close() error {
 		o.exitCancel = nil
 	}
 	o.exit = nil
+	o.exitCtx = nil
+	ep := o.endpoint
 	if o.lifecycleStop != nil {
 		o.lifecycleStop()
 	}
 	o.mu.Unlock()
+	if ep != nil {
+		ep.unregisterExitOutbound(o)
+	}
 	o.logInfo("mesh exit outbound closed",
 		logging.KeyEvent, "mesh_exit_closed",
 		"exit_node", o.exitNode,
@@ -135,22 +164,103 @@ func (o *MeshExitOutbound) Close() error {
 	return nil
 }
 
-func (o *MeshExitOutbound) acquireExit(ctx context.Context) (*relay.NodeExit, error) {
+func (o *MeshExitOutbound) SetKeepIdleConnections(keep bool) {
+	o.referenced.Store(keep)
+	if !keep {
+		o.CloseIdleConnections()
+	}
+}
+
+func (o *MeshExitOutbound) CloseIdleConnections() {
+	o.mu.Lock()
+	if o.closed || o.exit == nil || o.activeConns.Load() > 0 || o.inFlightDials.Load() > 0 {
+		o.mu.Unlock()
+		return
+	}
+	cancel := o.exitCancel
+	o.exitCancel = nil
+	o.exit = nil
+	o.exitCtx = nil
+	o.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (o *MeshExitOutbound) touchActivityOnIO(*atomic.Uint64) {}
+
+func (o *MeshExitOutbound) onConnClosed() {
+	if o.activeConns.Add(-1) == 0 && !o.referenced.Load() {
+		o.CloseIdleConnections()
+	}
+}
+
+func (o *MeshExitOutbound) currentRTT() time.Duration {
+	o.mu.Lock()
+	exit := o.exit
+	o.mu.Unlock()
+	if exit == nil || exit.Gone() {
+		return 0
+	}
+	st := exit.Stats()
+	if st.MinRTT > 0 {
+		return st.MinRTT
+	}
+	return st.LastRTT
+}
+
+func (o *MeshExitOutbound) wrapConn(conn net.Conn, exitDone <-chan struct{}, pacer *uploadPacer, copyBufferMTU int) net.Conn {
+	o.activeConns.Add(1)
+	base := &trackedConn{
+		outbound:      o,
+		pacer:         pacer,
+		copyBufferMTU: copyBufferMTU,
+		sessDone:      exitDone,
+		closedCh:      make(chan struct{}),
+		dlNotify:      make(chan struct{}, 1),
+		localAddr:     conn.LocalAddr(),
+		remoteAddr:    conn.RemoteAddr(),
+	}
+	base.conn.Store(&conn)
+	if _, ok := conn.(interface{ CloseWrite() error }); ok {
+		return &trackedWriteCloserConn{trackedConn: base}
+	}
+	return base
+}
+
+func (o *MeshExitOutbound) wrapPacketConn(pc net.PacketConn) net.PacketConn {
+	o.activeConns.Add(1)
+	wrapped := &trackedPacketConn{
+		outbound:  o,
+		localAddr: pc.LocalAddr(),
+	}
+	wrapped.pc.Store(&pc)
+	return wrapped
+}
+
+func (o *MeshExitOutbound) acquireExit(ctx context.Context) (*relay.NodeExit, <-chan struct{}, func(), error) {
 	o.mu.Lock()
 	if o.closed {
 		o.mu.Unlock()
-		return nil, net.ErrClosed
+		return nil, nil, nil, net.ErrClosed
 	}
 	if o.exit != nil && !o.exit.Gone() {
 		exit := o.exit
+		var done <-chan struct{}
+		if o.exitCtx != nil {
+			done = o.exitCtx.Done()
+		}
+		o.inFlightDials.Add(1)
 		o.mu.Unlock()
-		return exit, nil
+		var once sync.Once
+		return exit, done, func() { once.Do(func() { o.inFlightDials.Add(-1) }) }, nil
 	}
 	if o.exitCancel != nil {
 		o.exitCancel()
 		o.exitCancel = nil
 	}
 	o.exit = nil
+	o.exitCtx = nil
 	ep := o.endpoint
 	//nolint:contextcheck // exit session lifecycle is bound to outbound lifecycleCtx, not the first dialer's ctx
 	parentCtx := o.lifecycleCtx
@@ -160,7 +270,7 @@ func (o *MeshExitOutbound) acquireExit(ctx context.Context) (*relay.NodeExit, er
 	o.mu.Unlock()
 
 	if ep == nil {
-		return nil, errors.New("tsubasa-mesh-exit: endpoint not initialized")
+		return nil, nil, nil, errors.New("tsubasa-mesh-exit: endpoint not initialized")
 	}
 
 	exitCtx, exitCancel := context.WithCancel(parentCtx)
@@ -173,7 +283,7 @@ func (o *MeshExitOutbound) acquireExit(ctx context.Context) (*relay.NodeExit, er
 			"via_node", o.viaNode,
 			logging.KeyErr, logging.RedactURI(err.Error()),
 		)
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	// Only start a dedicated via-session when via_node is specified; direct exits reuse the
@@ -191,7 +301,7 @@ func (o *MeshExitOutbound) acquireExit(ctx context.Context) (*relay.NodeExit, er
 				"via_node", o.viaNode,
 				logging.KeyErr, ctx.Err(),
 			)
-			return nil, ctx.Err()
+			return nil, nil, nil, ctx.Err()
 		}
 		if startErr != nil {
 			cancelStart()
@@ -202,7 +312,7 @@ func (o *MeshExitOutbound) acquireExit(ctx context.Context) (*relay.NodeExit, er
 				"via_node", o.viaNode,
 				logging.KeyErr, logging.RedactURI(startErr.Error()),
 			)
-			return nil, startErr
+			return nil, nil, nil, startErr
 		}
 	}
 
@@ -210,16 +320,24 @@ func (o *MeshExitOutbound) acquireExit(ctx context.Context) (*relay.NodeExit, er
 	if o.closed {
 		o.mu.Unlock()
 		exitCancel()
-		return nil, net.ErrClosed
+		return nil, nil, nil, net.ErrClosed
 	}
 	if o.exit != nil && !o.exit.Gone() {
 		existing := o.exit
+		var done <-chan struct{}
+		if o.exitCtx != nil {
+			done = o.exitCtx.Done()
+		}
+		o.inFlightDials.Add(1)
 		o.mu.Unlock()
 		exitCancel()
-		return existing, nil
+		var once sync.Once
+		return existing, done, func() { once.Do(func() { o.inFlightDials.Add(-1) }) }, nil
 	}
 	o.exit = exit
+	o.exitCtx = exitCtx
 	o.exitCancel = exitCancel
+	o.inFlightDials.Add(1)
 	o.mu.Unlock()
 	o.logInfo("mesh exit session opened",
 		logging.KeyEvent, "mesh_exit_session_opened",
@@ -227,16 +345,22 @@ func (o *MeshExitOutbound) acquireExit(ctx context.Context) (*relay.NodeExit, er
 		"via_node", o.viaNode,
 		"has_via", hasVia,
 	)
-	return exit, nil
+	var once sync.Once
+	return exit, exitCtx.Done(), func() { once.Do(func() { o.inFlightDials.Add(-1) }) }, nil
 }
 
 func (o *MeshExitOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	exit, err := o.acquireExit(ctx)
+	exit, exitDone, releaseDial, err := o.acquireExit(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseDial()
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
+		copyMTU := 0
+		if o.lowMemory {
+			copyMTU = lowMemCopyBufferMTU
+		}
 		conn, openErr := exit.OpenStream(destination.String())
 		if openErr != nil {
 			o.logWarn("mesh exit tcp dial failed",
@@ -248,7 +372,7 @@ func (o *MeshExitOutbound) DialContext(ctx context.Context, network string, dest
 			)
 			return nil, openErr
 		}
-		return conn, nil
+		return o.wrapConn(conn, exitDone, o.pacer, copyMTU), nil
 	case N.NetworkUDP:
 		flow, openErr := exit.OpenUDP(destination.String())
 		if openErr != nil {
@@ -261,19 +385,20 @@ func (o *MeshExitOutbound) DialContext(ctx context.Context, network string, dest
 			)
 			return nil, openErr
 		}
-		return newDatagramConn(flow, destination.String()), nil
+		return o.wrapConn(newDatagramConn(flow, destination.String()), exitDone, nil, 0), nil
 	default:
 		return nil, fmt.Errorf("tsubasa-mesh-exit: unsupported network %q", network)
 	}
 }
 
 func (o *MeshExitOutbound) ListenPacket(ctx context.Context, _ M.Socksaddr) (net.PacketConn, error) {
-	exit, err := o.acquireExit(ctx)
+	exit, _, releaseDial, err := o.acquireExit(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseDial()
 	recvQueue, maxFlows, flowTimeout := datagramConnLimits(o.lowMemory)
-	return newDatagramPacketConn(exit, recvQueue, maxFlows, flowTimeout), nil
+	return o.wrapPacketConn(newDatagramPacketConn(exit, recvQueue, maxFlows, flowTimeout)), nil
 }
 
 func (o *MeshExitOutbound) Telemetry() OutboundTelemetry {

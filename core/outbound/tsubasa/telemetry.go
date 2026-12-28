@@ -72,6 +72,7 @@ type OutboundTelemetry struct {
 	ScoreAvailable      bool            `json:"score_available"`
 	Scorecard           string          `json:"scorecard,omitempty"`
 	ScorecardUpdatedAt  string          `json:"scorecard_updated_at,omitempty"`
+	LookCutSites        []string        `json:"look_cut_sites,omitempty"`
 	Paths               []PathTelemetry `json:"paths,omitempty"`
 	Hops                []HopTelemetry  `json:"hops,omitempty"`
 }
@@ -105,6 +106,10 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 		snap.ScorecardUpdatedAt = o.scorecardUpdatedAt.Format(time.RFC3339)
 	}
 	o.scorecardMu.RUnlock()
+
+	if o.cfg.look != "" {
+		snap.LookCutSites = sortedCutSites(sharedRelaySites)
+	}
 
 	if sess == nil {
 		o.statsMu.Lock()
@@ -263,6 +268,7 @@ func buildTelemetryEntry(ob adapter.Outbound, outbounds adapter.OutboundManager)
 							FallbackCount:       fbCount,
 							FallbackActive:      true,
 							HTTP3DowngradeCount: snap.HTTP3DowngradeCount,
+							LookCutSites:        snap.LookCutSites,
 						}, true
 					}
 				}

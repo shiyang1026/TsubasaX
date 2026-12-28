@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -129,9 +130,10 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemDefaultIdleTimeout, rc.idleTimeout)
 		assert.Equal(t, lowMemDefaultKeepalive, rc.keepalive)
 		assert.Equal(t, time.Duration(0), rc.hop)
-		assert.Equal(t, uint64(2<<20), rc.streamWindow)
-		assert.Equal(t, uint64(4<<20), rc.connWindow)
+		assert.Equal(t, uint64(1<<20), rc.streamWindow)
+		assert.Equal(t, uint64(2<<20), rc.connWindow)
 		assert.Equal(t, 64<<10, rc.streamSendBuffer)
+		assert.Equal(t, time.Duration(-1), rc.buildRelayConfig(make([]byte, 32), "udp", nil).Hop)
 	})
 
 	t.Run("non-low-memory desktop defaults to multipath", func(t *testing.T) {
@@ -145,7 +147,7 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, defaultDesktopPaths, rc.paths)
 	})
 
-	t.Run("explicit udp_over_stream false and paths within cap respected", func(t *testing.T) {
+	t.Run("explicit udp_over_stream false respected and paths clamped to single-path in low-memory", func(t *testing.T) {
 		udpOff := false
 		rc, warnings, err := resolveOptions(Options{
 			Server:        "198.51.100.10:15300",
@@ -154,8 +156,9 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 			UDPOverStream: &udpOff,
 		})
 		require.NoError(t, err)
-		assert.Empty(t, warnings)
-		assert.Equal(t, 4, rc.paths)
+		require.Len(t, warnings, 1)
+		assert.Equal(t, "paths", warnings[0].Field)
+		assert.Equal(t, 1, rc.paths)
 		assert.False(t, rc.udpOverStream)
 		assert.True(t, rc.fec.Enabled)
 		assert.False(t, rc.buildRelayConfig(make([]byte, 32), "udp", nil).Measure)
@@ -221,9 +224,10 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		assert.Equal(t, lowMemMaxFECMaxGen, rc.fec.MaxRedundancy)
 		assert.Equal(t, lowMemMaxIdleTimeout, rc.idleTimeout)
 		assert.Equal(t, lowMemMinKeepalive, rc.keepalive)
-		assert.Equal(t, lowMemMinHop, rc.hop)
-		assert.Equal(t, uint64(3<<20), rc.streamWindow)
-		assert.Equal(t, uint64(5<<20), rc.connWindow)
+		assert.Equal(t, time.Duration(0), rc.hop)
+		assert.Equal(t, time.Duration(-1), rc.buildRelayConfig(make([]byte, 32), "udp", nil).Hop)
+		assert.Equal(t, lowMemMaxStreamWindow, rc.streamWindow)
+		assert.Equal(t, lowMemMaxConnWindow, rc.connWindow)
 		assert.Equal(t, 128<<10, rc.streamSendBuffer)
 
 		clampedFields := make(map[string]bool, len(warnings))
@@ -242,31 +246,31 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 		rcDefault, warningsDefault, err := resolveOptions(Options{
 			Server:     "198.51.100.10:15300",
 			PSK:        pskHex,
-			ConnWindow: 1 << 20,
+			ConnWindow: 512 << 10,
 		})
 		require.NoError(t, err)
 		assert.Empty(t, warningsDefault)
-		assert.Equal(t, uint64(1<<20), rcDefault.connWindow)
-		assert.Equal(t, uint64(1<<20), rcDefault.streamWindow)
+		assert.Equal(t, uint64(512<<10), rcDefault.connWindow)
+		assert.Equal(t, uint64(512<<10), rcDefault.streamWindow)
 
 		rcMaxStream, warningsMaxStream, err := resolveOptions(Options{
 			Server:       "198.51.100.10:15300",
 			PSK:          pskHex,
-			StreamWindow: 3 << 20,
+			StreamWindow: 1536 << 10,
 		})
 		require.NoError(t, err)
 		assert.Empty(t, warningsMaxStream)
-		assert.Equal(t, uint64(3<<20), rcMaxStream.streamWindow)
-		assert.Equal(t, uint64(4<<20), rcMaxStream.connWindow)
+		assert.Equal(t, uint64(1536<<10), rcMaxStream.streamWindow)
+		assert.Equal(t, uint64(2<<20), rcMaxStream.connWindow)
 
 		rcExplicit, warningsExplicit, err := resolveOptions(Options{
 			Server:       "198.51.100.10:15300",
 			PSK:          pskHex,
-			ConnWindow:   1 << 20,
-			StreamWindow: 2 << 20,
+			ConnWindow:   512 << 10,
+			StreamWindow: 1 << 20,
 		})
 		require.NoError(t, err)
-		assert.Equal(t, uint64(1<<20), rcExplicit.streamWindow)
+		assert.Equal(t, uint64(512<<10), rcExplicit.streamWindow)
 		require.Len(t, warningsExplicit, 1)
 		assert.Equal(t, "stream_window", warningsExplicit[0].Field)
 	})
@@ -720,57 +724,57 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	memBytes.Store(20 << 20)
 
 	pacer := newUploadPacer(uploadPacerConfig{
-		nominalBudgetBytes: 8 << 20,
+		nominalBudgetBytes: 4 << 20,
 		burstBytes:         32 << 10,
 		sampleInterval:     5 * time.Millisecond,
 		rttProvider:        func() time.Duration { return 200 * time.Millisecond },
 		memProvider:        memBytes.Load,
-		memLimitProvider:   func() int64 { return 26 << 20 },
+		memLimitProvider:   func() int64 { return 22 << 20 },
 	})
 
 	// With unbounded GOMEMLIMIT, phys_footprint throttling is disabled and full RTT-derived rate applies.
 	rateUnbounded, cdUnbounded := pacer.rateBytesPerSec(200*time.Millisecond, 90<<20, math.MaxInt64)
 	assert.Zero(t, cdUnbounded)
-	assert.InDelta(t, float64(8<<20)/0.4, rateUnbounded, 1.0)
+	assert.InDelta(t, float64(4<<20)/0.4, rateUnbounded, 1.0)
 
-	// With 26 MiB GOMEMLIMIT (50 MiB iOS NE), watermarks are 32/36/40 MiB so normal traffic
-	// stays at full speed while two-stage linear taper leaves 5 MiB headroom below oom-killer (45 MiB).
-	rateClean, cdClean := pacer.rateBytesPerSec(200*time.Millisecond, 20<<20, 26<<20)
+	// With 22 MiB GOMEMLIMIT (50 MiB iOS NE), watermarks are 24/27/30 MiB so normal traffic
+	// stays at full speed while two-stage linear taper leaves 12 MiB headroom below oom-killer (42 MiB).
+	rateClean, cdClean := pacer.rateBytesPerSec(200*time.Millisecond, 20<<20, 22<<20)
 	assert.Zero(t, cdClean)
-	assert.InDelta(t, float64(8<<20)/0.4, rateClean, 1.0)
-	rateSoftEdge, cdSoftEdge := pacer.rateBytesPerSec(200*time.Millisecond, 32<<20, 26<<20)
+	assert.InDelta(t, float64(4<<20)/0.4, rateClean, 1.0)
+	rateSoftEdge, cdSoftEdge := pacer.rateBytesPerSec(200*time.Millisecond, 24<<20, 22<<20)
 	assert.Zero(t, cdSoftEdge)
 	assert.InDelta(t, rateClean, rateSoftEdge, 1.0)
-	rateSoftMidTaper, cdSoftMidTaper := pacer.rateBytesPerSec(200*time.Millisecond, 34<<20, 26<<20)
+	rateSoftMidTaper, cdSoftMidTaper := pacer.rateBytesPerSec(200*time.Millisecond, 25<<20+512<<10, 22<<20)
 	assert.Zero(t, cdSoftMidTaper)
 	assert.InDelta(t, rateClean*0.625, rateSoftMidTaper, 1.0)
-	rateMid, cdMid := pacer.rateBytesPerSec(200*time.Millisecond, 36<<20, 26<<20)
+	rateMid, cdMid := pacer.rateBytesPerSec(200*time.Millisecond, 27<<20, 22<<20)
 	assert.Equal(t, uploadPacerMidReclaimCooldown, cdMid)
 	assert.InDelta(t, rateClean*0.25, rateMid, 1.0)
-	rateMidHighTaper, cdMidHighTaper := pacer.rateBytesPerSec(200*time.Millisecond, 38<<20, 26<<20)
+	rateMidHighTaper, cdMidHighTaper := pacer.rateBytesPerSec(200*time.Millisecond, 28<<20+512<<10, 22<<20)
 	assert.Equal(t, uploadPacerMidReclaimCooldown, cdMidHighTaper)
 	assert.InDelta(t, rateClean*0.145, rateMidHighTaper, 1.0)
-	rateHigh, cdHigh := pacer.rateBytesPerSec(200*time.Millisecond, 40<<20, 26<<20)
+	rateHigh, cdHigh := pacer.rateBytesPerSec(200*time.Millisecond, 30<<20, 22<<20)
 	assert.Equal(t, uploadPacerHighReclaimCooldown, cdHigh)
 	assert.InDelta(t, rateClean*0.04, rateHigh, 1.0)
 
 	// Equal mid and high watermarks must select high scale cleanly without dividing by zero.
 	equalMidHigh := newUploadPacer(uploadPacerConfig{
-		nominalBudgetBytes: 8 << 20,
-		softMemBytes:       32 << 20,
-		midMemBytes:        36 << 20,
-		highMemBytes:       36 << 20,
+		nominalBudgetBytes: 4 << 20,
+		softMemBytes:       24 << 20,
+		midMemBytes:        27 << 20,
+		highMemBytes:       27 << 20,
 	})
-	rateEqualHigh, cdEqualHigh := equalMidHigh.rateBytesPerSec(200*time.Millisecond, 36<<20, 26<<20)
+	rateEqualHigh, cdEqualHigh := equalMidHigh.rateBytesPerSec(200*time.Millisecond, 27<<20, 22<<20)
 	assert.Equal(t, uploadPacerHighReclaimCooldown, cdEqualHigh)
 	assert.InDelta(t, rateClean*uploadPacerHighScale, rateEqualHigh, 1.0)
 
 	// Extreme RTT values are clamped cleanly.
-	rMin, _ := pacer.rateBytesPerSec(uploadPacerMinRTT, 20<<20, 26<<20)
-	rTooLow, _ := pacer.rateBytesPerSec(1*time.Millisecond, 20<<20, 26<<20)
+	rMin, _ := pacer.rateBytesPerSec(uploadPacerMinRTT, 20<<20, 22<<20)
+	rTooLow, _ := pacer.rateBytesPerSec(1*time.Millisecond, 20<<20, 22<<20)
 	assert.Equal(t, rMin, rTooLow)
-	rMax, _ := pacer.rateBytesPerSec(uploadPacerMaxRTT, 20<<20, 26<<20)
-	rTooHigh, _ := pacer.rateBytesPerSec(10*time.Second, 20<<20, 26<<20)
+	rMax, _ := pacer.rateBytesPerSec(uploadPacerMaxRTT, 20<<20, 22<<20)
+	rTooHigh, _ := pacer.rateBytesPerSec(10*time.Second, 20<<20, 22<<20)
 	assert.Equal(t, rMax, rTooHigh)
 
 	closedCh := make(chan struct{})
@@ -801,20 +805,20 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	reclaimStarted := make(chan struct{}, 4)
 	var gatedCalls atomic.Int32
 	gatedPacer := newUploadPacer(uploadPacerConfig{
-		nominalBudgetBytes: 8 << 20,
+		nominalBudgetBytes: 4 << 20,
 		burstBytes:         256 << 10,
 		sampleInterval:     time.Millisecond,
 		now:                nowFn,
 		rttProvider:        func() time.Duration { return 200 * time.Millisecond },
 		memProvider:        memBytes.Load,
-		memLimitProvider:   func() int64 { return 26 << 20 },
+		memLimitProvider:   func() int64 { return 22 << 20 },
 		reclaimFn: func() {
 			gatedCalls.Add(1)
 			reclaimStarted <- struct{}{}
 			<-reclaimGate
 		},
 	})
-	memBytes.Store(36 << 20)
+	memBytes.Store(27 << 20)
 	require.NoError(t, gatedPacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
 	<-reclaimStarted
 	// Concurrent re-entry while reclaim is in flight must be suppressed even past cooldown.
@@ -825,7 +829,7 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	require.Eventually(t, func() bool { return !gatedPacer.reclaiming.Load() }, time.Second, 5*time.Millisecond)
 
 	// Within mid 5s cooldown, no second reclaim fires; crossing high (1s cooldown) allows earlier reclaim.
-	memBytes.Store(36 << 20)
+	memBytes.Store(27 << 20)
 	gatedPacer.mu.Lock()
 	gatedPacer.lastReclaim = nowFn()
 	gatedPacer.mu.Unlock()
@@ -833,7 +837,7 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	require.NoError(t, gatedPacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
 	assert.Equal(t, int32(1), gatedCalls.Load())
 
-	memBytes.Store(40 << 20)
+	memBytes.Store(30 << 20)
 	advanceClock(100 * time.Millisecond)
 	require.NoError(t, gatedPacer.acquire(16<<10, nil, dlNotify, closedCh, sessDone))
 	require.Eventually(t, func() bool { return gatedCalls.Load() == 2 }, time.Second, 5*time.Millisecond)
@@ -1331,4 +1335,136 @@ func BenchmarkTsubasaStreamsThroughputLowMem(b *testing.B) {
 			b.ReportMetric(afterMS.GCCPUFraction*100, "gc_cpu_pct")
 		})
 	}
+}
+
+func TestLowMemoryAcquireSessionReclaimsOrphanedSessionAfterCallerTimeout(t *testing.T) {
+	withLowMemoryOverride(t, true)
+
+	pskBytes, pskHex := makeTestPSK(0x66)
+	relayAddr, _, stop := startLocalRelayAndEcho(t, pskBytes)
+	defer stop()
+
+	fecOff := false
+	calibOff := false
+	pmtuOff := false
+	rawOb, err := NewOutbound(context.Background(), nil, boxlog.NewNOPFactory().NewLogger("ts-orphan"), "ts-orphan", Options{
+		Server:      relayAddr,
+		PSK:         pskHex,
+		FEC:         &fecOff,
+		Calibrate:   &calibOff,
+		PMTU:        &pmtuOff,
+		IdleTimeout: badoption.Duration(30 * time.Second),
+	})
+	require.NoError(t, err)
+	ob := rawOb.(*Outbound)
+
+	scope := adapter.NewScope(context.Background(), boxlog.NewNOPFactory().NewLogger("scope"))
+	require.NoError(t, ob.Start(adapter.StartStateInitialize, scope))
+	require.NoError(t, ob.Start(adapter.StartStateStart, scope))
+	defer func() { _ = ob.Close() }()
+
+	// Caller times out immediately while background connectSession still completes against local server.
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
+	defer cancel()
+	_, _, dialErr := ob.acquireSession(expiredCtx)
+	require.ErrorIs(t, dialErr, context.DeadlineExceeded)
+
+	// Once the background handshake finishes with zero waiting dialers, the orphaned session must be torn down immediately.
+	require.Eventually(t, func() bool {
+		ob.mu.Lock()
+		defer ob.mu.Unlock()
+		return ob.starting == nil && ob.session == nil
+	}, 5*time.Second, 20*time.Millisecond, "orphaned session after caller timeout must not linger in low-memory mode")
+
+	// Cross-round isolation: a delayed waiter from round 1 waking after round 2 starts must not
+	// decrement round 2's waiter count or tear down round 2's healthy session.
+	round1Done := make(chan struct{})
+	round1 := &pendingStart{
+		done:    round1Done,
+		cancel:  func() {},
+		waiters: 1,
+		err:     errors.New("round-1-failed"),
+	}
+	ob.mu.Lock()
+	ob.starting = round1
+	ob.mu.Unlock()
+
+	round1ErrCh := make(chan error, 1)
+	go func() {
+		_, _, r1Err := ob.acquireSession(context.Background())
+		round1ErrCh <- r1Err
+	}()
+	require.Eventually(t, func() bool {
+		ob.mu.Lock()
+		defer ob.mu.Unlock()
+		return round1.waiters == 2
+	}, time.Second, 5*time.Millisecond)
+
+	// Finish round 1 and immediately start a real round 2 acquireSession concurrently with round 1's waiter waking.
+	ob.mu.Lock()
+	ob.starting = nil
+	close(round1Done)
+	ob.mu.Unlock()
+
+	round2Ctx, round2Cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer round2Cancel()
+	sess2, release2, err2 := ob.acquireSession(round2Ctx)
+	require.NoError(t, err2)
+	require.NotNil(t, sess2)
+	release2()
+
+	require.ErrorContains(t, <-round1ErrCh, "round-1-failed")
+	ob.mu.Lock()
+	assert.Same(t, sess2, ob.session, "round-1 waiter wakeup must never corrupt round-2 session")
+	ob.mu.Unlock()
+}
+
+func TestLowMemoryMeshEndpointBoundsAndExitIdleKeeper(t *testing.T) {
+	withLowMemoryOverride(t, true)
+
+	rawEP, err := NewMeshEndpoint(context.Background(), nil, boxlog.NewNOPFactory().NewLogger("mesh-lowmem"), MeshEndpointType, MeshEndpointOptions{
+		StateDir:         t.TempDir(),
+		Paths:            4,
+		ConnWindow:       8 << 20,
+		StreamWindow:     4 << 20,
+		StreamSendBuffer: 512 << 10,
+	})
+	require.NoError(t, err)
+	ep := rawEP.(*MeshEndpoint)
+	assert.Equal(t, lowMemMaxPaths, ep.paths)
+	assert.Equal(t, uint64(lowMemMeshMaxConnWindow), ep.connWindow)
+	assert.Equal(t, uint64(lowMemMeshMaxStreamWindow), ep.streamWindow)
+	assert.Equal(t, lowMemMeshMaxStreamSendBuffer, ep.streamSendBuffer)
+	assert.False(t, ep.enableDHT, "mesh low-memory mode must default enable_dht to false")
+
+	rawExit, err := NewMeshExitOutbound(context.Background(), nil, boxlog.NewNOPFactory().NewLogger("mesh-exit-lowmem"), "mesh-exit", MeshExitOptions{
+		Endpoint: MeshEndpointType,
+		ExitNode: "tokyo",
+	})
+	require.NoError(t, err)
+	exitOb := rawExit.(*MeshExitOutbound)
+	assert.NotNil(t, exitOb.pacer, "low-memory mesh exit must wire uploadPacer")
+
+	// Verify tracked wrapper enforces 16 KiB copyMTU and releases activeConns on Close.
+	rawConn := &stubChunkConn{}
+	wrapped := exitOb.wrapConn(rawConn, nil, exitOb.pacer, lowMemCopyBufferMTU)
+	mtuReader, ok := wrapped.(N.ReaderWithMTU)
+	require.True(t, ok)
+	assert.Equal(t, lowMemCopyBufferMTU, mtuReader.ReaderMTU())
+	assert.Equal(t, int64(1), exitOb.activeConns.Load())
+
+	var canceled atomic.Bool
+	exitOb.mu.Lock()
+	exitOb.exit = &relay.NodeExit{}
+	exitOb.exitCancel = func() { canceled.Store(true) }
+	exitOb.mu.Unlock()
+
+	// Closing idle while a connection is active must keep the exit session alive.
+	exitOb.SetKeepIdleConnections(false)
+	assert.False(t, canceled.Load())
+
+	// Once the last connection closes while unreferenced, the exit session is reclaimed immediately.
+	require.NoError(t, wrapped.Close())
+	assert.Equal(t, int64(0), exitOb.activeConns.Load())
+	assert.True(t, canceled.Load())
 }

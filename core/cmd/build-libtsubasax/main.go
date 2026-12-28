@@ -27,7 +27,18 @@ var (
 		"badlinkname",
 		"tfogo_checklinkname0",
 	}
-	mobileBuildTags = append(append([]string(nil), desktopBuildTags...), "with_low_memory")
+	// Mobile targets omit with_wireguard because mobile clients never configure WireGuard endpoints,
+	// avoiding wireguard-go binary size and static memory overhead inside the 50 MiB iOS NE.
+	mobileBuildTags = []string{
+		"with_gvisor",
+		"with_quic",
+		"with_clash_api",
+		"with_tsubasa",
+		"http2legacy",
+		"badlinkname",
+		"tfogo_checklinkname0",
+		"with_low_memory",
+	}
 )
 
 const androidPageSizeLDFlag = "-Wl,-z,max-page-size=16384"

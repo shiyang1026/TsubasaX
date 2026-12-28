@@ -56,6 +56,40 @@ func TestParseURIValidCasesAndRoundTrip(t *testing.T) {
 			},
 		},
 		{
+			name: "quic look without sni over udp",
+			raw:  "tsubasa://secret@198.51.100.18:443?look=quic#QUIC-AutoSite",
+			want: tsubasa.Node{
+				Name:      "QUIC-AutoSite",
+				Server:    "198.51.100.18:443",
+				Password:  "secret",
+				Transport: "udp",
+				Look:      "quic",
+			},
+		},
+		{
+			name: "quic look without sni and hello=browser over udp",
+			raw:  "tsubasa://secret@198.51.100.19:443?look=quic&hello=browser#QUIC-AutoSite-Browser",
+			want: tsubasa.Node{
+				Name:      "QUIC-AutoSite-Browser",
+				Server:    "198.51.100.19:443",
+				Password:  "secret",
+				Transport: "udp",
+				Look:      "quic",
+				Hello:     "browser",
+			},
+		},
+		{
+			name: "tls look without sni over faketcp",
+			raw:  "tsubasa://secret@198.51.100.21:443?transport=faketcp&look=tls#Look-TLS-AutoSite",
+			want: tsubasa.Node{
+				Name:      "Look-TLS-AutoSite",
+				Server:    "198.51.100.21:443",
+				Password:  "secret",
+				Transport: "faketcp",
+				Look:      "tls",
+			},
+		},
+		{
 			name: "quic look with hello=browser over udp",
 			raw:  "tsubasa://secret@198.51.100.19:443?transport=udp&look=quic&sni=www.example.com&hello=browser#QUIC-Browser",
 			want: tsubasa.Node{
@@ -249,7 +283,6 @@ func TestParseURIRejectsMalformedInputs(t *testing.T) {
 		{name: "unknown look", raw: "tsubasa://pass@198.51.100.1:15300?look=h2&sni=a.com"},
 		{name: "unknown hello", raw: "tsubasa://pass@198.51.100.1:15300?look=quic&sni=a.com&hello=chrome"},
 		{name: "via with tcp", raw: "tsubasa://pass@198.51.100.1:443?transport=tcp&via=relay"},
-		{name: "look quic without sni", raw: "tsubasa://pass@198.51.100.1:15300?look=quic"},
 		{name: "look quic with obfs", raw: "tsubasa://pass@198.51.100.1:15300?look=quic&sni=a.com&obfs=tls"},
 		{name: "look quic with tcp", raw: "tsubasa://pass@198.51.100.1:443?transport=tcp&look=quic&sni=a.com"},
 		{name: "look tls with udp", raw: "tsubasa://pass@198.51.100.1:15300?transport=udp&look=tls&sni=a.com"},

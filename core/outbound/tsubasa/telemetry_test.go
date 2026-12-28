@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	C "github.com/sagernet/sing-box/constant"
@@ -291,4 +292,58 @@ func TestReportIntervalDefaultsOverridesAndScorecardTelemetry(t *testing.T) {
 		err = ob.Prewarm(context.Background())
 		require.Error(t, err)
 	})
+}
+
+func TestTelemetryLookCutSites(t *testing.T) {
+	prevCut := sharedRelaySites.Cut()
+	t.Cleanup(func() {
+		sharedRelaySites.Know(relay.SitesKnown{Cut: prevCut})
+	})
+
+	now := time.Now().UTC()
+	sharedRelaySites.Know(relay.SitesKnown{
+		Cut: map[string]time.Time{
+			"www.zeta.example":    now.Add(-5 * time.Minute),
+			"www.alpha.example":   now.Add(-1 * time.Minute),
+			"www.expired.example": now.Add(-25 * time.Hour),
+		},
+	})
+
+	plainOb := newTestTsubasaOutbound("edge-plain", TransportUDP)
+	plainSnap := plainOb.Telemetry()
+	assert.Nil(t, plainSnap.LookCutSites)
+	plainJSON, err := json.Marshal(plainSnap)
+	require.NoError(t, err)
+	assert.NotContains(t, string(plainJSON), "look_cut_sites")
+
+	lookOb := newTestTsubasaOutbound("edge-look::tsubasa", TransportUDP)
+	lookOb.cfg.look = "quic"
+	lookSnap := lookOb.Telemetry()
+	assert.Equal(t, []string{"www.alpha.example", "www.zeta.example"}, lookSnap.LookCutSites)
+
+	anytlsOb := &telemetryStubOutbound{obType: C.TypeAnyTLS, tag: "edge-look::anytls"}
+	fbGroup := &telemetryStubFallback{
+		obType:   tsubasaxgroup.TypeFallback,
+		tag:      "edge-look",
+		all:      []string{"edge-look::tsubasa", "edge-look::anytls"},
+		selected: anytlsOb,
+	}
+	mgr := &telemetryStubManager{
+		list: []adapter.Outbound{lookOb, anytlsOb, fbGroup},
+		byID: map[string]adapter.Outbound{
+			lookOb.Tag():   lookOb,
+			anytlsOb.Tag(): anytlsOb,
+			fbGroup.Tag():  fbGroup,
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	TelemetryHandler(mgr).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, TelemetryPath+"?tag=edge-look", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp TelemetryResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Outbounds, 1)
+	assert.True(t, resp.Outbounds[0].FallbackActive)
+	assert.Equal(t, []string{"www.alpha.example", "www.zeta.example"}, resp.Outbounds[0].LookCutSites)
 }

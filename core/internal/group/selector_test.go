@@ -21,10 +21,11 @@ import (
 
 type prewarmMockOutbound struct {
 	outbound.Adapter
-	prewarmFn       func(ctx context.Context) error
-	dialFn          func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error)
-	calls           atomic.Int32
-	closedIdleCount atomic.Int32
+	prewarmFn        func(ctx context.Context) error
+	dialFn           func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error)
+	calls            atomic.Int32
+	closedIdleCount  atomic.Int32
+	keepIdleFalseCnt atomic.Int32
 }
 
 func newPrewarmMockOutbound(tag string, prewarmFn func(ctx context.Context) error) *prewarmMockOutbound {
@@ -44,7 +45,11 @@ func (m *prewarmMockOutbound) Prewarm(ctx context.Context) error {
 
 var _ adapter.IdleConnectionKeeper = (*prewarmMockOutbound)(nil)
 
-func (m *prewarmMockOutbound) SetKeepIdleConnections(bool) {}
+func (m *prewarmMockOutbound) SetKeepIdleConnections(keep bool) {
+	if !keep {
+		m.keepIdleFalseCnt.Add(1)
+	}
+}
 
 func (m *prewarmMockOutbound) CloseIdleConnections() {
 	m.closedIdleCount.Add(1)
@@ -66,11 +71,30 @@ func (m *prewarmMockOutbound) ListenPacket(_ context.Context, _ M.Socksaddr) (ne
 type mockOutboundManager struct {
 	adapter.OutboundManager
 	items map[string]adapter.Outbound
+	order []adapter.Outbound
 }
 
 func (m *mockOutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
 	ob, ok := m.items[tag]
 	return ob, ok
+}
+
+func (m *mockOutboundManager) Outbounds() []adapter.Outbound {
+	if len(m.order) > 0 {
+		return m.order
+	}
+	out := make([]adapter.Outbound, 0, len(m.items))
+	for _, ob := range m.items {
+		out = append(out, ob)
+	}
+	return out
+}
+
+func (m *mockOutboundManager) Default() adapter.Outbound {
+	if len(m.order) > 0 {
+		return m.order[0]
+	}
+	return nil
 }
 
 func newStartedTestSelector(t *testing.T, opts option.SelectorOutboundOptions, members map[string]adapter.Outbound) *Selector {
@@ -317,4 +341,140 @@ func TestSelectorRaceStartupDoesNotOverwriteConcurrentManualSwitch(t *testing.T)
 		switchWG.Wait()
 		assert.Equal(t, sel.Selected(N.NetworkTCP).Tag(), cache.LoadSelected("proxy"))
 	}
+}
+
+func TestSelectorLowMemoryMBBDrainReclaimsOldWithoutKillingNew(t *testing.T) {
+	withGroupLowMemOverride(t, true)
+
+	nodeA := newPrewarmMockOutbound("node-a", nil)
+	nodeB := newPrewarmMockOutbound("node-b", nil)
+
+	ctx := service.ContextWithDefaultRegistry(t.Context())
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, &mockOutboundManager{
+		items: map[string]adapter.Outbound{"node-a": nodeA, "node-b": nodeB},
+	})
+
+	raw, err := NewSelector(ctx, nil, nil, "proxy", option.SelectorOutboundOptions{
+		Outbounds: []string{"node-a", "node-b"},
+		Default:   "node-a",
+	})
+	require.NoError(t, err)
+	sel := raw.(*Selector)
+	sel.lowMemDrainTimeout = 60 * time.Millisecond
+
+	scope := adapter.NewScope(ctx, nil)
+	require.NoError(t, sel.Start(adapter.StartStateStart, scope))
+	require.NoError(t, sel.Start(adapter.StartStateStarted, scope))
+	t.Cleanup(func() {
+		_ = scope.Close()
+	})
+
+	oldConn := &trackableCloser{}
+	detachOld := sel.AttachConnection(oldConn)
+	defer detachOld()
+
+	res, err := sel.SelectOutboundWithPrewarm(context.Background(), "node-b", true, false)
+	require.NoError(t, err)
+	assert.True(t, res.Switched)
+
+	newConn := &trackableCloser{}
+	detachNew := sel.AttachConnection(newConn)
+	defer detachNew()
+
+	// Immediately after commit, old connection is still alive for brief MBB drain.
+	assert.False(t, oldConn.closed.Load())
+	assert.False(t, newConn.closed.Load())
+
+	// After drain timeout, old connection and old idle session are reclaimed while new connection stays alive.
+	require.Eventually(t, func() bool {
+		return oldConn.closed.Load() && nodeA.closedIdleCount.Load() >= 1
+	}, time.Second, 10*time.Millisecond)
+	assert.False(t, newConn.closed.Load(), "low-memory drain must never close connections belonging to the new target")
+}
+
+func TestSelectorLowMemoryQuickSwitchBackAndSharedSelectorPreserveActiveSession(t *testing.T) {
+	withGroupLowMemOverride(t, true)
+
+	t.Run("quick A->B->A switch does not tear down A prewarmed session when first drain fires", func(t *testing.T) {
+		nodeA := newPrewarmMockOutbound("node-a", nil)
+		nodeB := newPrewarmMockOutbound("node-b", nil)
+		mgr := &mockOutboundManager{
+			items: map[string]adapter.Outbound{"node-a": nodeA, "node-b": nodeB},
+		}
+		ctx := service.ContextWithDefaultRegistry(t.Context())
+		ctx = service.ContextWith[adapter.OutboundManager](ctx, mgr)
+
+		raw, err := NewSelector(ctx, nil, nil, "proxy", option.SelectorOutboundOptions{
+			Outbounds: []string{"node-a", "node-b"},
+			Default:   "node-a",
+		})
+		require.NoError(t, err)
+		sel := raw.(*Selector)
+		sel.lowMemDrainTimeout = 80 * time.Millisecond
+		mgr.items["proxy"] = sel
+
+		scope := adapter.NewScope(ctx, nil)
+		require.NoError(t, sel.Start(adapter.StartStateStart, scope))
+		require.NoError(t, sel.Start(adapter.StartStateStarted, scope))
+		t.Cleanup(func() { _ = scope.Close() })
+
+		// Switch A -> B, then immediately switch back B -> A before drain timer fires.
+		_, err = sel.SelectOutboundWithPrewarm(t.Context(), "node-b", true, false)
+		require.NoError(t, err)
+		_, err = sel.SelectOutboundWithPrewarm(t.Context(), "node-a", true, false)
+		require.NoError(t, err)
+
+		activeConnOnA := &trackableCloser{}
+		detach := sel.AttachConnection(activeConnOnA)
+		defer detach()
+
+		// Wait past both drain timers: nodeB should be reclaimed, while active nodeA must not be closed.
+		time.Sleep(180 * time.Millisecond)
+		assert.Equal(t, int32(0), nodeA.closedIdleCount.Load(), "drain timer from A->B must not tear down re-selected nodeA")
+		assert.False(t, activeConnOnA.closed.Load(), "new connection after switching back to nodeA must survive")
+		assert.GreaterOrEqual(t, nodeB.closedIdleCount.Load(), int32(1), "deselected nodeB must still reclaim idle session")
+	})
+
+	t.Run("node still selected by another selector keeps idle session alive across drain", func(t *testing.T) {
+		nodeA := newPrewarmMockOutbound("node-a", nil)
+		nodeB := newPrewarmMockOutbound("node-b", nil)
+		mgr := &mockOutboundManager{
+			items: map[string]adapter.Outbound{"node-a": nodeA, "node-b": nodeB},
+		}
+		ctx := service.ContextWithDefaultRegistry(t.Context())
+		ctx = service.ContextWith[adapter.OutboundManager](ctx, mgr)
+
+		rawDefault, err := NewSelector(ctx, nil, nil, "default-sel", option.SelectorOutboundOptions{
+			Outbounds: []string{"node-a", "node-b"},
+			Default:   "node-a",
+		})
+		require.NoError(t, err)
+		selDefault := rawDefault.(*Selector)
+		selDefault.lowMemDrainTimeout = 60 * time.Millisecond
+
+		rawAI, err := NewSelector(ctx, nil, nil, "ai-sel", option.SelectorOutboundOptions{
+			Outbounds: []string{"node-a", "node-b"},
+			Default:   "node-a",
+		})
+		require.NoError(t, err)
+		selAI := rawAI.(*Selector)
+
+		mgr.items["default-sel"] = selDefault
+		mgr.items["ai-sel"] = selAI
+
+		scope := adapter.NewScope(ctx, nil)
+		require.NoError(t, selDefault.Start(adapter.StartStateStart, scope))
+		require.NoError(t, selAI.Start(adapter.StartStateStart, scope))
+		require.NoError(t, selDefault.Start(adapter.StartStateStarted, scope))
+		require.NoError(t, selAI.Start(adapter.StartStateStarted, scope))
+		t.Cleanup(func() { _ = scope.Close() })
+
+		// default-sel switches A -> B while ai-sel still selects A.
+		_, err = selDefault.SelectOutboundWithPrewarm(t.Context(), "node-b", true, false)
+		require.NoError(t, err)
+
+		time.Sleep(150 * time.Millisecond)
+		assert.Equal(t, int32(0), nodeA.keepIdleFalseCnt.Load(), "shared nodeA referenced by ai-sel must keep idle keepalive enabled")
+		assert.Equal(t, int32(0), nodeA.closedIdleCount.Load(), "shared nodeA referenced by ai-sel must not be torn down by drain")
+	})
 }

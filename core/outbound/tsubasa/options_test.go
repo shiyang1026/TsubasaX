@@ -184,6 +184,34 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 			}`,
 		},
 		{
+			name: "look quic over udp without sni (auto 16-site selection)",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-look-quic-auto-sni",
+					"server": "198.51.100.10:443",
+					"psk": "` + pskHex + `",
+					"look": "quic",
+					"hello": "browser"
+				}],
+				"route": {"final": "ts-look-quic-auto-sni"}
+			}`,
+		},
+		{
+			name: "look tls over faketcp without sni",
+			config: `{
+				"outbounds": [{
+					"type": "tsubasa",
+					"tag": "ts-look-tls-auto-sni",
+					"server": "198.51.100.10:443",
+					"psk": "` + pskHex + `",
+					"transport": "faketcp",
+					"look": "tls"
+				}],
+				"route": {"final": "ts-look-tls-auto-sni"}
+			}`,
+		},
+		{
 			name: "look quic with explicit rests true",
 			config: `{
 				"outbounds": [{
@@ -244,10 +272,6 @@ func TestCheckConfigValidatesTsubasaOutboundOptions(t *testing.T) {
 		{
 			name:   "look quic with obfs",
 			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","password":"pw","look":"quic","sni":"a.com","obfs":true}],"route":{"final":"bad"}}`,
-		},
-		{
-			name:   "look quic without sni",
-			config: `{"outbounds":[{"type":"tsubasa","tag":"bad","server":"198.51.100.10:443","password":"pw","look":"quic"}],"route":{"final":"bad"}}`,
 		},
 		{
 			name:   "paths out of range",

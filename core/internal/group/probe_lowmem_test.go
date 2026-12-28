@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,6 +103,7 @@ func TestProbeBoundedConcurrencyAndIdleReclaim(t *testing.T) {
 		ctx,
 		mgr,
 		log.NewNOPFactory().NewLogger("probe-test"),
+		"probe-test",
 		obs,
 		srv.URL,
 		time.Minute,
@@ -181,4 +183,121 @@ func TestURLTestGroupAppliesLowMemoryProbeAndSelection(t *testing.T) {
 			}, time.Second, 10*time.Millisecond, "unselected outbound %s in urltest must reclaim idle session", n.Tag())
 		}
 	}
+}
+
+func withGroupLowMemOverride(t *testing.T, enabled bool) {
+	t.Helper()
+	var val int32 = -1
+	if enabled {
+		val = 1
+	}
+	prev := lowMemTestOverride.Swap(val)
+	t.Cleanup(func() {
+		lowMemTestOverride.Store(prev)
+	})
+}
+
+func TestLowMemoryGlobalProbeConcurrencySuppressesStormAndReclaimsSyntheticFallback(t *testing.T) {
+	withGroupLowMemOverride(t, true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	var inFlight, peakFlight atomic.Int32
+	mkNode := func(tag string) *probeTrackingOutbound {
+		return &probeTrackingOutbound{
+			Adapter:    outbound.NewAdapter("stub", tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
+			inFlight:   &inFlight,
+			peakFlight: &peakFlight,
+		}
+	}
+
+	activePrimary := mkNode("active-node::tsubasa")
+	activeBackup := mkNode("active-node::anytls")
+	idlePrimary := mkNode("idle-node::tsubasa")
+	idleBackup := mkNode("idle-node::anytls")
+
+	items := map[string]adapter.Outbound{
+		activePrimary.Tag(): activePrimary,
+		activeBackup.Tag():  activeBackup,
+		idlePrimary.Tag():   idlePrimary,
+		idleBackup.Tag():    idleBackup,
+	}
+	order := []adapter.Outbound{activePrimary, activeBackup, idlePrimary, idleBackup}
+	mgr := &stubOutMgr{items: items, order: order}
+
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	history := urltest.NewHistoryStorage()
+	ctx = service.ContextWithPtr(ctx, history)
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, mgr)
+
+	var reclaimCalls atomic.Int32
+	ctx = WithPostStartReclaim(ctx, func() {
+		reclaimCalls.Add(1)
+	})
+
+	activeFB, err := NewFallback(ctx, nil, log.NewNOPFactory().NewLogger("fb-active"), "active-node", FallbackOutboundOptions{
+		Outbounds: []string{activePrimary.Tag(), activeBackup.Tag()},
+		URL:       srv.URL,
+	})
+	require.NoError(t, err)
+	idleFB, err := NewFallback(ctx, nil, log.NewNOPFactory().NewLogger("fb-idle"), "idle-node", FallbackOutboundOptions{
+		Outbounds: []string{idlePrimary.Tag(), idleBackup.Tag()},
+		URL:       srv.URL,
+	})
+	require.NoError(t, err)
+
+	items[activeFB.Tag()] = activeFB
+	items[idleFB.Tag()] = idleFB
+	order = append(order, activeFB, idleFB)
+
+	unreferencedAuto, err := NewURLTest(ctx, nil, log.NewNOPFactory().NewLogger("auto"), "自动选择", option.URLTestOutboundOptions{
+		Outbounds: []string{activeFB.Tag(), idleFB.Tag()},
+		URL:       srv.URL,
+	})
+	require.NoError(t, err)
+	items[unreferencedAuto.Tag()] = unreferencedAuto
+	order = append(order, unreferencedAuto)
+
+	selRaw, err := NewSelector(ctx, nil, log.NewNOPFactory().NewLogger("sel"), "默认出口", option.SelectorOutboundOptions{
+		Outbounds: []string{activeFB.Tag(), idleFB.Tag(), unreferencedAuto.Tag()},
+		Default:   activeFB.Tag(),
+	})
+	require.NoError(t, err)
+	items[selRaw.Tag()] = selRaw
+	order = append(order, selRaw)
+	mgr.order = order
+
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().NewLogger("scope"))
+	for _, ob := range []adapter.Outbound{activeFB, idleFB, unreferencedAuto, selRaw} {
+		require.NoError(t, ob.(adapter.Lifecycle).Start(adapter.StartStateStart, scope))
+	}
+	for _, ob := range []adapter.Outbound{activeFB, idleFB, unreferencedAuto, selRaw} {
+		require.NoError(t, ob.(adapter.Lifecycle).Start(adapter.StartStateStarted, scope))
+	}
+	t.Cleanup(func() {
+		_ = scope.Close()
+	})
+
+	// Internal synthetic fallback wrappers and unreferenced groups must not launch startup probe storms.
+	time.Sleep(120 * time.Millisecond)
+	assert.Equal(t, int32(0), peakFlight.Load(), "low-memory PostStart must not probe synthetic fallback or unreferenced groups")
+	assert.Equal(t, int32(0), reclaimCalls.Load())
+
+	// Concurrent URLTest across multiple groups must obey process-wide global probe concurrency limit (=1)
+	// and reclaim idle sessions on synthetic fallback wrappers outside the active selector chain.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = activeFB.(*Fallback).URLTest(ctx)
+	})
+	wg.Go(func() {
+		_, _ = idleFB.(*Fallback).URLTest(ctx)
+	})
+	wg.Wait()
+
+	assert.LessOrEqual(t, peakFlight.Load(), int32(lowMemGlobalProbeLimit), "global concurrent probes must stay <= 1 in low-memory mode")
+	assert.Equal(t, int32(0), activePrimary.idleClosed.Load(), "active logical node primary must keep its session")
+	assert.GreaterOrEqual(t, idlePrimary.idleClosed.Load(), int32(1), "unreferenced synthetic fallback primary must reclaim idle session after probe")
 }

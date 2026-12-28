@@ -23,43 +23,191 @@ import (
 )
 
 func isLowMemory() bool {
-	return lowMemoryBuild || C.IsIos
+	switch lowMemTestOverride.Load() {
+	case 1:
+		return true
+	case -1:
+		return false
+	default:
+		return lowMemoryBuild || C.IsIos
+	}
 }
 
 const (
-	defaultProbeConcurrency = 10
-	lowMemProbeConcurrency  = 2
+	defaultProbeConcurrency       = 10
+	lowMemProbeConcurrency        = 1
+	lowMemGlobalProbeLimit        = 1
+	lowMemInterfaceThrottleWindow = 3 * time.Second
 )
 
-type probeScheduler struct {
-	ctx            context.Context
-	outbound       adapter.OutboundManager
-	pause          pause.Manager
-	pauseCallback  *list.Element[pause.Callback]
-	logger         log.Logger
-	outbounds      []adapter.Outbound
-	link           string
-	interval       time.Duration
-	idleTimeout    time.Duration
-	history        *urltest.HistoryStorage
-	interruptGroup *interrupt.Group
-	interruptExt   bool
-	onChecked      func() bool
-	isSelected     func(tag string) bool
+var (
+	lowMemTestOverride   atomic.Int32
+	lowMemGlobalProbeSem = make(chan struct{}, lowMemGlobalProbeLimit)
+)
 
-	checking   atomic.Bool
-	started    atomic.Bool
-	closed     atomic.Bool
-	lastActive common.TypedValue[time.Time]
-	access     sync.Mutex
-	ticker     *time.Ticker
-	closeCh    chan struct{}
+type postStartReclaimKey struct{}
+
+func WithPostStartReclaim(ctx context.Context, fn func()) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, postStartReclaimKey{}, fn)
+}
+
+func runPostStartReclaim(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(postStartReclaimKey{}).(func()); ok && fn != nil {
+		fn()
+	}
+}
+
+func acquireGlobalProbeSlot(ctx context.Context) bool {
+	select {
+	case lowMemGlobalProbeSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func releaseGlobalProbeSlot() {
+	<-lowMemGlobalProbeSem
+}
+
+func isInternalFallbackGroupMembers(tag string, members []adapter.Outbound) bool {
+	if tag == "" || len(members) != 2 || members[0] == nil || members[1] == nil {
+		return false
+	}
+	return members[0].Tag() == tag+"::tsubasa" && members[1].Tag() == tag+"::anytls"
+}
+
+func isGroupReferencedFromActiveSelectors(mgr adapter.OutboundManager, targetTag string) bool {
+	if mgr == nil || targetTag == "" {
+		return true
+	}
+	outbounds := mgr.Outbounds()
+	if len(outbounds) == 0 {
+		return true
+	}
+	var roots []adapter.Outbound
+	for _, ob := range outbounds {
+		if ob != nil && ob.Type() == C.TypeSelector {
+			roots = append(roots, ob)
+		}
+	}
+	if len(roots) == 0 {
+		return true
+	}
+	if def := mgr.Default(); def != nil {
+		roots = append(roots, def)
+	}
+	return isTagReachableFromRoots(mgr, roots, targetTag)
+}
+
+func isTagReferencedByAnySelector(mgr adapter.OutboundManager, targetTag string) bool {
+	if mgr == nil || targetTag == "" {
+		return false
+	}
+	outbounds := mgr.Outbounds()
+	if len(outbounds) == 0 {
+		return false
+	}
+	var roots []adapter.Outbound
+	for _, ob := range outbounds {
+		if ob != nil && ob.Type() == C.TypeSelector {
+			roots = append(roots, ob)
+		}
+	}
+	if len(roots) == 0 {
+		return false
+	}
+	return isTagReachableFromRoots(mgr, roots, targetTag)
+}
+
+func isTagReachableFromRoots(mgr adapter.OutboundManager, roots []adapter.Outbound, targetTag string) bool {
+	visited := make(map[string]struct{}, len(roots)*2)
+	queue := make([]adapter.Outbound, 0, len(roots)*2)
+	for _, root := range roots {
+		if root == nil {
+			continue
+		}
+		if _, seen := visited[root.Tag()]; seen {
+			continue
+		}
+		visited[root.Tag()] = struct{}{}
+		queue = append(queue, root)
+	}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.Tag() == targetTag {
+			return true
+		}
+		if grp, isGrp := cur.(adapter.OutboundGroup); isGrp {
+			for _, netName := range []string{N.NetworkTCP, N.NetworkUDP} {
+				next := grp.Selected(netName)
+				if next == nil {
+					continue
+				}
+				if _, seen := visited[next.Tag()]; !seen {
+					visited[next.Tag()] = struct{}{}
+					queue = append(queue, next)
+				}
+			}
+			continue
+		}
+		if ref, isRef := cur.(adapter.Referrer); isRef {
+			refTags, _ := ref.References()
+			for _, refTag := range refTags {
+				if _, seen := visited[refTag]; seen {
+					continue
+				}
+				if next, ok := mgr.Outbound(refTag); ok && next != nil {
+					visited[refTag] = struct{}{}
+					queue = append(queue, next)
+				}
+			}
+		}
+	}
+	return false
+}
+
+type probeScheduler struct {
+	ctx              context.Context
+	outbound         adapter.OutboundManager
+	pause            pause.Manager
+	pauseCallback    *list.Element[pause.Callback]
+	logger           log.Logger
+	groupTag         string
+	internalFallback bool
+	outbounds        []adapter.Outbound
+	link             string
+	interval         time.Duration
+	idleTimeout      time.Duration
+	history          *urltest.HistoryStorage
+	interruptGroup   *interrupt.Group
+	interruptExt     bool
+	onChecked        func() bool
+	isSelected       func(tag string) bool
+
+	checking           atomic.Bool
+	started            atomic.Bool
+	closed             atomic.Bool
+	lastActive         common.TypedValue[time.Time]
+	lastInterfaceProbe atomic.Int64
+	access             sync.Mutex
+	ticker             *time.Ticker
+	closeCh            chan struct{}
 }
 
 func newProbeScheduler(
 	ctx context.Context,
 	outboundManager adapter.OutboundManager,
 	logger log.Logger,
+	groupTag string,
 	outbounds []adapter.Outbound,
 	link string,
 	interval time.Duration,
@@ -82,20 +230,22 @@ func newProbeScheduler(
 		return nil, errors.New("missing URL test history storage")
 	}
 	return &probeScheduler{
-		ctx:            ctx,
-		outbound:       outboundManager,
-		pause:          service.FromContext[pause.Manager](ctx),
-		logger:         logger,
-		outbounds:      outbounds,
-		link:           link,
-		interval:       interval,
-		idleTimeout:    idleTimeout,
-		history:        history,
-		interruptGroup: interrupt.NewGroup(),
-		interruptExt:   interruptExt,
-		onChecked:      onChecked,
-		isSelected:     isSelected,
-		closeCh:        make(chan struct{}),
+		ctx:              ctx,
+		outbound:         outboundManager,
+		pause:            service.FromContext[pause.Manager](ctx),
+		logger:           logger,
+		groupTag:         groupTag,
+		internalFallback: isInternalFallbackGroupMembers(groupTag, outbounds),
+		outbounds:        outbounds,
+		link:             link,
+		interval:         interval,
+		idleTimeout:      idleTimeout,
+		history:          history,
+		interruptGroup:   interrupt.NewGroup(),
+		interruptExt:     interruptExt,
+		onChecked:        onChecked,
+		isSelected:       isSelected,
+		closeCh:          make(chan struct{}),
 	}, nil
 }
 
@@ -104,7 +254,56 @@ func (p *probeScheduler) PostStart() {
 	defer p.access.Unlock()
 	p.started.Store(true)
 	p.lastActive.Store(time.Now())
+	if isLowMemory() {
+		// Suppress startup probe storms on internal ::tsubasa/::anytls wrappers and unreferenced
+		// groups in low-memory mode; they probe lazily when traffic touches them or on explicit URLTest.
+		if p.internalFallback || !isGroupReferencedFromActiveSelectors(p.outbound, p.groupTag) {
+			return
+		}
+		go func() {
+			runPostStartReclaim(p.ctx)
+			p.CheckOutbounds(p.ctx, false)
+		}()
+		return
+	}
 	go p.CheckOutbounds(p.ctx, false)
+}
+
+func (p *probeScheduler) scheduleInterfaceProbe(ctx context.Context, checkAccess *sync.Mutex) {
+	if p.pause != nil && (p.pause.IsDevicePaused() || p.pause.IsNetworkPaused()) {
+		return
+	}
+	if isLowMemory() {
+		if p.internalFallback || !isGroupReferencedFromActiveSelectors(p.outbound, p.groupTag) {
+			return
+		}
+		nowNs := time.Now().UnixNano()
+		prevNs := p.lastInterfaceProbe.Load()
+		if prevNs > 0 && time.Duration(nowNs-prevNs) < lowMemInterfaceThrottleWindow {
+			return
+		}
+		if !p.lastInterfaceProbe.CompareAndSwap(prevNs, nowNs) {
+			return
+		}
+	}
+	go func() {
+		checkAccess.Lock()
+		defer checkAccess.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		p.CheckOutbounds(ctx, true)
+	}()
+}
+
+func (p *probeScheduler) shouldKeepIdle(tag string) bool {
+	if p.isSelected == nil || !p.isSelected(tag) {
+		return false
+	}
+	if isLowMemory() && p.groupTag != "" {
+		return isGroupReferencedFromActiveSelectors(p.outbound, p.groupTag)
+	}
+	return true
 }
 
 func (p *probeScheduler) Touch() {
@@ -213,7 +412,7 @@ func (p *probeScheduler) reclaimUnselectedIdle(targets []adapter.Outbound) {
 		if !isKeeper {
 			continue
 		}
-		if p.isSelected == nil || !p.isSelected(target.Tag()) {
+		if !p.shouldKeepIdle(target.Tag()) {
 			keeper.CloseIdleConnections()
 		}
 	}
@@ -282,6 +481,12 @@ func (p *probeScheduler) urlTestBounded(ctx context.Context, concurrency int, fo
 			target := detour
 			probed = append(probed, target)
 			b.Go(tag, func() (any, error) {
+				if isLowMemory() {
+					if !acquireGlobalProbeSlot(ctx) {
+						return nil, nil
+					}
+					defer releaseGlobalProbeSlot()
+				}
 				testCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 				defer cancel()
 				resCh := make(chan probeOutcome, 1)
@@ -289,7 +494,7 @@ func (p *probeScheduler) urlTestBounded(ctx context.Context, concurrency int, fo
 					defer func() {
 						if closeIdleAfterProbe {
 							if keeper, isKeeper := target.(adapter.IdleConnectionKeeper); isKeeper {
-								if p.isSelected == nil || !p.isSelected(tag) {
+								if !p.shouldKeepIdle(tag) {
 									keeper.CloseIdleConnections()
 								}
 							}
