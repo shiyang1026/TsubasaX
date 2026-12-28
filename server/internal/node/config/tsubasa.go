@@ -8,10 +8,12 @@ import (
 
 // RenderServerTOML emits a configuration file strictly compatible with upstream
 // tsubasa/conf (flat key = value, double-quoted strings, no nested tables).
-// gateway and firewall are intentionally false because tsubasa-tun v313.05 defaults
-// -firewall=true (invoking relay.SetupHost even when gateway = false), which conflicts
-// with tsubasax-node's isolated nftables table (table inet tsubasax_node) and strict
-// systemd sandboxing.
+// gateway is intentionally false because tsubasax-node owns TUN masquerade and
+// CVE-2021-3773 source-port isolation in table inet tsubasax_node. firewall stays
+// false by default to avoid duplicating stranger rate limits, and switches to true
+// when free_port_fallback is enabled so tsubasa-tun v313.33 creates its isolated
+// table inet tsubasa_<port>, enables SparePorts/FreePorts detection, and announces
+// spare ports to CapElsewhere clients under look=quic.
 func RenderServerTOML(cfg NodeConfig, paths Paths) (string, error) {
 	if err := cfg.Validate(); err != nil {
 		return "", fmt.Errorf("validate config for server.toml: %w", err)
@@ -32,7 +34,7 @@ func RenderServerTOML(cfg NodeConfig, paths Paths) (string, error) {
 	writeKV(&b, "tun-addr", strconv.Quote(tunAddr))
 	writeKV(&b, "tun-mtu", strconv.Itoa(cfg.TunMTU))
 	writeKV(&b, "gateway", "false")
-	writeKV(&b, "firewall", "false")
+	writeKV(&b, "firewall", strconv.FormatBool(cfg.DelegatesHostFirewall()))
 	writeKV(&b, "streams", strconv.FormatBool(cfg.Streams))
 	if cfg.NoTailRepair {
 		writeKV(&b, "tail-repair", "false")

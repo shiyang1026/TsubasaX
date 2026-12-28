@@ -263,9 +263,12 @@ func Run(ctx context.Context, opts Options) error {
 			logging.KeyEvent, "nftables_applied",
 			"table", netops.NFTTableName,
 			"hop_range", cfg.HopRange.String(),
+			"firewall_delegated", applyRes.FirewallDelegated,
 			"udp_flood_guard", applyRes.UDPFloodGuardActive,
 			"free_port_fallback", applyRes.FreePortFallbackActive,
 			"open_nat", applyRes.OpenNATActive,
+			"lent_dynamic", applyRes.LentDynamicActive,
+			"lent_static", applyRes.LentStaticActive,
 			"degraded_features", applyRes.DegradedFeatures,
 		)
 		defer func() {

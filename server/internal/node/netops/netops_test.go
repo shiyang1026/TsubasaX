@@ -536,7 +536,7 @@ func TestRenderNFTablesUDPFloodGuardFreePortFallbackAndOpenNAT(t *testing.T) {
 		assert.NotContains(t, rules, "chain udp_flood_in")
 	})
 
-	t.Run("free_port_fallback and dual-stack open_nat emit isolated rules", func(t *testing.T) {
+	t.Run("free_port_fallback delegates firewall to tsubasa-tun and guards SparePorts 10000-32767", func(t *testing.T) {
 		cfg := config.DefaultNodeConfig()
 		cfg.PublicHost = "203.0.113.10"
 		cfg.UDPPort = 443
@@ -546,13 +546,16 @@ func TestRenderNFTablesUDPFloodGuardFreePortFallbackAndOpenNAT(t *testing.T) {
 		cfg.FreePortFallback = true
 		cfg.OpenNAT = true
 
-		rules, err := netops.RenderNFTables(cfg)
+		rules, err := netops.RenderNFTablesWithOptions(cfg, netops.NFTablesRenderOptions{
+			SystemPortRange: [2]int{32768, 60999},
+		})
 		require.NoError(t, err)
-		assert.Contains(t, rules, "chain free_port_fallback")
-		assert.Contains(t, rules, "type nat hook prerouting priority -90; policy accept;")
-		assert.Contains(t, rules, "socket transparent { 0, 1 } return")
-		assert.Contains(t, rules, "meta l4proto udp counter redirect to :443")
+		// Delegated to table inet tsubasa_<port> via firewall=true; no duplicate chains in tsubasax_node.
+		assert.NotContains(t, rules, "chain free_port_fallback")
+		assert.NotContains(t, rules, "chain udp_flood_in")
 
+		// OpenNAT still keeps udp_stranger helper chain and dual-stack DNAT maps.
+		assert.Contains(t, rules, "chain udp_stranger")
 		assert.Contains(t, rules, "map open_nat_ip_who")
 		assert.Contains(t, rules, "map open_nat_ip_port")
 		assert.Contains(t, rules, "map open_nat_ip6_who")
@@ -564,13 +567,56 @@ func TestRenderNFTablesUDPFloodGuardFreePortFallbackAndOpenNAT(t *testing.T) {
 		assert.Contains(t, rules, "dnat ip to udp dport map @open_nat_ip_who : udp dport map @open_nat_ip_port")
 		assert.Contains(t, rules, "dnat ip6 to udp dport map @open_nat_ip6_who : udp dport map @open_nat_ip6_port")
 		assert.Contains(t, rules, `oifname "tsub0" ct status dnat accept`)
+
+		// CVE-2021-3773 dynamic port isolation guards own ports and delegated SparePorts 10000-32767.
+		assert.Contains(t, rules, "set lent_hosts")
+		assert.Contains(t, rules, "elements = { udp . 443, tcp . 443 }")
+		assert.Contains(t, rules, "chain lent_asked")
+		assert.Contains(t, rules, "type nat hook prerouting priority -94; policy accept;")
+		assert.Contains(t, rules, "chain lent_lends")
+		assert.Contains(t, rules, "type nat hook postrouting priority 99; policy accept;")
+		assert.Contains(t, rules, `ip saddr 10.9.0.0/24 oifname "eth0" udp sport 10000-32767 masquerade to :32768-60999`)
+		assert.Contains(t, rules, `ip6 saddr fd09::/64 oifname "eth0" udp sport 10000-32767 masquerade to :32768-60999`)
+		assert.Contains(t, rules, `ip saddr 10.9.0.0/24 oifname "eth0" meta l4proto { tcp, udp } masquerade to :32768-60999`)
+		assert.Contains(t, rules, `ip6 saddr fd09::/64 oifname "eth0" meta l4proto { tcp, udp } masquerade to :32768-60999`)
+	})
+
+	t.Run("CVE-2021-3773 lent port range excludes own ports inside ephemeral range and clears SparePorts", func(t *testing.T) {
+		cfg := config.DefaultNodeConfig()
+		cfg.PublicHost = "203.0.113.10"
+		cfg.UDPPort = 40000
+		cfg.TCPPort = 0
+		cfg.TLSMode = config.TLSModeNone
+		cfg.ExternalInterface = "eth0"
+
+		rules, err := netops.RenderNFTablesWithOptions(cfg, netops.NFTablesRenderOptions{
+			SystemPortRange: [2]int{32768, 60999},
+		})
+		require.NoError(t, err)
+		assert.Contains(t, rules, "elements = { udp . 40000, tcp . 40000 }")
+		assert.Contains(t, rules, "masquerade to :40001-60999")
+
+		// Even if host ip_local_port_range starts below 32768, FreePortFallback keeps remapped range above 32767.
+		cfgSpare := config.DefaultNodeConfig()
+		cfgSpare.PublicHost = "203.0.113.10"
+		cfgSpare.UDPPort = 443
+		cfgSpare.TCPPort = 0
+		cfgSpare.TLSMode = config.TLSModeNone
+		cfgSpare.FreePortFallback = true
+		cfgSpare.ExternalInterface = "eth0"
+
+		rulesSpare, err := netops.RenderNFTablesWithOptions(cfgSpare, netops.NFTablesRenderOptions{
+			SystemPortRange: [2]int{15000, 60999},
+		})
+		require.NoError(t, err)
+		assert.Contains(t, rulesSpare, "udp sport 10000-32767 masquerade to :32768-60999")
 	})
 }
 
 type degradingNFTRunner struct {
-	rejectFreePort bool
-	rejectOpenNAT  bool
-	calls          []string
+	rejectLentDynamic bool
+	rejectOpenNAT     bool
+	calls             []string
 }
 
 func (r *degradingNFTRunner) Run(_ context.Context, name string, args ...string) (system.CommandResult, error) {
@@ -582,7 +628,7 @@ func (r *degradingNFTRunner) Run(_ context.Context, name string, args ...string)
 			return system.CommandResult{ExitCode: 1}, err
 		}
 		text := string(raw)
-		if r.rejectFreePort && strings.Contains(text, "chain free_port_fallback") {
+		if r.rejectLentDynamic && strings.Contains(text, "chain lent_asked") {
 			return system.CommandResult{ExitCode: 1, Stderr: "Error: Could not process rule: No such file or directory"}, errors.New("nft_socket unsupported")
 		}
 		if r.rejectOpenNAT && strings.Contains(text, "chain open_nat_comes") {
@@ -601,32 +647,67 @@ func (r *degradingNFTRunner) LookPath(name string) (string, error) {
 }
 
 func TestApplyNFTablesWithFallbackDegradesGracefully(t *testing.T) {
-	var logBuf bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	t.Run("delegated free_port_fallback degrades dynamic lent and open_nat to static port protection", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 
-	cfg := config.DefaultNodeConfig()
-	cfg.PublicHost = "203.0.113.10"
-	cfg.UDPPort = 443
-	cfg.FreePortFallback = true
-	cfg.OpenNAT = true
+		cfg := config.DefaultNodeConfig()
+		cfg.PublicHost = "203.0.113.10"
+		cfg.UDPPort = 443
+		cfg.FreePortFallback = true
+		cfg.OpenNAT = true
 
-	nftFile := filepath.Join(t.TempDir(), "nftables.nft")
-	initial, err := netops.RenderNFTables(cfg)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(nftFile, []byte(initial), 0o644))
+		nftFile := filepath.Join(t.TempDir(), "nftables.nft")
+		initial, err := netops.RenderNFTables(cfg)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(nftFile, []byte(initial), 0o644))
 
-	runner := &degradingNFTRunner{rejectFreePort: true, rejectOpenNAT: true}
-	res, err := netops.ApplyNFTablesWithFallback(context.Background(), runner, nftFile, cfg, logger)
-	require.NoError(t, err)
-	assert.True(t, res.UDPFloodGuardActive)
-	assert.False(t, res.FreePortFallbackActive)
-	assert.False(t, res.OpenNATActive)
-	assert.Equal(t, []string{"free_port_fallback", "open_nat"}, res.DegradedFeatures)
-	assert.Contains(t, logBuf.String(), `"event":"nftables_feature_degraded"`)
+		runner := &degradingNFTRunner{rejectLentDynamic: true, rejectOpenNAT: true}
+		res, err := netops.ApplyNFTablesWithFallback(context.Background(), runner, nftFile, cfg, logger)
+		require.NoError(t, err)
+		assert.True(t, res.FirewallDelegated)
+		assert.False(t, res.UDPFloodGuardActive)
+		assert.True(t, res.FreePortFallbackActive)
+		assert.False(t, res.OpenNATActive)
+		assert.False(t, res.LentDynamicActive)
+		assert.True(t, res.LentStaticActive)
+		assert.Equal(t, []string{"lent_port_guard", "open_nat"}, res.DegradedFeatures)
+		assert.Contains(t, logBuf.String(), `"event":"nftables_feature_degraded"`)
 
-	finalRules, err := os.ReadFile(nftFile)
-	require.NoError(t, err)
-	assert.Contains(t, string(finalRules), "chain udp_flood_in")
-	assert.NotContains(t, string(finalRules), "chain free_port_fallback")
-	assert.NotContains(t, string(finalRules), "chain open_nat_comes")
+		finalRules, err := os.ReadFile(nftFile)
+		require.NoError(t, err)
+		assert.NotContains(t, string(finalRules), "chain lent_asked")
+		assert.NotContains(t, string(finalRules), "chain open_nat_comes")
+		assert.Contains(t, string(finalRules), "udp sport 10000-32767 masquerade to :")
+		assert.Contains(t, string(finalRules), "udp sport { 443 } masquerade to :")
+		assert.Contains(t, string(finalRules), "tcp sport { 443 } masquerade to :")
+	})
+
+	t.Run("non-delegated mode keeps udp_flood_guard active when lent degrades to static", func(t *testing.T) {
+		cfg := config.DefaultNodeConfig()
+		cfg.PublicHost = "203.0.113.10"
+		cfg.UDPPort = 15300
+		cfg.UDPPortEnd = 15303
+		cfg.TCPPort = 443
+
+		nftFile := filepath.Join(t.TempDir(), "nftables.nft")
+		initial, err := netops.RenderNFTables(cfg)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(nftFile, []byte(initial), 0o644))
+
+		runner := &degradingNFTRunner{rejectLentDynamic: true}
+		res, err := netops.ApplyNFTablesWithFallback(context.Background(), runner, nftFile, cfg, nil)
+		require.NoError(t, err)
+		assert.False(t, res.FirewallDelegated)
+		assert.True(t, res.UDPFloodGuardActive)
+		assert.False(t, res.LentDynamicActive)
+		assert.True(t, res.LentStaticActive)
+		assert.Equal(t, []string{"lent_port_guard"}, res.DegradedFeatures)
+
+		finalRules, err := os.ReadFile(nftFile)
+		require.NoError(t, err)
+		assert.Contains(t, string(finalRules), "chain udp_flood_in")
+		assert.Contains(t, string(finalRules), "udp sport { 443, 15300-15303 } masquerade to :")
+		assert.Contains(t, string(finalRules), "tcp sport { 443, 15300-15303 } masquerade to :")
+	})
 }

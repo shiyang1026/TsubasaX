@@ -119,6 +119,8 @@ func TestRenderSystemdUnitsIncludeHardeningDirectives(t *testing.T) {
 	assert.Contains(t, mainUnit, "ProtectKernelTunables=yes")
 	assert.Contains(t, mainUnit, "DeviceAllow=/dev/net/tun rw")
 	assert.Contains(t, mainUnit, "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE")
+	assert.Contains(t, mainUnit, "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_CHOWN")
+	assert.NotContains(t, mainUnit, "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_CHOWN")
 	assert.NotContains(t, mainUnit, "CAP_NET_RAW")
 	assert.NotContains(t, mainUnit, "ReadWritePaths=")
 
@@ -136,7 +138,7 @@ func TestRenderSystemdUnitsIncludeHardeningDirectives(t *testing.T) {
 		EnableFakeTCP:  true,
 	})
 	assert.Contains(t, fakeTCPUnit, "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW")
-	assert.Contains(t, fakeTCPUnit, "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW")
+	assert.Contains(t, fakeTCPUnit, "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_CHOWN")
 
 	nftUnit := system.RenderNFTService("/usr/sbin/nft", "/etc/tsubasax-node/nftables.nft", "tsubasax_node")
 	assert.Contains(t, nftUnit, "Type=oneshot")

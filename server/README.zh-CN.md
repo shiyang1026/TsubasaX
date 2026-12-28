@@ -54,9 +54,14 @@ tsubasax-node install --name "US-Edge" --host "<PUBLIC_IP>" --udp-port 8443 --tc
 tsubasax-node install --name "US-Edge" --domain edge.example.com --acme-email ops@example.com
 ```
 
-### `--look-site` 与 FakeTCP 安全说明
+### `--look`、`--look-site`、`CapElsewhere` 与 v313.33 安全加固
 
 默认部署（`--transport udp` 搭配带密码鉴权的 AnyTLS 回落，且未设置 `--look-site`）会直接关闭未认证连接，不转发第三方流量。
+
+- **`--look quic|tls` 免 SNI 与 `CapElsewhere` 备用端口**：对齐上游 `tsubasa-tun v1.313.33`，`--look quic` 与 `--look tls` 允许不填 `--sni` 与 `--look-site`，由客户端在 16 个内置 HTTP/3 站点中自动选站并在 SNI 被截断时自动切换。若需在 `look=quic` 下支持 SNI 封锁后的快速换端口恢复，可配置多端口范围（`--udp-port-end`）或开启 `--free-port-fallback`（渲染 `firewall = true` 交由 `tsubasa-tun` 自管隔离表 `table inet tsubasa_<port>`，从而启用 `SparePorts`/`FreePorts` 通告）。
+- **CVE-2021-3773 NAT 源端口防碰撞**：`table inet tsubasax_node` 通过 `lent_asked`/`lent_lends` 防止隧道客户端出向 NAT 借用服务端监听端口与宿主机活跃服务端口（旧内核缺失 `nft_socket` 时自动降级为静态监听端口重映射）；启用 `--free-port-fallback` 时额外保护 `udp sport 10000-32767` 不与 `SparePorts` 碰撞。
+- **控制通道收敛与陌生包 8 MB 内存限制**：`tsubasax-node` 仅使用绝对路径 Unix 域套接字 `unix:/run/tsubasax-node/control.sock`（`tsubasax-node doctor` 自动校验 107 字节路径上限与禁止 world 读写权限），符合上游 v313.33 `-control` 收口；升级至 `tsubasa-tun v1.313.33` 后，全站陌生探测中继内存全局收敛至约 8 MB。
+- **`--client-to-client` 互通说明**：开启 `--client-to-client` 后隧道内客户端可经服务端互访；若被访问端为 `yamabiko` v313.33+，还需在对方配置开启 `let-in = true`。
 
 手动配置 `--look-site` 时（无论 `faketcp`、`auto` 还是 `udp` 模式），上游 `tsubasa-tun` 会将未认证的 TCP（`sitestack`）或 QUIC/UDP（`ProbeRelay`）探测流量直接转发至 `--look-site` 且不校验 TLS SNI。若将 `--look-site` 指向 Cloudflare 或其他共享多租户 CDN 域名，公网扫描器可通过伪造 SNI 将节点当作开放反代（ProxyIP）转发至该 CDN 上的任意租户服务：
 

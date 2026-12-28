@@ -1430,7 +1430,7 @@ func (a *App) Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, 
 		}
 
 		// Under tsubasax-node.service (ProtectSystem=strict, PrivateTmp=yes, NoNewPrivileges=yes,
-		// AmbientCapabilities), tsubasa-tun v313.05 anew SIGHUP hot-upgrade works cleanly:
+		// AmbientCapabilities), tsubasa-tun v313+ anew SIGHUP hot-upgrade works cleanly:
 		// binaries/config are updated externally by tsubasax-node, anew uses memfd_create + F_SETFD
 		// fd handoff and in-place syscall.Exec preserving ambient capabilities, and /run/tsubasax-node
 		// stays writable via RuntimeDirectory. Pre-v313 binaries lack GET /v1/about and only reload
@@ -1979,7 +1979,70 @@ func (a *App) appendOrchestrationDoctorChecks(
 		a.appendFakeTCPPortDoctorCheck(ctx, cfg, mainActive, mainPID, add)
 	}
 
+	a.appendControlSocketDoctorCheck(cfg, add)
+	if cfg.Look == config.LookQUIC {
+		switch {
+		case cfg.UDPPortRangeEnabled():
+			add("look_quic_spare_ports", true, fmt.Sprintf("multi-port range %s available for CapElsewhere SNI-block failover", cfg.UDPPortDisplay()))
+		case cfg.FreePortFallback:
+			add("look_quic_spare_ports", true, fmt.Sprintf("free_port_fallback delegated via firewall=true (table inet tsubasa_%d) for CapElsewhere spare ports", cfg.UDPPort))
+		default:
+			add("look_quic_spare_ports", true, "warning: look=quic on a single UDP port without --free-port-fallback has no spare ports for fast SNI-block failover (CapElsewhere); configure --udp-port-end or enable --free-port-fallback")
+		}
+	}
 	a.appendMeshDoctorCheck(cfg, add)
+}
+
+func (a *App) appendControlSocketDoctorCheck(
+	cfg config.NodeConfig,
+	add func(name string, ok bool, detail string),
+) {
+	sock := strings.TrimSpace(cfg.ControlSocket)
+	if sock == "" {
+		return
+	}
+	if len(sock) > config.MaxControlSocketPathLen {
+		a.logger().Warn("control socket path exceeds Unix socket length limit",
+			logging.KeyEvent, "doctor_control_socket_checked",
+			"ok", false,
+			"control_socket", sock,
+			"path_len", len(sock),
+			"max_len", config.MaxControlSocketPathLen,
+		)
+		add("control_socket", false, fmt.Sprintf("%s length %d exceeds Unix socket limit (%d bytes)", sock, len(sock), config.MaxControlSocketPathLen))
+		return
+	}
+	info, err := os.Lstat(sock)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			add("control_socket", true, fmt.Sprintf("%s configured (socket absent until tsubasa-tun starts)", sock))
+			return
+		}
+		add("control_socket", false, fmt.Sprintf("stat %s failed: %v", sock, err))
+		return
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		add("control_socket", false, fmt.Sprintf("%s exists and is not a Unix domain socket", sock))
+		return
+	}
+	perm := info.Mode().Perm()
+	if runtime.GOOS != "windows" && perm&0o007 != 0 {
+		a.logger().Warn("control socket exposes world permissions",
+			logging.KeyEvent, "doctor_control_socket_checked",
+			"ok", false,
+			"control_socket", sock,
+			"mode", fmt.Sprintf("%04o", perm),
+		)
+		add("control_socket", false, fmt.Sprintf("%s has overly broad mode %04o (world access must be disabled; expected 0600 or 0660)", sock, perm))
+		return
+	}
+	a.logger().Info("checked control socket security",
+		logging.KeyEvent, "doctor_control_socket_checked",
+		"ok", true,
+		"control_socket", sock,
+		"mode", fmt.Sprintf("%04o", perm),
+	)
+	add("control_socket", true, fmt.Sprintf("%s ready (unix socket, mode %04o)", sock, perm))
 }
 
 func (a *App) appendNFTablesFeaturesDoctorCheck(
@@ -1987,17 +2050,22 @@ func (a *App) appendNFTablesFeaturesDoctorCheck(
 	cfg config.NodeConfig,
 	add func(name string, ok bool, detail string),
 ) {
-	wantFlood := cfg.EffectiveUDPFloodGuard() && (cfg.WireUsesUDP() || strings.TrimSpace(cfg.CarryListen) != "")
-	wantFreePort := cfg.FreePortFallback
-	wantOpenNAT := cfg.OpenNAT
-	if !wantFlood && !wantFreePort && !wantOpenNAT {
-		return
-	}
 	status, ok, err := netops.InspectNFTablesFeatures(ctx, a.Runner)
 	if err != nil || !ok {
 		return
 	}
+	delegated := cfg.DelegatesHostFirewall()
+	wantFlood := !delegated && cfg.EffectiveUDPFloodGuard() && (cfg.WireUsesUDP() || strings.TrimSpace(cfg.CarryListen) != "")
+	wantOpenNAT := cfg.OpenNAT
+
 	var active, missing []string
+	if status.HasLentDynamic {
+		active = append(active, "lent_port_guard")
+	} else if status.HasLentStatic {
+		active = append(active, "lent_port_guard(static)")
+	} else {
+		missing = append(missing, "lent_port_guard")
+	}
 	if wantFlood {
 		if status.HasUDPFloodGuard {
 			active = append(active, "udp_flood_guard")
@@ -2005,11 +2073,21 @@ func (a *App) appendNFTablesFeaturesDoctorCheck(
 			missing = append(missing, "udp_flood_guard")
 		}
 	}
-	if wantFreePort {
-		if status.HasFreePortFallback {
-			active = append(active, "free_port_fallback")
+	if delegated {
+		tsStatus, tsErr := netops.InspectTsubasaFirewallTable(ctx, a.Runner, cfg.UDPPort)
+		if tsErr == nil && tsStatus.Present {
+			if tsStatus.HasStrangerGuard {
+				active = append(active, fmt.Sprintf("udp_flood_guard(%s)", tsStatus.TableName))
+			} else if cfg.EffectiveUDPFloodGuard() {
+				missing = append(missing, "udp_flood_guard")
+			}
+			if tsStatus.HasFreePortRedirect {
+				active = append(active, fmt.Sprintf("free_port_fallback(%s)", tsStatus.TableName))
+			} else {
+				missing = append(missing, "free_port_fallback")
+			}
 		} else {
-			missing = append(missing, "free_port_fallback")
+			missing = append(missing, fmt.Sprintf("free_port_fallback(%s)", tsStatus.TableName))
 		}
 	}
 	if wantOpenNAT {
@@ -2020,7 +2098,7 @@ func (a *App) appendNFTablesFeaturesDoctorCheck(
 		}
 	}
 	if len(missing) > 0 {
-		add("nftables_features", true, fmt.Sprintf("warning: configured nftables feature(s) [%s] not active in table inet %s (host kernel/nftables may lack nft_socket or dynamic maps, or ruleset needs reload)", strings.Join(missing, ", "), netops.NFTTableName))
+		add("nftables_features", true, fmt.Sprintf("warning: configured nftables feature(s) [%s] not active in table inet %s / delegated tsubasa table (host kernel/nftables may lack nft_socket or dynamic maps, or ruleset/service needs reload)", strings.Join(missing, ", "), netops.NFTTableName))
 		return
 	}
 	add("nftables_features", true, fmt.Sprintf("active features: %s", strings.Join(active, ", ")))
@@ -2043,7 +2121,7 @@ func (a *App) appendFakeTCPPortDoctorCheck(
 		return
 	}
 	if serr != nil {
-		add("faketcp_tcp_ports", false, fmt.Sprintf("tcp/%s inspect failed: %v; tsubasa-tun v313.05 FakeTCP requires exclusive TCP port ownership or silently falls back to UDP", cfg.UDPPortDisplay(), serr))
+		add("faketcp_tcp_ports", false, fmt.Sprintf("tcp/%s inspect failed: %v; tsubasa-tun v313+ FakeTCP requires exclusive TCP port ownership or silently falls back to UDP", cfg.UDPPortDisplay(), serr))
 		return
 	}
 	var conflicts []string
@@ -2058,7 +2136,7 @@ func (a *App) appendFakeTCPPortDoctorCheck(
 		}
 	}
 	if len(conflicts) > 0 {
-		add("faketcp_tcp_ports", false, fmt.Sprintf("%s; tsubasa-tun v313.05 FakeTCP requires exclusive TCP port ownership or silently falls back to UDP", strings.Join(conflicts, "; ")))
+		add("faketcp_tcp_ports", false, fmt.Sprintf("%s; tsubasa-tun v313+ FakeTCP requires exclusive TCP port ownership or silently falls back to UDP", strings.Join(conflicts, "; ")))
 		return
 	}
 	add("faketcp_tcp_ports", true, fmt.Sprintf("tcp/%s clear for FakeTCP", cfg.UDPPortDisplay()))
@@ -2561,7 +2639,7 @@ func reloadViaControlSocket(ctx context.Context, socketPath string) error {
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://unix/v1/reload", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://localhost/v1/reload", nil)
 	if err != nil {
 		return err
 	}
@@ -2598,7 +2676,7 @@ func fetchAboutViaControlSocket(ctx context.Context, socketPath string) (control
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://unix/v1/about", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://localhost/v1/about", nil)
 	if err != nil {
 		return controlAbout{}, err
 	}
@@ -2667,7 +2745,7 @@ func fetchUsersViaControlSocket(ctx context.Context, socketPath string) ([]Contr
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://unix/v1/users", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://localhost/v1/users", nil)
 	if err != nil {
 		return nil, err
 	}

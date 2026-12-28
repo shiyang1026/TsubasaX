@@ -196,7 +196,12 @@ func TestFlowsAndMeshMapControlSocketObservability(t *testing.T) {
 }
 
 func TestDoctorNFTablesFeaturesCheckActiveAndDegraded(t *testing.T) {
-	runner := &fakeRunner{ufwActive: true}
+	runner := &fakeRunner{
+		ufwActive: true,
+		tsubasaTableOut: map[string]string{
+			"tsubasa_443": "table inet tsubasa_443 {\n    chain comes {}\n    chain nobodys {}\n}\n",
+		},
+	}
 	a, tsBin := newTestApp(t, runner)
 	var logBuf bytes.Buffer
 	a.Logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
@@ -224,14 +229,16 @@ func TestDoctorNFTablesFeaturesCheckActiveAndDegraded(t *testing.T) {
 		checks[c.Name] = c
 	}
 	assert.True(t, checks["nftables_features"].OK)
-	assert.Contains(t, checks["nftables_features"].Detail, "udp_flood_guard")
-	assert.Contains(t, checks["nftables_features"].Detail, "free_port_fallback")
+	assert.Contains(t, checks["nftables_features"].Detail, "lent_port_guard")
+	assert.Contains(t, checks["nftables_features"].Detail, "udp_flood_guard(tsubasa_443)")
+	assert.Contains(t, checks["nftables_features"].Detail, "free_port_fallback(tsubasa_443)")
 	assert.Contains(t, checks["nftables_features"].Detail, "open_nat")
 	assert.NotContains(t, checks["nftables_features"].Detail, "warning:")
 
-	// Simulate kernel-degraded live table lacking free_port_fallback and open_nat.
+	// Simulate kernel-degraded live table: static lent fallback, missing delegated tsubasa table and open_nat.
 	logBuf.Reset()
-	runner.nftTableOut = "table inet tsubasax_node {\n    chain udp_flood_in {}\n}\n"
+	runner.nftTableOut = "table inet tsubasax_node {\n    chain postrouting { ip saddr 10.9.0.0/24 udp sport { 443 } masquerade to :32768-60999 }\n}\n"
+	runner.tsubasaTableOut = nil
 	docDegraded := a.Doctor(context.Background())
 	degradedChecks := make(map[string]app.DoctorCheck, len(docDegraded.Checks))
 	for _, c := range docDegraded.Checks {
@@ -239,7 +246,79 @@ func TestDoctorNFTablesFeaturesCheckActiveAndDegraded(t *testing.T) {
 	}
 	assert.True(t, degradedChecks["nftables_features"].OK)
 	assert.Contains(t, degradedChecks["nftables_features"].Detail, "warning:")
-	assert.Contains(t, degradedChecks["nftables_features"].Detail, "free_port_fallback")
+	assert.Contains(t, degradedChecks["nftables_features"].Detail, "free_port_fallback(tsubasa_443)")
 	assert.Contains(t, degradedChecks["nftables_features"].Detail, "open_nat")
+	assert.NotContains(t, degradedChecks["nftables_features"].Detail, "lent_port_guard")
 	assert.Contains(t, logBuf.String(), `"event":"doctor_check_warning"`)
+}
+
+func TestDoctorControlSocketSecurityAndLookQUICSparePorts(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
+
+	sockPath := tempUnixSocketPath(t, "ctl.sock")
+	ln, err := net.Listen("unix", sockPath)
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	require.NoError(t, os.Chmod(sockPath, 0o600))
+
+	runner := &fakeRunner{svcActive: true, nftActive: true}
+	a, tsBin := newTestApp(t, runner)
+
+	_, err = a.Install(context.Background(), app.InstallOptions{
+		NodeName:    "Look-QUIC-Single",
+		DeployMode:  config.DeployModeSystemd,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     443,
+		TCPPort:     0,
+		Obfs:        false,
+		Look:        config.LookQUIC,
+		FEC:         true,
+		HARQ:        true,
+		Streams:     true,
+		IdleTimeout: "2m",
+		TsubasaBin:  tsBin,
+	})
+	require.NoError(t, err)
+
+	cfg, err := config.Load(a.Paths.NodeJSONPath())
+	require.NoError(t, err)
+	cfg.ControlSocket = sockPath
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+
+	doc := a.Doctor(context.Background())
+	checks := make(map[string]app.DoctorCheck, len(doc.Checks))
+	for _, c := range doc.Checks {
+		checks[c.Name] = c
+	}
+	assert.True(t, checks["control_socket"].OK)
+	assert.Contains(t, checks["control_socket"].Detail, "0600")
+	assert.True(t, checks["look_quic_spare_ports"].OK)
+	assert.Contains(t, checks["look_quic_spare_ports"].Detail, "warning:")
+	assert.Contains(t, checks["look_quic_spare_ports"].Detail, "--free-port-fallback")
+
+	// World-accessible socket permissions must fail doctor.
+	require.NoError(t, os.Chmod(sockPath, 0o666))
+	docBadPerm := a.Doctor(context.Background())
+	badChecks := make(map[string]app.DoctorCheck, len(docBadPerm.Checks))
+	for _, c := range docBadPerm.Checks {
+		badChecks[c.Name] = c
+	}
+	assert.False(t, badChecks["control_socket"].OK)
+	assert.Contains(t, badChecks["control_socket"].Detail, "world access must be disabled")
+	assert.False(t, docBadPerm.Healthy)
+
+	// Restore strict socket mode and enable free_port_fallback -> spare ports warning clears.
+	require.NoError(t, os.Chmod(sockPath, 0o600))
+	cfg.FreePortFallback = true
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+
+	docSpare := a.Doctor(context.Background())
+	spareChecks := make(map[string]app.DoctorCheck, len(docSpare.Checks))
+	for _, c := range docSpare.Checks {
+		spareChecks[c.Name] = c
+	}
+	assert.True(t, spareChecks["control_socket"].OK)
+	assert.True(t, spareChecks["look_quic_spare_ports"].OK)
+	assert.NotContains(t, spareChecks["look_quic_spare_ports"].Detail, "warning:")
+	assert.Contains(t, spareChecks["look_quic_spare_ports"].Detail, "table inet tsubasa_443")
 }

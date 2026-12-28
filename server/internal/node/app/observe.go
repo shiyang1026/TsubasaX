@@ -268,7 +268,7 @@ func getControlSocketEndpoint(ctx context.Context, socketPath, path string, maxB
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://unix"+path, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://localhost"+path, nil)
 	if err != nil {
 		return nil, 0, err
 	}
