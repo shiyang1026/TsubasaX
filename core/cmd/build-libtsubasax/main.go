@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -41,7 +42,11 @@ var (
 	}
 )
 
-const androidPageSizeLDFlag = "-Wl,-z,max-page-size=16384"
+const (
+	androidPageSizeLDFlag  = "-Wl,-z,max-page-size=16384"
+	iosCPUOsInitAnchor     = "func osInit() {"
+	iosCPUCryptoEnableLine = "func osInit() {\n\tARM64.HasAES, ARM64.HasPMULL, ARM64.HasSHA1, ARM64.HasSHA2 = true, true, true, true\n"
+)
 
 func mergeAndroidCGOLDFlags(existing string) string {
 	fields := strings.Fields(existing)
@@ -54,14 +59,134 @@ func mergeAndroidCGOLDFlags(existing string) string {
 	return strings.TrimSpace(existing) + " " + androidPageSizeLDFlag
 }
 
-func buildIOSEnv(baseEnv []string) []string {
-	out := make([]string, 0, len(baseEnv)+1)
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// prepareIOSCryptoOverlay builds a Go -overlay JSON that patches stdlib internal/cpu/cpu_arm64_other.go
+// to enable ARMv8 hardware AES/PMULL/SHA instructions on iOS arm64. Go's stdlib leaves osInit() empty
+// on iOS, forcing pure-Go software AES (~40x slower on every tunnel packet), whereas all 64-bit iOS
+// devices ship ARMv8 Crypto extensions (matching AFK-in-RL/yamabiko mobile/bind.sh).
+func prepareIOSCryptoOverlay(goroot, workDir string) (string, error) {
+	if strings.TrimSpace(goroot) == "" {
+		return "", errors.New("GOROOT must not be empty")
+	}
+	if resolvedWork, evalErr := filepath.EvalSymlinks(workDir); evalErr == nil {
+		workDir = resolvedWork
+	}
+	srcPath := filepath.Clean(filepath.Join(goroot, "src", "internal", "cpu", "cpu_arm64_other.go"))
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", srcPath, err)
+	}
+	srcText := string(raw)
+	if !strings.Contains(srcText, iosCPUOsInitAnchor) {
+		return "", fmt.Errorf("unexpected %s layout: missing %q anchor", srcPath, iosCPUOsInitAnchor)
+	}
+	patched := strings.Replace(srcText, iosCPUOsInitAnchor, iosCPUCryptoEnableLine, 1)
+	root, err := os.OpenRoot(workDir)
+	if err != nil {
+		return "", fmt.Errorf("open overlay work dir %s: %w", workDir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	const patchedFileName = "cpu_arm64_other.go"
+	if err = root.WriteFile(patchedFileName, []byte(patched), 0o600); err != nil {
+		return "", fmt.Errorf("write patched %s: %w", patchedFileName, err)
+	}
+	patchedPath := filepath.Join(workDir, patchedFileName)
+	replaceMap := map[string]string{
+		srcPath: patchedPath,
+	}
+	// Go's -overlay matches Replace keys by exact cleaned path without resolving symlinks;
+	// register both the cleaned path and the symlink-resolved path (e.g. Homebrew opt/go -> Cellar).
+	if resolvedSrc, evalErr := filepath.EvalSymlinks(srcPath); evalErr == nil {
+		resolvedSrc = filepath.Clean(resolvedSrc)
+		if resolvedSrc != srcPath {
+			replaceMap[resolvedSrc] = patchedPath
+		}
+	}
+	overlayDoc := struct {
+		Replace map[string]string `json:"Replace"`
+	}{
+		Replace: replaceMap,
+	}
+	overlayBytes, err := json.Marshal(overlayDoc)
+	if err != nil {
+		return "", fmt.Errorf("marshal overlay json: %w", err)
+	}
+	const overlayFileName = "ios-arm64-crypto-overlay.json"
+	if err = root.WriteFile(overlayFileName, overlayBytes, 0o600); err != nil {
+		return "", fmt.Errorf("write %s: %w", overlayFileName, err)
+	}
+	return filepath.Join(workDir, overlayFileName), nil
+}
+
+// prepareIOSGoOverlayWrapper creates a PATH-prepended `go` wrapper that injects `-overlay=<overlayPath>`
+// on `go build` invocations. sagernet/gomobile's appleEnv overwrites GOFLAGS with `-tags=ios,...`
+// during `go build -buildmode=c-archive`, so a CLI flag injected by the wrapper survives intact while
+// leaving `go env`, `go list`, and `go mod` untouched.
+func prepareIOSGoOverlayWrapper(workDir, realGoBin, overlayPath string) (string, error) {
+	if strings.TrimSpace(realGoBin) == "" {
+		return "", errors.New("real go binary path must not be empty")
+	}
+	if strings.TrimSpace(overlayPath) == "" {
+		return "", errors.New("overlay path must not be empty")
+	}
+	if resolvedWork, evalErr := filepath.EvalSymlinks(workDir); evalErr == nil {
+		workDir = resolvedWork
+	}
+	root, err := os.OpenRoot(workDir)
+	if err != nil {
+		return "", fmt.Errorf("open wrapper work dir %s: %w", workDir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if err = root.Mkdir("bin", 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", fmt.Errorf("create wrapper bin dir: %w", err)
+	}
+	binRoot, err := root.OpenRoot("bin")
+	if err != nil {
+		return "", fmt.Errorf("open wrapper bin dir: %w", err)
+	}
+	defer func() { _ = binRoot.Close() }()
+
+	script := fmt.Sprintf(
+		"#!/bin/sh\nif [ \"${1:-}\" = \"build\" ]; then\n\tshift\n\texec %s build %s \"$@\"\nfi\nexec %s \"$@\"\n",
+		shellSingleQuote(realGoBin),
+		shellSingleQuote("-overlay="+overlayPath),
+		shellSingleQuote(realGoBin),
+	)
+	if err = binRoot.WriteFile("go", []byte(script), 0o700); err != nil {
+		return "", fmt.Errorf("write go overlay wrapper: %w", err)
+	}
+	return filepath.Join(workDir, "bin"), nil
+}
+
+func buildIOSEnv(baseEnv []string, wrapperBinDir string) []string {
+	out := make([]string, 0, len(baseEnv)+2)
+	var currentPath string
+	hasPath := false
 	for _, entry := range baseEnv {
-		k, _, ok := strings.Cut(entry, "=")
+		k, v, ok := strings.Cut(entry, "=")
 		if ok && strings.EqualFold(k, "GOWORK") {
 			continue
 		}
+		if ok && strings.EqualFold(k, "PATH") {
+			currentPath = v
+			hasPath = true
+			continue
+		}
 		out = append(out, entry)
+	}
+	if wrapperBinDir != "" {
+		if hasPath && currentPath != "" {
+			out = append(out, "PATH="+wrapperBinDir+string(os.PathListSeparator)+currentPath)
+		} else {
+			out = append(out, "PATH="+wrapperBinDir)
+		}
+	} else if hasPath {
+		out = append(out, "PATH="+currentPath)
 	}
 	return append(out, "GOWORK=off")
 }
@@ -188,8 +313,8 @@ func buildDesktop(cfg buildConfig) error {
 		}
 		out = filepath.Join("dist", name)
 	}
-	if err := os.MkdirAll(filepath.Dir(out), 0o750); err != nil {
-		return fmt.Errorf("create output dir: %w", err)
+	if mkErr := os.MkdirAll(filepath.Dir(out), 0o750); mkErr != nil {
+		return fmt.Errorf("create output dir: %w", mkErr)
 	}
 
 	args := []string{
@@ -250,9 +375,33 @@ func buildIOS(cfg buildConfig) error {
 	if out == "" {
 		out = filepath.Join("dist", "libtsubasax.xcframework")
 	}
-	if err := os.MkdirAll(filepath.Dir(out), 0o750); err != nil {
-		return fmt.Errorf("create output dir: %w", err)
+	if mkErr := os.MkdirAll(filepath.Dir(out), 0o750); mkErr != nil {
+		return fmt.Errorf("create output dir: %w", mkErr)
 	}
+
+	realGoBin, err := exec.LookPath("go")
+	if err != nil {
+		return fmt.Errorf("resolve go binary for iOS crypto overlay: %w", err)
+	}
+	gorootOut, err := exec.Command(realGoBin, "env", "GOROOT").Output()
+	if err != nil {
+		return fmt.Errorf("resolve GOROOT for iOS crypto overlay: %w", err)
+	}
+	overlayDir, err := os.MkdirTemp("", "tsubasax-ios-overlay-*")
+	if err != nil {
+		return fmt.Errorf("create iOS overlay temp dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(overlayDir) }()
+
+	overlayPath, err := prepareIOSCryptoOverlay(strings.TrimSpace(string(gorootOut)), overlayDir)
+	if err != nil {
+		return fmt.Errorf("prepare iOS ARM64 crypto overlay: %w", err)
+	}
+	wrapperBinDir, err := prepareIOSGoOverlayWrapper(overlayDir, realGoBin, overlayPath)
+	if err != nil {
+		return fmt.Errorf("prepare iOS go overlay wrapper: %w", err)
+	}
+	iosEnv := buildIOSEnv(os.Environ(), wrapperBinDir)
 
 	args := []string{
 		"bind",
@@ -270,8 +419,10 @@ func buildIOS(cfg buildConfig) error {
 	cmd := exec.Command(gomobileBin, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	// Disable go.work so gomobile generates a self-contained binding go.mod against core/go.mod.
-	cmd.Env = buildIOSEnv(os.Environ())
+	// Disable go.work so gomobile generates a self-contained binding go.mod against core/go.mod,
+	// and prepend the `go` overlay wrapper on PATH so `go build` keeps `-overlay` even when
+	// sagernet/gomobile's appleEnv overwrites GOFLAGS with `-tags=ios,...`.
+	cmd.Env = iosEnv
 	return cmd.Run()
 }
 
@@ -288,8 +439,8 @@ func buildAndroid(cfg buildConfig) error {
 	if out == "" {
 		out = filepath.Join("dist", "libtsubasax.aar")
 	}
-	if err := os.MkdirAll(filepath.Dir(out), 0o750); err != nil {
-		return fmt.Errorf("create output dir: %w", err)
+	if mkErr := os.MkdirAll(filepath.Dir(out), 0o750); mkErr != nil {
+		return fmt.Errorf("create output dir: %w", mkErr)
 	}
 
 	args := []string{

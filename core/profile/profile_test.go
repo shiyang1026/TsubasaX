@@ -496,7 +496,7 @@ func TestProfileIOSLowMemoryDefaults(t *testing.T) {
 	inbounds := doc["inbounds"].([]any)
 	require.Len(t, inbounds, 1)
 	tunIn := inbounds[0].(map[string]any)
-	assert.Equal(t, "gvisor", tunIn["stack"])
+	assert.Equal(t, "system", tunIn["stack"])
 	assert.Equal(t, float64(profile.DefaultIOSTUNMTU), tunIn["mtu"])
 
 	dnsDoc := doc["dns"].(map[string]any)

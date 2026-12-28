@@ -25,13 +25,12 @@ const (
 	uploadPacerMidReclaimCooldown  = 5 * time.Second
 	uploadPacerHighReclaimCooldown = 3 * time.Second
 
-	// Offsets above GOMEMLIMIT (26 MiB on 50 MiB iOS NE) target total process phys_footprint:
+	// Offsets above GOMEMLIMIT (32 MiB on 50 MiB iOS NE) target total process phys_footprint:
 	// 34 MiB soft (full rate), 38 MiB mid (0.50x + 5s async reclaim), 41 MiB high (0.15x brake +
-	// 3s async reclaim, engaging right below sing-box oom-killer's 42 MiB ResetNetwork cliff
-	// without throttling normal 33-37 MiB speedtest traffic).
-	uploadPacerSoftOffsetBytes uint64 = 8 << 20
-	uploadPacerMidOffsetBytes  uint64 = 12 << 20
-	uploadPacerHighOffsetBytes uint64 = 15 << 20
+	// 3s async reclaim, engaging right below sing-box oom-killer's 42 MiB ResetNetwork cliff).
+	uploadPacerSoftOffsetBytes uint64 = 2 << 20
+	uploadPacerMidOffsetBytes  uint64 = 6 << 20
+	uploadPacerHighOffsetBytes uint64 = 9 << 20
 
 	uploadPacerMidScale  = 0.50
 	uploadPacerHighScale = 0.15

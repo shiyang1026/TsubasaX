@@ -28,9 +28,9 @@ func saveAndRestoreFullRuntime(t *testing.T) {
 
 func TestComputeSoftMemoryLimitBoundaries(t *testing.T) {
 	assert.Equal(t, int64(0), computeSoftMemoryLimit(0, true))
-	assert.Equal(t, int64(26<<20), computeSoftMemoryLimit(50<<20, true))
-	assert.Equal(t, int64(24<<20), computeSoftMemoryLimit(48<<20, true))
-	assert.Equal(t, int64(40<<20), computeSoftMemoryLimit(64<<20, true))
+	assert.Equal(t, int64(32<<20), computeSoftMemoryLimit(50<<20, true))
+	assert.Equal(t, int64(30<<20), computeSoftMemoryLimit(48<<20, true))
+	assert.Equal(t, int64(46<<20), computeSoftMemoryLimit(64<<20, true))
 	assert.Equal(t, int64(40<<20), computeSoftMemoryLimit(50<<20, false))
 	assert.Equal(t, int64(8<<20), computeSoftMemoryLimit(20<<20, true))
 	assert.Equal(t, int64((24<<20)*2/5), computeSoftMemoryLimit(24<<20, true))
@@ -79,8 +79,8 @@ func TestSetupAppliesLowMemoryDefaultsAndExplicitOverrides(t *testing.T) {
 	}))
 
 	if engine.IsLowMemory() {
-		assert.Equal(t, int64(26<<20), debug.SetMemoryLimit(-1))
-		assert.Equal(t, 1, runtime.GOMAXPROCS(0))
+		assert.Equal(t, int64(32<<20), debug.SetMemoryLimit(-1))
+		assert.Equal(t, 2, runtime.GOMAXPROCS(0))
 		prevGC := debug.SetGCPercent(defaultLowMemGCPercent)
 		assert.Equal(t, defaultLowMemGCPercent, prevGC)
 		assert.Equal(t, 50, prevGC)
@@ -92,11 +92,11 @@ func TestSetupAppliesLowMemoryDefaultsAndExplicitOverrides(t *testing.T) {
 		TempPath:         filepath.Join(base, "tmp"),
 		MemoryLimitBytes: 40 << 20,
 		GCPercent:        25,
-		MaxProcs:         2,
+		MaxProcs:         1,
 	}))
 	expectedSoft := computeSoftMemoryLimit(40<<20, engine.IsLowMemory())
 	assert.Equal(t, expectedSoft, debug.SetMemoryLimit(-1))
-	assert.Equal(t, 2, runtime.GOMAXPROCS(0))
+	assert.Equal(t, 1, runtime.GOMAXPROCS(0))
 	prevGC := debug.SetGCPercent(25)
 	assert.Equal(t, 25, prevGC)
 }

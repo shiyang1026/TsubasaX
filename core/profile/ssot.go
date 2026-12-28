@@ -803,11 +803,13 @@ func buildAppTUNInbound(appPlatform string, req AppProfileRequest) (map[string]a
 	stack := strings.ToLower(strings.TrimSpace(tun.Stack))
 	switch appPlatform {
 	case AppPlatformIOS:
-		// sing-tun rejects system/mixed stacks when includeAllNetworks is active on Apple NetworkExtension.
+		// sing-tun rejects system/mixed stacks when includeAllNetworks is active (SagerNet/sing-tun#25).
+		// Otherwise default to system so TCP stays in the XNU kernel (outside the 50 MiB NE Jetsam budget)
+		// and UDP uses lightweight UDPNat without instantiating gVisor.
 		if tun.IncludeAllNetworks {
 			stack = "gvisor"
 		} else if stack == "" {
-			stack = "gvisor"
+			stack = "system"
 		}
 	case AppPlatformAndroid:
 		if stack == "" {

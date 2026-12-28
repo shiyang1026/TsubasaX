@@ -728,7 +728,7 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 		sampleInterval:   5 * time.Millisecond,
 		rttProvider:      func() time.Duration { return 200 * time.Millisecond },
 		memProvider:      memBytes.Load,
-		memLimitProvider: func() int64 { return 26 << 20 },
+		memLimitProvider: func() int64 { return 32 << 20 },
 	})
 
 	// With unbounded GOMEMLIMIT, phys_footprint throttling is disabled and full RTT-derived rate applies.
@@ -736,24 +736,24 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 	assert.Zero(t, cdUnbounded)
 	assert.InDelta(t, float64(6<<20)/0.4, rateUnbounded, 1.0)
 
-	// With 26 MiB GOMEMLIMIT (50 MiB iOS NE), watermarks are 34/38/41 MiB so normal 33-37 MiB
-	// multi-stream traffic stays fast while two-stage taper brakes before oom-killer (42 MiB).
-	rateClean, cdClean := pacer.rateBytesPerSec(200*time.Millisecond, 26<<20, 26<<20)
+	// With 32 MiB GOMEMLIMIT (50 MiB iOS NE), watermarks are 34/38/41 MiB so normal traffic stays fast
+	// while two-stage taper brakes before oom-killer (42 MiB).
+	rateClean, cdClean := pacer.rateBytesPerSec(200*time.Millisecond, 32<<20, 32<<20)
 	assert.Zero(t, cdClean)
 	assert.InDelta(t, float64(6<<20)/0.4, rateClean, 1.0)
-	rateSoftEdge, cdSoftEdge := pacer.rateBytesPerSec(200*time.Millisecond, 34<<20, 26<<20)
+	rateSoftEdge, cdSoftEdge := pacer.rateBytesPerSec(200*time.Millisecond, 34<<20, 32<<20)
 	assert.Zero(t, cdSoftEdge)
 	assert.InDelta(t, rateClean, rateSoftEdge, 1.0)
-	rateSoftMidTaper, cdSoftMidTaper := pacer.rateBytesPerSec(200*time.Millisecond, 36<<20, 26<<20)
+	rateSoftMidTaper, cdSoftMidTaper := pacer.rateBytesPerSec(200*time.Millisecond, 36<<20, 32<<20)
 	assert.Zero(t, cdSoftMidTaper)
 	assert.InDelta(t, rateClean*0.75, rateSoftMidTaper, 1.0)
-	rateMid, cdMid := pacer.rateBytesPerSec(200*time.Millisecond, 38<<20, 26<<20)
+	rateMid, cdMid := pacer.rateBytesPerSec(200*time.Millisecond, 38<<20, 32<<20)
 	assert.Equal(t, uploadPacerMidReclaimCooldown, cdMid)
 	assert.InDelta(t, rateClean*0.50, rateMid, 1.0)
-	rateMidHighTaper, cdMidHighTaper := pacer.rateBytesPerSec(200*time.Millisecond, 39<<20+512<<10, 26<<20)
+	rateMidHighTaper, cdMidHighTaper := pacer.rateBytesPerSec(200*time.Millisecond, 39<<20+512<<10, 32<<20)
 	assert.Equal(t, uploadPacerMidReclaimCooldown, cdMidHighTaper)
 	assert.InDelta(t, rateClean*0.325, rateMidHighTaper, 1.0)
-	rateHigh, cdHigh := pacer.rateBytesPerSec(200*time.Millisecond, 41<<20, 26<<20)
+	rateHigh, cdHigh := pacer.rateBytesPerSec(200*time.Millisecond, 41<<20, 32<<20)
 	assert.Equal(t, uploadPacerHighReclaimCooldown, cdHigh)
 	assert.InDelta(t, rateClean*0.15, rateHigh, 1.0)
 
@@ -764,16 +764,16 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 		midMemBytes:        38 << 20,
 		highMemBytes:       38 << 20,
 	})
-	rateEqualHigh, cdEqualHigh := equalMidHigh.rateBytesPerSec(200*time.Millisecond, 38<<20, 26<<20)
+	rateEqualHigh, cdEqualHigh := equalMidHigh.rateBytesPerSec(200*time.Millisecond, 38<<20, 32<<20)
 	assert.Equal(t, uploadPacerHighReclaimCooldown, cdEqualHigh)
 	assert.InDelta(t, rateClean*uploadPacerHighScale, rateEqualHigh, 1.0)
 
 	// Extreme RTT values are clamped cleanly.
-	rMin, _ := pacer.rateBytesPerSec(uploadPacerMinRTT, 26<<20, 26<<20)
-	rTooLow, _ := pacer.rateBytesPerSec(1*time.Millisecond, 26<<20, 26<<20)
+	rMin, _ := pacer.rateBytesPerSec(uploadPacerMinRTT, 32<<20, 32<<20)
+	rTooLow, _ := pacer.rateBytesPerSec(1*time.Millisecond, 32<<20, 32<<20)
 	assert.Equal(t, rMin, rTooLow)
-	rMax, _ := pacer.rateBytesPerSec(uploadPacerMaxRTT, 26<<20, 26<<20)
-	rTooHigh, _ := pacer.rateBytesPerSec(10*time.Second, 26<<20, 26<<20)
+	rMax, _ := pacer.rateBytesPerSec(uploadPacerMaxRTT, 32<<20, 32<<20)
+	rTooHigh, _ := pacer.rateBytesPerSec(10*time.Second, 32<<20, 32<<20)
 	assert.Equal(t, rMax, rTooHigh)
 
 	closedCh := make(chan struct{})
@@ -810,7 +810,7 @@ func TestUploadPacerRTTScalingMemoryBackpressureAndInterrupts(t *testing.T) {
 		now:                nowFn,
 		rttProvider:        func() time.Duration { return 200 * time.Millisecond },
 		memProvider:        memBytes.Load,
-		memLimitProvider:   func() int64 { return 26 << 20 },
+		memLimitProvider:   func() int64 { return 32 << 20 },
 		reclaimFn: func() {
 			gatedCalls.Add(1)
 			reclaimStarted <- struct{}{}

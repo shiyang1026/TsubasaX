@@ -336,9 +336,12 @@ func buildInbounds(platform Platform, mode InboundMode, cfg Config) ([]map[strin
 
 		stack := strings.TrimSpace(cfg.TUN.Stack)
 		if stack == "" {
-			if platform == PlatformDesktop {
+			switch platform {
+			case PlatformDesktop:
 				stack = "mixed"
-			} else {
+			case PlatformIOS:
+				stack = "system"
+			default:
 				// On Android non-root VpnService, excluding the app's own UID blocks system/mixed TCP
 				// SYN-ACK writeback into tun0, while sing-tun GVisor.Start() sets isLocalStack=true
 				// (32 KiB default / 128 KiB max TCP buffers).

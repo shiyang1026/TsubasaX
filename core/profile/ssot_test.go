@@ -177,6 +177,43 @@ func TestBuildAppProfileIOSContract(t *testing.T) {
 		TempDir:              t.TempDir(),
 		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
 	}))
+
+	// Default iOS profile without includeAllNetworks uses XNU kernel system stack (keeps TCP outside 50 MiB NE heap).
+	defaultIOSResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+		Platform: profile.AppPlatformIOS,
+		Nodes: []profile.AppNodeInput{
+			{Name: "Edge-UDP", Server: "198.51.100.10:15300", PSK: pskHex, Transport: "udp"},
+		},
+		OOMMemoryLimitMB: 50,
+	})
+	require.NoError(t, err)
+	var defaultIOSDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(defaultIOSResp.ConfigJSON), &defaultIOSDoc))
+	defaultInbounds := defaultIOSDoc["inbounds"].([]any)
+	require.Len(t, defaultInbounds, 1)
+	assert.Equal(t, "system", defaultInbounds[0].(map[string]any)["stack"])
+	require.NoError(t, engine.CheckConfig(context.Background(), engine.Options{
+		ConfigJSON:           []byte(defaultIOSResp.ConfigJSON),
+		WorkingDir:           t.TempDir(),
+		TempDir:              t.TempDir(),
+		ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+	}))
+
+	// Explicit gvisor stack override remains respected on iOS when includeAllNetworks is false.
+	explicitGVisorResp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+		Platform: profile.AppPlatformIOS,
+		Nodes: []profile.AppNodeInput{
+			{Name: "Edge-UDP", Server: "198.51.100.10:15300", PSK: pskHex, Transport: "udp"},
+		},
+		TUN:              profile.AppTUNInput{Stack: "gvisor", IncludeAllNetworks: false},
+		OOMMemoryLimitMB: 50,
+	})
+	require.NoError(t, err)
+	var explicitGVisorDoc map[string]any
+	require.NoError(t, json.Unmarshal([]byte(explicitGVisorResp.ConfigJSON), &explicitGVisorDoc))
+	explicitInbounds := explicitGVisorDoc["inbounds"].([]any)
+	require.Len(t, explicitInbounds, 1)
+	assert.Equal(t, "gvisor", explicitInbounds[0].(map[string]any)["stack"])
 }
 
 func TestBuildAppProfileWindowsAndMacOSAndDelayProbe(t *testing.T) {
