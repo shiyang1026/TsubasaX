@@ -214,6 +214,16 @@ private extension PoliciesSubscriptionsSection {
     func nodeRow(_ node: TsubasaNode) -> some View {
         let delay = appState.nodeDelays[node.name].flatMap(\.self)
         let isTesting = appState.testingNodes.contains(node.name)
+        let lookSummary = AppStrings.nodeLookSummary(
+            look: node.look,
+            sni: node.sni,
+            language: appState.config.settings.language
+        )
+        let subtitleText = if let lookSummary {
+            "\(node.transport.uppercased()) · \(lookSummary) · \(node.server)"
+        } else {
+            "\(node.transport.uppercased()) · \(node.server)"
+        }
         return HStack(spacing: 10) {
             MacCheckbox(isOn: node.enabled, label: "启用 \(node.name)") { enabled in
                 var updated = node
@@ -226,7 +236,7 @@ private extension PoliciesSubscriptionsSection {
                 Text(node.name)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(MacPalette.primaryText(scheme))
-                Text("\(node.transport.uppercased()) · \(node.server)")
+                Text(subtitleText)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(MacPalette.secondaryText(scheme))
                     .lineLimit(1)

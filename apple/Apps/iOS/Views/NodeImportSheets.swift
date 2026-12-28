@@ -208,43 +208,7 @@ struct AddManualNodeSheet: View {
                     }
                 }
 
-                Section("高级传输与伪装（可选）") {
-                    Toggle("启用流量混淆", isOn: $obfs)
-                    if obfs {
-                        Picker("混淆前缀", selection: $obfsPrefix) {
-                            Text("自动（推荐）").tag("")
-                            Text("无前缀（纯随机）").tag("none")
-                            Text("TLS 记录头").tag("tls")
-                        }
-                        Text("自动模式：UDP 无前缀，FakeTCP 使用 TLS 记录头。")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        if obfsPrefix == "tls", usesUDPTransport {
-                            TsubasaXInlineNoticeRow(
-                                style: .warning,
-                                message: "UDP 传输手动选择 TLS 记录头会附加 17 03 03 前缀，易暴露特征，建议改用“自动”。"
-                            )
-                        }
-                    }
-                    TextField("SNI 域名", text: $sni)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("TLS 证书 SHA-256 指纹", text: $pin)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Picker("外层伪装", selection: $look) {
-                        Text("关闭").tag("")
-                        Text("QUIC").tag("quic")
-                        Text("TLS").tag("tls")
-                    }
-                    if !look.isEmpty {
-                        Picker("握手指纹（hello）", selection: $hello) {
-                            Text("默认").tag("")
-                            Text("浏览器（browser）").tag("browser")
-                        }
-                    }
-                    SecureField("中继跳密码（可选）", text: $via)
-                }
+                advancedConfigSection
 
                 ProtocolOptionsDisclosureSection(
                     draft: $protocolDraft,
@@ -280,6 +244,60 @@ struct AddManualNodeSheet: View {
 
     private var usesUDPTransport: Bool {
         transport == "udp" || transport == "auto" || transport == "faketcp-auto"
+    }
+
+    private var advancedConfigSection: some View {
+        let lang = appState.config.settings.language
+        let lookSummary = AppStrings.nodeLookSummary(look: look, sni: sni, language: lang)
+        return Section("高级传输与伪装（可选）") {
+            Toggle("启用流量混淆", isOn: $obfs)
+            if obfs {
+                Picker("混淆前缀", selection: $obfsPrefix) {
+                    Text("自动（推荐）").tag("")
+                    Text("无前缀（纯随机）").tag("none")
+                    Text("TLS 记录头").tag("tls")
+                }
+                Text("自动模式：UDP 无前缀，FakeTCP 使用 TLS 记录头。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if obfsPrefix == "tls", usesUDPTransport {
+                    TsubasaXInlineNoticeRow(
+                        style: .warning,
+                        message: "UDP 传输手动选择 TLS 记录头会附加 17 03 03 前缀，易暴露特征，建议改用“自动”。"
+                    )
+                }
+            }
+            TextField(
+                "SNI 域名",
+                text: $sni,
+                prompt: look.isEmpty ? nil : Text(AppStrings.text(.nodeLookSNIPrompt, language: lang))
+            )
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            TextField("TLS 证书 SHA-256 指纹", text: $pin)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Picker("外层伪装", selection: $look) {
+                Text("关闭").tag("")
+                Text("QUIC").tag("quic")
+                Text("TLS").tag("tls")
+            }
+            if !look.isEmpty {
+                if let lookSummary {
+                    Text(lookSummary)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                Text(AppStrings.text(.nodeLookSNIHint, language: lang))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Picker("握手指纹（hello）", selection: $hello) {
+                    Text("默认").tag("")
+                    Text("浏览器（browser）").tag("browser")
+                }
+            }
+            SecureField("中继跳密码（可选）", text: $via)
+        }
     }
 
     private func submit() async {

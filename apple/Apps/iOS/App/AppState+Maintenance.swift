@@ -386,7 +386,7 @@ extension AppState {
             try? FileManager.default.removeItem(at: containerPaths.sharedExtensionLogTailURL)
         }.value
 
-        config = AppConfig()
+        config = AppConfig.defaultConfig(isIOS: true)
         selectedDefaultMember = TsubasaXConstants.groupAuto
         telemetry.resetAll()
         refreshingSubscriptionIDs = []

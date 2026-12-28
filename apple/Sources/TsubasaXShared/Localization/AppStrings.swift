@@ -17,6 +17,7 @@ public enum AppStringKey: String, CaseIterable, Sendable {
     case meshRemoteDisabled = "mesh.remote.disabled"
     case meshRemoteAllowToggle = "mesh.remote.allow_toggle"
     case meshRemoteRefresh = "mesh.remote.refresh"
+    case meshDHTMemoryHint = "mesh.dht.memory_hint"
     case connectionsDetail = "connections.detail"
     case connectionsByApp = "connections.by_app"
     case connectionsHoverPaused = "connections.hover_paused"
@@ -27,6 +28,14 @@ public enum AppStringKey: String, CaseIterable, Sendable {
     case settingsLanguage = "settings.language"
     case settingsLanguageSystem = "settings.language.system"
     case settingsMetricsEndpoint = "settings.metrics.endpoint"
+    case nodeLookSNIPrompt = "node.look.sni_prompt"
+    case nodeLookSNIHint = "node.look.sni_hint"
+    case nodeLookQuicAutoSite = "node.look.quic_auto_site"
+    case nodeLookTLSAutoSite = "node.look.tls_auto_site"
+    case nodeLookQuicPrefix = "node.look.quic_prefix"
+    case nodeLookTLSPrefix = "node.look.tls_prefix"
+    case protocolUDPOverStreamHint = "protocol.udp_over_stream_hint"
+    case telemetryLookCutSitesTitle = "telemetry.look_cut_sites.title"
 }
 
 public enum AppStrings {
@@ -58,6 +67,7 @@ public enum AppStrings {
         .meshRemoteDisabled: "对方未开启远程管理",
         .meshRemoteAllowToggle: "允许网内管理设备远程控制本机",
         .meshRemoteRefresh: "刷新远端状态",
+        .meshDHTMemoryHint: "开启无服务器穿透（DHT）会增加扩展内存占用与电量消耗，仅在直连穿透受限时建议开启。",
         .connectionsDetail: "明细",
         .connectionsByApp: "按应用",
         .connectionsHoverPaused: "已暂停排序",
@@ -68,6 +78,14 @@ public enum AppStrings {
         .settingsLanguage: "语言",
         .settingsLanguageSystem: "跟随系统",
         .settingsMetricsEndpoint: "本地指标端点（Prometheus）",
+        .nodeLookSNIPrompt: "留空自动选站（被拦截时自动更换）",
+        .nodeLookSNIHint: "留空将自动选择伪装站点，被拦截时自动更换；指定 SNI 连续失败也会自动换站。",
+        .nodeLookQuicAutoSite: "QUIC 伪装（自动选站）",
+        .nodeLookTLSAutoSite: "TLS 伪装（自动选站）",
+        .nodeLookQuicPrefix: "QUIC 伪装",
+        .nodeLookTLSPrefix: "TLS 伪装",
+        .protocolUDPOverStreamHint: "仅适用于服务端无法转发 UDP 的场景（需 v313+ 服务端）；开启后游戏与语音通话直连可能受限。",
+        .telemetryLookCutSitesTitle: "已规避拦截站点",
     ]
 
     private static let enTable: [AppStringKey: String] = [
@@ -87,6 +105,9 @@ public enum AppStrings {
         .meshRemoteDisabled: "Remote management is disabled on this peer",
         .meshRemoteAllowToggle: "Allow authorized mesh admins to manage this device",
         .meshRemoteRefresh: "Refresh Remote Status",
+        .meshDHTMemoryHint:
+            "Enabling serverless discovery (DHT) increases Extension memory and battery usage; "
+            + "enable only when direct traversal is restricted.",
         .connectionsDetail: "Detail",
         .connectionsByApp: "By App",
         .connectionsHoverPaused: "Sorting Paused",
@@ -97,6 +118,18 @@ public enum AppStrings {
         .settingsLanguage: "Language",
         .settingsLanguageSystem: "System Default",
         .settingsMetricsEndpoint: "Local Metrics Endpoint (Prometheus)",
+        .nodeLookSNIPrompt: "Leave blank for auto site (rotates if blocked)",
+        .nodeLookSNIHint:
+            "Leave SNI blank to auto-select a mimic site and rotate if blocked; "
+            + "an explicit SNI also falls back after repeated failures.",
+        .nodeLookQuicAutoSite: "QUIC Mimic (Auto Site)",
+        .nodeLookTLSAutoSite: "TLS Mimic (Auto Site)",
+        .nodeLookQuicPrefix: "QUIC Mimic",
+        .nodeLookTLSPrefix: "TLS Mimic",
+        .protocolUDPOverStreamHint:
+            "Use only when the server cannot forward UDP (requires v313+ server); "
+            + "enabling may restrict direct gaming or voice/video calls.",
+        .telemetryLookCutSitesTitle: "Avoided Blocked Sites",
     ]
 
     private static let jaTable: [AppStringKey: String] = [
@@ -116,6 +149,7 @@ public enum AppStrings {
         .meshRemoteDisabled: "相手側でリモート管理が無効です",
         .meshRemoteAllowToggle: "ネットワーク内の管理デバイスからの遠隔操作を許可",
         .meshRemoteRefresh: "リモート状態を更新",
+        .meshDHTMemoryHint: "サーバーレス探索（DHT）を有効にすると拡張機能のメモリとバッテリー消費が増加します。直接接続が制限される環境でのみ有効にしてください。",
         .connectionsDetail: "詳細",
         .connectionsByApp: "アプリ別",
         .connectionsHoverPaused: "並び替え一時停止中",
@@ -126,5 +160,35 @@ public enum AppStrings {
         .settingsLanguage: "言語",
         .settingsLanguageSystem: "システムに従う",
         .settingsMetricsEndpoint: "ローカルメトリクス (Prometheus)",
+        .nodeLookSNIPrompt: "空欄で自動選択（遮断時に自動切替）",
+        .nodeLookSNIHint: "SNI を空欄にすると偽装サイトを自動選択し、遮断時は自動で切り替えます。指定 SNI も連続失敗時に自動切替されます。",
+        .nodeLookQuicAutoSite: "QUIC 偽装（自動選択）",
+        .nodeLookTLSAutoSite: "TLS 偽装（自動選択）",
+        .nodeLookQuicPrefix: "QUIC 偽装",
+        .nodeLookTLSPrefix: "TLS 偽装",
+        .protocolUDPOverStreamHint:
+            "サーバーが UDP を転送できない環境向け（v313+ サーバーが必要）。有効にするとゲームや通話の直接接続が制限される場合があります。",
+        .telemetryLookCutSitesTitle: "回避中の遮断サイト",
     ]
+}
+
+public extension AppStrings {
+    static func nodeLookSummary(look: String, sni: String, language: AppLanguage) -> String? {
+        let normalizedLook = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch normalizedLook {
+        case "quic":
+            if normalizedSNI.isEmpty {
+                return text(.nodeLookQuicAutoSite, language: language)
+            }
+            return "\(text(.nodeLookQuicPrefix, language: language)) · \(normalizedSNI)"
+        case "tls":
+            if normalizedSNI.isEmpty {
+                return text(.nodeLookTLSAutoSite, language: language)
+            }
+            return "\(text(.nodeLookTLSPrefix, language: language)) · \(normalizedSNI)"
+        default:
+            return nil
+        }
+    }
 }

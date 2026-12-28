@@ -42,10 +42,13 @@ struct TsubasaTelemetryDecodingTests {
         #expect(telemetry.windowHi == 0)
         #expect(telemetry.fallbackActive == false)
         #expect(telemetry.http3DowngradeCount == 0)
+        #expect(telemetry.lookCutSites == nil)
         #expect(telemetry.hops == nil)
         let details = TsubasaLinkDetails(telemetry: telemetry)
         #expect(details.sizeWindow == nil)
         #expect(details.hops.isEmpty)
+        #expect(details.lookCutSites.isEmpty)
+        #expect(details.hasLookCutSites == false)
         #expect(details.fecRecoveryRate == 0.025)
         #expect(details.fallbackState == .native)
     }
@@ -75,6 +78,34 @@ struct TsubasaTelemetryDecodingTests {
         let encoded = try JSONEncoder().encode(original)
         let decoded = try JSONDecoder().decode(TsubasaOutboundTelemetry.self, from: encoded)
         #expect(decoded == original)
+    }
+
+    @Test func lookCutSitesDecodesNormalizesAndOmitsWhenNil() throws {
+        let withCutSitesJSON = Self.legacyOutboundJSON.replacingOccurrences(
+            of: "\"fallback_count\":0}",
+            with: "\"fallback_count\":0,\"look_cut_sites\":[\"a.example\",\" b.example \",\"\",\"a.example\"]}"
+        )
+        let telemetry = try decode(withCutSitesJSON)
+        #expect(telemetry.lookCutSites == ["a.example", " b.example ", "", "a.example"])
+        let details = TsubasaLinkDetails(telemetry: telemetry)
+        #expect(details.hasLookCutSites)
+        #expect(details.lookCutSites == ["a.example", "b.example"])
+
+        let encodedWithSites = try JSONEncoder().encode(telemetry)
+        let roundTripped = try JSONDecoder().decode(TsubasaOutboundTelemetry.self, from: encodedWithSites)
+        #expect(roundTripped == telemetry)
+
+        let emptySitesJSON = Self.legacyOutboundJSON.replacingOccurrences(
+            of: "\"fallback_count\":0}",
+            with: "\"fallback_count\":0,\"look_cut_sites\":[]}"
+        )
+        let emptyDetails = try TsubasaLinkDetails(telemetry: decode(emptySitesJSON))
+        #expect(emptyDetails.hasLookCutSites == false)
+        #expect(emptyDetails.lookCutSites.isEmpty)
+
+        let legacyEncoded = try JSONEncoder().encode(decode(Self.legacyOutboundJSON))
+        let legacyDict = try #require(JSONSerialization.jsonObject(with: legacyEncoded) as? [String: Any])
+        #expect(legacyDict["look_cut_sites"] == nil)
     }
 
     @Test(arguments: [

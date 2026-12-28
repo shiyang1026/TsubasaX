@@ -84,6 +84,11 @@ struct NodePoolRowView: View {
     var body: some View {
         let delay = appState.telemetry.nodeDelays[node.name]
         let testing = appState.telemetry.testingNodeTags.contains(node.name)
+        let lookSummary = AppStrings.nodeLookSummary(
+            look: node.look,
+            sni: node.sni,
+            language: appState.config.settings.language
+        )
 
         HStack(spacing: 10) {
             Button(action: onInspect) {
@@ -101,6 +106,12 @@ struct NodePoolRowView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                    if let lookSummary {
+                        Text(lookSummary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -220,6 +231,13 @@ struct PolicyGroupDetailView: View {
         if member == TsubasaXConstants.groupFallback { return "故障转移" }
         if member == TsubasaXConstants.outboundDirect { return "直连" }
         if let node = appState.config.nodes.first(where: { $0.name == member }) {
+            if let lookSummary = AppStrings.nodeLookSummary(
+                look: node.look,
+                sni: node.sni,
+                language: appState.config.settings.language
+            ) {
+                return "\(node.transport.uppercased()) · \(lookSummary)"
+            }
             return node.transport.uppercased()
         }
         return "策略"

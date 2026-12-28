@@ -34,6 +34,9 @@ public struct TsubasaXLinkTelemetryDetailsView: View {
             if details.hasScorecardInfo {
                 scorecardSection
             }
+            if details.hasLookCutSites {
+                lookCutSitesSection
+            }
         }
     }
 
@@ -90,8 +93,10 @@ public struct TsubasaXLinkTelemetryDetailsView: View {
             return details.fallbackCount > 0 ? "原生 · 曾回退 \(details.fallbackCount) 次" : "原生 · 0 次"
         }
     }
+}
 
-    private var pathsSection: some View {
+private extension TsubasaXLinkTelemetryDetailsView {
+    var pathsSection: some View {
         VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
             HStack {
                 Text("多路径状态")
@@ -110,7 +115,7 @@ public struct TsubasaXLinkTelemetryDetailsView: View {
         }
     }
 
-    private func pathRow(_ path: TsubasaPathTelemetry) -> some View {
+    func pathRow(_ path: TsubasaPathTelemetry) -> some View {
         let tint = pathTint(path.state)
         let stateTitle = TsubasaTelemetryFormatter.pathStateTitle(path.state)
         let rttText = TsubasaTelemetryFormatter.rtt(path.rttMS)
@@ -142,7 +147,7 @@ public struct TsubasaXLinkTelemetryDetailsView: View {
         .accessibilityLabel("路径 \(path.id)，\(stateTitle)，延迟 \(rttText)，上行丢包 \(upLoss)，下行丢包 \(downLoss)")
     }
 
-    private var hopsSection: some View {
+    var hopsSection: some View {
         VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
             Text("中继逐跳指标")
                 .font(.caption.weight(.semibold))
@@ -155,7 +160,7 @@ public struct TsubasaXLinkTelemetryDetailsView: View {
         }
     }
 
-    private func hopRow(_ hop: TsubasaHopTelemetry) -> some View {
+    func hopRow(_ hop: TsubasaHopTelemetry) -> some View {
         let rttText = TsubasaTelemetryFormatter.rtt(hop.minRTTMS)
         let lossText = TsubasaTelemetryFormatter.percent(hop.lossRate)
         let bwText = TsubasaTelemetryFormatter.bandwidth(hop.btlBwMbps > 0 ? hop.btlBwMbps : nil)
@@ -175,7 +180,7 @@ public struct TsubasaXLinkTelemetryDetailsView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var scorecardSection: some View {
+    var scorecardSection: some View {
         let scoreText = TsubasaTelemetryFormatter.score(details.scorePoints)
         let updatedText = TsubasaTelemetryFormatter.scorecardUpdatedTime(details.scorecardUpdatedAt)
         return VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
@@ -207,7 +212,29 @@ public struct TsubasaXLinkTelemetryDetailsView: View {
         }
     }
 
-    private func metricTile(
+    var lookCutSitesSection: some View {
+        let joinedSites = details.lookCutSites.joined(separator: ", ")
+        return VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
+            HStack {
+                Text("已规避拦截站点")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(details.lookCutSites.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(TsubasaXPalette.warning(for: colorScheme))
+            }
+            Text(joinedSites)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("已规避拦截站点，共 \(details.lookCutSites.count) 个，\(joinedSites)")
+    }
+
+    func metricTile(
         title: String,
         value: String,
         footnote: String? = nil,
@@ -240,7 +267,7 @@ public struct TsubasaXLinkTelemetryDetailsView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func pathTint(_ state: TsubasaPathState) -> Color {
+    func pathTint(_ state: TsubasaPathState) -> Color {
         switch state {
         case .active:
             return TsubasaXPalette.connected(for: colorScheme)

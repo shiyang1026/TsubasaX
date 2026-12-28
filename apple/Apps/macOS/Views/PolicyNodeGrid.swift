@@ -298,6 +298,13 @@ private extension PolicyNodeGrid {
 
     func subtitle(for member: String, node: TsubasaNode?) -> String {
         if let node {
+            if let lookSummary = AppStrings.nodeLookSummary(
+                look: node.look,
+                sni: node.sni,
+                language: appState.config.settings.language
+            ) {
+                return "\(node.transport.uppercased()) · \(lookSummary)"
+            }
             return "\(node.transport.uppercased()) · \(DesktopServerAddress.host(of: node.server))"
         }
         switch member {

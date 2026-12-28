@@ -194,6 +194,9 @@ struct MachinesView: View {
 
             Section("组网连接") {
                 Toggle("无服务器穿透", isOn: dhtBinding)
+                Text(AppStrings.text(.meshDHTMemoryHint, language: appState.config.settings.language))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 if appState.meshStatus?.primary != nil {
                     Button("退出当前网络", role: .destructive) {
                         confirmLeavePrimary = true

@@ -176,6 +176,28 @@ final class RemoteLANLocaleWidgetTests: XCTestCase {
         )
         XCTAssertEqual(AppStrings.text(.meshRemoteDisabled, language: .ja), "相手側でリモート管理が無効です")
 
+        XCTAssertEqual(
+            AppStrings.nodeLookSummary(look: "quic", sni: "", language: .zhCN),
+            "QUIC 伪装（自动选站）"
+        )
+        XCTAssertEqual(
+            AppStrings.nodeLookSummary(look: "quic", sni: "", language: .en),
+            "QUIC Mimic (Auto Site)"
+        )
+        XCTAssertEqual(
+            AppStrings.nodeLookSummary(look: "quic", sni: "", language: .ja),
+            "QUIC 偽装（自動選択）"
+        )
+        XCTAssertEqual(
+            AppStrings.nodeLookSummary(look: "tls", sni: "   ", language: .zhCN),
+            "TLS 伪装（自动选站）"
+        )
+        XCTAssertEqual(
+            AppStrings.nodeLookSummary(look: "quic", sni: "cdn.example.com", language: .en),
+            "QUIC Mimic · cdn.example.com"
+        )
+        XCTAssertNil(AppStrings.nodeLookSummary(look: "", sni: "cdn.example.com", language: .zhCN))
+
         let decodedJa = try JSONDecoder().decode(AppLanguage.self, from: Data("\"ja\"".utf8))
         XCTAssertEqual(decodedJa, .ja)
         let decodedLegacyZH = try JSONDecoder().decode(AppLanguage.self, from: Data("\"zh-cn\"".utf8))

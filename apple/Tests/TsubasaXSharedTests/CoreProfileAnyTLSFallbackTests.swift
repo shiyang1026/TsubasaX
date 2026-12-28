@@ -113,6 +113,46 @@ final class CoreProfileAnyTLSFallbackTests: XCTestCase {
         XCTAssertEqual(macTCP["min_idle_session"] as? Int, 1)
     }
 
+    func testAutoLookQuicWithoutSNIExpandsCleanly() throws {
+        let node = TsubasaNode(
+            name: "Auto-QUIC",
+            server: "198.51.100.15:443",
+            derivedPSK: samplePSK,
+            transport: "auto",
+            sni: "",
+            look: "quic",
+            hello: "browser"
+        )
+        var config = AppConfig()
+        config.nodes = [node]
+
+        let rendered = try CoreProfileGenerator.generate(
+            config: config,
+            options: ProfileRenderOptions(
+                isIOS: true,
+                nodeSecrets: [node.id: NodeSecretCredentials(password: "auto-pw")]
+            )
+        )
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rendered.json.utf8)) as? [String: Any])
+        let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+        var byTag: [String: [String: Any]] = [:]
+        for item in outbounds {
+            if let tag = item["tag"] as? String {
+                byTag[tag] = item
+            }
+        }
+
+        let primary = try XCTUnwrap(byTag["Auto-QUIC::tsubasa"])
+        XCTAssertEqual(primary["look"] as? String, "quic")
+        XCTAssertEqual(primary["hello"] as? String, "browser")
+        XCTAssertNil(primary["sni"])
+
+        let anytls = try XCTUnwrap(byTag["Auto-QUIC::anytls"])
+        XCTAssertEqual(anytls["type"] as? String, "anytls")
+        let tls = try XCTUnwrap(anytls["tls"] as? [String: Any])
+        XCTAssertEqual(tls["enabled"] as? Bool, true)
+    }
+
     func testAutoNodeRejectsConflictingInternalSuffixTags() {
         let autoNode = TsubasaNode(
             name: "Edge",

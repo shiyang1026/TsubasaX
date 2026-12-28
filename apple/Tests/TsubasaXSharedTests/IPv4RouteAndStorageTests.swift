@@ -304,4 +304,126 @@ extension IPv4RouteAndStorageTests {
         XCTAssertFalse(text.contains(String(repeating: "ff", count: 32)))
         XCTAssertTrue(text.contains(TsubasaXLogging.redactedPlaceholder))
     }
+
+    func testExtensionCacheDBResetAndStorageFootprint() throws {
+        let dir = try makeTempDir()
+        let paths = TsubasaXContainerPaths(
+            sharedRoot: dir.appendingPathComponent("shared", isDirectory: true),
+            privateRoot: dir.appendingPathComponent("private", isDirectory: true),
+            privateCacheRoot: dir.appendingPathComponent("cache", isDirectory: true)
+        )
+        try FileManager.default.createDirectory(at: paths.extensionWorkingDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: paths.sharedRulesetsDirectory, withIntermediateDirectories: true)
+
+        try Data(repeating: 0x11, count: 64).write(to: paths.extensionWorkingCacheDBURL)
+        try Data(repeating: 0x22, count: 300).write(
+            to: paths.sharedRulesetsDirectory.appendingPathComponent("geosite-cn.srs")
+        )
+
+        let smallReset = ExtensionCacheMaintenance.resetOversizedCacheDBIfNeeded(paths: paths, maxBytes: 128)
+        XCTAssertFalse(smallReset.didReset)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.extensionWorkingCacheDBURL.path))
+
+        let walURL = URL(fileURLWithPath: paths.extensionWorkingCacheDBURL.path + "-wal")
+        let shmURL = URL(fileURLWithPath: paths.extensionWorkingCacheDBURL.path + "-shm")
+        try Data(repeating: 0x33, count: 100).write(to: walURL)
+        try Data(repeating: 0x44, count: 32).write(to: shmURL)
+
+        let before = ExtensionCacheMaintenance.storageFootprint(paths: paths)
+        XCTAssertEqual(before.cacheDBBytes, 196)
+        XCTAssertEqual(before.rulesetsBytes, 300)
+        XCTAssertEqual(before.logContext()["cache_db_bytes"], "196")
+        XCTAssertEqual(before.logContext()["rulesets_bytes"], "300")
+
+        let oversizedReset = ExtensionCacheMaintenance.resetOversizedCacheDBIfNeeded(paths: paths, maxBytes: 128)
+        XCTAssertTrue(oversizedReset.didReset)
+        XCTAssertEqual(oversizedReset.previousBytes, 196)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.extensionWorkingCacheDBURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: walURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shmURL.path))
+        XCTAssertEqual(ExtensionCacheMaintenance.storageFootprint(paths: paths).cacheDBBytes, 0)
+    }
+
+    func testIOSDefaultConfigDisablesDHTWithoutOverwritingExplicitUserConfig() throws {
+        XCTAssertEqual(TsubasaXConstants.extensionMemorySafetyMarginMiB, 8)
+        XCTAssertEqual(TsubasaXConstants.extensionMemoryWarningBytes, 32 * 1024 * 1024)
+        XCTAssertEqual(TsubasaXConstants.extensionMemoryCriticalBytes, 36 * 1024 * 1024)
+        XCTAssertEqual(TsubasaXConstants.maxExtensionCacheDBBytes, 8 * 1024 * 1024)
+
+        XCTAssertFalse(AppConfig.defaultConfig(isIOS: true).settings.mesh.enableDHT)
+        XCTAssertTrue(AppConfig.defaultConfig(isIOS: false).settings.mesh.enableDHT)
+
+        let dir = try makeTempDir()
+        let store = AppConfigStore(
+            configURL: dir.appendingPathComponent("config.json"),
+            lastGoodURL: dir.appendingPathComponent("config.last-good.json"),
+            defaultConfig: { AppConfig.defaultConfig(isIOS: true) }
+        )
+        XCTAssertFalse(store.load().config.settings.mesh.enableDHT)
+
+        var explicit = AppConfig.defaultConfig(isIOS: true)
+        explicit.settings.mesh.enableDHT = true
+        try store.save(explicit)
+        XCTAssertTrue(store.load().config.settings.mesh.enableDHT)
+    }
+
+    func testNodePSKDerivationPlannerBackfillsMissingViaPSKWithoutRederivingExistingPSK() throws {
+        let existingPSK = String(repeating: "aa", count: 32)
+        let nodeWithVia = TsubasaNode(
+            name: "Relay-A",
+            server: "198.51.100.1:443",
+            derivedPSK: existingPSK,
+            derivedViaPSK: "",
+            transport: "udp"
+        )
+        let nodeBothMissing = TsubasaNode(
+            name: "Relay-B",
+            server: "198.51.100.2:443",
+            derivedPSK: "",
+            derivedViaPSK: "",
+            transport: "auto"
+        )
+        let tcpNode = TsubasaNode(
+            name: "TCP-Only",
+            server: "198.51.100.3:443",
+            derivedPSK: "",
+            derivedViaPSK: "",
+            transport: "tcp"
+        )
+        var nodes = [nodeWithVia, nodeBothMissing, tcpNode]
+        let passwords: [UUID: String] = [
+            nodeWithVia.id: "pw-a",
+            nodeBothMissing.id: "pw-b",
+        ]
+        let viaPasswords: [UUID: String] = [
+            nodeWithVia.id: "shared-via",
+            nodeBothMissing.id: "shared-via",
+        ]
+
+        let pending = try NodePSKDerivationPlanner.planMissingDerivations(
+            nodes: nodes,
+            readPassword: { passwords[$0] },
+            readViaPassword: { viaPasswords[$0] }
+        )
+        XCTAssertEqual(pending.count, 2)
+        XCTAssertNil(pending[0].passwordToDerive)
+        XCTAssertEqual(pending[0].viaPasswordToDerive, "shared-via")
+        XCTAssertEqual(pending[1].passwordToDerive, "pw-b")
+        XCTAssertEqual(pending[1].viaPasswordToDerive, "shared-via")
+
+        var calls: [String] = []
+        let updates = try NodePSKDerivationPlanner.deriveAll(pending: pending) { secret in
+            calls.append(secret)
+            return "psk:\(secret)"
+        }
+        // shared-via must be derived once and cached; pw-a must never be re-derived.
+        XCTAssertEqual(calls, ["shared-via", "pw-b"])
+
+        NodePSKDerivationPlanner.apply(updates, to: &nodes)
+        XCTAssertEqual(nodes[0].derivedPSK, existingPSK)
+        XCTAssertEqual(nodes[0].derivedViaPSK, "psk:shared-via")
+        XCTAssertEqual(nodes[1].derivedPSK, "psk:pw-b")
+        XCTAssertEqual(nodes[1].derivedViaPSK, "psk:shared-via")
+        XCTAssertEqual(nodes[2].derivedPSK, "")
+    }
 }

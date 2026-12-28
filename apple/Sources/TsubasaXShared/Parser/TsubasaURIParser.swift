@@ -171,7 +171,7 @@ public enum TsubasaURIParser {
         let pin = try normalizeTLSPin(queryMap["pin"] ?? "")
         let sni = (queryMap["sni"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let look = (queryMap["look"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        try validateLook(look: look, sni: sni, transport: transport, obfs: obfs, pin: pin)
+        try validateLook(look: look, transport: transport, obfs: obfs, pin: pin)
         let rawHello = (queryMap["hello"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         try validateHello(rawHello)
         let hello = look.isEmpty ? "" : rawHello
@@ -253,8 +253,9 @@ public enum TsubasaURIParser {
             let normalizedPrefix = item.obfsPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             query.append(URLQueryItem(name: "obfs", value: normalizedPrefix == "none" ? "random" : "tls"))
         }
-        if !item.sni.isEmpty {
-            query.append(URLQueryItem(name: "sni", value: item.sni))
+        let normalizedSNI = item.sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !normalizedSNI.isEmpty {
+            query.append(URLQueryItem(name: "sni", value: normalizedSNI))
         }
         if !item.pin.isEmpty {
             query.append(URLQueryItem(name: "pin", value: item.pin))
@@ -299,9 +300,8 @@ public enum TsubasaURIParser {
             }
         }
         let pin = try normalizeTLSPin(item.pin)
-        let sni = item.sni.trimmingCharacters(in: .whitespacesAndNewlines)
         let look = item.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        try validateLook(look: look, sni: sni, transport: transport, obfs: item.obfs, pin: pin)
+        try validateLook(look: look, transport: transport, obfs: item.obfs, pin: pin)
         let hello = item.hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         try validateHello(hello)
         _ = try normalizeAssignedIP(item.ip)
@@ -396,7 +396,6 @@ extension TsubasaURIParser {
 
     private static func validateLook(
         look: String,
-        sni: String,
         transport: String,
         obfs: Bool,
         pin: String
@@ -404,12 +403,10 @@ extension TsubasaURIParser {
         guard !look.isEmpty else { return }
         switch look {
         case "quic":
-            guard !sni.isEmpty else { throw TsubasaURIError.incompatibleLook("look=quic 需要 sni") }
             guard ["udp", "auto", "faketcp-auto"].contains(transport) else {
                 throw TsubasaURIError.incompatibleLook("look=quic 不兼容 \(transport)")
             }
         case "tls":
-            guard !sni.isEmpty else { throw TsubasaURIError.incompatibleLook("look=tls 需要 sni") }
             guard transport == "faketcp" else {
                 throw TsubasaURIError.incompatibleLook("look=tls 仅兼容 faketcp 传输，不支持 \(transport)")
             }

@@ -15,6 +15,9 @@ struct MacTsubasaTelemetryDetailsCard: View {
                 if details.hasScorecardInfo {
                     scorecardSection(details)
                 }
+                if details.hasLookCutSites {
+                    lookCutSitesSection(details.lookCutSites)
+                }
                 if !details.paths.isEmpty {
                     pathsSection(details.paths)
                 }
@@ -91,8 +94,10 @@ struct MacTsubasaTelemetryDetailsCard: View {
         }
         return "\(modeTag) 待样本"
     }
+}
 
-    private func scorecardSection(_ details: TsubasaLinkDetails) -> some View {
+private extension MacTsubasaTelemetryDetailsCard {
+    func scorecardSection(_ details: TsubasaLinkDetails) -> some View {
         let scoreText = TsubasaTelemetryFormatter.score(details.scorePoints)
         let updatedText = TsubasaTelemetryFormatter.scorecardUpdatedTime(details.scorecardUpdatedAt)
         return VStack(alignment: .leading, spacing: 6) {
@@ -124,7 +129,30 @@ struct MacTsubasaTelemetryDetailsCard: View {
         }
     }
 
-    private func pathsSection(_ paths: [TsubasaPathTelemetry]) -> some View {
+    func lookCutSitesSection(_ sites: [String]) -> some View {
+        let joinedSites = sites.joined(separator: ", ")
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("已规避拦截站点")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(MacPalette.secondaryText(scheme))
+                Spacer()
+                Text("\(sites.count)")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(MacPalette.warning(scheme))
+            }
+            Text(joinedSites)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(MacPalette.secondaryText(scheme))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(MacPalette.insetFill(scheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    func pathsSection(_ paths: [TsubasaPathTelemetry]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("多路径状态（\(paths.count) 路）")
                 .font(.system(size: 11.5, weight: .semibold))
@@ -141,7 +169,7 @@ struct MacTsubasaTelemetryDetailsCard: View {
         }
     }
 
-    private var pathTableHeader: some View {
+    var pathTableHeader: some View {
         HStack(spacing: 10) {
             Text("路径").frame(width: 56, alignment: .leading)
             Text("状态").frame(width: 72, alignment: .leading)
@@ -157,7 +185,7 @@ struct MacTsubasaTelemetryDetailsCard: View {
         .frame(height: 24)
     }
 
-    private func pathRow(_ path: TsubasaPathTelemetry, isStriped: Bool) -> some View {
+    func pathRow(_ path: TsubasaPathTelemetry, isStriped: Bool) -> some View {
         let stateColor: Color = switch path.state {
         case .active: MacPalette.connected(scheme)
         case .standby: MacPalette.secondaryText(scheme)
@@ -203,7 +231,7 @@ struct MacTsubasaTelemetryDetailsCard: View {
         .background(isStriped ? MacPalette.zebraStripe(scheme) : .clear)
     }
 
-    private func hopsSection(_ hops: [TsubasaHopTelemetry]) -> some View {
+    func hopsSection(_ hops: [TsubasaHopTelemetry]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("中继链逐跳指标（\(hops.count) 跳）")
                 .font(.system(size: 11.5, weight: .semibold))

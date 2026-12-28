@@ -66,7 +66,7 @@ final class AppState {
     var selectedTab: RootTab = .home
     var observabilitySegment: ObservabilitySegment = .connections
 
-    var config = AppConfig()
+    var config = AppConfig.defaultConfig(isIOS: true)
     var lifecycleState: ConnectionLifecycleState = .disconnected {
         didSet {
             if oldValue != lifecycleState {
@@ -147,7 +147,8 @@ final class AppState {
         paths = resolvedPaths
         configStore = AppConfigStore(
             configURL: resolvedPaths.appConfigURL,
-            lastGoodURL: resolvedPaths.appLastGoodConfigURL
+            lastGoodURL: resolvedPaths.appLastGoodConfigURL,
+            defaultConfig: { AppConfig.defaultConfig(isIOS: true) }
         )
         widgetSnapshotStore = AppGroupWidgetSnapshotStore(paths: resolvedPaths)
         keychain = TsubasaXKeychainStore()

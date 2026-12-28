@@ -263,6 +263,12 @@ public struct AppConfig: Codable, Sendable, Equatable {
         settings = try container.decodeIfPresent(AppSettings.self, forKey: .settings) ?? AppSettings()
     }
 
+    public static func defaultConfig(isIOS: Bool) -> AppConfig {
+        var config = AppConfig()
+        config.settings.mesh.enableDHT = !isIOS
+        return config
+    }
+
     public func migrated() -> (config: AppConfig, didMigrate: Bool) {
         guard schemaVersion < Self.currentSchemaVersion else {
             return (self, false)

@@ -120,6 +120,9 @@ struct MacRouteTopologyCard: View {
                     : "AnyTLS 回退"
                 miniChip(text, tint: MacPalette.warning(scheme))
             }
+            if details.hasLookCutSites {
+                miniChip("已规避 \(details.lookCutSites.count) 站", tint: MacPalette.warning(scheme))
+            }
             Spacer(minLength: 0)
         }
     }

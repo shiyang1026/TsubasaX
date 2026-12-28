@@ -199,6 +199,21 @@ extension PacketTunnelProvider {
             )
             updateOutboundMode(metadata.outboundMode)
 
+            let cacheReset = ExtensionCacheMaintenance.resetOversizedCacheDBIfNeeded(paths: containerPaths)
+            if cacheReset.didReset {
+                recordLog(
+                    level: "warn",
+                    event: "cache_db_reset_oversized",
+                    message: "隧道启动前已自动重置超限 cache.db 缓存",
+                    context: [
+                        "previous": ByteRateFormatter.formatBytes(cacheReset.previousBytes),
+                        "previous_bytes": "\(cacheReset.previousBytes)",
+                        "limit_bytes": "\(TsubasaXConstants.maxExtensionCacheDBBytes)",
+                        "removed": cacheReset.removedFileNames.joined(separator: ","),
+                    ]
+                )
+            }
+
             #if canImport(Libtsubasax)
             try startLibtsubasaxCore(profileJSON: profileJSON, metadata: metadata)
             #else
@@ -213,7 +228,7 @@ extension PacketTunnelProvider {
                 level: "info",
                 event: "tunnel_started",
                 message: "PacketTunnel 已就绪",
-                context: memoryContext(from: startStats)
+                context: memoryAndStorageContext(from: startStats)
             )
             completionHandler(nil)
         } catch {
@@ -369,7 +384,7 @@ extension PacketTunnelProvider {
         currentServiceHandle()?.handleMemoryPressure(level)
         let afterStats = currentMemoryStats()
         stateCoordinator.updateRunningFootprint(afterStats.processFootprint)
-        var context = memoryContext(from: afterStats)
+        var context = memoryAndStorageContext(from: afterStats)
         context["origin"] = origin
         context["level"] = "\(level.rawValue)"
         context["before"] = ByteRateFormatter.formatBytes(beforeStats.processFootprint)
@@ -391,6 +406,15 @@ extension PacketTunnelProvider {
         #else
         return MemoryStatsSnapshot()
         #endif
+    }
+
+    private func memoryAndStorageContext(from stats: MemoryStatsSnapshot) -> [String: String] {
+        var ctx = memoryContext(from: stats)
+        let storage = ExtensionCacheMaintenance.storageFootprint(paths: containerPaths)
+        for (key, value) in storage.logContext() {
+            ctx[key] = value
+        }
+        return ctx
     }
 
     private func memoryContext(from stats: MemoryStatsSnapshot) -> [String: String] {
