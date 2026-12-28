@@ -143,3 +143,27 @@ public enum ExtensionCacheMaintenance {
         return total
     }
 }
+
+public enum ExtensionMemoryReclaimGate {
+    public static let criticalCooldownSeconds: TimeInterval = 5
+    public static let warningCooldownSeconds: TimeInterval = 10
+
+    public static func shouldReclaim(
+        isCritical: Bool,
+        origin: String,
+        footprintBytes: UInt64,
+        elapsedSeconds: TimeInterval
+    ) -> Bool {
+        let threshold = UInt64(
+            isCritical
+                ? TsubasaXConstants.extensionMemoryCriticalBytes
+                : TsubasaXConstants.extensionMemoryWarningBytes
+        )
+        let dispatchOrigin = isCritical ? "dispatch_source_critical" : "dispatch_source_warning"
+        if origin == dispatchOrigin, footprintBytes > 0, footprintBytes < threshold {
+            return false
+        }
+        let cooldown = isCritical ? criticalCooldownSeconds : warningCooldownSeconds
+        return elapsedSeconds >= cooldown
+    }
+}

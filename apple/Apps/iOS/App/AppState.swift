@@ -39,7 +39,7 @@ enum RootTab: String, CaseIterable, Hashable, Identifiable {
         case .nodes:
             return "square.stack.3d.up"
         case .machines:
-            return "desktopcomputer.and.iphone"
+            return "laptopcomputer.and.iphone"
         case .observability:
             return "waveform.path.ecg"
         case .settings:

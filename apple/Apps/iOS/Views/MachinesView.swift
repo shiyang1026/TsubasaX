@@ -86,7 +86,7 @@ struct MachinesView: View {
     private var unjoinedOnboarding: some View {
         VStack(spacing: 20) {
             Spacer()
-            Image(systemName: "desktopcomputer.and.iphone")
+            Image(systemName: "laptopcomputer.and.iphone")
                 .font(.system(size: 40, weight: .light))
                 .foregroundStyle(.secondary)
             VStack(spacing: 6) {
