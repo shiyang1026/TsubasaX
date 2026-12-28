@@ -364,23 +364,24 @@ extension PacketTunnelProvider {
         }
     }
 
-    private func triggerMemoryReclaim(
-        level: CoreMemoryPressureLevel,
-        origin: String
-    ) {
+    private func triggerMemoryReclaim(level: CoreMemoryPressureLevel, origin: String) {
+        guard level == .critical || level == .warning else { return }
+        let isCritical = level == .critical
         let now = Date()
-        switch level {
-        case .critical:
-            guard now.timeIntervalSince(lastCriticalPressureAt) >= 2 else { return }
-            lastCriticalPressureAt = now
-        case .warning:
-            guard now.timeIntervalSince(lastWarningPressureAt) >= 10 else { return }
-            lastWarningPressureAt = now
-        case .normal:
-            return
-        }
-
+        let elapsed = now.timeIntervalSince(isCritical ? lastCriticalPressureAt : lastWarningPressureAt)
+        let cooldown = isCritical
+            ? ExtensionMemoryReclaimGate.criticalCooldownSeconds
+            : ExtensionMemoryReclaimGate.warningCooldownSeconds
+        guard elapsed >= cooldown else { return }
         let beforeStats = currentMemoryStats()
+        guard ExtensionMemoryReclaimGate.shouldReclaim(
+            isCritical: isCritical,
+            origin: origin,
+            footprintBytes: beforeStats.processFootprint,
+            elapsedSeconds: elapsed
+        ) else { return }
+        if isCritical { lastCriticalPressureAt = now } else { lastWarningPressureAt = now }
+
         currentServiceHandle()?.handleMemoryPressure(level)
         let afterStats = currentMemoryStats()
         stateCoordinator.updateRunningFootprint(afterStats.processFootprint)
@@ -393,7 +394,7 @@ extension PacketTunnelProvider {
         context["before_idle"] = ByteRateFormatter.formatBytes(beforeStats.heapIdle)
         context.removeValue(forKey: "footprint")
         recordLog(
-            level: level == .critical ? "error" : "warn",
+            level: isCritical ? "error" : "warn",
             event: "memory_pressure_reclaim",
             message: "执行内存压力回收",
             context: context
@@ -411,9 +412,7 @@ extension PacketTunnelProvider {
     private func memoryAndStorageContext(from stats: MemoryStatsSnapshot) -> [String: String] {
         var ctx = memoryContext(from: stats)
         let storage = ExtensionCacheMaintenance.storageFootprint(paths: containerPaths)
-        for (key, value) in storage.logContext() {
-            ctx[key] = value
-        }
+        ctx.merge(storage.logContext()) { _, new in new }
         return ctx
     }
 

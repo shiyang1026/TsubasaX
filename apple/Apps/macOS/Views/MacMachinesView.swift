@@ -107,7 +107,7 @@ struct MacMachinesView: View {
     private var unjoinedOnboarding: some View {
         VStack(spacing: 18) {
             Spacer()
-            Image(systemName: "desktopcomputer.and.iphone")
+            Image(systemName: "laptopcomputer.and.iphone")
                 .font(.system(size: 34, weight: .light))
                 .foregroundStyle(MacPalette.secondaryText(scheme))
             VStack(spacing: 6) {

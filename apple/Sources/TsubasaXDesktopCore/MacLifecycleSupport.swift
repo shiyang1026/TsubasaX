@@ -90,7 +90,7 @@ public enum MacNavigationTab: String, CaseIterable, Identifiable, Sendable, Hash
         switch self {
         case .overview: return "gauge.with.dots.needle.33percent"
         case .policies: return "square.stack.3d.up"
-        case .machines: return "desktopcomputer.and.iphone"
+        case .machines: return "laptopcomputer.and.iphone"
         case .rules: return "arrow.triangle.branch"
         case .connections: return "point.3.connected.trianglepath.dotted"
         case .logs: return "text.alignleft"
