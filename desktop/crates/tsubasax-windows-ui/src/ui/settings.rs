@@ -2286,6 +2286,7 @@ impl TsubasaXAppView {
 
     #[allow(clippy::too_many_lines)]
     pub fn open_global_protocol_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.snapshot.config.settings.language;
         let initial = self.snapshot.config.settings.protocol_defaults.clone();
         let paths_in = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2573,12 +2574,23 @@ impl TsubasaXAppView {
                                         )
                                         .child(Input::new(&autotune_in).small()),
                                 )
-                                .child(settings_tristate_row(
-                                    "set-proto-uos",
-                                    "UDP over Stream",
-                                    &uos_tri,
-                                    cx,
-                                ))
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .child(settings_tristate_row(
+                                            "set-proto-uos",
+                                            t(lang, TextKey::ProtocolUdpOverStreamLabel),
+                                            &uos_tri,
+                                            cx,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(text_size(TextRole::Caption))
+                                                .text_color(pal.text_secondary)
+                                                .child(t(lang, TextKey::ProtocolUdpOverStreamHint)),
+                                        ),
+                                )
                                 .child(settings_tristate_row(
                                     "set-proto-h3",
                                     "HTTP/3 主动降级",

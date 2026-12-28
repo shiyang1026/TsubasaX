@@ -113,6 +113,15 @@ pub enum TextKey {
     WinDivertMissingTitle,
     WinDivertReady,
     MetricsEndpointTitle,
+    NodeEditorSniPlaceholder,
+    NodeEditorSniLookHint,
+    NodeSummaryLookQuicAuto,
+    NodeSummaryLookTlsAuto,
+    NodeSummaryLookQuic,
+    NodeSummaryLookTls,
+    ProtocolUdpOverStreamLabel,
+    ProtocolUdpOverStreamHint,
+    TelemetryLookCutSitesLabel,
 }
 
 #[must_use]
@@ -496,6 +505,47 @@ pub const fn t(lang: Language, key: TextKey) -> &'static str {
         (Language::ZhCn, TextKey::MetricsEndpointTitle) => "本地指标端点 (/metrics)",
         (Language::En, TextKey::MetricsEndpointTitle) => "Local Metrics Endpoint (/metrics)",
         (Language::Ja, TextKey::MetricsEndpointTitle) => "ローカル指標エンドポイント (/metrics)",
+        (Language::ZhCn, TextKey::NodeEditorSniPlaceholder) => "可选",
+        (Language::En, TextKey::NodeEditorSniPlaceholder) => "Optional",
+        (Language::Ja, TextKey::NodeEditorSniPlaceholder) => "任意",
+        (Language::ZhCn, TextKey::NodeEditorSniLookHint) => {
+            "留空将自动从内置站点选择，检测到 SNI 拦截时自动更换站点。"
+        }
+        (Language::En, TextKey::NodeEditorSniLookHint) => {
+            "Leave empty to select a built-in site automatically and switch if SNI blocking is detected."
+        }
+        (Language::Ja, TextKey::NodeEditorSniLookHint) => {
+            "空欄時は内蔵サイトから自動選択し、SNI 遮断を検知すると自動で切り替えます。"
+        }
+        (Language::ZhCn, TextKey::NodeSummaryLookQuicAuto) => "QUIC 伪装（自动选站）",
+        (Language::En, TextKey::NodeSummaryLookQuicAuto) => "QUIC Look (Auto Site)",
+        (Language::Ja, TextKey::NodeSummaryLookQuicAuto) => "QUIC 偽装（自動選択）",
+        (Language::ZhCn, TextKey::NodeSummaryLookTlsAuto) => "TLS 伪装（自动选站）",
+        (Language::En, TextKey::NodeSummaryLookTlsAuto) => "TLS Look (Auto Site)",
+        (Language::Ja, TextKey::NodeSummaryLookTlsAuto) => "TLS 偽装（自動選択）",
+        (Language::ZhCn, TextKey::NodeSummaryLookQuic) => "QUIC 伪装",
+        (Language::En, TextKey::NodeSummaryLookQuic) => "QUIC Look",
+        (Language::Ja, TextKey::NodeSummaryLookQuic) => "QUIC 偽装",
+        (Language::ZhCn, TextKey::NodeSummaryLookTls) => "TLS 伪装",
+        (Language::En, TextKey::NodeSummaryLookTls) => "TLS Look",
+        (Language::Ja, TextKey::NodeSummaryLookTls) => "TLS 偽装",
+        (Language::ZhCn, TextKey::ProtocolUdpOverStreamLabel) => "UDP 经流传输（udp_over_stream）",
+        (Language::En, TextKey::ProtocolUdpOverStreamLabel) => "UDP over Stream (udp_over_stream)",
+        (Language::Ja, TextKey::ProtocolUdpOverStreamLabel) => {
+            "ストリーム経由 UDP（udp_over_stream）"
+        }
+        (Language::ZhCn, TextKey::ProtocolUdpOverStreamHint) => {
+            "仅在服务端无法转发 UDP 时启用（需 v313+ 服务端）；开启后游戏与语音通话直连可能受限。"
+        }
+        (Language::En, TextKey::ProtocolUdpOverStreamHint) => {
+            "Enable only when the server cannot forward UDP (requires v313+ server); direct gaming and voice connections may be restricted."
+        }
+        (Language::Ja, TextKey::ProtocolUdpOverStreamHint) => {
+            "サーバーが UDP を転送できない場合のみ有効化（v313+ サーバーが必要）。有効時はゲームや通話の直接接続が制限される場合があります。"
+        }
+        (Language::ZhCn, TextKey::TelemetryLookCutSitesLabel) => "已规避拦截站点",
+        (Language::En, TextKey::TelemetryLookCutSitesLabel) => "Bypassed Blocked Sites",
+        (Language::Ja, TextKey::TelemetryLookCutSitesLabel) => "回避済みの遮断サイト",
     }
 }
 

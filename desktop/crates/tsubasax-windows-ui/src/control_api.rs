@@ -207,6 +207,12 @@ pub struct OutboundTelemetry {
     pub scorecard: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub scorecard_updated_at: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub look_cut_sites: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

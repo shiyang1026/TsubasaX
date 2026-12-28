@@ -25,12 +25,13 @@ use crate::diagnostics::redact_text;
 use crate::i18n::{TextKey, t};
 use crate::ipc_bridge::UiConnectionState;
 use crate::model::{
-    GROUP_AI, GROUP_DEFAULT, GROUP_DIRECT_CN, LatencyTier, SubscriptionSource, UiInboundMode,
-    UiOutboundMode, classify_latency,
+    GROUP_AI, GROUP_DEFAULT, GROUP_DIRECT_CN, Language, LatencyTier, SubscriptionSource,
+    UiInboundMode, UiOutboundMode, classify_latency,
 };
 use crate::presentation::{
-    ChannelIndicator, LastSessionSummary, display_outbound_tag, format_clock, format_si_bytes,
-    format_si_rate, is_valid_http_url, resolve_delay_refresh_target, resolve_group_members,
+    ChannelIndicator, LastSessionSummary, count_look_cut_sites, display_outbound_tag, format_clock,
+    format_look_cut_sites_list, format_look_cut_sites_pill, format_si_bytes, format_si_rate,
+    is_valid_http_url, resolve_delay_refresh_target, resolve_group_members,
     resolve_group_selection, resolve_member_chain, resolve_member_delay, split_si_rate,
 };
 use crate::runtime::{RuntimeSnapshot, UiCommand};
@@ -771,10 +772,11 @@ fn render_route_topology_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXA
         .child(details_btn)
         .into_any_element();
 
+    let lang = snap.config.settings.language;
     let telemetry_pills = running
         .then_some(tele)
         .flatten()
-        .map(|t| render_topology_telemetry_pills(t, &pal, cx));
+        .map(|t| render_topology_telemetry_pills(t, lang, &pal, cx));
 
     let left_summary = topology_left_summary(
         running,
@@ -846,6 +848,7 @@ fn render_route_topology_card(view: &TsubasaXAppView, cx: &mut Context<TsubasaXA
 
 fn render_topology_telemetry_pills(
     tele: &OutboundTelemetry,
+    lang: Language,
     pal: &Palette,
     cx: &mut Context<TsubasaXAppView>,
 ) -> Div {
@@ -905,6 +908,15 @@ fn render_topology_telemetry_pills(
             format!("窗口 {}-{}", tele.window_lo, tele.window_hi)
         };
         row = row.child(capability_tag(win_label, pal.text_secondary, cx));
+    }
+
+    let cut_site_count = count_look_cut_sites(&tele.look_cut_sites);
+    if cut_site_count > 0 {
+        row = row.child(capability_tag(
+            format_look_cut_sites_pill(cut_site_count, lang),
+            pal.warning,
+            cx,
+        ));
     }
 
     row
@@ -1971,9 +1983,13 @@ impl TsubasaXAppView {
         let scorecard_open = cx.new(|_| false);
         window.open_sheet(cx, move |sheet, _window, cx| {
             let pal = theme::palette(cx);
-            let tele = entity
-                .upgrade()
-                .and_then(|e| e.read(cx).snapshot.active_telemetry().cloned());
+            let (lang, tele) = entity.upgrade().map_or((Language::ZhCn, None), |e| {
+                let snap = &e.read(cx).snapshot;
+                (
+                    snap.config.settings.language,
+                    snap.active_telemetry().cloned(),
+                )
+            });
 
             let content = match tele {
                 None => v_flex()
@@ -1995,9 +2011,8 @@ impl TsubasaXAppView {
                             .child("启动代理并产生流量后，将在此实时展示多路径、中继与纠错指标。"),
                     )
                     .into_any_element(),
-                Some(t) => {
-                    render_telemetry_sheet_body(&t, &scorecard_open, &pal, cx).into_any_element()
-                }
+                Some(t) => render_telemetry_sheet_body(&t, &scorecard_open, lang, &pal, cx)
+                    .into_any_element(),
             };
 
             sheet
@@ -2020,6 +2035,7 @@ impl TsubasaXAppView {
 fn render_telemetry_sheet_body(
     tele: &OutboundTelemetry,
     scorecard_open: &Entity<bool>,
+    lang: Language,
     pal: &Palette,
     cx: &gpui_kit::App,
 ) -> Div {
@@ -2116,7 +2132,8 @@ fn render_telemetry_sheet_body(
     } else {
         "主通道运行中"
     };
-    let recovery_card = grouped_card(cx)
+    let cut_sites_text = format_look_cut_sites_list(&tele.look_cut_sites);
+    let mut recovery_card = grouped_card(cx)
         .child(telemetry_kv_row(
             "纠错模式",
             fec_mode.to_string(),
@@ -2156,9 +2173,48 @@ fn render_telemetry_sheet_body(
                 tele.fallback_count, tele.quiesce_count
             ),
             pal,
-            false,
+            cut_sites_text.is_some(),
             cx,
         ));
+    if let Some(sites_text) = cut_sites_text {
+        let cut_count = count_look_cut_sites(&tele.look_cut_sites);
+        recovery_card = recovery_card.child(
+            v_flex()
+                .w_full()
+                .px(px(14.0))
+                .py(px(8.0))
+                .gap(px(4.0))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(text_size(TextRole::Body))
+                                .text_color(pal.text_secondary)
+                                .child(t(lang, TextKey::TelemetryLookCutSitesLabel)),
+                        )
+                        .child(
+                            div()
+                                .font(theme::mono_font(cx))
+                                .text_size(text_size(TextRole::Label))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.warning)
+                                .child(cut_count.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .font(theme::mono_font(cx))
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_primary)
+                        .child(sites_text),
+                ),
+        );
+    }
 
     let scorecard_section = render_scorecard_section(tele, scorecard_open, pal, cx);
     let mut body = v_flex()
