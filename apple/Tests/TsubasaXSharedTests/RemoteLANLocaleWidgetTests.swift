@@ -213,14 +213,115 @@ final class RemoteLANLocaleWidgetTests: XCTestCase {
             isMeshOnly: false,
             activeConnections: 12,
             uploadRateBytesPerSec: 2048,
-            downloadRateBytesPerSec: 8192
+            downloadRateBytesPerSec: 8192,
+            activeLatencyMs: 42,
+            meshOnlineCount: 2,
+            meshTotalCount: 3
         )
         try store.save(snap)
         let loaded = try XCTUnwrap(store.load())
         XCTAssertEqual(loaded.state, .connected)
         XCTAssertEqual(loaded.selectedNode, "Tokyo")
         XCTAssertEqual(loaded.activeConnections, 12)
+        XCTAssertEqual(loaded.activeLatencyMs, 42)
+        XCTAssertEqual(loaded.meshOnlineCount, 2)
+        XCTAssertEqual(loaded.meshTotalCount, 3)
+        XCTAssertEqual(loaded.meshSummaryText, "组网 2/3 在线")
+        XCTAssertEqual(loaded.controlCenterSubtitle, "已连接 · 规则")
         XCTAssertTrue(loaded.isConnected)
+    }
+}
+
+extension RemoteLANLocaleWidgetTests {
+    func testWidgetSnapshotLegacyDecode() throws {
+        let legacyJSON = Data(
+            """
+            {"state":"connected","outboundMode":"global","selectedNode":"HK-1","isMeshOnly":false,
+            "activeConnections":4,"uploadRateBytesPerSec":100,"downloadRateBytesPerSec":200,
+            "updatedAt":"2026-01-01T00:00:00Z"}
+            """.utf8
+        )
+        let decoded = try AtomicFileStore.makeDefaultDecoder().decode(WidgetSnapshot.self, from: legacyJSON)
+        XCTAssertEqual(decoded.state, .connected)
+        XCTAssertEqual(decoded.outboundMode, .global)
+        XCTAssertNil(decoded.activeLatencyMs)
+        XCTAssertEqual(decoded.meshOnlineCount, 0)
+        XCTAssertEqual(decoded.meshTotalCount, 0)
+        XCTAssertNil(decoded.meshSummaryText)
+        XCTAssertEqual(decoded.controlCenterSubtitle, "已连接 · 全局")
+    }
+
+    func testWidgetReloadDebounce() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let base = WidgetStatusSnapshot(
+            state: .connected,
+            outboundMode: .rule,
+            selectedNode: "Tokyo",
+            activeLatencyMs: 40,
+            meshOnlineCount: 1,
+            meshTotalCount: 2,
+            updatedAt: t0
+        )
+        let minorJitter = WidgetStatusSnapshot(
+            state: .connected,
+            outboundMode: .rule,
+            selectedNode: "Tokyo",
+            uploadRateBytesPerSec: 99999,
+            activeLatencyMs: 45,
+            meshOnlineCount: 1,
+            meshTotalCount: 2,
+            updatedAt: t0.addingTimeInterval(5)
+        )
+        XCTAssertFalse(
+            WidgetReloadDecision.shouldReloadTimelines(
+                previous: base,
+                current: minorJitter,
+                lastReloadAt: t0,
+                now: t0.addingTimeInterval(5)
+            )
+        )
+        let bigJump = WidgetStatusSnapshot(
+            state: .connected,
+            outboundMode: .rule,
+            selectedNode: "Tokyo",
+            activeLatencyMs: 80,
+            meshOnlineCount: 1,
+            meshTotalCount: 2,
+            updatedAt: t0.addingTimeInterval(10)
+        )
+        XCTAssertFalse(
+            WidgetReloadDecision.shouldReloadTimelines(
+                previous: base,
+                current: bigJump,
+                lastReloadAt: t0,
+                now: t0.addingTimeInterval(10)
+            )
+        )
+        XCTAssertTrue(
+            WidgetReloadDecision.shouldReloadTimelines(
+                previous: base,
+                current: bigJump,
+                lastReloadAt: t0,
+                now: t0.addingTimeInterval(65)
+            )
+        )
+        let modeSwitched = WidgetStatusSnapshot(
+            state: .connected,
+            outboundMode: .direct,
+            selectedNode: "Tokyo",
+            activeLatencyMs: nil,
+            meshOnlineCount: 1,
+            meshTotalCount: 2,
+            updatedAt: t0.addingTimeInterval(2)
+        )
+        XCTAssertTrue(
+            WidgetReloadDecision.shouldReloadTimelines(
+                previous: base,
+                current: modeSwitched,
+                lastReloadAt: t0,
+                now: t0.addingTimeInterval(2)
+            )
+        )
     }
 }
 

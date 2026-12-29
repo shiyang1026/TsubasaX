@@ -193,7 +193,7 @@ apple/stage-macos: core/build ## Stage tsubasax-core and tsubasax-helper binarie
 	cp -f $(CARGO_TARGET_DIR)/tsubasax-helper apple/dist/macos-stage/tsubasax-helper
 	chmod 755 apple/dist/macos-stage/tsubasax-core apple/dist/macos-stage/tsubasax-helper
 
-apple/build: apple/gen ## Build iOS app + PacketTunnelExtension (PROFILE, IOS_DEST, ARGS)
+apple/build: apple/gen ## Build iOS app + PacketTunnelExtension + TsubasaXWidgets (PROFILE, IOS_DEST, ARGS)
 	$(XCODEBUILD) build \
 		-project apple/TsubasaX.xcodeproj \
 		-scheme TsubasaX \

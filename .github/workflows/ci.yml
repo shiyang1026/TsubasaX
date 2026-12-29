@@ -289,7 +289,7 @@ jobs:
           test -n "$ios_bin"
           test -n "$sim_bin"
 
-      - name: Generate Xcode project and build iOS App + PacketTunnelExtension
+      - name: Generate Xcode project and build iOS App + Extensions
         shell: bash
         run: |
           set -euo pipefail
@@ -339,11 +339,14 @@ jobs:
 
           app_bundle="${derived_ios}/Build/Products/Release-iphoneos/TsubasaX.app"
           ext_bundle="${app_bundle}/PlugIns/PacketTunnelExtension.appex"
+          widget_bundle="${app_bundle}/PlugIns/TsubasaXWidgets.appex"
           test -d "$app_bundle"
           test -d "$ext_bundle"
+          test -d "$widget_bundle"
           test -f "${app_bundle}/PrivacyInfo.xcprivacy"
           test -f "${ext_bundle}/PrivacyInfo.xcprivacy"
-          du -sh "$app_bundle" "$ext_bundle"
+          test -f "${widget_bundle}/PrivacyInfo.xcprivacy"
+          du -sh "$app_bundle" "$ext_bundle" "$widget_bundle"
 
   core-mobile-android:
     name: Core Android AAR build

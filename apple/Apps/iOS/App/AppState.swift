@@ -140,6 +140,8 @@ final class AppState {
     var pollingGeneration: UInt64 = 0
     var pollingTask: Task<Void, Never>?
     var offlineProbeTask: Task<Void, Never>?
+    var lastSyncedWidgetSnapshot: WidgetStatusSnapshot?
+    var lastWidgetReloadAt: Date?
     var isForeground = true
     private var didBootstrap = false
     var lastDueRefreshCheckAt = Date.distantPast
@@ -433,7 +435,7 @@ extension AppState {
     func setOutboundMode(_ mode: OutboundMode) async {
         config.settings.outboundMode = mode
         saveConfig()
-        syncWidgetSnapshot()
+        syncWidgetSnapshot(forceReload: true)
         guard isTunnelActive else { return }
         do {
             _ = try await tunnelClient.sendMessage(.setMode(mode))

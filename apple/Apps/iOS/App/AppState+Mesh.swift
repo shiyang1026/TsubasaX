@@ -146,6 +146,7 @@ extension AppState {
         }
         do {
             meshStatus = try await makeMeshControlClient().fetchStatus()
+            syncWidgetSnapshot()
         } catch {
             let reason = TsubasaXLogging.redactText(error.localizedDescription)
             recordAppLog(

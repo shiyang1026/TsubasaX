@@ -1,6 +1,9 @@
 import Foundation
 import TsubasaXCoreBridge
 import TsubasaXShared
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 
 extension AppState {
     func loadMeshRemoteOverview(nodeName: String) async {
@@ -140,17 +143,30 @@ extension AppState {
         )
     }
 
-    func syncWidgetSnapshot() {
+    func syncTunnelStateForWidgetIntent() async {
+        // Sync live NETunnelProviderManager status without triggering due subscription/ruleset network refreshes.
+        if let status = try? await tunnelClient.loadExistingManager() {
+            hasConfiguredVPNProfile = tunnelClient.hasInstalledManager
+            handleNEStatusChange(status)
+        }
+    }
+
+    func syncWidgetSnapshot(forceReload: Bool = false) {
         let uploadRate = UInt64(max(0, telemetry.latestTrafficSample?.uploadBytesPerSec ?? 0))
         let downloadRate = UInt64(max(0, telemetry.latestTrafficSample?.downloadBytesPerSec ?? 0))
+        let activeLatency = resolvedWidgetLatencyMs()
+        let meshCounts = resolvedWidgetMeshCounts()
         let snapshot = WidgetStatusSnapshot(
             state: lifecycleState,
             outboundMode: config.settings.outboundMode,
-            selectedNode: selectedDefaultMember,
+            selectedNode: currentSelectedDefaultOutbound,
             isMeshOnly: config.isMeshOnlyMode,
             activeConnections: telemetry.coreStatus.activeConnections,
             uploadRateBytesPerSec: uploadRate,
             downloadRateBytesPerSec: downloadRate,
+            activeLatencyMs: activeLatency,
+            meshOnlineCount: meshCounts.online,
+            meshTotalCount: meshCounts.total,
             updatedAt: Date()
         )
         do {
@@ -162,7 +178,47 @@ extension AppState {
                 event: "widget_snapshot_save_failed",
                 message: "写入共享状态快照失败：\(safeErr)"
             )
+            return
         }
+
+        let shouldReload = WidgetReloadDecision.shouldReloadTimelines(
+            previous: lastSyncedWidgetSnapshot,
+            current: snapshot,
+            lastReloadAt: lastWidgetReloadAt,
+            now: snapshot.updatedAt,
+            force: forceReload
+        )
+        lastSyncedWidgetSnapshot = snapshot
+        if shouldReload {
+            lastWidgetReloadAt = snapshot.updatedAt
+            #if canImport(WidgetKit)
+            WidgetCenter.shared.reloadAllTimelines()
+            if #available(iOS 18.0, *) {
+                ControlCenter.shared.reloadAllControls()
+            }
+            #endif
+        }
+    }
+
+    private func resolvedWidgetLatencyMs() -> Int? {
+        guard isTunnelActive, !isDirectPath else { return nil }
+        if let direct = telemetry.nodeDelays[currentSelectedDefaultOutbound], direct > 0 {
+            return direct
+        }
+        if let selected = telemetry.nodeDelays[selectedDefaultMember], selected > 0 {
+            return selected
+        }
+        if telemetry.tsubasaTelemetry.rttMS > 0 {
+            return Int(telemetry.tsubasaTelemetry.rttMS.rounded())
+        }
+        return nil
+    }
+
+    private func resolvedWidgetMeshCounts() -> (online: Int, total: Int) {
+        guard let primary = meshStatus?.primary else { return (0, 0) }
+        let activePeers = primary.nodes.filter { !$0.isRevoked }
+        let online = activePeers.filter { primary.isNodeOnline($0) }.count
+        return (online, activePeers.count)
     }
 
     private func loadRemoteServerFallback(client: MeshControlClient, nodeName: String) async {
