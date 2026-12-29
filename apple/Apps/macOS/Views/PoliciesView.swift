@@ -159,9 +159,23 @@ struct PoliciesView: View {
         let cards = displayGroupCards
         let active = cards.first(where: { $0.tag == selectedGroupTag }) ?? cards.first
         return VStack(alignment: .leading, spacing: 18) {
-            LazyVGrid(columns: tileColumns, spacing: 12) {
+            LazyVGrid(columns: tileColumns, spacing: 10) {
                 ForEach(cards, id: \.tag) { group in
-                    groupCard(group, isSelected: group.tag == active?.tag)
+                    let delay = MacOutboundNaming.delay(for: group.now, groupTag: group.tag, appState: appState)
+                    let refreshTarget = MacOutboundNaming.delayRefreshTarget(for: group.now, appState: appState)
+                    PolicyGroupCardView(
+                        group: group,
+                        chainLabel: MacOutboundNaming.chain(group.now, groups: appState.groups),
+                        delayMS: delay,
+                        isSelected: group.tag == active?.tag,
+                        isTesting: isDelayRefreshing(for: refreshTarget),
+                        onSelect: { selectedGroupTag = group.tag },
+                        onRefreshDelay: delayRefreshAction(for: refreshTarget),
+                        onEditCustomGroup: { editingCustomGroup = $0 },
+                        onDeleteCustomGroup: { custom in
+                            Task { await appState.deleteCustomGroup(id: custom.id) }
+                        }
+                    )
                 }
             }
             if let active {
@@ -261,79 +275,6 @@ private extension PoliciesView {
         )
     }
 
-    func groupCard(_ group: PolicyGroupCardModel, isSelected: Bool) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let delay = MacOutboundNaming.delay(for: group.now, groupTag: group.tag, appState: appState)
-        let refreshTarget = MacOutboundNaming.delayRefreshTarget(for: group.now, appState: appState)
-        let testing = isDelayRefreshing(for: refreshTarget)
-        let refreshAction = delayRefreshAction(for: refreshTarget)
-        return Button {
-            selectedGroupTag = group.tag
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(group.tag)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(MacPalette.primaryText(scheme))
-                        .lineLimit(1)
-                    if let custom = group.customGroup {
-                        Text(custom.groupType.desktopTitle)
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(MacPalette.secondaryText(scheme))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(MacPalette.subtleFill(scheme), in: Capsule())
-                    }
-                    Spacer(minLength: 6)
-                    PolicyDelayText(
-                        member: group.now,
-                        delayMS: delay,
-                        isTesting: testing,
-                        directTitle: "直连"
-                    )
-                    .hidden()
-                }
-                Text(MacOutboundNaming.chain(group.now, groups: appState.groups))
-                    .font(.system(size: 12))
-                    .foregroundStyle(MacPalette.secondaryText(scheme))
-                    .lineLimit(1)
-            }
-            .padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isSelected ? PolicyTileStyle.selectedFill(scheme) : MacPalette.cardSurface(scheme), in: shape)
-            .overlay(
-                shape.strokeBorder(
-                    isSelected ? MacPalette.brand(scheme) : MacPalette.separator(scheme),
-                    lineWidth: isSelected ? 1.5 : 0.75
-                )
-            )
-            .contentShape(shape)
-        }
-        .buttonStyle(TsubasaXCardPressButtonStyle())
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .overlay(alignment: .topTrailing) {
-            PolicyDelayText(
-                member: group.now,
-                delayMS: delay,
-                isTesting: testing,
-                directTitle: "直连",
-                onTap: refreshAction
-            )
-            .padding(.top, 11)
-            .padding(.trailing, 8)
-        }
-        .contextMenu {
-            if let custom = group.customGroup {
-                Button("编辑策略组…") {
-                    editingCustomGroup = custom
-                }
-                Button("删除策略组", role: .destructive) {
-                    Task { await appState.deleteCustomGroup(id: custom.id) }
-                }
-            }
-        }
-    }
-
     func presentQRCode(for node: TsubasaNode) {
         guard let uri = appState.formatShareURI(for: node) else {
             appState.showToast("未找到该节点的本地密码，无法生成二维码", style: .warning)
@@ -365,15 +306,112 @@ private extension PoliciesView {
     }
 }
 
+private struct PolicyGroupCardView: View {
+    @Environment(\.colorScheme) private var scheme
+    @State private var isHovered = false
+    let group: PolicyGroupCardModel
+    let chainLabel: String
+    let delayMS: Int?
+    let isSelected: Bool
+    let isTesting: Bool
+    let onSelect: () -> Void
+    let onRefreshDelay: (@MainActor () -> Void)?
+    let onEditCustomGroup: (CustomGroupConfig) -> Void
+    let onDeleteCustomGroup: (CustomGroupConfig) -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let strokeColor: Color = if isSelected {
+            MacPalette.brand(scheme)
+        } else if isHovered {
+            MacPalette.brand(scheme).opacity(scheme == .dark ? 0.40 : 0.32)
+        } else {
+            MacPalette.separator(scheme)
+        }
+
+        Button(action: onSelect) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(group.tag)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(MacPalette.primaryText(scheme))
+                        .lineLimit(1)
+                    if let custom = group.customGroup {
+                        TsubasaXCapabilityBadge(custom.groupType.desktopTitle, tint: .secondary)
+                    }
+                    Spacer(minLength: 6)
+                    PolicyDelayText(
+                        member: group.now,
+                        delayMS: delayMS,
+                        isTesting: isTesting,
+                        directTitle: "直连"
+                    )
+                    .hidden()
+                }
+
+                Spacer(minLength: 0)
+
+                Text(chainLabel)
+                    .font(.system(size: 12))
+                    .foregroundStyle(MacPalette.secondaryText(scheme))
+                    .lineLimit(1)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                isSelected
+                    ? PolicyTileStyle.selectedFill(scheme)
+                    : (isHovered ? PolicyTileStyle.hoveredFill(scheme) : MacPalette.cardSurface(scheme)),
+                in: shape
+            )
+            .overlay(shape.strokeBorder(strokeColor, lineWidth: isSelected ? 1.5 : (isHovered ? 1.0 : 0.75)))
+            .shadow(
+                color: scheme == .dark ? .clear : Color.black.opacity(isSelected ? 0.025 : 0.035),
+                radius: 6,
+                y: 2
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(TsubasaXCardPressButtonStyle())
+        .onHover { isHovered = $0 }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .overlay(alignment: .topTrailing) {
+            PolicyDelayText(
+                member: group.now,
+                delayMS: delayMS,
+                isTesting: isTesting,
+                directTitle: "直连",
+                onTap: onRefreshDelay
+            )
+            .padding(.top, 11)
+            .padding(.trailing, 11)
+        }
+        .contextMenu {
+            if let custom = group.customGroup {
+                Button("编辑策略组…") {
+                    onEditCustomGroup(custom)
+                }
+                Button("删除策略组", role: .destructive) {
+                    onDeleteCustomGroup(custom)
+                }
+            }
+        }
+    }
+}
+
 enum PolicyTileStyle {
     static func selectedFill(_ scheme: ColorScheme) -> Color {
         MacPalette.brand(scheme).opacity(scheme == .dark ? 0.16 : 0.08)
     }
+
+    static func hoveredFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.140, green: 0.156, blue: 0.192)
+            : Color(red: 0.985, green: 0.988, blue: 0.996)
+    }
 }
 
 struct PolicyDelayText: View {
-    @Environment(\.colorScheme) private var scheme
-    @State private var isHovered = false
     let member: String
     let delayMS: Int?
     let isTesting: Bool
@@ -381,60 +419,13 @@ struct PolicyDelayText: View {
     var onTap: (@MainActor () -> Void)?
 
     var body: some View {
-        let interactive = onTap != nil && !isTesting && !MacOutboundNaming.isDirect(member)
-        Group {
-            if let onTap, interactive {
-                Button(action: onTap) {
-                    pillContent(highlighted: isHovered)
-                }
-                .buttonStyle(.plain)
-                .help("延迟测试")
-            } else {
-                pillContent(highlighted: false)
-                    .allowsHitTesting(false)
-            }
-        }
-        .onHover { hovering in
-            isHovered = interactive ? hovering : false
-        }
-        .onChange(of: isTesting) { _, testing in
-            if testing {
-                isHovered = false
-            }
-        }
-    }
-
-    private func pillContent(highlighted: Bool) -> some View {
-        content
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .background(
-                highlighted ? MacPalette.subtleFill(scheme) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-    }
-
-    @ViewBuilder
-    private var content: some View {
-        let font = Font.system(size: 11.5, weight: .semibold).monospacedDigit()
-        if isTesting {
-            ProgressView()
-                .controlSize(.mini)
-        } else if MacOutboundNaming.isDirect(member) {
-            Text(directTitle)
-                .font(directTitle == "—" ? .system(size: 11.5) : font)
-                .foregroundStyle(
-                    directTitle == "—" ? MacPalette.tertiaryText(scheme) : MacPalette.secondaryText(scheme)
-                )
-        } else if let delayMS {
-            Text(delayMS > 0 ? "\(delayMS) ms" : "超时")
-                .font(font)
-                .foregroundStyle(MacPalette.latency(delayMS, scheme))
-        } else {
-            Text("—")
-                .font(.system(size: 11.5))
-                .foregroundStyle(MacPalette.tertiaryText(scheme))
-        }
+        MacSemanticLatencyPill(
+            member: member,
+            delayMS: delayMS,
+            isTesting: isTesting,
+            directTitle: directTitle,
+            compact: true,
+            onTap: onTap
+        )
     }
 }

@@ -22,9 +22,9 @@ private enum ConnectionSortColumn: Equatable {
 }
 
 private enum ConnectionColumns {
-    static let app: CGFloat = 82
-    static let outbound: CGFloat = 122
-    static let download: CGFloat = 68
+    static let app: CGFloat = 96
+    static let outbound: CGFloat = 128
+    static let download: CGFloat = 72
 }
 
 struct ConnectionsView: View {
@@ -50,7 +50,7 @@ struct ConnectionsView: View {
                         connection: store.selectedConnection,
                         appState: appState
                     )
-                    .frame(width: 262)
+                    .frame(width: 268)
                     .background(MacPalette.windowBackground(scheme))
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
@@ -127,10 +127,15 @@ struct ConnectionsView: View {
             }
             Rectangle().fill(MacPalette.separator(scheme)).frame(height: 0.5)
             if !appState.isActive {
-                placeholder("代理未运行", detail: "启动代理后可实时查看每个进程的活跃连接与路由决策路径")
+                MacEmptyStateView(
+                    symbol: "point.3.connected.trianglepath.dotted",
+                    title: "代理未运行",
+                    detail: "启动代理后可实时查看每个进程的活跃连接与路由决策路径"
+                )
             } else if activeCount == 0 {
-                placeholder(
-                    "暂无活跃连接",
+                MacEmptyStateView(
+                    symbol: "point.3.connected.trianglepath.dotted",
+                    title: "暂无活跃连接",
                     detail: store.searchText.isEmpty ? "当前没有正在传输的网络会话" : "没有匹配当前筛选条件的连接"
                 )
             } else if isByApp {
@@ -140,6 +145,7 @@ struct ConnectionsView: View {
                 rowsList(detailRows)
                     .onHover { store.setHoverFrozen($0) }
             }
+            Rectangle().fill(MacPalette.separator(scheme).opacity(0.75)).frame(height: 0.5)
             footer(count: activeCount, groupCount: groups.count)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -152,15 +158,13 @@ struct ConnectionsView: View {
             headerCell("应用", column: .process, width: ConnectionColumns.app, alignment: .leading)
             headerCell("目标", column: .target, width: nil, alignment: .leading)
             if store.isHoverFrozen {
-                Text(AppStrings.text(.connectionsHoverPaused, language: lang))
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(MacPalette.warning(scheme))
+                hoverPausedBadge(language: lang)
             }
             headerCell("出口", column: .outbound, width: ConnectionColumns.outbound, alignment: .leading)
             headerCell("下载", column: .download, width: ConnectionColumns.download, alignment: .trailing)
         }
         .padding(.horizontal, 14)
-        .frame(height: 30)
+        .frame(height: 32)
     }
 
     private var groupedHeader: some View {
@@ -171,16 +175,27 @@ struct ConnectionsView: View {
                 .foregroundStyle(MacPalette.secondaryText(scheme))
             Spacer()
             if store.isHoverFrozen {
-                Text(AppStrings.text(.connectionsHoverPaused, language: lang))
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(MacPalette.warning(scheme))
+                hoverPausedBadge(language: lang)
             }
             Text("实时速率 / 累计流量")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(MacPalette.secondaryText(scheme))
         }
         .padding(.horizontal, 14)
-        .frame(height: 30)
+        .frame(height: 32)
+    }
+
+    private func hoverPausedBadge(language: AppLanguage) -> some View {
+        HStack(spacing: 3.5) {
+            Image(systemName: "pause.circle.fill")
+                .font(.system(size: 9.5))
+            Text(AppStrings.text(.connectionsHoverPaused, language: language))
+                .font(.system(size: 10, weight: .semibold))
+        }
+        .foregroundStyle(MacPalette.warning(scheme))
+        .padding(.horizontal, 6.5)
+        .padding(.vertical, 2)
+        .background(MacPalette.warning(scheme).opacity(scheme == .dark ? 0.18 : 0.11), in: Capsule())
     }
 
     private func headerCell(
@@ -208,7 +223,7 @@ struct ConnectionsView: View {
                 }
             }
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(MacPalette.secondaryText(scheme))
+            .foregroundStyle(isActive ? MacPalette.primaryText(scheme) : MacPalette.secondaryText(scheme))
             .frame(maxWidth: width == nil ? .infinity : width, alignment: alignment)
             .contentShape(Rectangle())
         }
@@ -254,38 +269,17 @@ struct ConnectionsView: View {
         proxy.scrollTo(rows[next].id)
         return .handled
     }
-}
 
-private extension ConnectionsView {
-    func placeholder(_ title: String, detail: String) -> some View {
-        VStack(spacing: 6) {
-            Image(systemName: "point.3.connected.trianglepath.dotted")
-                .font(.system(size: 20))
-                .foregroundStyle(MacPalette.tertiaryText(scheme))
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(MacPalette.primaryText(scheme))
-            Text(detail)
-                .font(.system(size: 11.5))
-                .foregroundStyle(MacPalette.secondaryText(scheme))
-                .multilineTextAlignment(.center)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    func footer(count: Int, groupCount: Int) -> some View {
-        HStack {
-            if store.viewMode == .byApp {
-                Text("\(groupCount) 个应用 · \(count) 个活跃连接")
-            } else {
-                Text("\(count) 个活跃连接")
-            }
+    private func footer(count: Int, groupCount: Int) -> some View {
+        let countSummary = store.viewMode == .byApp
+            ? "\(String(groupCount)) 个应用 · \(String(count)) 个活跃连接"
+            : "\(String(count)) 个活跃连接"
+        let totals = "累计 ↓\(DesktopByteFormat.bytes(store.downloadTotal))  "
+            + "↑\(DesktopByteFormat.bytes(store.uploadTotal))"
+        return HStack {
+            Text(verbatim: countSummary)
             Spacer()
-            Text(
-                "累计 ↓\(DesktopByteFormat.bytes(store.downloadTotal))  "
-                    + "↑\(DesktopByteFormat.bytes(store.uploadTotal))"
-            )
+            Text(verbatim: totals)
         }
         .font(.system(size: 11).monospacedDigit())
         .foregroundStyle(MacPalette.tertiaryText(scheme))
@@ -296,11 +290,13 @@ private extension ConnectionsView {
 
 private struct ConnectionRowView: View {
     @Environment(\.colorScheme) private var scheme
+    @State private var isHovered = false
     let connection: DesktopActiveConnection
     let isSelected: Bool
     let isStriped: Bool
 
     var body: some View {
+        let targetText = ConnectionEndpointFormatter.displayTarget(for: connection)
         HStack(spacing: 8) {
             HStack(spacing: 7) {
                 Image(nsImage: ProcessIconCache.shared.icon(forProcessPath: connection.metadata.sanitizedProcessPath))
@@ -316,15 +312,22 @@ private struct ConnectionRowView: View {
             .frame(width: ConnectionColumns.app, alignment: .leading)
 
             HStack(spacing: 6) {
-                Text(connection.displayTarget)
+                Text(verbatim: targetText)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(MacPalette.primaryText(scheme))
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if connection.metadata.network.lowercased() == "udp" {
-                    Text("UDP")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(MacPalette.tertiaryText(scheme))
+                    Text(verbatim: "UDP")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(MacPalette.secondaryText(scheme))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            MacPalette.subtleFill(scheme),
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        )
+                        .fixedSize()
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -342,7 +345,7 @@ private struct ConnectionRowView: View {
             }
             .frame(width: ConnectionColumns.outbound, alignment: .leading)
 
-            Text(DesktopByteFormat.bytes(connection.download))
+            Text(verbatim: DesktopByteFormat.bytes(connection.download))
                 .font(.system(size: 11.5).monospacedDigit())
                 .foregroundStyle(MacPalette.primaryText(scheme))
                 .frame(width: ConnectionColumns.download, alignment: .trailing)
@@ -351,13 +354,26 @@ private struct ConnectionRowView: View {
         .frame(height: 34)
         .background(rowFill)
         .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
     }
 
     private var rowFill: Color {
         if isSelected {
             return MacPalette.brand(scheme).opacity(scheme == .dark ? 0.20 : 0.12)
         }
+        if isHovered {
+            return MacPalette.subtleFill(scheme).opacity(0.65)
+        }
         return isStriped ? MacPalette.zebraStripe(scheme) : .clear
+    }
+}
+
+enum ConnectionEndpointFormatter {
+    static func displayTarget(for connection: DesktopActiveConnection) -> String {
+        let host = connection.displayHostOnly
+        let port = MacPortDisplay.formatPort(connection.metadata.destinationPort)
+        guard !port.isEmpty else { return host }
+        return MacPortDisplay.formatEndpoint(host: host, port: port)
     }
 }
 
@@ -377,6 +393,7 @@ struct ConnectionContextMenu: View {
 
     var body: some View {
         let target = ConnectionRuleTarget.forHost(of: connection)
+        let formattedTarget = ConnectionEndpointFormatter.displayTarget(for: connection)
         if let target {
             Button("为「\(target.displayLabel)」创建代理规则") {
                 addRule(kind: target.kind, pattern: target.pattern, outbound: TsubasaXConstants.groupDefault)
@@ -396,7 +413,7 @@ struct ConnectionContextMenu: View {
         }
         Divider()
         Button("复制目标主机") {
-            appState.copyText(connection.displayTarget, toastMessage: "已复制目标主机")
+            appState.copyText(formattedTarget, toastMessage: "已复制目标主机")
         }
         Button("断开此连接", role: .destructive) {
             Task { await appState.closeConnection(id: connection.id) }
