@@ -1,280 +1,232 @@
 import SwiftUI
 import TsubasaXShared
 
-// Renders expanded Tsubasa transport metrics (bandwidth, sizing window, FEC/HARQ, fallback,
-// per-path status, and per-hop relay metrics) inside the route topology card.
+// Visual link quality & transport telemetry breakdown:
+// - Prominent score ring + semantic health pill
+// - Uniform equal-height 2x2 core KPI grid
+// - Collapsible "底层传输详情" for low-frequency protocol metrics, multi-path health bars, hops, and raw scorecard
 public struct TsubasaXLinkTelemetryDetailsView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    private let details: TsubasaLinkDetails
-    @State private var isScorecardExpanded = false
+    @Environment(\.colorScheme) var colorScheme
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
 
-    public init(telemetry: TsubasaOutboundTelemetry) {
+    let details: TsubasaLinkDetails
+    let lossRate: Double?
+    let memoryStats: MemoryStatsSnapshot?
+    let showMemoryLimit: Bool
+
+    @State var isTransportDetailsExpanded = false
+    @State var isScorecardExpanded = false
+
+    public init(
+        telemetry: TsubasaOutboundTelemetry,
+        memoryStats: MemoryStatsSnapshot? = nil,
+        showMemoryLimit: Bool = true
+    ) {
         details = TsubasaLinkDetails(telemetry: telemetry)
+        lossRate = telemetry.lossRate
+        self.memoryStats = memoryStats
+        self.showMemoryLimit = showMemoryLimit
     }
 
-    public init(details: TsubasaLinkDetails) {
+    public init(
+        details: TsubasaLinkDetails,
+        lossRate: Double? = nil,
+        memoryStats: MemoryStatsSnapshot? = nil,
+        showMemoryLimit: Bool = true
+    ) {
         self.details = details
+        self.lossRate = lossRate ?? details.paths.first(where: { $0.state == .active })?.knownOutboundLoss
+        self.memoryStats = memoryStats
+        self.showMemoryLimit = showMemoryLimit
     }
-
-    private let gridColumns = [
-        GridItem(.flexible(), spacing: TsubasaXSpacing.sm),
-        GridItem(.flexible(), spacing: TsubasaXSpacing.sm),
-    ]
 
     public var body: some View {
         VStack(alignment: .leading, spacing: TsubasaXSpacing.md) {
             Divider()
-            summaryGrid
-            if !details.paths.isEmpty {
-                pathsSection
+
+            if details.scorePoints != nil {
+                scoreRingHeader
             }
-            if details.hasRelayChain {
-                hopsSection
-            }
-            if details.hasScorecardInfo {
-                scorecardSection
-            }
-            if details.hasLookCutSites {
-                lookCutSitesSection
-            }
+
+            coreMetricGrid
+
+            transportDisclosureSection
         }
     }
 
-    private var summaryGrid: some View {
-        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: TsubasaXSpacing.sm) {
-            metricTile(
-                title: "上行带宽估算",
-                value: TsubasaTelemetryFormatter.bandwidth(details.bandwidthMbps),
-                footnote: details.openStreams > 0 ? "活跃流 \(details.openStreams)" : nil
-            )
-            metricTile(
-                title: "丢包窗口 / MaxWire",
-                value: "\(TsubasaTelemetryFormatter.sizeWindow(details.sizeWindow)) · "
-                    + TsubasaTelemetryFormatter.wireSize(details.maxWire)
-            )
-            metricTile(
-                title: fecTitle,
-                value: fecValue,
-                footnote: details.fecEnabled && details.fecRecovered > 0 ? "已恢复 \(details.fecRecovered) 包" : nil
-            )
-            metricTile(
-                title: "AnyTLS 回退",
-                value: fallbackValue,
-                footnote: details.http3DowngradeCount > 0 ? "HTTP/3 降级 \(details.http3DowngradeCount) 次" : nil,
-                valueTint: details.fallbackState == .anyTLSFallback
-                    ? TsubasaXPalette.warning(for: colorScheme)
-                    : .primary
-            )
-        }
-    }
-
-    private var fecTitle: String {
-        if details.harqEnabled {
-            return "FEC · HARQ"
-        }
-        return details.fecEnabled ? "FEC 纠错" : "FEC / HARQ"
-    }
-
-    private var fecValue: String {
-        guard details.fecEnabled else { return "未启用" }
-        if let rate = details.fecRecoveryRate {
-            return "恢复 \(TsubasaTelemetryFormatter.percent(rate))"
-        }
-        return details.harqEnabled ? "HARQ 就绪" : "已启用"
-    }
-
-    private var fallbackValue: String {
-        switch details.fallbackState {
-        case .anyTLSFallback:
-            return "回退中 · \(details.fallbackCount) 次"
-        case .anyTLSOnly:
-            return "纯 AnyTLS"
-        case .native:
-            return details.fallbackCount > 0 ? "原生 · 曾回退 \(details.fallbackCount) 次" : "原生 · 0 次"
-        }
-    }
-}
-
-private extension TsubasaXLinkTelemetryDetailsView {
-    var pathsSection: some View {
-        VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
-            HStack {
-                Text("多路径状态")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("活跃 \(details.activePathCount)/\(details.paths.count)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            VStack(spacing: 6) {
-                ForEach(details.paths, id: \.id) { path in
-                    pathRow(path)
-                }
-            }
-        }
-    }
-
-    func pathRow(_ path: TsubasaPathTelemetry) -> some View {
-        let tint = pathTint(path.state)
-        let stateTitle = TsubasaTelemetryFormatter.pathStateTitle(path.state)
-        let rttText = TsubasaTelemetryFormatter.rtt(path.rttMS)
-        let upLoss = TsubasaTelemetryFormatter.percent(path.knownOutboundLoss)
-        let downLoss = TsubasaTelemetryFormatter.percent(path.knownInboundLoss)
-
-        return HStack(spacing: TsubasaXSpacing.xs) {
-            Image(systemName: TsubasaTelemetryFormatter.pathStateSymbol(path.state))
-                .font(.caption2)
-                .foregroundStyle(tint)
-                .accessibilityHidden(true)
-            Text("P\(path.id)")
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.primary)
-            Text(stateTitle)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(tint)
-            if path.pressed == true {
-                TsubasaXCapabilityBadge("饱和", tint: TsubasaXPalette.warning(for: colorScheme))
-            }
-            Spacer(minLength: 4)
-            Text("\(rttText) · 上 \(upLoss) / 下 \(downLoss)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("路径 \(path.id)，\(stateTitle)，延迟 \(rttText)，上行丢包 \(upLoss)，下行丢包 \(downLoss)")
-    }
-
-    var hopsSection: some View {
-        VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
-            Text("中继逐跳指标")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            VStack(spacing: 6) {
-                ForEach(details.hops, id: \.hop) { hop in
-                    hopRow(hop)
-                }
-            }
-        }
-    }
-
-    func hopRow(_ hop: TsubasaHopTelemetry) -> some View {
-        let rttText = TsubasaTelemetryFormatter.rtt(hop.minRTTMS)
-        let lossText = TsubasaTelemetryFormatter.percent(hop.lossRate)
-        let bwText = TsubasaTelemetryFormatter.bandwidth(hop.btlBwMbps > 0 ? hop.btlBwMbps : nil)
-        let windowSuffix = hop.sizeWindow.map { " · 窗 \(TsubasaTelemetryFormatter.sizeWindow($0))" } ?? ""
-
-        return HStack(spacing: TsubasaXSpacing.xs) {
-            Text("第 \(hop.hop + 1) 跳")
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.primary)
-            Spacer(minLength: 4)
-            Text("\(rttText) · 丢包 \(lossText) · \(bwText)\(windowSuffix)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    var scorecardSection: some View {
-        let scoreText = TsubasaTelemetryFormatter.score(details.scorePoints)
+    private var scoreRingHeader: some View {
+        let score = min(max(details.scorePoints ?? 0, 0), 100)
+        let tier = LinkScoreTier.classify(score)
+        let tierColor = tier.tint(for: colorScheme)
         let updatedText = TsubasaTelemetryFormatter.scorecardUpdatedTime(details.scorecardUpdatedAt)
-        return VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
-            HStack {
-                Text("链路评分")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text(scoreText)
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.primary)
-                Spacer()
-                if !updatedText.isEmpty {
-                    Text(updatedText)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            if !details.scorecard.isEmpty {
-                DisclosureGroup("评分卡原文", isExpanded: $isScorecardExpanded) {
-                    Text(details.scorecard)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 4)
-                }
-                .font(.caption2)
-            }
-        }
-    }
 
-    var lookCutSitesSection: some View {
-        let joinedSites = details.lookCutSites.joined(separator: ", ")
-        return VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
-            HStack {
-                Text("已规避拦截站点")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("\(details.lookCutSites.count)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(TsubasaXPalette.warning(for: colorScheme))
+        return HStack(spacing: 14) {
+            TsubasaXScoreRing(score: score, tint: tierColor)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: TsubasaXSpacing.sm) {
+                    Text("链路评分")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    TsubasaXStatusPill(tier.title, symbol: tier.symbol, tint: tierColor)
+                }
+
+                HStack(spacing: 6) {
+                    Text(details.fallbackState.title)
+                        .foregroundStyle(
+                            details.fallbackState == .anyTLSFallback
+                                ? TsubasaXPalette.warning(for: colorScheme)
+                                : .secondary
+                        )
+                    if !updatedText.isEmpty {
+                        Text("· 更新于 \(updatedText)")
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .font(.caption.monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
             }
-            Text(joinedSites)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Spacer(minLength: 0)
         }
+        .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("已规避拦截站点，共 \(details.lookCutSites.count) 个，\(joinedSites)")
+        .accessibilityLabel("链路评分 \(score) 分，评级\(tier.title)，\(details.fallbackState.title)")
     }
 
-    func metricTile(
-        title: String,
-        value: String,
-        footnote: String? = nil,
-        valueTint: Color = .primary
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Text(value)
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(valueTint)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            if let footnote {
-                Text(footnote)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+    private var coreMetricGrid: some View {
+        Grid(
+            alignment: .topLeading,
+            horizontalSpacing: TsubasaXSpacing.sm,
+            verticalSpacing: TsubasaXSpacing.sm
+        ) {
+            GridRow {
+                bandwidthTile
+                lossTile
+            }
+            GridRow {
+                pathsAndStreamsTile
+                fourthCoreTile
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            TsubasaXPalette.tileSurface(for: colorScheme),
-            in: RoundedRectangle(cornerRadius: TsubasaXRadius.tile, style: .continuous)
+    }
+
+    private var bandwidthTile: some View {
+        let bwText = TsubasaTelemetryFormatter.bandwidth(details.bandwidthMbps)
+        let subtitle: String = if details.fecEnabled, let rate = details.fecRecoveryRate {
+            "纠错恢复 \(TsubasaTelemetryFormatter.percent(rate))"
+        } else {
+            details.fallbackState.title
+        }
+        return TsubasaXMetricTile(
+            title: "预估带宽",
+            value: bwText,
+            symbol: "speedometer",
+            tint: TsubasaXPalette.downloadChart(for: colorScheme),
+            subtitle: subtitle
         )
-        .accessibilityElement(children: .combine)
     }
 
-    func pathTint(_ state: TsubasaPathState) -> Color {
-        switch state {
-        case .active:
-            return TsubasaXPalette.connected(for: colorScheme)
-        case .standby:
-            return .secondary
-        case .dead:
+    private var lossTile: some View {
+        let resolvedLoss = lossRate
+        let valueTint: Color = if let resolvedLoss {
+            if resolvedLoss >= 0.10 {
+                TsubasaXPalette.danger(for: colorScheme)
+            } else if resolvedLoss >= 0.03 {
+                TsubasaXPalette.warning(for: colorScheme)
+            } else {
+                .primary
+            }
+        } else {
+            .primary
+        }
+        let iconTint: Color = if let resolvedLoss, resolvedLoss >= 0.03 {
+            valueTint
+        } else {
+            TsubasaXPalette.connected(for: colorScheme)
+        }
+        let subtitle = if details.fecEnabled, details.fecRecovered > 0 {
+            "已恢复 \(details.fecRecovered) 包"
+        } else if let resolvedLoss, resolvedLoss >= 0.03 {
+            "建议关注链路"
+        } else {
+            "传输稳定"
+        }
+
+        return TsubasaXMetricTile(
+            title: "实时丢包",
+            value: TsubasaTelemetryFormatter.percent(resolvedLoss),
+            symbol: "waveform.path.ecg",
+            tint: iconTint,
+            valueTint: valueTint,
+            subtitle: subtitle
+        )
+    }
+
+    private var pathsAndStreamsTile: some View {
+        let value = if !details.paths.isEmpty {
+            "\(details.activePathCount) / \(details.paths.count) 路径"
+        } else {
+            "\(details.openStreams) 流"
+        }
+        let subtitle: String = if !details.paths.isEmpty {
+            "活跃流 \(details.openStreams)"
+        } else {
+            details.hasRelayChain ? "\(details.hops.count) 跳中继" : "单路径传输"
+        }
+
+        return TsubasaXMetricTile(
+            title: details.paths.isEmpty ? "活跃流" : "活跃路径",
+            value: value,
+            symbol: "point.3.connected.trianglepath.dotted",
+            tint: TsubasaXPalette.brand(for: colorScheme),
+            subtitle: subtitle
+        )
+    }
+
+    @ViewBuilder
+    private var fourthCoreTile: some View {
+        if showMemoryLimit, let memoryStats, memoryStats.processFootprint > 0 {
+            let usedBytes = memoryStats.processFootprint
+            let limitBytes = UInt64(max(1, TsubasaXConstants.extensionMemoryHardLimitBytes))
+            let ratio = min(1.0, Double(usedBytes) / Double(limitBytes))
+            let memoryTint = memoryUsageTint(footprint: usedBytes)
+            let usedMiB = Double(usedBytes) / (1024.0 * 1024.0)
+            let valueText = String(format: "%.1f / %d MiB", usedMiB, TsubasaXConstants.extensionMemoryHardLimitMiB)
+
+            TsubasaXMetricTile(
+                title: "扩展内存",
+                value: valueText,
+                symbol: "memorychip",
+                tint: memoryTint,
+                valueTint: usedBytes >= UInt64(TsubasaXConstants.extensionMemoryWarningBytes) ? memoryTint : .primary,
+                progress: ratio,
+                progressTint: memoryTint
+            )
+        } else {
+            let isFallback = details.fallbackState == .anyTLSFallback
+            let tint = isFallback
+                ? TsubasaXPalette.warning(for: colorScheme)
+                : TsubasaXPalette.connected(for: colorScheme)
+            TsubasaXMetricTile(
+                title: "传输通道",
+                value: details.fallbackState.title,
+                symbol: isFallback ? "exclamationmark.triangle.fill" : "lock.shield.fill",
+                tint: tint,
+                valueTint: isFallback ? tint : .primary,
+                subtitle: details.fallbackCount > 0 ? "累计回退 \(details.fallbackCount) 次" : "原生协议运行"
+            )
+        }
+    }
+
+    private func memoryUsageTint(footprint: UInt64) -> Color {
+        if footprint >= UInt64(TsubasaXConstants.extensionMemoryCriticalBytes) {
             return TsubasaXPalette.danger(for: colorScheme)
         }
+        if footprint >= UInt64(TsubasaXConstants.extensionMemoryWarningBytes) {
+            return TsubasaXPalette.warning(for: colorScheme)
+        }
+        return TsubasaXPalette.brand(for: colorScheme)
     }
 }

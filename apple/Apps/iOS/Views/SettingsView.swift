@@ -19,6 +19,7 @@ struct SettingsView: View {
                 dataSection
                 aboutSection
             }
+            .contentMargins(.bottom, 28, for: .scrollContent)
             .navigationTitle(AppStrings.text(.navSettings, language: appState.config.settings.language))
             .sheet(isPresented: $showDiagnosticSheet) {
                 DiagnosticExportSheet()
@@ -187,13 +188,22 @@ struct SettingsView: View {
 
     private var aboutSection: some View {
         Section("关于") {
-            LabeledContent("版本") {
+            HStack(spacing: 12) {
+                TsubasaXIconBadge("info.circle.fill", tint: TsubasaXPalette.badgeBlue(for: colorScheme))
+                Text("版本")
+                Spacer()
                 Text(appVersionDisplay)
+                    .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
-            LabeledContent("核心") {
+
+            HStack(spacing: 12) {
+                TsubasaXIconBadge("cpu.fill", tint: .indigo)
+                Text("核心")
+                Spacer()
                 Text(appState.coreRuntime.version())
                     .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
         }

@@ -36,6 +36,7 @@ struct IOSMeshCreateSheet: View {
                         serverSuggestion: serverSuggestion
                     )
                 }
+
                 if let errorMessage {
                     Section {
                         TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
@@ -79,31 +80,41 @@ struct IOSMeshCreateSheet: View {
 
 struct IOSMeshOwnerKeySheet: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     let created: MeshCreateResponse
     let onAddOtherDevice: () -> Void
+
+    @State private var copyFeedbackTick = 0
 
     var body: some View {
         let lang = appState.config.settings.language
         NavigationStack {
             List {
-                Section {
-                    Text("该所有者密钥仅展示一次且不会保存至本机磁盘，请立即离线妥善保管。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                Section("一次性所有者密钥") {
+                    TsubasaXInlineNoticeRow(
+                        style: .warning,
+                        message: "该所有者密钥仅展示一次且不会保存至本机磁盘，请立即离线妥善保管。"
+                    )
                     Text(created.ownerKey)
                         .font(.footnote.monospaced())
                         .textSelection(.enabled)
-                } header: {
-                    Text("一次性所有者密钥")
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            TsubasaXPalette.tileSurface(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: TsubasaXRadius.sm, style: .continuous)
+                        )
                 }
 
                 Section {
                     Button {
                         UIPasteboard.general.string = created.ownerKey
+                        copyFeedbackTick += 1
                         appState.showToast("已复制所有者密钥", style: .success)
                     } label: {
                         Label("复制所有者密钥", systemImage: "doc.on.doc")
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
                     Button {
@@ -111,12 +122,16 @@ struct IOSMeshOwnerKeySheet: View {
                         onAddOtherDevice()
                     } label: {
                         Text(AppStrings.text(.meshSaveAndAddDevice, language: lang))
+                            .fontWeight(.semibold)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                 }
             }
             .listStyle(.insetGrouped)
+            .sensoryFeedback(.success, trigger: copyFeedbackTick)
             .navigationTitle("请备份密钥")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -157,6 +172,26 @@ struct IOSMeshJoinSheet: View {
                         .frame(minHeight: 88)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                }
+
+                Section("快捷填充") {
+                    HStack(spacing: 12) {
+                        PasteButton(payloadType: String.self) { items in
+                            if let raw = items.first {
+                                line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Button {
+                            showScanner = true
+                        } label: {
+                            Label("扫描二维码", systemImage: "qrcode.viewfinder")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                Section("本机名称") {
                     IOSMeshNodeNameInputGroup(
                         label: "本机名称",
                         name: $deviceName,
@@ -166,18 +201,7 @@ struct IOSMeshJoinSheet: View {
                         serverSuggestion: serverSuggestion
                     )
                 }
-                Section("快捷填充") {
-                    PasteButton(payloadType: String.self) { items in
-                        if let raw = items.first {
-                            line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                        }
-                    }
-                    Button {
-                        showScanner = true
-                    } label: {
-                        Label("扫描二维码加入", systemImage: "qrcode.viewfinder")
-                    }
-                }
+
                 if let errorMessage {
                     Section {
                         TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
@@ -242,6 +266,7 @@ struct IOSMeshInviteSheet: View {
     @State private var qrImage: UIImage?
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+    @State private var copyFeedbackTick = 0
 
     init(initialServerRole: Bool = false, canManage: Bool = true) {
         self.canManage = canManage
@@ -264,8 +289,14 @@ struct IOSMeshInviteSheet: View {
                     } else {
                         SecureField("所有者密钥（当前设备需填写）", text: $ownerKey)
                     }
-                    Button(isSubmitting ? "生成中…" : "生成邀请二维码") {
+                    Button {
                         Task { await generate() }
+                    } label: {
+                        HStack {
+                            Label(isSubmitting ? "生成中…" : "生成邀请二维码", systemImage: "qrcode")
+                            Spacer()
+                            if isSubmitting { ProgressView() }
+                        }
                     }
                     .disabled(isSubmitting)
                 }
@@ -277,6 +308,7 @@ struct IOSMeshInviteSheet: View {
                         qrImage: qrImage
                     ) {
                         UIPasteboard.general.string = generatedLine
+                        copyFeedbackTick += 1
                         appState.showToast("已复制邀请码", style: .success)
                     }
 
@@ -289,9 +321,12 @@ struct IOSMeshInviteSheet: View {
                             Text(guide)
                                 .font(.caption2.monospaced())
                                 .textSelection(.enabled)
-                            Button(AppStrings.text(.meshServerGuideCopy, language: lang)) {
+                            Button {
                                 UIPasteboard.general.string = guide
+                                copyFeedbackTick += 1
                                 appState.showToast("已复制服务器接入指引", style: .success)
+                            } label: {
+                                Label(AppStrings.text(.meshServerGuideCopy, language: lang), systemImage: "doc.on.doc")
                             }
                         }
                     }
@@ -303,6 +338,7 @@ struct IOSMeshInviteSheet: View {
                     }
                 }
             }
+            .sensoryFeedback(.success, trigger: copyFeedbackTick)
             .navigationTitle(AppStrings.text(.meshAddDevice, language: lang))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -340,6 +376,7 @@ struct IOSMeshShareSheet: View {
     @State private var qrImage: UIImage?
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+    @State private var copyFeedbackTick = 0
 
     var body: some View {
         NavigationStack {
@@ -349,8 +386,14 @@ struct IOSMeshShareSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     SecureField("所有者密钥（可选）", text: $ownerKey)
-                    Button(isSubmitting ? "生成中…" : "生成临时分享") {
+                    Button {
                         Task { await generate() }
+                    } label: {
+                        HStack {
+                            Label(isSubmitting ? "生成中…" : "生成临时分享", systemImage: "qrcode")
+                            Spacer()
+                            if isSubmitting { ProgressView() }
+                        }
                     }
                     .disabled(sharePort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmitting)
                 }
@@ -362,6 +405,7 @@ struct IOSMeshShareSheet: View {
                         qrImage: qrImage
                     ) {
                         UIPasteboard.general.string = generatedLine
+                        copyFeedbackTick += 1
                         appState.showToast("已复制临时分享码", style: .success)
                     }
                 }
@@ -372,6 +416,7 @@ struct IOSMeshShareSheet: View {
                     }
                 }
             }
+            .sensoryFeedback(.success, trigger: copyFeedbackTick)
             .navigationTitle("临时分享")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -398,12 +443,16 @@ struct IOSMeshShareSheet: View {
 }
 
 private struct IOSMeshQRCodeResultSection: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let title: String
     let payload: String
     let qrImage: UIImage?
     let onCopy: () -> Void
 
     var body: some View {
+        let borderOpacity: Double = contrast == .increased ? 0.36 : (colorScheme == .dark ? 0.22 : 0.12)
+        let borderShape = RoundedRectangle(cornerRadius: TsubasaXRadius.tile, style: .continuous)
         Section(title) {
             if let qrImage {
                 HStack {
@@ -412,16 +461,35 @@ private struct IOSMeshQRCodeResultSection: View {
                         .interpolation(.none)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxWidth: 220, maxHeight: 220)
-                        .padding(10)
-                        .background(Color.white)
+                        .frame(maxWidth: 216, maxHeight: 216)
+                        .padding(18)
+                        .background(Color.white, in: borderShape)
+                        .overlay(
+                            borderShape.strokeBorder(
+                                Color.primary.opacity(borderOpacity),
+                                lineWidth: contrast == .increased ? 1.5 : 1
+                            )
+                        )
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.06), radius: 10, y: 4)
                     Spacer()
                 }
+                .padding(.vertical, 8)
             }
             Text(payload)
                 .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
                 .textSelection(.enabled)
-            Button("复制文本", action: onCopy)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    TsubasaXPalette.tileSurface(for: colorScheme),
+                    in: RoundedRectangle(cornerRadius: TsubasaXRadius.sm, style: .continuous)
+                )
+            Button(action: onCopy) {
+                Label("复制文本", systemImage: "doc.on.doc")
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .buttonStyle(.bordered)
         }
     }
 }

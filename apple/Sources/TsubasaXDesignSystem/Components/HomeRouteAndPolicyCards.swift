@@ -1,11 +1,12 @@
 import SwiftUI
 import TsubasaXShared
 
-// Streamlined link topology card: semantic RTT center halo ring, speedtest trigger, and L1/L2 link stats.
+// Visual link topology card: iconized node capsules, semantic connection strip,
+// compact quality pills, speedtest trigger, and expandable structured telemetry details.
 public struct TsubasaXRouteTopologyCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isDetailsExpanded = false
+    @State private var isDetailsExpanded: Bool
 
     private let isActive: Bool
     private let outboundMode: OutboundMode
@@ -26,6 +27,7 @@ public struct TsubasaXRouteTopologyCard: View {
         linkHealth: LinkHealthStatus = .healthy,
         memoryStats: MemoryStatsSnapshot = MemoryStatsSnapshot(),
         showMemoryLimit: Bool = true,
+        initiallyExpanded: Bool = false,
         onSpeedTest: @escaping @MainActor () -> Void
     ) {
         self.isActive = isActive
@@ -36,6 +38,7 @@ public struct TsubasaXRouteTopologyCard: View {
         self.linkHealth = linkHealth
         self.memoryStats = memoryStats
         self.showMemoryLimit = showMemoryLimit
+        _isDetailsExpanded = State(initialValue: initiallyExpanded)
         self.onSpeedTest = onSpeedTest
     }
 
@@ -46,8 +49,12 @@ public struct TsubasaXRouteTopologyCard: View {
                 topologyStrip
                 compactFooterRow
                 if isActive, isDetailsExpanded, let telemetry {
-                    TsubasaXLinkTelemetryDetailsView(telemetry: telemetry)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                    TsubasaXLinkTelemetryDetailsView(
+                        telemetry: telemetry,
+                        memoryStats: memoryStats,
+                        showMemoryLimit: showMemoryLimit
+                    )
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                 }
             }
         }
@@ -56,7 +63,7 @@ public struct TsubasaXRouteTopologyCard: View {
     private var headerRow: some View {
         HStack(spacing: TsubasaXSpacing.sm) {
             Text("链路拓扑")
-                .font(.subheadline.weight(.medium))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
 
             Spacer()
@@ -68,18 +75,24 @@ public struct TsubasaXRouteTopologyCard: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(isDetailsExpanded ? "收起指标" : "协议指标")
-                            .font(.caption.weight(.medium))
+                        Text(isDetailsExpanded ? "收起详情" : "质量详情")
+                            .font(.caption.weight(.semibold))
                         Image(systemName: isDetailsExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption2.weight(.bold))
                     }
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(TsubasaXPalette.brand(for: colorScheme))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        TsubasaXPalette.brand(for: colorScheme).opacity(colorScheme == .dark ? 0.18 : 0.10),
+                        in: Capsule()
+                    )
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .padding(.vertical, -10)
-                .accessibilityLabel(isDetailsExpanded ? "收起协议指标" : "展开协议指标")
+                .accessibilityLabel(isDetailsExpanded ? "收起链路质量详情" : "展开链路质量详情")
             }
 
             Button(action: onSpeedTest) {
@@ -114,73 +127,119 @@ public struct TsubasaXRouteTopologyCard: View {
         }
         let centerTint = centerNodeTint
 
-        return VStack(spacing: 8) {
-            HStack(spacing: 0) {
-                Circle()
-                    .fill(isActive ? Color.primary : .secondary.opacity(0.45))
-                    .frame(width: 8, height: 8)
-                Rectangle()
-                    .fill(localTint)
-                    .frame(height: 2)
-                ZStack {
-                    if isActive {
-                        Circle()
-                            .fill(centerTint.opacity(0.22))
-                            .frame(width: 18, height: 18)
-                    }
-                    Circle()
-                        .strokeBorder(centerTint, lineWidth: 2)
-                        .background(Circle().fill(TsubasaXPalette.cardSurface(for: colorScheme)))
-                        .frame(width: 10, height: 10)
-                }
-                .frame(width: 18, height: 18)
-                Rectangle()
-                    .fill(remoteTint)
-                    .frame(height: 2)
-                Circle()
-                    .strokeBorder(remoteTint, lineWidth: 2)
-                    .background(Circle().fill(TsubasaXPalette.cardSurface(for: colorScheme)))
-                    .frame(width: 8, height: 8)
-            }
+        return HStack(spacing: 6) {
+            endpointNode(
+                symbol: localDeviceSymbol,
+                label: "本机",
+                tint: isActive ? TsubasaXPalette.brand(for: colorScheme) : .secondary
+            )
 
-            HStack(spacing: 6) {
-                Text("本机")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 4)
-                HStack(spacing: 4) {
-                    Text(midHopChainLabel)
-                        .foregroundStyle(isActive ? .primary : .secondary)
-                    if let rtt = formattedRTT {
-                        Text("· \(rtt)")
-                            .foregroundStyle(centerTint)
-                    }
-                }
-                .fontWeight(.medium)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                Spacer(minLength: 4)
-                Text("互联网")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .font(.caption2.monospacedDigit())
+            connectorLine(color: localTint)
+
+            centerNodeCapsule(tint: centerTint)
+
+            connectorLine(color: remoteTint)
+
+            endpointNode(
+                symbol: "globe",
+                label: "互联网",
+                tint: isActive ? TsubasaXPalette.connected(for: colorScheme) : .secondary
+            )
         }
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(topologyAccessibilitySummary)
+    }
+
+    private func endpointNode(symbol: String, label: String, tint: Color) -> some View {
+        VStack(spacing: 4) {
+            TsubasaXIconBadge(symbol, tint: tint, size: 30, style: .soft, shape: .circle)
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private func connectorLine(color: Color) -> some View {
+        Capsule()
+            .fill(
+                LinearGradient(
+                    colors: [color.opacity(0.45), color],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
+            .frame(height: 2.5)
+            .frame(minWidth: 10, maxWidth: .infinity)
+            .padding(.bottom, 16)
+    }
+
+    private func centerNodeCapsule(tint: Color) -> some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: centerSymbolName)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+
+                Text(midHopChainLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isActive ? .primary : .secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+
+                if let rtt = formattedRTT {
+                    Text(rtt)
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(tint)
+                        .contentTransition(.numericText())
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                tint.opacity(colorScheme == .dark ? 0.16 : 0.10),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(tint.opacity(isActive ? 0.30 : 0.14), lineWidth: 0.75)
+            )
+
+            Text(outboundMode.shortTitle)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .layoutPriority(1)
     }
 
     private var compactFooterRow: some View {
-        HStack(spacing: 8) {
-            Text(lossSummary)
-                .foregroundStyle(lossColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            Spacer(minLength: 4)
-            if showMemoryLimit {
-                Text(memorySummary)
-                    .foregroundStyle(memoryColor)
+        HStack(spacing: TsubasaXSpacing.sm) {
+            HStack(spacing: 5) {
+                Image(systemName: footerStatusSymbol)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(lossColor)
+                    .accessibilityHidden(true)
+                Text(lossSummary)
+                    .foregroundStyle(lossColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
+            }
+
+            Spacer(minLength: 4)
+
+            if showMemoryLimit, !isDetailsExpanded {
+                HStack(spacing: 4) {
+                    Image(systemName: "memorychip")
+                        .font(.caption2)
+                        .accessibilityHidden(true)
+                    Text(memorySummary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                .foregroundStyle(memoryColor)
             }
         }
         .font(.caption2.monospacedDigit())
@@ -189,8 +248,43 @@ public struct TsubasaXRouteTopologyCard: View {
 }
 
 extension TsubasaXRouteTopologyCard {
+    private var localDeviceSymbol: String {
+        #if os(iOS)
+        "iphone"
+        #else
+        "laptopcomputer"
+        #endif
+    }
+
+    private var centerSymbolName: String {
+        guard isActive else { return "circle.dashed" }
+        if linkHealth.isDegraded {
+            return "exclamationmark.triangle.fill"
+        }
+        if outboundMode == .direct || resolvedNodeName == "直连" {
+            return "arrow.right.circle.fill"
+        }
+        return "bolt.shield.fill"
+    }
+
+    private var footerStatusSymbol: String {
+        guard isActive else { return "pause.circle" }
+        if linkHealth.hasElevatedLoss {
+            return "exclamationmark.triangle.fill"
+        }
+        return "waveform.path.ecg"
+    }
+
+    private var topologyAccessibilitySummary: String {
+        let base = "本机经由 \(midHopChainLabel) 连接互联网"
+        if let rtt = formattedRTT {
+            return "\(base)，延迟 \(rtt)"
+        }
+        return base
+    }
+
     private var centerNodeTint: Color {
-        guard isActive else { return .secondary.opacity(0.32) }
+        guard isActive else { return .secondary.opacity(0.45) }
         if linkHealth.isDegraded {
             return TsubasaXPalette.warning(for: colorScheme)
         }
@@ -219,19 +313,16 @@ extension TsubasaXRouteTopologyCard {
         guard let telemetry else {
             return (outboundMode == .direct || resolvedNodeName == "直连") ? "直连模式" : "链路已建立"
         }
-        let loss = String(format: "%.1f%%", telemetry.lossRate * 100)
-        var parts = ["丢包 \(loss)"]
-        if telemetry.fecEnabled {
-            let label = telemetry.harqEnabled ? "HARQ" : "纠错"
-            parts.append("\(label) \(String(format: "%.1f%%", telemetry.fecRepairRate * 100))")
+        var parts: [String] = []
+        if telemetry.scoreAvailable {
+            parts.append("评分 \(telemetry.scorePoints)")
         }
+        let loss = String(format: "%.1f%%", telemetry.lossRate * 100)
+        parts.append("丢包 \(loss)")
         if telemetry.btlBwMbps > 0 {
             parts.append(TsubasaTelemetryFormatter.bandwidth(telemetry.btlBwMbps))
-        }
-        if telemetry.fallbackActive || telemetry.fallbackCount > 0 {
-            parts.append("回退 \(telemetry.fallbackCount)")
-        } else if !telemetry.fecEnabled, telemetry.btlBwMbps <= 0 {
-            parts.append(telemetry.secured ? "已加密" : "握手中")
+        } else if telemetry.fallbackActive {
+            parts.append("AnyTLS 回退")
         }
         return parts.joined(separator: " · ")
     }
@@ -246,8 +337,8 @@ extension TsubasaXRouteTopologyCard {
 
     private var memorySummary: String {
         guard isActive, memoryStats.processFootprint > 0 else { return "内存 —" }
-        let used = ByteRateFormatter.formatBytes(memoryStats.processFootprint)
-        return "内存 \(used) / \(TsubasaXConstants.extensionMemoryHardLimitMiB) MiB"
+        let usedMiB = Double(memoryStats.processFootprint) / (1024.0 * 1024.0)
+        return String(format: "%.1f / %d MiB", usedMiB, TsubasaXConstants.extensionMemoryHardLimitMiB)
     }
 
     private var memoryColor: Color {
@@ -264,6 +355,8 @@ extension TsubasaXRouteTopologyCard {
 
 // Stopped-state single-row default outbound selector card.
 public struct TsubasaXDefaultOutboundRowCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     private let outboundLabel: String
     private let activeNodeCount: Int
     private let onTap: @MainActor () -> Void
@@ -281,7 +374,13 @@ public struct TsubasaXDefaultOutboundRowCard: View {
     public var body: some View {
         Button(action: onTap) {
             TsubasaXSurfaceCard {
-                HStack(spacing: TsubasaXSpacing.sm) {
+                HStack(spacing: TsubasaXSpacing.md) {
+                    TsubasaXIconBadge(
+                        "point.3.connected.trianglepath.dotted",
+                        tint: TsubasaXPalette.brand(for: colorScheme),
+                        size: 34,
+                        style: .soft
+                    )
                     VStack(alignment: .leading, spacing: 3) {
                         Text("默认出口")
                             .font(.caption)
@@ -303,140 +402,5 @@ public struct TsubasaXDefaultOutboundRowCard: View {
             }
         }
         .buttonStyle(TsubasaXCardPressButtonStyle())
-    }
-}
-
-// Egern / Surge style Policy Group Card and 2-column Node Grid Tile.
-public struct TsubasaXPolicyGroupCard: View {
-    @Environment(\.colorScheme) private var colorScheme
-    private let title: String
-    private let chainText: String
-    private let typeLabel: String
-    private let delayMS: Int?
-    private let isCustom: Bool
-
-    public init(
-        title: String,
-        chainText: String,
-        typeLabel: String,
-        delayMS: Int? = nil,
-        isCustom: Bool = false
-    ) {
-        self.title = title
-        self.chainText = chainText
-        self.typeLabel = typeLabel
-        self.delayMS = delayMS
-        self.isCustom = isCustom
-    }
-
-    public var body: some View {
-        TsubasaXSurfaceCard(padding: 15) {
-            HStack(spacing: TsubasaXSpacing.md) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(title)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                        if isCustom {
-                            TsubasaXCapabilityBadge("自定义", tint: TsubasaXPalette.brand(for: colorScheme))
-                        }
-                    }
-                    Text(chainText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: TsubasaXSpacing.sm)
-
-                VStack(alignment: .trailing, spacing: 3) {
-                    if let delayMS {
-                        LatencyBadgeView(delayMS: delayMS)
-                    } else {
-                        Text(typeLabel)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-            }
-        }
-    }
-}
-
-public struct TsubasaXNodeGridTile: View {
-    @Environment(\.colorScheme) private var colorScheme
-    private let name: String
-    private let subtitle: String
-    private let delayMS: Int?
-    private let isTesting: Bool
-    private let isSelected: Bool
-    private let isDisabled: Bool
-
-    public init(
-        name: String,
-        subtitle: String,
-        delayMS: Int?,
-        isTesting: Bool,
-        isSelected: Bool,
-        isDisabled: Bool
-    ) {
-        self.name = name
-        self.subtitle = subtitle
-        self.delayMS = delayMS
-        self.isTesting = isTesting
-        self.isSelected = isSelected
-        self.isDisabled = isDisabled
-    }
-
-    public var body: some View {
-        let brand = TsubasaXPalette.brand(for: colorScheme)
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Text(name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                if isSelected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(brand)
-                }
-            }
-
-            HStack {
-                Text(subtitle)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                LatencyBadgeView(delayMS: delayMS, isTesting: isTesting, isDisabled: isDisabled)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            isSelected
-                ? brand.opacity(colorScheme == .dark ? 0.16 : 0.10)
-                : TsubasaXPalette.cardSurface(for: colorScheme),
-            in: RoundedRectangle(cornerRadius: TsubasaXRadius.tile, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: TsubasaXRadius.tile, style: .continuous)
-                .strokeBorder(
-                    isSelected
-                        ? brand
-                        : (colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)),
-                    lineWidth: isSelected ? 1.5 : 0.6
-                )
-        )
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

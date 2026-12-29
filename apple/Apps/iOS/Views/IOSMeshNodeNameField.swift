@@ -20,6 +20,8 @@ struct IOSMeshNodeNameInputGroup: View {
     let language: AppLanguage
     var serverSuggestion: String?
 
+    @State private var suggestionAppliedTick = 0
+
     private var trimmed: String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -44,19 +46,27 @@ struct IOSMeshNodeNameInputGroup: View {
         TextField(label, text: $name)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
+
         Text(AppStrings.text(.meshNameRuleHint, language: language))
-            .font(.caption2)
+            .font(.caption)
             .foregroundStyle(.secondary)
+
         if let error = validationError, !trimmed.isEmpty || !allowEmpty {
             TsubasaXInlineNoticeRow(style: .warning, message: error.localizedDescription)
         }
+
         if let suggestion = activeSuggestion {
             Button {
                 name = suggestion
+                suggestionAppliedTick += 1
             } label: {
-                Text("\(AppStrings.text(.meshNameApplySuggestion, language: language))：\(suggestion)")
-                    .font(.caption)
+                Label(
+                    "\(AppStrings.text(.meshNameApplySuggestion, language: language))：\(suggestion)",
+                    systemImage: "wand.and.stars"
+                )
+                .font(.caption.weight(.medium))
             }
+            .sensoryFeedback(.selection, trigger: suggestionAppliedTick)
         }
     }
 }
@@ -94,7 +104,7 @@ struct IOSMeshEditNodeSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("设备名称与权限") {
+                Section("设备名称") {
                     IOSMeshNodeNameInputGroup(
                         label: "设备名称",
                         name: $name,
@@ -103,13 +113,30 @@ struct IOSMeshEditNodeSheet: View {
                         language: appState.config.settings.language,
                         serverSuggestion: serverSuggestion
                     )
+                }
+
+                Section {
                     Toggle("允许作为代理出口", isOn: $allowExit)
                     Toggle("允许作为中转节点", isOn: $allowRelay)
+                } header: {
+                    Text("设备能力")
+                }
+
+                Section {
                     TextField("后方局域网网段（逗号分隔）", text: $behindText)
+                        .font(.subheadline.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("所有者密钥（高权限变更时填写）", text: $ownerKey)
+                } header: {
+                    Text("后方子网路由")
+                } footer: {
+                    Text("例如 192.168.1.0/24，多个网段使用英文逗号分隔。")
                 }
+
+                Section("高权限认证") {
+                    SecureField("所有者密钥（变更高权限时填写）", text: $ownerKey)
+                }
+
                 if let errorMessage {
                     Section {
                         TsubasaXInlineNoticeRow(style: .error, message: errorMessage)
@@ -178,11 +205,13 @@ struct IOSMeshRevokeSheet: View {
         NavigationStack {
             Form {
                 Section("吊销「\(node.name)」") {
-                    Text("吊销后将立即断开该设备与网络内所有节点的连接。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    TsubasaXInlineNoticeRow(
+                        style: .warning,
+                        message: "吊销后将立即断开该设备与网络内所有节点的连接，此操作不可撤销。"
+                    )
                     SecureField("所有者密钥（可选）", text: $ownerKey)
                 }
+
                 if let errorMessage {
                     Section {
                         TsubasaXInlineNoticeRow(style: .error, message: errorMessage)

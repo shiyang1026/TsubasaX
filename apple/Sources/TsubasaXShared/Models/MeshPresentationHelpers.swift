@@ -50,7 +50,265 @@ public extension MeshNodeView {
     }
 
     func httpServiceURL(port: UInt16) -> String {
-        "http://\(internalHostname):\(port)"
+        "http://\(internalHostname):\(String(port))"
+    }
+
+    var deviceSymbolName: String {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("iphone") || lower.contains("phone") || lower.contains("android")
+            || lower.contains("pixel")
+        {
+            return "iphone"
+        }
+        if lower.contains("ipad") || lower.contains("tablet") {
+            return "ipad"
+        }
+        if lower.contains("macbook") || lower.contains("mbp") || lower.contains("mba")
+            || lower.contains("laptop")
+        {
+            return "laptopcomputer"
+        }
+        if lower.contains("imac") || lower.contains("mini") || lower.contains("studio")
+            || lower.contains("desktop") || lower.contains("mac")
+        {
+            return "desktopcomputer"
+        }
+        if lower.contains("server") || lower.contains("vps") || lower.contains("nas")
+            || lower.contains("linux") || lower.contains("ubuntu") || lower.contains("debian")
+            || !at.isEmpty || (isExitCapable && isRelayCapable)
+        {
+            return "server.rack"
+        }
+        if isExitCapable {
+            return "server.rack"
+        }
+        return "network"
+    }
+}
+
+public enum MeshServiceCategory: String, Sendable, Equatable, Hashable {
+    case web
+    case ssh
+    case fileShare
+    case systemDaemon
+    case generic
+
+    public var symbolName: String {
+        switch self {
+        case .web:
+            return "globe"
+        case .ssh:
+            return "terminal"
+        case .fileShare:
+            return "folder"
+        case .systemDaemon:
+            return "gearshape"
+        case .generic:
+            return "network"
+        }
+    }
+
+    var sortOrder: Int {
+        switch self {
+        case .web:
+            return 0
+        case .ssh:
+            return 1
+        case .fileShare:
+            return 2
+        case .generic:
+            return 3
+        case .systemDaemon:
+            return 4
+        }
+    }
+}
+
+public struct MeshServicePresentation: Sendable, Equatable, Identifiable {
+    public let thing: MeshNodeThing
+    public let host: String
+    public let category: MeshServiceCategory
+    public let displayTitle: String
+    public let subtitle: String?
+    public let portLabel: String
+    public let endpointAddress: String
+    public let openableURL: URL?
+    public let sshCommand: String?
+
+    public var id: UInt16 {
+        thing.port
+    }
+
+    public var isSystemDaemon: Bool {
+        category == .systemDaemon
+    }
+
+    public var symbolName: String {
+        category.symbolName
+    }
+
+    public init(thing: MeshNodeThing, host: String) {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCategory = Self.classify(thing)
+        let portString = String(thing.port)
+
+        self.thing = thing
+        self.host = trimmedHost
+        category = resolvedCategory
+        portLabel = Self.formatPort(thing.port)
+        endpointAddress = Self.formatEndpoint(host: trimmedHost, port: thing.port)
+
+        let trimmedTitle = thing.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedProgram = thing.program.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSpeaks = thing.speaks.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !trimmedTitle.isEmpty {
+            displayTitle = trimmedTitle
+        } else if !trimmedProgram.isEmpty {
+            displayTitle = trimmedProgram
+        } else if !trimmedSpeaks.isEmpty {
+            displayTitle = trimmedSpeaks.uppercased()
+        } else {
+            displayTitle = "端口 \(portString)"
+        }
+
+        var detailParts: [String] = []
+        if !trimmedSpeaks.isEmpty, trimmedSpeaks.caseInsensitiveCompare(displayTitle) != .orderedSame {
+            detailParts.append(trimmedSpeaks.uppercased())
+        }
+        if !trimmedProgram.isEmpty, trimmedProgram.caseInsensitiveCompare(displayTitle) != .orderedSame {
+            detailParts.append(trimmedProgram)
+        }
+        subtitle = detailParts.isEmpty ? nil : detailParts.joined(separator: " · ")
+
+        if resolvedCategory == .web, !trimmedHost.isEmpty {
+            let isHTTPS = trimmedSpeaks.lowercased().contains("https")
+                || thing.port == 443
+                || thing.port == 8443
+            let scheme = isHTTPS ? "https" : "http"
+            let includePort = !((scheme == "http" && thing.port == 80) || (scheme == "https" && thing.port == 443))
+            let urlString = includePort
+                ? "\(scheme)://\(trimmedHost):\(portString)"
+                : "\(scheme)://\(trimmedHost)"
+            openableURL = URL(string: urlString)
+        } else {
+            openableURL = nil
+        }
+
+        if resolvedCategory == .ssh, !trimmedHost.isEmpty {
+            sshCommand = thing.port == 22
+                ? "ssh \(trimmedHost)"
+                : "ssh -p \(portString) \(trimmedHost)"
+        } else {
+            sshCommand = nil
+        }
+    }
+
+    public static func formatPort(_ port: UInt16) -> String {
+        ":\(String(port))"
+    }
+
+    public static func formatEndpoint(host: String, port: UInt16) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let portString = String(port)
+        return trimmed.isEmpty ? ":\(portString)" : "\(trimmed):\(portString)"
+    }
+
+    public static func isSystemBackgroundDaemon(_ thing: MeshNodeThing) -> Bool {
+        let programToken = normalizedProcessToken(thing.program)
+        let titleToken = normalizedProcessToken(thing.title)
+        let knownDaemons = [
+            "controlcenter",
+            "controlce",
+            "rapportd",
+            "airplayd",
+            "airplayxpchelper",
+            "sharingd",
+            "mdnsresponder",
+        ]
+        for daemon in knownDaemons {
+            if programToken == daemon || programToken.hasPrefix(daemon)
+                || titleToken == daemon
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func classify(_ thing: MeshNodeThing) -> MeshServiceCategory {
+        if isSystemBackgroundDaemon(thing) {
+            return .systemDaemon
+        }
+
+        let speaks = thing.speaks.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let program = normalizedProcessToken(thing.program)
+        let title = thing.title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if speaks.contains("ssh")
+            || program == "sshd"
+            || program == "ssh"
+            || (thing.port == 22 && (speaks.isEmpty || speaks.contains("ssh")))
+        {
+            return .ssh
+        }
+
+        let fileShareProtocols = ["smb", "afp", "nfs", "ftp", "sftp", "webdav"]
+        let fileSharePrograms = ["smbd", "afpd", "nfsd", "netatalk", "vsftpd", "proftpd"]
+        let fileSharePorts: Set<UInt16> = [21, 445, 548, 2049]
+        if fileShareProtocols.contains(where: { speaks.contains($0) })
+            || fileSharePrograms.contains(program)
+            || (fileSharePorts.contains(thing.port) && !speaks.contains("http"))
+        {
+            return .fileShare
+        }
+
+        let webPrograms = ["nginx", "caddy", "httpd", "apache2", "traefik", "haproxy"]
+        let commonWebPorts: Set<UInt16> = [80, 443, 3000, 3010, 5173, 8000, 8080, 8081, 8096, 8443, 8888, 9000]
+        if speaks.contains("http")
+            || speaks.contains("web")
+            || !title.isEmpty
+            || webPrograms.contains(program)
+            || (commonWebPorts.contains(thing.port) && speaks.isEmpty)
+        {
+            return .web
+        }
+
+        return .generic
+    }
+
+    public static func partition(
+        _ things: [MeshNodeThing],
+        host: String
+    ) -> (primary: [MeshServicePresentation], systemDaemons: [MeshServicePresentation]) {
+        let items = things.map { MeshServicePresentation(thing: $0, host: host) }
+        let primary = items
+            .filter { !$0.isSystemDaemon }
+            .sorted { lhs, rhs in
+                if lhs.category.sortOrder != rhs.category.sortOrder {
+                    return lhs.category.sortOrder < rhs.category.sortOrder
+                }
+                return lhs.thing.port < rhs.thing.port
+            }
+        let systemDaemons = items
+            .filter(\.isSystemDaemon)
+            .sorted { $0.thing.port < $1.thing.port }
+        return (primary, systemDaemons)
+    }
+
+    private static func normalizedProcessToken(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lastComponent = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+        return lastComponent
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "")
+    }
+}
+
+public extension MeshNodeThing {
+    func presentation(host: String) -> MeshServicePresentation {
+        MeshServicePresentation(thing: self, host: host)
     }
 }
 

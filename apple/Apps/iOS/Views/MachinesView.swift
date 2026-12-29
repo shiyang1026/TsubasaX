@@ -36,11 +36,16 @@ struct MachinesView: View {
         NavigationStack {
             Group {
                 if hasJoinedNetwork {
-                    joinedList
+                    joinedContent(language: lang)
                 } else {
-                    unjoinedOnboarding
+                    MachinesOnboardingView(
+                        language: lang,
+                        onCreate: { activeSheet = .create },
+                        onJoin: { activeSheet = .join }
+                    )
                 }
             }
+            .background(TsubasaXPalette.canvasBackground(for: colorScheme).ignoresSafeArea())
             .navigationTitle("设备")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -77,162 +82,29 @@ struct MachinesView: View {
         }
     }
 
-    private var unjoinedOnboarding: some View {
-        let lang = appState.config.settings.language
+    private func joinedContent(language: AppLanguage) -> some View {
+        let exits = appState.config.settings.mesh.exits
+        let shares = appState.meshStatus?.shares ?? []
+
         return ScrollView {
-            VStack(spacing: 22) {
-                Image(systemName: "laptopcomputer.and.iphone")
-                    .font(.system(size: 40, weight: .light))
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 28)
-
-                VStack(spacing: 6) {
-                    Text(AppStrings.text(.meshTitle, language: lang))
-                        .font(.title3.weight(.semibold))
-                    Text("将自有设备组成点对点私有网络，直接访问内网服务或按需使用远端出口。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+            VStack(spacing: 14) {
+                if let primary = appState.meshStatus?.primary {
+                    diagnosticCard(for: primary, language: language)
+                    devicesCard(primary: primary, language: language)
                 }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    onboardingStepRow(number: "1", text: AppStrings.text(.meshOnboardingStep1, language: lang))
-                    onboardingStepRow(number: "2", text: AppStrings.text(.meshOnboardingStep2, language: lang))
-                    onboardingStepRow(number: "3", text: AppStrings.text(.meshOnboardingStep3, language: lang))
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                VStack(spacing: 10) {
-                    Button {
-                        activeSheet = .create
-                    } label: {
-                        Text(AppStrings.text(.meshCreateFirstDevice, language: lang))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-
-                    Button {
-                        activeSheet = .join
-                    } label: {
-                        Text(AppStrings.text(.meshJoinExistingNetwork, language: lang))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                }
+                if !exits.isEmpty { exitsCard(exits: exits) }
+                sharesCard(shares: shares, language: language)
+                MachinesConnectionOptionsCard(
+                    enableDHT: dhtBinding,
+                    hasPrimaryNetwork: appState.meshStatus?.primary != nil,
+                    onLeavePrimary: { confirmLeavePrimary = true }
+                )
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 28)
+            .padding(.horizontal, TsubasaXSpacing.lg)
+            .padding(.top, TsubasaXSpacing.sm)
+            .padding(.bottom, 36)
+            .tsubasaxReadableWidth()
         }
-    }
-
-    private func onboardingStepRow(number: String, text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text(number)
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.white)
-                .frame(width: 20, height: 20)
-                .background(Color.accentColor, in: Circle())
-            Text(text)
-                .font(.footnote)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var joinedList: some View {
-        let lang = appState.config.settings.language
-        return List {
-            if let primary = appState.meshStatus?.primary {
-                diagnosticSection(for: primary, language: lang)
-
-                Section("我的设备") {
-                    ForEach(primary.nodes) { node in
-                        NavigationLink {
-                            MachineDetailView(instance: primary, node: node)
-                                .environment(appState)
-                        } label: {
-                            machineRow(node: node, instance: primary, language: lang)
-                        }
-                    }
-                }
-            }
-
-            if !appState.config.settings.mesh.exits.isEmpty {
-                Section("已添加的出口") {
-                    ForEach(appState.config.settings.mesh.exits) { exit in
-                        let relayCandidates = appState.meshRelayCandidates(forExitName: exit.exitNode)
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(exit.tag)
-                                    .font(.body)
-                                Text(exit.routeSummary)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if !relayCandidates.isEmpty {
-                                Button("路径") {
-                                    activeSheet = .exitConfig(
-                                        exitName: exit.exitNode,
-                                        existing: exit,
-                                        relayCandidates: relayCandidates
-                                    )
-                                }
-                                .buttonStyle(.borderless)
-                                .font(.caption)
-                            }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button("移除", role: .destructive) {
-                                appState.removeMeshExit(id: exit.id)
-                            }
-                        }
-                    }
-                }
-            }
-
-            Section("临时分享") {
-                if let shares = appState.meshStatus?.shares, !shares.isEmpty {
-                    ForEach(shares) { share in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(share.nodes.map { $0.displayTitle(language: lang) }.joined(separator: ", "))
-                                .font(.subheadline.monospaced())
-                                .lineLimit(1)
-                            Text("24 小时临时访问 · \(share.nodes.count) 台设备")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button("移除", role: .destructive) {
-                                Task { await appState.leaveMesh(id: share.id) }
-                            }
-                        }
-                    }
-                }
-                Button {
-                    activeSheet = .join
-                } label: {
-                    Label(AppStrings.text(.meshReceiveShare, language: lang), systemImage: "qrcode.viewfinder")
-                }
-            }
-
-            Section("组网连接") {
-                Toggle("无服务器穿透", isOn: dhtBinding)
-                Text(AppStrings.text(.meshDHTMemoryHint, language: lang))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                if appState.meshStatus?.primary != nil {
-                    Button("退出当前网络", role: .destructive) {
-                        confirmLeavePrimary = true
-                    }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
     }
 }
 
@@ -245,117 +117,377 @@ private extension MachinesView {
     }
 
     @ViewBuilder
-    func diagnosticSection(for primary: MeshInstanceView, language: AppLanguage) -> some View {
+    func diagnosticCard(for primary: MeshInstanceView, language: AppLanguage) -> some View {
         let diag = primary.connectivityDiagnostic(enableDHT: appState.config.settings.mesh.enableDHT)
         switch diag {
         case .healthy:
             EmptyView()
         case .needsDHT:
-            Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    TsubasaXInlineNoticeRow(
-                        style: .warning,
-                        message: AppStrings.text(.meshDiagnosticNeedsDHT, language: language)
-                    )
-                    Text(AppStrings.text(.meshDHTMemoryHint, language: language))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Button(AppStrings.text(.meshDiagnosticEnableDHT, language: language)) {
-                        appState.setMeshEnableDHT(true)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
-                .padding(.vertical, 2)
-            }
+            TsubasaXActionBannerCard(
+                style: .warning,
+                symbol: "dot.radiowaves.left.and.right",
+                title: "建议开启无服务器穿透",
+                detail: AppStrings.text(.meshDiagnosticNeedsDHT, language: language),
+                actionTitle: AppStrings.text(.meshDiagnosticEnableDHT, language: language),
+                action: { appState.setMeshEnableDHT(true) }
+            )
         case .suggestPublicAnchor:
-            Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    TsubasaXInlineNoticeRow(
-                        style: .info,
-                        message: AppStrings.text(.meshDiagnosticSuggestAnchor, language: language)
-                    )
-                    Button(AppStrings.text(.meshDiagnosticAddServer, language: language)) {
-                        activeSheet = .invite(initialServerRole: true)
+            TsubasaXActionBannerCard(
+                style: .info,
+                symbol: "server.rack",
+                title: "可添加公网服务器提升连通性",
+                detail: AppStrings.text(.meshDiagnosticSuggestAnchor, language: language),
+                actionTitle: AppStrings.text(.meshDiagnosticAddServer, language: language),
+                action: { activeSheet = .invite(initialServerRole: true) }
+            )
+        }
+    }
+
+    func devicesCard(primary: MeshInstanceView, language: AppLanguage) -> some View {
+        TsubasaXSurfaceCard(padding: TsubasaXSpacing.lg) {
+            VStack(alignment: .leading, spacing: TsubasaXSpacing.sm) {
+                TsubasaXSectionHeader(
+                    "我的设备",
+                    count: primary.nodes.count,
+                    actionSymbol: "arrow.clockwise",
+                    actionAccessibilityLabel: "刷新设备列表",
+                    isLoading: appState.isRefreshingMesh,
+                    action: { Task { await appState.refreshMeshStatus() } }
+                )
+
+                VStack(spacing: 0) {
+                    ForEach(Array(primary.nodes.enumerated()), id: \.element.id) { idx, node in
+                        if idx > 0 { Divider() }
+                        NavigationLink {
+                            MachineDetailView(instance: primary, node: node).environment(appState)
+                        } label: {
+                            MachineListRow(node: node, instance: primary, language: language)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
-                .padding(.vertical, 2)
             }
         }
     }
 
-    func machineRow(
-        node: MeshNodeView,
-        instance: MeshInstanceView,
-        language: AppLanguage
-    ) -> some View {
-        let presence = instance.presenceState(for: node)
-        let dotColor: Color = switch presence {
-        case .selfDevice, .online:
-            TsubasaXPalette.connected(for: colorScheme)
-        case .awaitingHandshake:
-            TsubasaXPalette.warning(for: colorScheme)
-        case .offline:
-            Color.secondary.opacity(0.45)
-        }
-        return HStack(spacing: 10) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(node.displayTitle(language: language))
-                        .font(.subheadline.weight(.medium).monospaced())
-                        .lineLimit(1)
-                    Spacer(minLength: 6)
-                    Text(instance.pathSummary(for: node, language: language))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                HStack(spacing: 8) {
-                    Text(node.displayAddressSubtitle(presence: presence, language: language))
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                    Text(instance.roleSummary(for: node))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+    func exitsCard(exits: [MeshExitConfig]) -> some View {
+        TsubasaXSurfaceCard(padding: TsubasaXSpacing.lg) {
+            VStack(alignment: .leading, spacing: TsubasaXSpacing.sm) {
+                TsubasaXSectionHeader("已添加的出口", count: exits.count)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(exits.enumerated()), id: \.element.id) { idx, exit in
+                        if idx > 0 { Divider() }
+                        exitRow(exit)
+                    }
                 }
             }
         }
-        .padding(.vertical, 2)
+    }
+
+    func sharesCard(shares: [MeshInstanceView], language: AppLanguage) -> some View {
+        TsubasaXSurfaceCard(padding: TsubasaXSpacing.lg) {
+            VStack(alignment: .leading, spacing: TsubasaXSpacing.sm) {
+                TsubasaXSectionHeader("临时分享", count: shares.isEmpty ? nil : shares.count)
+
+                VStack(spacing: 0) {
+                    ForEach(shares) { share in
+                        HStack(spacing: TsubasaXSpacing.md) {
+                            TsubasaXIconBadge(
+                                "clock.badge.checkmark",
+                                tint: TsubasaXPalette.badgeGold(for: colorScheme),
+                                size: 32,
+                                style: .soft
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(share.nodes.map { $0.displayTitle(language: language) }.joined(separator: ", "))
+                                    .font(.subheadline.weight(.medium).monospaced())
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text("24 小时临时访问 · \(String(share.nodes.count)) 台设备")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Button(role: .destructive) {
+                                Task { await appState.leaveMesh(id: share.id) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除临时分享")
+                        }
+                        .padding(.vertical, 6)
+                        Divider()
+                    }
+
+                    Button {
+                        activeSheet = .join
+                    } label: {
+                        HStack(spacing: TsubasaXSpacing.md) {
+                            TsubasaXIconBadge(
+                                "qrcode.viewfinder",
+                                tint: TsubasaXPalette.badgeBlue(for: colorScheme),
+                                size: 30,
+                                style: .soft
+                            )
+                            Text(AppStrings.text(.meshReceiveShare, language: language))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    func exitRow(_ exit: MeshExitConfig) -> some View {
+        let relayCandidates = appState.meshRelayCandidates(forExitName: exit.exitNode)
+        return HStack(spacing: TsubasaXSpacing.md) {
+            TsubasaXIconBadge(
+                "arrow.up.forward.circle.fill",
+                tint: TsubasaXPalette.badgeGreen(for: colorScheme),
+                size: 32,
+                style: .soft
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(exit.tag).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(exit.routeSummary).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            if !relayCandidates.isEmpty {
+                Button("路径") {
+                    activeSheet = .exitConfig(exitName: exit.exitNode, existing: exit, relayCandidates: relayCandidates)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            Button(role: .destructive) {
+                appState.removeMeshExit(id: exit.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.footnote)
+                    .foregroundStyle(TsubasaXPalette.danger(for: colorScheme))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除出口 \(exit.tag)")
+        }
+        .padding(.vertical, 6)
     }
 
     @ViewBuilder
     func sheetView(for sheet: IOSMachineSheet) -> some View {
         switch sheet {
         case .create:
-            IOSMeshCreateSheet { created in
-                activeSheet = .ownerKey(created)
-            }
-            .environment(appState)
+            IOSMeshCreateSheet { activeSheet = .ownerKey($0) }.environment(appState)
         case let .ownerKey(created):
-            IOSMeshOwnerKeySheet(created: created) {
-                activeSheet = .invite(initialServerRole: false)
-            }
-            .environment(appState)
-        case .join:
-            IOSMeshJoinSheet()
+            IOSMeshOwnerKeySheet(created: created) { activeSheet = .invite(initialServerRole: false) }
                 .environment(appState)
+        case .join:
+            IOSMeshJoinSheet().environment(appState)
         case let .invite(initialServerRole):
             let canManage = appState.meshStatus?.primary?.canManage ?? true
-            IOSMeshInviteSheet(initialServerRole: initialServerRole, canManage: canManage)
-                .environment(appState)
+            IOSMeshInviteSheet(initialServerRole: initialServerRole, canManage: canManage).environment(appState)
         case let .exitConfig(exitName, existing, relayCandidates):
-            IOSMeshExitSheet(
-                exitName: exitName,
-                existing: existing,
-                relayCandidates: relayCandidates
-            )
-            .environment(appState)
+            IOSMeshExitSheet(exitName: exitName, existing: existing, relayCandidates: relayCandidates)
+                .environment(appState)
+        }
+    }
+}
+
+private struct MachinesOnboardingView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    let language: AppLanguage
+    let onCreate: @MainActor () -> Void
+    let onJoin: @MainActor () -> Void
+
+    var body: some View {
+        let brandTint = TsubasaXPalette.brand(for: colorScheme)
+        ScrollView {
+            VStack(spacing: 16) {
+                TsubasaXHeroHeaderCard(
+                    symbol: "laptopcomputer.and.iphone",
+                    symbolTint: brandTint,
+                    symbolStyle: .gradient,
+                    title: AppStrings.text(.meshTitle, language: language),
+                    subtitle: "将自有设备组成点对点私有网络，直接访问内网服务或按需使用远端出口。",
+                    statusTitle: "端到端加密互联",
+                    statusSymbol: "lock.shield.fill",
+                    statusTint: brandTint
+                )
+
+                TsubasaXStepGuideCard(
+                    title: "快速开始",
+                    accent: brandTint,
+                    steps: [
+                        TsubasaXGuideStep(
+                            number: 1,
+                            title: "创建私有网络",
+                            detail: AppStrings.text(.meshOnboardingStep1, language: language),
+                            symbol: "plus.circle"
+                        ),
+                        TsubasaXGuideStep(
+                            number: 2,
+                            title: "扫码或粘贴邀请码",
+                            detail: AppStrings.text(.meshOnboardingStep2, language: language),
+                            symbol: "qrcode.viewfinder"
+                        ),
+                        TsubasaXGuideStep(
+                            number: 3,
+                            title: "直连服务与远端出口",
+                            detail: AppStrings.text(.meshOnboardingStep3, language: language),
+                            symbol: "bolt.horizontal.circle"
+                        ),
+                    ]
+                )
+
+                TsubasaXGlassContainer(spacing: 12) {
+                    VStack(spacing: 10) {
+                        TsubasaXHeroActionButton(
+                            AppStrings.text(.meshCreateFirstDevice, language: language),
+                            symbol: "plus.circle.fill",
+                            prominence: .prominent,
+                            action: onCreate
+                        )
+                        TsubasaXHeroActionButton(
+                            AppStrings.text(.meshJoinExistingNetwork, language: language),
+                            symbol: "qrcode.viewfinder",
+                            prominence: .regular,
+                            action: onJoin
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, TsubasaXSpacing.lg)
+            .padding(.top, TsubasaXSpacing.md)
+            .padding(.bottom, 36)
+            .tsubasaxReadableWidth()
+        }
+    }
+}
+
+private struct MachineListRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    let node: MeshNodeView
+    let instance: MeshInstanceView
+    let language: AppLanguage
+
+    var body: some View {
+        let presence = instance.presenceState(for: node)
+        let visual = MachinePresenceVisual.resolve(for: presence, colorScheme: colorScheme)
+        let title = node.hasSyncedName ? node.name : node.displayTitle(language: language)
+        let address = node.displayAddressSubtitle(presence: presence, language: language)
+        let statusText = instance.pathSummary(for: node, language: language)
+
+        HStack(spacing: TsubasaXSpacing.md) {
+            TsubasaXIconBadge(node.deviceSymbolName, tint: visual.badgeTint, size: 36, style: .soft)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Text(address)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                if dynamicTypeSize.isAccessibilitySize {
+                    TsubasaXStatusPill(statusText, symbol: visual.symbol, tint: visual.tint)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if !dynamicTypeSize.isAccessibilitySize {
+                TsubasaXStatusPill(statusText, symbol: visual.symbol, tint: visual.tint)
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 8)
+        .frame(minHeight: 56)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title)，\(statusText)，\(address)")
+    }
+}
+
+private struct MachinesConnectionOptionsCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    @Binding var enableDHT: Bool
+    let hasPrimaryNetwork: Bool
+    let onLeavePrimary: @MainActor () -> Void
+
+    var body: some View {
+        TsubasaXSurfaceCard(padding: TsubasaXSpacing.lg) {
+            VStack(alignment: .leading, spacing: TsubasaXSpacing.sm) {
+                TsubasaXSectionHeader("连接选项")
+
+                VStack(spacing: 0) {
+                    HStack(spacing: TsubasaXSpacing.md) {
+                        TsubasaXIconBadge(
+                            "dot.radiowaves.left.and.right",
+                            tint: TsubasaXPalette.badgeBlue(for: colorScheme),
+                            size: 30,
+                            style: .soft
+                        )
+                        Toggle(isOn: $enableDHT) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("无服务器穿透（DHT）")
+                                    .font(.subheadline.weight(.medium))
+                                Text("无公网锚点时辅助直连，略增扩展内存占用")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .tint(TsubasaXPalette.brand(for: colorScheme))
+                    }
+                    .padding(.vertical, 6)
+
+                    if hasPrimaryNetwork {
+                        Divider()
+                        Button(role: .destructive, action: onLeavePrimary) {
+                            HStack(spacing: TsubasaXSpacing.md) {
+                                TsubasaXIconBadge(
+                                    "rectangle.portrait.and.arrow.right",
+                                    tint: TsubasaXPalette.badgeRed(for: colorScheme),
+                                    size: 30,
+                                    style: .soft
+                                )
+                                Text("退出当前网络")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(TsubasaXPalette.danger(for: colorScheme))
+                                Spacer(minLength: 8)
+                            }
+                            .frame(minHeight: 46)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         }
     }
 }

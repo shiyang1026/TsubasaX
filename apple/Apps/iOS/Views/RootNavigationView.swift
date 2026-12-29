@@ -37,8 +37,8 @@ struct RootNavigationView: View {
                         appState.dismissToast(id: toast.id)
                     }
                     .id(toast.id)
-                    .padding(.top, 52)
-                    .padding(.horizontal, 16)
+                    .padding(.top, horizontalSizeClass == .regular ? 16 : 52)
+                    .padding(.horizontal, TsubasaXSpacing.lg)
                     .transition(toastTransition)
                 }
             }
@@ -154,6 +154,7 @@ private struct RegularSplitNavigationView: View {
                 Label(tab.title, systemImage: tab.symbolName)
                     .tag(tab)
             }
+            .listStyle(.sidebar)
             .navigationTitle("TsubasaX")
             .navigationSplitViewColumnWidth(min: 220, ideal: 250)
         } detail: {
