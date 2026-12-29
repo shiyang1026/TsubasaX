@@ -245,6 +245,19 @@ public struct MobileNetworkSettings: Codable, Sendable, Equatable {
         self.tunIPv4Address = tunIPv4Address
         self.tunIPv6Address = tunIPv6Address
     }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tunStack = try c.decodeIfPresent(IOSTUNStack.self, forKey: .tunStack) ?? .system
+        conservativeMTU = try c.decodeIfPresent(Bool.self, forKey: .conservativeMTU) ?? false
+        includeAllNetworks = try c.decodeIfPresent(Bool.self, forKey: .includeAllNetworks) ?? false
+        excludeLocalNetworks = try c.decodeIfPresent(Bool.self, forKey: .excludeLocalNetworks) ?? true
+        excludeAPNs = try c.decodeIfPresent(Bool.self, forKey: .excludeAPNs) ?? true
+        excludeCellularServices = try c.decodeIfPresent(Bool.self, forKey: .excludeCellularServices) ?? true
+        onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled) ?? false
+        tunIPv4Address = try c.decodeIfPresent(String.self, forKey: .tunIPv4Address) ?? TsubasaXConstants.defaultTunIPv4
+        tunIPv6Address = try c.decodeIfPresent(String.self, forKey: .tunIPv6Address) ?? TsubasaXConstants.defaultTunIPv6
+    }
 }
 
 public enum DesktopInboundMode: String, Codable, Sendable, CaseIterable, Identifiable {

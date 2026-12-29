@@ -85,11 +85,12 @@ struct SettingsView: View {
     }
 
     private var networkSection: some View {
-        Section("网络") {
+        let lang = appState.config.settings.language
+        return Section {
             Toggle(isOn: onDemandBinding) {
                 HStack(spacing: 12) {
                     TsubasaXIconBadge("bolt.fill", tint: TsubasaXPalette.badgeBlue(for: colorScheme))
-                    Text("按需连接")
+                    Text(AppStrings.text(.settingsOnDemandTitle, language: lang))
                 }
             }
 
@@ -108,6 +109,10 @@ struct SettingsView: View {
                         .truncationMode(.middle)
                 }
             }
+        } header: {
+            Text("网络")
+        } footer: {
+            Text(AppStrings.text(.settingsOnDemandFooter, language: lang))
         }
     }
 
@@ -213,8 +218,7 @@ struct SettingsView: View {
         Binding(
             get: { appState.config.settings.mobileNetwork.onDemandEnabled },
             set: { val in
-                appState.config.settings.mobileNetwork.onDemandEnabled = val
-                appState.saveConfig(requiresReconnect: true)
+                Task { await appState.setOnDemandEnabled(val) }
             }
         )
     }

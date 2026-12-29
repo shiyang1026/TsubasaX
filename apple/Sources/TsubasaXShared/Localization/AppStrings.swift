@@ -56,6 +56,8 @@ public enum AppStringKey: String, CaseIterable, Sendable {
     case settingsLanguage = "settings.language"
     case settingsLanguageSystem = "settings.language.system"
     case settingsMetricsEndpoint = "settings.metrics.endpoint"
+    case settingsOnDemandTitle = "settings.on_demand.title"
+    case settingsOnDemandFooter = "settings.on_demand.footer"
     case nodeLookSNIPrompt = "node.look.sni_prompt"
     case nodeLookSNIHint = "node.look.sni_hint"
     case nodeLookQuicAutoSite = "node.look.quic_auto_site"
@@ -146,6 +148,10 @@ public enum AppStrings {
         .settingsLanguage: "语言",
         .settingsLanguageSystem: "跟随系统",
         .settingsMetricsEndpoint: "本地指标端点（Prometheus）",
+        .settingsOnDemandTitle: "按需自动连接",
+        .settingsOnDemandFooter:
+            "默认关闭，可在控制中心或系统设置一键断开 VPN。开启后系统会在断网或异常退出后自动重连；"
+            + "由于 iOS 系统机制，开启时从控制中心关闭会被系统自动拉起，需回到本应用内点击断开。",
         .nodeLookSNIPrompt: "留空自动选站（被拦截时自动更换）",
         .nodeLookSNIHint: "留空将自动选择伪装站点，被拦截时自动更换；指定 SNI 连续失败也会自动换站。",
         .nodeLookQuicAutoSite: "QUIC 伪装（自动选站）",
@@ -237,6 +243,11 @@ private extension AppStrings {
         .settingsLanguage: "Language",
         .settingsLanguageSystem: "System Default",
         .settingsMetricsEndpoint: "Local Metrics Endpoint (Prometheus)",
+        .settingsOnDemandTitle: "Connect On Demand",
+        .settingsOnDemandFooter:
+            "Off by default so Control Center and iOS Settings can disconnect VPN in one tap. "
+            + "When enabled, iOS automatically reconnects after network drops or abnormal exits; "
+            + "Control Center disconnects will be re-triggered by iOS, so disconnect inside the app instead.",
         .nodeLookSNIPrompt: "Leave blank for auto site (rotates if blocked)",
         .nodeLookSNIHint:
             "Leave SNI blank to auto-select a mimic site and rotate if blocked; "
@@ -328,6 +339,10 @@ private extension AppStrings {
         .settingsLanguage: "言語",
         .settingsLanguageSystem: "システムに従う",
         .settingsMetricsEndpoint: "ローカルメトリクス (Prometheus)",
+        .settingsOnDemandTitle: "オンデマンド接続",
+        .settingsOnDemandFooter:
+            "既定ではオフになっており、コントロールセンターや設定アプリから一度で切断できます。"
+            + "オンにすると通信断や異常終了後に自動再接続されますが、iOS の仕様上コントロールセンターからの切断は自動で再接続されるため、アプリ内から切断してください。",
         .nodeLookSNIPrompt: "空欄で自動選択（遮断時に自動切替）",
         .nodeLookSNIHint: "SNI を空欄にすると偽装サイトを自動選択し、遮断時は自動で切り替えます。指定 SNI も連続失敗時に自動切替されます。",
         .nodeLookQuicAutoSite: "QUIC 偽装（自動選択）",

@@ -89,8 +89,7 @@ struct NetworkAndDNSSettingsView: View {
             Section {
                 Button("恢复默认参数") {
                     let defaultDNS = DNSSettings()
-                    var defaultMobile = MobileNetworkSettings()
-                    defaultMobile.onDemandEnabled = appState.config.settings.mobileNetwork.onDemandEnabled
+                    let defaultMobile = MobileNetworkSettings()
                     remoteServer = defaultDNS.remoteServer
                     directServer = defaultDNS.directServer
                     bootstrapServer = defaultDNS.bootstrapServer
@@ -103,6 +102,7 @@ struct NetworkAndDNSSettingsView: View {
                     appState.config.settings.logLevel = AppSettings.defaultLogLevel
                     appState.config.settings.protocolDefaults = nil
                     appState.saveConfig(requiresReconnect: true)
+                    Task { await appState.setOnDemandEnabled(false) }
                 }
             }
         }

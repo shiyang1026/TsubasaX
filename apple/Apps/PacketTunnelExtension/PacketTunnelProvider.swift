@@ -300,6 +300,7 @@ extension PacketTunnelProvider {
         for (key, value) in memoryContext(from: stopStats) {
             stopContext[key] = value
         }
+        stopContext["reason_label"] = TunnelProviderStopReason(rawValue: reason.rawValue)?.logLabel ?? "unknown"
         stateCoordinator.markExtensionCleanStop(
             stopReason: reason.rawValue,
             lastFootprintBytes: stopStats.processFootprint

@@ -62,6 +62,10 @@ final class TunnelManagerClient {
         manager != nil
     }
 
+    var isSystemOnDemandEnabled: Bool {
+        manager?.isOnDemandEnabled ?? false
+    }
+
     var connectedDate: Date? {
         manager?.connection.connectedDate
     }
@@ -94,16 +98,7 @@ final class TunnelManagerClient {
         activeManager.protocolConfiguration = proto
         activeManager.localizedDescription = "TsubasaX"
         activeManager.isEnabled = true
-
-        if networkSettings.onDemandEnabled {
-            let connectRule = NEOnDemandRuleConnect()
-            connectRule.interfaceTypeMatch = .any
-            activeManager.onDemandRules = [connectRule]
-            activeManager.isOnDemandEnabled = true
-        } else {
-            activeManager.onDemandRules = []
-            activeManager.isOnDemandEnabled = false
-        }
+        applyOnDemand(networkSettings.onDemandEnabled, to: activeManager)
 
         do {
             try await activeManager.saveToPreferences()
@@ -120,14 +115,80 @@ final class TunnelManagerClient {
         try activeManager.connection.startVPNTunnel()
     }
 
+    func refreshSystemOnDemandState() async -> Bool {
+        let managers = await (try? NETunnelProviderManager.loadAllFromPreferences()) ?? []
+        guard let activeManager = managers.first(where: { isMatchingManager($0) }) ?? manager else {
+            return false
+        }
+        try? await activeManager.loadFromPreferences()
+        manager = activeManager
+        let hasRules = !(activeManager.onDemandRules?.isEmpty ?? true)
+        return activeManager.isOnDemandEnabled || hasRules
+    }
+
+    func syncOnDemandPreference(_ enabled: Bool) async throws {
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        guard let activeManager = managers.first(where: { isMatchingManager($0) }) else {
+            return
+        }
+        let hasRules = !(activeManager.onDemandRules?.isEmpty ?? true)
+        if activeManager.isOnDemandEnabled == enabled, enabled == hasRules {
+            manager = activeManager
+            return
+        }
+        applyOnDemand(enabled, to: activeManager)
+        try await activeManager.saveToPreferences()
+        try await activeManager.loadFromPreferences()
+        manager = activeManager
+    }
+
+    func disarmOnDemandAndStopIfNeeded(stopIfReconnecting: Bool) async {
+        let managers = await (try? NETunnelProviderManager.loadAllFromPreferences()) ?? []
+        guard let activeManager = managers.first(where: { isMatchingManager($0) }) ?? manager else {
+            return
+        }
+        try? await activeManager.loadFromPreferences()
+        let hasRules = !(activeManager.onDemandRules?.isEmpty ?? true)
+        if activeManager.isOnDemandEnabled || hasRules {
+            applyOnDemand(false, to: activeManager)
+            try? await activeManager.saveToPreferences()
+            try? await activeManager.loadFromPreferences()
+        }
+        manager = activeManager
+        if stopIfReconnecting {
+            let status = activeManager.connection.status
+            if status == .connecting || status == .reasserting || status == .connected {
+                activeManager.connection.stopVPNTunnel()
+            }
+        }
+    }
+
     func stop() async {
+        if manager == nil {
+            _ = try? await loadExistingManager()
+        }
         guard let activeManager = manager else { return }
-        if activeManager.isOnDemandEnabled {
-            activeManager.isOnDemandEnabled = false
+        // Refresh from system preferences first in case On-Demand was enabled in iOS Settings.
+        try? await activeManager.loadFromPreferences()
+        let hasRules = !(activeManager.onDemandRules?.isEmpty ?? true)
+        if activeManager.isOnDemandEnabled || hasRules {
+            applyOnDemand(false, to: activeManager)
             try? await activeManager.saveToPreferences()
             try? await activeManager.loadFromPreferences()
         }
         activeManager.connection.stopVPNTunnel()
+    }
+
+    private func applyOnDemand(_ enabled: Bool, to target: NETunnelProviderManager) {
+        if enabled {
+            let connectRule = NEOnDemandRuleConnect()
+            connectRule.interfaceTypeMatch = .any
+            target.onDemandRules = [connectRule]
+            target.isOnDemandEnabled = true
+        } else {
+            target.onDemandRules = []
+            target.isOnDemandEnabled = false
+        }
     }
 
     func stopAndWait(timeoutSeconds: Double = 5.0) async {
@@ -200,7 +261,9 @@ final class TunnelManagerClient {
         }
         manager = nil
     }
+}
 
+extension TunnelManagerClient {
     func sendMessage(
         _ request: AppMessageRequest,
         timeoutSeconds: Double = 8.0
