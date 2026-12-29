@@ -15,9 +15,11 @@ settings:
     DEVELOPMENT_TEAM: "$(APPLE_TEAM_ID)"
     TSUBASAX_APP_BUNDLE_ID: "io.github.shiyang1026.tsubasax.ios"
     TSUBASAX_TUNNEL_BUNDLE_ID: "io.github.shiyang1026.tsubasax.ios.packet-tunnel"
+    TSUBASAX_WIDGET_BUNDLE_ID: "io.github.shiyang1026.tsubasax.ios.widgets"
     TSUBASAX_APP_GROUP_ID: "group.io.github.shiyang1026.tsubasax"
     TSUBASAX_APP_PROFILE_SPECIFIER: ""
     TSUBASAX_EXT_PROFILE_SPECIFIER: ""
+    TSUBASAX_WIDGET_PROFILE_SPECIFIER: ""
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
@@ -38,6 +40,7 @@ targets:
           - "Resources/Info.plist"
           - "Resources/TsubasaX.entitlements"
       - path: Apps/SharedLibtsubasax
+      - path: Apps/SharedWidgetIntents
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(TSUBASAX_APP_BUNDLE_ID)"
@@ -60,6 +63,9 @@ targets:
       - framework: ../core/dist/libtsubasax.xcframework
         embed: false
       - target: PacketTunnelExtension
+        embed: true
+        codeSign: true
+      - target: TsubasaXWidgets
         embed: true
         codeSign: true
 
@@ -93,12 +99,39 @@ targets:
       - framework: ../core/dist/libtsubasax.xcframework
         embed: false
 
+  TsubasaXWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Apps/WidgetExtension
+        excludes:
+          - "Resources/Info.plist"
+          - "Resources/TsubasaXWidgets.entitlements"
+      - path: Apps/SharedWidgetIntents
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(TSUBASAX_WIDGET_BUNDLE_ID)"
+        PROVISIONING_PROFILE_SPECIFIER: "$(TSUBASAX_WIDGET_PROFILE_SPECIFIER)"
+        INFOPLIST_FILE: Apps/WidgetExtension/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Apps/WidgetExtension/Resources/TsubasaXWidgets.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) TSUBASAX_WIDGET_EXTENSION"
+    dependencies:
+      - package: TsubasaXApple
+        product: TsubasaXShared
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: AppIntents.framework
+
 schemes:
   TsubasaX:
     build:
       targets:
         TsubasaX: all
         PacketTunnelExtension: all
+        TsubasaXWidgets: all
     run:
       config: Debug
     archive:

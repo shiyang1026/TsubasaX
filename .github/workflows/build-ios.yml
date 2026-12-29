@@ -17,7 +17,7 @@ on:
           - development
           - unsigned
       bundle_id:
-        description: 'Main App Bundle ID override (extension becomes <bundle_id>.packet-tunnel)'
+        description: 'Main App Bundle ID override (extensions become <bundle_id>.packet-tunnel and <bundle_id>.widgets)'
         required: false
         default: ''
       app_group_id:
@@ -125,8 +125,12 @@ jobs:
           SECRET_APP_GROUP: ${{ secrets.IOS_APP_GROUP_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           HAS_CERT: ${{ secrets.IOS_CERT_P12 != '' && secrets.IOS_CERT_PASSWORD != '' }}
-          HAS_ADHOC_PROFILES: ${{ secrets.IOS_APP_PROFILE != '' && secrets.IOS_EXT_PROFILE != '' }}
-          HAS_APPSTORE_PROFILES: ${{ secrets.IOS_APPSTORE_APP_PROFILE != '' && secrets.IOS_APPSTORE_EXT_PROFILE != '' }}
+          HAS_ADHOC_APP_PROFILE: ${{ secrets.IOS_APP_PROFILE != '' }}
+          HAS_ADHOC_EXT_PROFILE: ${{ secrets.IOS_EXT_PROFILE != '' }}
+          HAS_ADHOC_WIDGET_PROFILE: ${{ secrets.IOS_WIDGET_PROFILE != '' }}
+          HAS_APPSTORE_APP_PROFILE: ${{ secrets.IOS_APPSTORE_APP_PROFILE != '' }}
+          HAS_APPSTORE_EXT_PROFILE: ${{ secrets.IOS_APPSTORE_EXT_PROFILE != '' }}
+          HAS_APPSTORE_WIDGET_PROFILE: ${{ secrets.IOS_APPSTORE_WIDGET_PROFILE != '' }}
           HAS_ASC_KEY: ${{ secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_API_KEY_P8 != '' }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
@@ -142,6 +146,7 @@ jobs:
 
           bundle_id = (os.environ.get("INPUT_BUNDLE_ID") or os.environ.get("SECRET_BUNDLE_ID") or "io.github.shiyang1026.tsubasax.ios").strip()
           ext_bundle_id = f"{bundle_id}.packet-tunnel"
+          widget_bundle_id = f"{bundle_id}.widgets"
           app_group = (os.environ.get("INPUT_APP_GROUP") or os.environ.get("SECRET_APP_GROUP") or "group.io.github.shiyang1026.tsubasax").strip()
 
           marketing = (os.environ.get("INPUT_VERSION") or "0.1.0").strip()
@@ -155,11 +160,6 @@ jobs:
 
           has_cert = os.environ["HAS_CERT"] == "true"
           has_team = bool(os.environ.get("APPLE_TEAM_ID", "").strip())
-          has_profiles = (
-              os.environ["HAS_APPSTORE_PROFILES"] == "true"
-              if dist == "app-store"
-              else os.environ["HAS_ADHOC_PROFILES"] == "true"
-          )
 
           signed = dist != "unsigned"
           if signed:
@@ -168,11 +168,25 @@ jobs:
                   missing.append("IOS_CERT_P12 / IOS_CERT_PASSWORD")
               if not has_team:
                   missing.append("APPLE_TEAM_ID")
-              if not has_profiles:
-                  if dist == "app-store":
-                      missing.append("IOS_APPSTORE_APP_PROFILE / IOS_APPSTORE_EXT_PROFILE")
-                  else:
-                      missing.append("IOS_APP_PROFILE / IOS_EXT_PROFILE")
+              if dist == "app-store":
+                  profile_checks = (
+                      ("HAS_APPSTORE_APP_PROFILE", "IOS_APPSTORE_APP_PROFILE"),
+                      ("HAS_APPSTORE_EXT_PROFILE", "IOS_APPSTORE_EXT_PROFILE"),
+                      ("HAS_APPSTORE_WIDGET_PROFILE", "IOS_APPSTORE_WIDGET_PROFILE"),
+                  )
+              else:
+                  profile_checks = (
+                      ("HAS_ADHOC_APP_PROFILE", "IOS_APP_PROFILE"),
+                      ("HAS_ADHOC_EXT_PROFILE", "IOS_EXT_PROFILE"),
+                      ("HAS_ADHOC_WIDGET_PROFILE", "IOS_WIDGET_PROFILE"),
+                  )
+              missing_profiles = [
+                  secret_name
+                  for env_key, secret_name in profile_checks
+                  if os.environ[env_key] != "true"
+              ]
+              if missing_profiles:
+                  missing.append(" / ".join(missing_profiles))
               if missing:
                   raise SystemExit(
                       f"ERROR: distribution={dist} requires signing secrets: {', '.join(missing)}"
@@ -186,6 +200,7 @@ jobs:
               out.write(f"signed={'true' if signed else 'false'}\n")
               out.write(f"bundle_id={bundle_id}\n")
               out.write(f"ext_bundle_id={ext_bundle_id}\n")
+              out.write(f"widget_bundle_id={widget_bundle_id}\n")
               out.write(f"app_group_id={app_group}\n")
               out.write(f"marketing_version={marketing}\n")
               out.write(f"build_number={build_num}\n")
@@ -245,8 +260,10 @@ jobs:
           IOS_CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
           IOS_APP_PROFILE: ${{ secrets.IOS_APP_PROFILE }}
           IOS_EXT_PROFILE: ${{ secrets.IOS_EXT_PROFILE }}
+          IOS_WIDGET_PROFILE: ${{ secrets.IOS_WIDGET_PROFILE }}
           IOS_APPSTORE_APP_PROFILE: ${{ secrets.IOS_APPSTORE_APP_PROFILE }}
           IOS_APPSTORE_EXT_PROFILE: ${{ secrets.IOS_APPSTORE_EXT_PROFILE }}
+          IOS_APPSTORE_WIDGET_PROFILE: ${{ secrets.IOS_APPSTORE_WIDGET_PROFILE }}
         run: |
           set -euo pipefail
           keychain="$RUNNER_TEMP/tsubasax-ios-signing.keychain-db"
@@ -277,9 +294,11 @@ jobs:
           if [ "$DIST_MODE" = "app-store" ]; then
             printf '%s' "$IOS_APPSTORE_APP_PROFILE" | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
             printf '%s' "$IOS_APPSTORE_EXT_PROFILE" | base64 --decode > "$RUNNER_TEMP/ext.mobileprovision"
+            printf '%s' "$IOS_APPSTORE_WIDGET_PROFILE" | base64 --decode > "$RUNNER_TEMP/widget.mobileprovision"
           else
             printf '%s' "$IOS_APP_PROFILE" | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
             printf '%s' "$IOS_EXT_PROFILE" | base64 --decode > "$RUNNER_TEMP/ext.mobileprovision"
+            printf '%s' "$IOS_WIDGET_PROFILE" | base64 --decode > "$RUNNER_TEMP/widget.mobileprovision"
           fi
 
           SIGN_ID="$sign_id" python3 - <<'PY'
@@ -290,7 +309,8 @@ jobs:
           meta = {}
 
           for label, path in [("app", os.path.join(os.environ["RUNNER_TEMP"], "app.mobileprovision")),
-                              ("ext", os.path.join(os.environ["RUNNER_TEMP"], "ext.mobileprovision"))]:
+                              ("ext", os.path.join(os.environ["RUNNER_TEMP"], "ext.mobileprovision")),
+                              ("widget", os.path.join(os.environ["RUNNER_TEMP"], "widget.mobileprovision"))]:
               raw = subprocess.check_output(["security", "cms", "-D", "-i", path])
               pl = plistlib.loads(raw)
               uuid = pl["UUID"]
@@ -308,6 +328,8 @@ jobs:
               out.write(f"app_name={meta['app'][1]}\n")
               out.write(f"ext_uuid={meta['ext'][0]}\n")
               out.write(f"ext_name={meta['ext'][1]}\n")
+              out.write(f"widget_uuid={meta['widget'][0]}\n")
+              out.write(f"widget_name={meta['widget'][1]}\n")
           PY
 
       - name: Archive and export iOS IPA
@@ -317,6 +339,7 @@ jobs:
           DIST_MODE: ${{ steps.cfg.outputs.dist }}
           BUNDLE_ID: ${{ steps.cfg.outputs.bundle_id }}
           EXT_BUNDLE_ID: ${{ steps.cfg.outputs.ext_bundle_id }}
+          WIDGET_BUNDLE_ID: ${{ steps.cfg.outputs.widget_bundle_id }}
           APP_GROUP_ID: ${{ steps.cfg.outputs.app_group_id }}
           MARKETING_VERSION: ${{ steps.cfg.outputs.marketing_version }}
           BUILD_NUM: ${{ steps.cfg.outputs.build_number }}
@@ -324,6 +347,7 @@ jobs:
           SIGN_ID: ${{ steps.sign.outputs.sign_id }}
           APP_UUID: ${{ steps.sign.outputs.app_uuid }}
           EXT_UUID: ${{ steps.sign.outputs.ext_uuid }}
+          WIDGET_UUID: ${{ steps.sign.outputs.widget_uuid }}
         run: |
           set -euo pipefail
           out_dir="apple/dist/ios-arm64"
@@ -340,6 +364,7 @@ jobs:
           for path in (
               "apple/Apps/iOS/Resources/TsubasaX.entitlements",
               "apple/Apps/PacketTunnelExtension/Resources/PacketTunnelExtension.entitlements",
+              "apple/Apps/WidgetExtension/Resources/TsubasaXWidgets.entitlements",
           ):
               with open(path, "rb") as f:
                   pl = plistlib.load(f)
@@ -360,8 +385,10 @@ jobs:
               CODE_SIGN_IDENTITY="$SIGN_ID" \
               TSUBASAX_APP_PROFILE_SPECIFIER="$APP_UUID" \
               TSUBASAX_EXT_PROFILE_SPECIFIER="$EXT_UUID" \
+              TSUBASAX_WIDGET_PROFILE_SPECIFIER="$WIDGET_UUID" \
               TSUBASAX_APP_BUNDLE_ID="$BUNDLE_ID" \
               TSUBASAX_TUNNEL_BUNDLE_ID="$EXT_BUNDLE_ID" \
+              TSUBASAX_WIDGET_BUNDLE_ID="$WIDGET_BUNDLE_ID" \
               TSUBASAX_APP_GROUP_ID="$APP_GROUP_ID" \
               MARKETING_VERSION="$MARKETING_VERSION" \
               CURRENT_PROJECT_VERSION="$BUILD_NUM"
@@ -392,6 +419,8 @@ jobs:
                   <string>${APP_UUID}</string>
                   <key>${EXT_BUNDLE_ID}</key>
                   <string>${EXT_UUID}</string>
+                  <key>${WIDGET_BUNDLE_ID}</key>
+                  <string>${WIDGET_UUID}</string>
               </dict>
           </dict>
           </plist>
@@ -414,6 +443,7 @@ jobs:
               -archivePath "$archive_path" \
               TSUBASAX_APP_BUNDLE_ID="$BUNDLE_ID" \
               TSUBASAX_TUNNEL_BUNDLE_ID="$EXT_BUNDLE_ID" \
+              TSUBASAX_WIDGET_BUNDLE_ID="$WIDGET_BUNDLE_ID" \
               TSUBASAX_APP_GROUP_ID="$APP_GROUP_ID" \
               MARKETING_VERSION="$MARKETING_VERSION" \
               CURRENT_PROJECT_VERSION="$BUILD_NUM" \
@@ -447,18 +477,50 @@ jobs:
 
           app="$tmp_inspect/Payload/TsubasaX.app"
           ext="$app/PlugIns/PacketTunnelExtension.appex"
+          widget="$app/PlugIns/TsubasaXWidgets.appex"
           test -d "$app"
           test -d "$ext"
+          test -d "$widget"
           test -f "$app/PrivacyInfo.xcprivacy"
           test -f "$ext/PrivacyInfo.xcprivacy"
+          test -f "$widget/PrivacyInfo.xcprivacy"
           app_group_plist="$(plutil -extract TsubasaXAppGroupID raw "$app/Info.plist")"
           ext_group_plist="$(plutil -extract TsubasaXAppGroupID raw "$ext/Info.plist")"
-          echo "Resolved Info.plist TsubasaXAppGroupID: app=${app_group_plist}, ext=${ext_group_plist}"
+          widget_group_plist="$(plutil -extract TsubasaXAppGroupID raw "$widget/Info.plist")"
+          echo "Resolved Info.plist TsubasaXAppGroupID: app=${app_group_plist}, ext=${ext_group_plist}, widget=${widget_group_plist}"
           test "$app_group_plist" = "$EXPECTED_APP_GROUP_ID"
           test "$ext_group_plist" = "$EXPECTED_APP_GROUP_ID"
-          du -sh "$app" "$ext"
+          test "$widget_group_plist" = "$EXPECTED_APP_GROUP_ID"
+          du -sh "$app" "$ext" "$widget"
           if [ "$SIGNED" = "true" ]; then
             codesign --verify --deep --strict -vv "$app"
+            WIDGET_APPEX="$widget" python3 - <<'PY'
+          import os, plistlib, subprocess, sys
+
+          expected = os.environ["EXPECTED_APP_GROUP_ID"]
+          raw = subprocess.check_output(
+              ["codesign", "-d", "--entitlements", "-", "--xml", os.environ["WIDGET_APPEX"]],
+              stderr=subprocess.DEVNULL,
+          )
+          ent = plistlib.loads(raw)
+          groups = ent.get("com.apple.security.application-groups") or []
+          print(f"Widget signed application-groups: {groups}")
+          if expected not in groups:
+              sys.exit(f"ERROR: TsubasaXWidgets.appex missing expected app group {expected}: {groups}")
+          if "com.apple.developer.networking.networkextension" in ent:
+              sys.exit("ERROR: TsubasaXWidgets.appex must not carry networkextension entitlement")
+          PY
+          else
+            python3 - <<'PY'
+          import os, plistlib, sys
+
+          expected = os.environ["EXPECTED_APP_GROUP_ID"]
+          with open("apple/Apps/WidgetExtension/Resources/TsubasaXWidgets.entitlements", "rb") as f:
+              ent = plistlib.load(f)
+          groups = ent.get("com.apple.security.application-groups") or []
+          if expected not in groups:
+              sys.exit(f"ERROR: TsubasaXWidgets.entitlements missing expected app group {expected}: {groups}")
+          PY
           fi
 
       - name: Upload IPA artifact
@@ -508,6 +570,7 @@ jobs:
         env:
           APP_UUID: ${{ steps.sign.outputs.app_uuid }}
           EXT_UUID: ${{ steps.sign.outputs.ext_uuid }}
+          WIDGET_UUID: ${{ steps.sign.outputs.widget_uuid }}
         run: |
           keychain="$RUNNER_TEMP/tsubasax-ios-signing.keychain-db"
           if [ -f "$keychain" ]; then
@@ -521,4 +584,7 @@ jobs:
           if [ -n "$EXT_UUID" ]; then
             rm -f "$prof_dir/${EXT_UUID}.mobileprovision"
           fi
-          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/app.mobileprovision" "$RUNNER_TEMP/ext.mobileprovision"
+          if [ -n "$WIDGET_UUID" ]; then
+            rm -f "$prof_dir/${WIDGET_UUID}.mobileprovision"
+          fi
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/app.mobileprovision" "$RUNNER_TEMP/ext.mobileprovision" "$RUNNER_TEMP/widget.mobileprovision"

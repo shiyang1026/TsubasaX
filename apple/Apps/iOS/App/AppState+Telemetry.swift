@@ -200,6 +200,7 @@ extension AppState {
             if lifecycleState != nextState {
                 lifecycleState = nextState
             }
+            syncWidgetSnapshot()
         } catch is CancellationError {
             return
         } catch {
@@ -218,6 +219,7 @@ extension AppState {
             if let defNow = telemetry.applyGroups(envelope.groups), selectedDefaultMember != defNow {
                 selectedDefaultMember = defNow
             }
+            syncWidgetSnapshot()
         } catch is CancellationError {
             return
         } catch {

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 3300 2200" width="3300px" height="2200px">
+  <style type="text/css">
+    .monochrome-0 { fill: #000000; }
+    .guide-line { fill: none; stroke: #27AAE1; stroke-width: 0.577; }
+    .margin-line { fill: none; stroke: #00AEEF; stroke-width: 0.577; }
+    .note-text { font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px; fill: #000000; }
+  </style>
+  <g id="Notes">
+    <rect id="artboard" x="0" y="0" width="3300" height="2200" fill="#FFFFFF" opacity="0"/>
+    <text id="template-version" class="note-text" transform="matrix(1 0 0 1 263.6 1933)">Template v.5.0</text>
+  </g>
+  <g id="Guides">
+    <g id="H-reference" transform="matrix(1 0 0 1 339.572 696)">
+      <path d="M0 0 L0 -70.46 L7.5 -70.46 L7.5 -39 L42.5 -39 L42.5 -70.46 L50 -70.46 L50 0 L42.5 0 L42.5 -32 L7.5 -32 L7.5 0 Z" fill="#27AAE1"/>
+    </g>
+    <line id="Baseline-S" class="guide-line" x1="263" y1="696" x2="3036" y2="696"/>
+    <line id="Capline-S" class="guide-line" x1="263" y1="625.54" x2="3036" y2="625.54"/>
+    <line id="Baseline-M" class="guide-line" x1="263" y1="1126" x2="3036" y2="1126"/>
+    <line id="Capline-M" class="guide-line" x1="263" y1="1055.54" x2="3036" y2="1055.54"/>
+    <line id="Baseline-L" class="guide-line" x1="263" y1="1556" x2="3036" y2="1556"/>
+    <line id="Capline-L" class="guide-line" x1="263" y1="1485.54" x2="3036" y2="1485.54"/>
+    <line id="left-margin-Regular-M" class="margin-line" x1="1391.3" y1="1030.79" x2="1391.3" y2="1150.12"/>
+    <line id="right-margin-Regular-M" class="margin-line" x1="1508.7" y1="1030.79" x2="1508.7" y2="1150.12"/>
+  </g>
+  <g id="Symbols">
+    <g id="Regular-M">
+      <path class="monochrome-0" d="M1404.31 1136.77 C1413.64 1099.47 1439.74 1070.88 1495.69 1044.77 C1482.64 1070.26 1459.01 1088.91 1428.55 1101.96 C1417.99 1106.31 1409.91 1119.99 1404.31 1136.77 Z" fill="#000000"/>
+      <path class="monochrome-0" d="M1416.12 1135.53 C1428.55 1111.91 1452.80 1095.74 1491.34 1078.96 C1478.28 1099.47 1457.15 1114.39 1431.66 1122.47 C1425.45 1124.34 1420.47 1129.31 1416.12 1135.53 Z" fill="#000000"/>
+      <path class="monochrome-0" d="M1431.04 1134.91 C1444.09 1121.85 1461.50 1113.15 1481.39 1105.69 C1470.82 1119.99 1455.28 1129.93 1431.04 1134.91 Z" fill="#000000"/>
+    </g>
+  </g>
+</svg>
