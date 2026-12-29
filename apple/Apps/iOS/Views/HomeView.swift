@@ -71,9 +71,9 @@ struct HomeView: View {
                 )
 
                 ScrollView {
-                    VStack(spacing: 14) {
+                    VStack(spacing: TsubasaXSpacing.lg) {
                         if hasConfiguredDashboard {
-                            HomeTopBarSection(
+                            HomeHeroControlCard(
                                 onOpenOutboundPicker: { activeSheet = .outboundPicker }
                             )
                         }
@@ -84,10 +84,7 @@ struct HomeView: View {
                         )
 
                         if hasConfiguredDashboard {
-                            HomeControlBarSection()
-                            HomeDashboardBodySection(
-                                onOpenOutboundPicker: { activeSheet = .outboundPicker }
-                            )
+                            HomeDashboardBodySection()
                         } else {
                             HomeEmptyImportDeck(
                                 onScanQR: { activeSheet = .qrScanner },
@@ -98,8 +95,8 @@ struct HomeView: View {
                         }
                     }
                     .padding(.horizontal, TsubasaXSpacing.lg)
-                    .padding(.top, TsubasaXSpacing.xs)
-                    .padding(.bottom, TsubasaXSpacing.xxl)
+                    .padding(.top, TsubasaXSpacing.sm)
+                    .padding(.bottom, 40)
                     .tsubasaxReadableWidth(TsubasaXLayout.compactReadableMaxWidth)
                 }
             }
@@ -155,96 +152,130 @@ struct HomeView: View {
     }
 }
 
-// Isolated Observation subviews below ensure 1.5s traffic polling only invalidates the activity
-// and topology cards while keeping top bar, control bar, and scroll chrome idle.
-private struct HomeTopBarSection: View {
+struct HomePriorityBannerSlot: View {
     @Environment(AppState.self) private var appState
-    let onOpenOutboundPicker: @MainActor () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var circuitCountdownActive = false
+    let onOpenDiagnostics: @MainActor () -> Void
+    let onRequestResetCircuit: @MainActor () -> Void
 
     var body: some View {
-        let hasNodes = appState.config.hasActiveNodes || appState.isTunnelActive
-        let isMeshOnly = appState.config.isMeshOnlyMode
-        let title: String = if isMeshOnly {
-            "仅组网（直连上网）"
-        } else if !hasNodes {
-            "未配置"
-        } else if appState.isDirectPath {
-            "直连"
-        } else {
-            OutboundDisplayName.displayName(for: appState.currentSelectedDefaultOutbound)
-        }
-        let rtt: Int? = (appState.isTunnelActive && !appState.isDirectPath && !isMeshOnly)
-            ? appState.telemetry.displayedRTTMS
-            : nil
-
-        TsubasaXHomeTopBar(
-            state: appState.lifecycleState,
-            isTCPFallback: appState.effectiveIsTCPFallbackActive,
-            outboundTitle: title,
-            rttMS: rtt,
-            outboundMode: appState.config.settings.outboundMode,
-            canPickOutbound: appState.config.hasActiveNodes || !appState.config.activeMeshExits.isEmpty,
-            showModeControl: appState.config.hasActiveNodes || !appState.config.activeMeshExits.isEmpty,
-            onOpenOutboundPicker: onOpenOutboundPicker,
-            onSelectMode: { mode in
-                Task { await appState.setOutboundMode(mode) }
+        let currentBanner = appState.activeHomeBanner()
+        Group {
+            if circuitCountdownActive {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    if let banner = appState.activeHomeBanner(at: context.date) {
+                        bannerStrip(for: banner)
+                    }
+                }
+            } else if let currentBanner {
+                bannerStrip(for: currentBanner)
             }
+        }
+        .animation(
+            reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.28, bounce: 0.06),
+            value: currentBanner != nil
         )
+        .task(id: appState.crashHistory.circuitTrippedUntil) {
+            guard let until = appState.crashHistory.circuitTrippedUntil else {
+                circuitCountdownActive = false
+                return
+            }
+            let remaining = until.timeIntervalSinceNow
+            guard remaining > 0 else {
+                circuitCountdownActive = false
+                return
+            }
+            circuitCountdownActive = true
+            try? await Task.sleep(for: .seconds(remaining + 0.25))
+            if !Task.isCancelled {
+                circuitCountdownActive = false
+            }
+        }
     }
-}
 
-private struct HomeControlBarSection: View {
-    @Environment(AppState.self) private var appState
-
-    var body: some View {
-        let isDirectPath = appState.isDirectPath
-        let indicator: TsubasaXChannelIndicator? = (appState.isTunnelActive && !isDirectPath)
-            ? appState.telemetry.channelIndicator
-            : nil
-        let elevatedLoss = appState.isTunnelActive
-            && !isDirectPath
-            && appState.telemetry.hasElevatedLoss
-
-        TsubasaXTunnelStatusBar(
-            state: appState.lifecycleState,
-            isTCPFallback: appState.effectiveIsTCPFallbackActive,
-            connectedSince: appState.connectedSince,
-            activeNodeCount: appState.config.activeNodes.count,
-            isTransitioning: appState.isTransitioning,
-            channelIndicator: indicator,
-            enableIPv6: appState.config.settings.dns.enableIPv6,
-            hasElevatedLoss: elevatedLoss,
-            isMeshOnlyMode: appState.config.isMeshOnlyMode
-        ) {
-            Task { await appState.toggleConnection() }
+    @ViewBuilder
+    private func bannerStrip(for banner: HomeBannerKind) -> some View {
+        switch banner {
+        case let .circuitBreakerTripped(remaining, _):
+            TsubasaXActionBannerCard(
+                style: .error,
+                symbol: "bolt.slash.fill",
+                title: "已暂停自动重连",
+                detail: "冷却剩余 \(remaining)s",
+                actionTitle: "重置",
+                action: onRequestResetCircuit
+            )
+        case .crashDetected:
+            TsubasaXActionBannerCard(
+                style: .warning,
+                symbol: "exclamationmark.triangle.fill",
+                title: "上次连接异常中断",
+                actionTitle: "诊断",
+                action: onOpenDiagnostics,
+                dismissAction: { appState.dismissAndResetCrashWarning() }
+            )
+        case .vpnPermissionDenied:
+            TsubasaXActionBannerCard(
+                style: .warning,
+                symbol: "lock.shield.fill",
+                title: "未授予系统 VPN 权限",
+                actionTitle: "授权",
+                action: { Task { await appState.connect() } }
+            )
+        case let .lastError(message):
+            TsubasaXActionBannerCard(
+                style: .error,
+                symbol: "xmark.octagon.fill",
+                title: "操作未完成",
+                detail: message,
+                actionTitle: "日志",
+                action: {
+                    appState.observabilitySegment = .logs
+                    appState.selectedTab = .observability
+                },
+                dismissAction: { appState.lastErrorMessage = nil }
+            )
+        case .pendingConfigChanges:
+            TsubasaXActionBannerCard(
+                style: .info,
+                symbol: "arrow.clockwise",
+                title: "配置已更新",
+                detail: "重连后生效",
+                actionTitle: "重连",
+                action: { Task { await appState.reconnectToApplyChanges() } }
+            )
+        case .ipcStale:
+            TsubasaXActionBannerCard(
+                style: .warning,
+                symbol: "wifi.exclamationmark",
+                title: "状态同步超时",
+                actionTitle: "重连",
+                action: { Task { await appState.reconnectToApplyChanges() } }
+            )
         }
     }
 }
 
+// Isolated Observation subviews below ensure 1.5s traffic polling only invalidates the activity
+// and topology cards while keeping hero controls and scroll chrome idle.
 private struct HomeDashboardBodySection: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let onOpenOutboundPicker: @MainActor () -> Void
-
-    private var contentTransition: AnyTransition {
-        if reduceMotion {
-            return .opacity
-        }
-        return .opacity.combined(with: .scale(scale: 0.98))
-    }
 
     var body: some View {
+        let transition: AnyTransition = reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98))
         Group {
             if appState.isTunnelActive {
-                VStack(spacing: 14) {
+                VStack(spacing: TsubasaXSpacing.lg) {
                     HomeActivitySection()
                     HomeTopologySection()
                 }
-                .transition(contentTransition)
-            } else {
-                HomeStoppedSection(onOpenOutboundPicker: onOpenOutboundPicker)
+                .transition(transition)
+            } else if let summary = appState.telemetry.lastSessionSummary {
+                TsubasaXLastSessionCard(summary: summary, relativeReference: appState.lastForegroundDate)
                     .opacity(appState.isTransitioning ? 0.62 : 1.0)
-                    .transition(contentTransition)
+                    .transition(transition)
             }
         }
         .animation(
@@ -288,30 +319,10 @@ private struct HomeTopologySection: View {
                 : OutboundDisplayName.displayName(for: appState.currentSelectedDefaultOutbound),
             telemetry: displayTelemetry,
             linkHealth: isDirectPath ? .healthy : appState.telemetry.linkHealth,
-            memoryStats: appState.telemetry.coreStatus.memory
+            memoryStats: appState.telemetry.coreStatus.memory,
+            initiallyExpanded: true
         ) {
             Task { await appState.testGroupDelay(groupTag: TsubasaXConstants.groupDefault) }
-        }
-    }
-}
-
-private struct HomeStoppedSection: View {
-    @Environment(AppState.self) private var appState
-    let onOpenOutboundPicker: @MainActor () -> Void
-
-    var body: some View {
-        VStack(spacing: 14) {
-            if let summary = appState.telemetry.lastSessionSummary {
-                TsubasaXLastSessionCard(summary: summary, relativeReference: appState.lastForegroundDate)
-            }
-
-            TsubasaXDefaultOutboundRowCard(
-                outboundLabel: appState.config.settings.outboundMode == .direct
-                    ? "直连"
-                    : OutboundDisplayName.displayName(for: appState.selectedDefaultMember),
-                activeNodeCount: appState.config.activeNodes.count,
-                onTap: onOpenOutboundPicker
-            )
         }
     }
 }
@@ -327,39 +338,56 @@ private struct HomeEmptyImportDeck: View {
     let onAddManual: @MainActor () -> Void
 
     var body: some View {
-        VStack(spacing: 14) {
-            TsubasaXTunnelStatusBar(
-                state: .disconnected,
-                isTCPFallback: false,
-                connectedSince: nil,
-                activeNodeCount: 0,
-                isTransitioning: false,
-                onToggle: {}
+        let brand = TsubasaXPalette.brand(for: colorScheme)
+
+        VStack(spacing: TsubasaXSpacing.lg) {
+            TsubasaXHeroHeaderCard(
+                symbol: "shield.lefthalf.filled",
+                symbolTint: brand,
+                symbolStyle: .gradient,
+                title: "开始配置网络",
+                subtitle: "导入订阅或节点后即可一键开启加密隧道",
+                statusTitle: "未配置",
+                statusSymbol: "sparkles",
+                statusTint: brand
+            ) {
+                HStack(spacing: TsubasaXSpacing.sm) {
+                    TsubasaXHeroActionButton(
+                        "扫描二维码",
+                        symbol: "qrcode.viewfinder",
+                        prominence: .prominent,
+                        tint: TsubasaXPalette.prominentBrandFill(for: colorScheme),
+                        action: onScanQR
+                    )
+                    TsubasaXHeroActionButton(
+                        "添加订阅",
+                        symbol: "icloud.and.arrow.down.fill",
+                        prominence: .regular,
+                        tint: brand,
+                        action: onAddSubscription
+                    )
+                }
+            }
+
+            TsubasaXStepGuideCard(
+                title: "三步完成接入",
+                accent: brand,
+                steps: [
+                    TsubasaXGuideStep(number: 1, title: "导入配置", detail: "扫码、订阅链接或剪贴板快速导入"),
+                    TsubasaXGuideStep(number: 2, title: "选择出站策略", detail: "支持规则分流、全局代理与直连切换"),
+                    TsubasaXGuideStep(number: 3, title: "一键启动隧道", detail: "系统级加密转发并实时查看链路质量"),
+                ]
             )
 
             TsubasaXSurfaceCard(padding: 0) {
                 VStack(spacing: 0) {
-                    importRow(
-                        title: "扫描二维码",
-                        symbol: "qrcode.viewfinder",
-                        tint: TsubasaXPalette.badgeBlue(for: colorScheme),
-                        action: onScanQR
-                    )
-                    Divider().padding(.leading, 54)
-                    importRow(
-                        title: "添加订阅链接",
-                        symbol: "icloud.and.arrow.down.fill",
-                        tint: TsubasaXPalette.prominentBrandFill(for: colorScheme),
-                        action: onAddSubscription
-                    )
-                    Divider().padding(.leading, 54)
                     importRow(
                         title: "粘贴节点链接",
                         symbol: "link",
                         tint: TsubasaXPalette.badgeGreen(for: colorScheme),
                         action: onImportURI
                     )
-                    Divider().padding(.leading, 54)
+                    Divider().padding(.leading, 56)
                     importRow(
                         title: "手动填写节点",
                         symbol: "slider.horizontal.3",
@@ -369,10 +397,10 @@ private struct HomeEmptyImportDeck: View {
                 }
             }
 
-            TsubasaXSurfaceCard(padding: 12) {
-                HStack {
+            TsubasaXSurfaceCard(padding: 14) {
+                HStack(spacing: 12) {
                     TsubasaXIconBadge("doc.on.clipboard.fill", tint: TsubasaXPalette.badgeBlue(for: colorScheme))
-                    Text("剪贴板导入")
+                    Text("剪贴板智能导入")
                         .font(.subheadline.weight(.medium))
                     Spacer()
                     if isImporting {
@@ -408,6 +436,7 @@ private struct HomeEmptyImportDeck: View {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -426,5 +455,42 @@ private struct HomeEmptyImportDeck: View {
         } catch {
             appState.lastErrorMessage = error.localizedDescription
         }
+    }
+}
+
+struct HomeHeroTransitionArcRing: View {
+    let color: Color
+    let colorScheme: ColorScheme
+    let reduceMotion: Bool
+    @State private var spinning = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .strokeBorder(color.opacity(colorScheme == .dark ? 0.20 : 0.16), lineWidth: 2.5)
+                .frame(width: 64, height: 64)
+            if !reduceMotion {
+                Circle()
+                    .trim(from: 0.0, to: 0.34)
+                    .stroke(
+                        AngularGradient(
+                            gradient: Gradient(colors: [color.opacity(0.08), color]),
+                            center: .center,
+                            startAngle: .degrees(0),
+                            endAngle: .degrees(120)
+                        ),
+                        style: StrokeStyle(lineWidth: 2.8, lineCap: .round)
+                    )
+                    .frame(width: 61, height: 61)
+                    .rotationEffect(.degrees(spinning ? 360 : 0))
+                    .onAppear {
+                        withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
+                            spinning = true
+                        }
+                    }
+                    .onDisappear { spinning = false }
+            }
+        }
+        .accessibilityHidden(true)
     }
 }

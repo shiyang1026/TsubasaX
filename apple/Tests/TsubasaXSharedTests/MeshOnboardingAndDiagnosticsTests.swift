@@ -198,3 +198,87 @@ final class MeshOnboardingAndDiagnosticsTests: XCTestCase {
         }
     }
 }
+
+final class MeshServicePresentationTests: XCTestCase {
+    func testMeshServicePresentationFormatsPortsWithoutCommasAndClassifiesServices() {
+        XCTAssertEqual(MeshServicePresentation.formatPort(48912), ":48912")
+        XCTAssertEqual(MeshServicePresentation.formatPort(3010), ":3010")
+        XCTAssertEqual(MeshServicePresentation.formatPort(22), ":22")
+        XCTAssertFalse(MeshServicePresentation.formatPort(48912).contains(","))
+        XCTAssertEqual(
+            MeshServicePresentation.formatEndpoint(host: "macbook.internal", port: 48912),
+            "macbook.internal:48912"
+        )
+
+        let webThing = MeshNodeThing(
+            port: 48912,
+            program: "python3",
+            speaks: "http",
+            title: "TsubasaX Mesh 互通测试"
+        )
+        let sshThing = MeshNodeThing(port: 22, program: "sshd", speaks: "ssh")
+        let customSSHThing = MeshNodeThing(port: 2222, program: "sshd", speaks: "ssh")
+        let smbThing = MeshNodeThing(port: 445, program: "smbd", speaks: "smb")
+        let controlCenter = MeshNodeThing(port: 5000, program: "ControlCenter", speaks: "http")
+        let rapportd = MeshNodeThing(port: 49152, program: "rapportd")
+        let airplayd = MeshNodeThing(port: 7000, program: "airplayd", speaks: "http")
+        let sharingd = MeshNodeThing(port: 8770, program: "sharingd")
+        let mdns = MeshNodeThing(port: 5353, program: "/usr/sbin/mDNSResponder")
+        let genericThing = MeshNodeThing(port: 5432, program: "postgres", speaks: "tcp")
+
+        let webPres = webThing.presentation(host: "macbook.internal")
+        XCTAssertEqual(webPres.category, .web)
+        XCTAssertFalse(webPres.isSystemDaemon)
+        XCTAssertEqual(webPres.portLabel, ":48912")
+        XCTAssertEqual(webPres.endpointAddress, "macbook.internal:48912")
+        XCTAssertEqual(webPres.openableURL?.absoluteString, "http://macbook.internal:48912")
+        XCTAssertNil(webPres.sshCommand)
+        XCTAssertEqual(webPres.displayTitle, "TsubasaX Mesh 互通测试")
+        XCTAssertEqual(webPres.subtitle, "HTTP · python3")
+        XCTAssertEqual(webPres.symbolName, "globe")
+
+        let sshPres = sshThing.presentation(host: "macbook.internal")
+        XCTAssertEqual(sshPres.category, .ssh)
+        XCTAssertEqual(sshPres.sshCommand, "ssh macbook.internal")
+        XCTAssertNil(sshPres.openableURL)
+        XCTAssertEqual(sshPres.symbolName, "terminal")
+
+        let customSSHPres = customSSHThing.presentation(host: "macbook.internal")
+        XCTAssertEqual(customSSHPres.category, .ssh)
+        XCTAssertEqual(customSSHPres.sshCommand, "ssh -p 2222 macbook.internal")
+
+        let smbPres = smbThing.presentation(host: "macbook.internal")
+        XCTAssertEqual(smbPres.category, .fileShare)
+        XCTAssertEqual(smbPres.symbolName, "folder")
+
+        let genericPres = genericThing.presentation(host: "macbook.internal")
+        XCTAssertEqual(genericPres.category, .generic)
+        XCTAssertEqual(genericPres.portLabel, ":5432")
+        XCTAssertNil(genericPres.openableURL)
+        XCTAssertEqual(genericPres.symbolName, "network")
+
+        for daemon in [controlCenter, rapportd, airplayd, sharingd, mdns] {
+            XCTAssertTrue(MeshServicePresentation.isSystemBackgroundDaemon(daemon))
+            XCTAssertEqual(MeshServicePresentation.classify(daemon), .systemDaemon)
+        }
+
+        let partitioned = MeshServicePresentation.partition(
+            [controlCenter, genericThing, rapportd, sshThing, webThing, airplayd, smbThing, sharingd, mdns],
+            host: "macbook.internal"
+        )
+        XCTAssertEqual(partitioned.primary.map(\.thing.port), [48912, 22, 445, 5432])
+        XCTAssertEqual(partitioned.systemDaemons.map(\.thing.port), [5000, 5353, 7000, 8770, 49152])
+    }
+
+    func testMeshNodeDeviceSymbolInference() {
+        XCTAssertEqual(MeshNodeView(id: "1", name: "sia-macbook-pro").deviceSymbolName, "laptopcomputer")
+        XCTAssertEqual(MeshNodeView(id: "2", name: "sia-iphone").deviceSymbolName, "iphone")
+        XCTAssertEqual(MeshNodeView(id: "3", name: "ipad-pro").deviceSymbolName, "ipad")
+        XCTAssertEqual(MeshNodeView(id: "4", name: "mac-mini").deviceSymbolName, "desktopcomputer")
+        XCTAssertEqual(
+            MeshNodeView(id: "5", name: "tokyo-vps", can: "exit,relay", at: ["203.0.113.1:4433"]).deviceSymbolName,
+            "server.rack"
+        )
+        XCTAssertEqual(MeshNodeView(id: "6", name: "unknown-box").deviceSymbolName, "network")
+    }
+}

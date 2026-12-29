@@ -56,6 +56,7 @@ struct ObservabilityView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .contentMargins(.bottom, 28, for: .scrollContent)
             .navigationTitle("活动")
             .searchable(text: $searchText, prompt: searchPrompt)
             .task(id: appState.observabilitySegment) {
@@ -85,24 +86,12 @@ struct ObservabilityView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
-            .confirmationDialog(
-                "断开全部连接？",
-                isPresented: $showCloseAllConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("全部断开", role: .destructive) {
-                    Task { await appState.closeAllConnections() }
-                }
+            .confirmationDialog("断开全部连接？", isPresented: $showCloseAllConfirmation, titleVisibility: .visible) {
+                Button("全部断开", role: .destructive) { Task { await appState.closeAllConnections() } }
                 Button("取消", role: .cancel) {}
             }
-            .confirmationDialog(
-                "清除历史日志？",
-                isPresented: $showClearHistoryConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("清除历史日志", role: .destructive) {
-                    Task { await appState.clearPersistedLogs() }
-                }
+            .confirmationDialog("清除历史日志？", isPresented: $showClearHistoryConfirmation, titleVisibility: .visible) {
+                Button("清除历史日志", role: .destructive) { Task { await appState.clearPersistedLogs() } }
                 Button("取消", role: .cancel) {}
             }
         }
@@ -110,12 +99,9 @@ struct ObservabilityView: View {
 
     private var searchPrompt: String {
         switch appState.observabilitySegment {
-        case .connections:
-            return "域名、IP、规则或出口"
-        case .dns:
-            return "过滤域名、解析结果、DNS 或规则"
-        case .logs:
-            return "日志关键词"
+        case .connections: return "搜索域名、IP、规则或出口"
+        case .dns: return "搜索域名、解析结果或规则"
+        case .logs: return "搜索日志关键词"
         }
     }
 }
@@ -177,6 +163,7 @@ private enum IOSConnectionsDisplayMode: String, CaseIterable, Identifiable {
 
 private struct ConnectionsListSection: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     let searchText: String
     let onSelect: @MainActor (ConnectionItem) -> Void
     @State private var displayMode: IOSConnectionsDisplayMode = .detail
@@ -208,7 +195,7 @@ private struct ConnectionsListSection: View {
             }
         } header: {
             if appState.isTunnelActive {
-                HStack {
+                HStack(spacing: 8) {
                     if displayMode == .byApp, !groups.isEmpty {
                         Text("按应用 · \(groups.count) 组 / \(items.count) 条")
                     } else {
@@ -216,7 +203,8 @@ private struct ConnectionsListSection: View {
                     }
                     Spacer()
                     Text(totalTrafficSummary)
-                        .font(.caption2.monospacedDigit())
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -224,68 +212,58 @@ private struct ConnectionsListSection: View {
 
     private func detailRows(items: [ConnectionItem]) -> some View {
         ForEach(items) { conn in
-            Button {
-                onSelect(conn)
-            } label: {
-                SurgeConnectionRow(conn: conn)
-            }
-            .buttonStyle(.plain)
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button("断开", role: .destructive) {
-                    Task { await appState.closeConnection(id: conn.id) }
+            Button { onSelect(conn) } label: { SurgeConnectionRow(conn: conn) }
+                .buttonStyle(.plain)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button("断开", role: .destructive) { Task { await appState.closeConnection(id: conn.id) } }
                 }
-            }
         }
     }
 
     @ViewBuilder
     private func groupedRows(groups: [ProcessConnectionGroup], items: [ConnectionItem]) -> some View {
-        let itemsByID = Dictionary(
-            items.map { ($0.id, $0) },
-            uniquingKeysWith: { _, latest in latest }
-        )
+        let itemsByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         ForEach(groups) { group in
             let children = group.connectionIDs.compactMap { itemsByID[$0] }
             DisclosureGroup {
-                ForEach(children) { conn in
-                    Button {
-                        onSelect(conn)
-                    } label: {
-                        SurgeConnectionRow(conn: conn)
-                    }
-                    .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button("断开", role: .destructive) {
-                            Task { await appState.closeConnection(id: conn.id) }
-                        }
-                    }
-                }
+                detailRows(items: children)
             } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text(group.processName)
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                        Spacer()
-                        Text("\(group.connectionCount) 条")
-                            .font(.caption.monospacedDigit())
+                HStack(spacing: 10) {
+                    TsubasaXIconBadge(
+                        "app.badge.fill",
+                        tint: TsubasaXPalette.brand(for: colorScheme),
+                        size: 30,
+                        style: .soft
+                    )
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(group.processName)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text("\(group.connectionCount) 条")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.055),
+                                    in: Capsule()
+                                )
+                        }
+                        let down = ByteRateFormatter.formatDecimalBytes(group.downloadTotal)
+                        let up = ByteRateFormatter.formatDecimalBytes(group.uploadTotal)
+                        Text("\(group.primaryOutboundSummary) · ↓ \(down)  ↑ \(up)")
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    let down = ByteRateFormatter.formatDecimalBytes(group.downloadTotal)
-                    let up = ByteRateFormatter.formatDecimalBytes(group.uploadTotal)
-                    Text("\(group.primaryOutboundSummary) · ↓\(down) ↑\(up)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
+                .padding(.vertical, 2)
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 Button("断开全部", role: .destructive) {
                     Task {
-                        await appState.closeConnections(
-                            ids: group.connectionIDs,
-                            processName: group.processName
-                        )
+                        await appState.closeConnections(ids: group.connectionIDs, processName: group.processName)
                     }
                 }
             }
@@ -317,7 +295,7 @@ private struct ConnectionsListSection: View {
         let up = ByteRateFormatter.formatDecimalBytes(
             UInt64(max(0, appState.telemetry.connections.uploadTotal))
         )
-        return "↓\(down)  ↑\(up)"
+        return "↓ \(down)  ↑ \(up)"
     }
 }
 
@@ -325,69 +303,93 @@ private struct SurgeConnectionRow: View {
     @Environment(\.colorScheme) private var colorScheme
     let conn: ConnectionItem
 
+    private var hostTitle: String {
+        let trimmedHost = conn.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedHost.isEmpty {
+            return trimmedHost
+        }
+        let trimmedIP = conn.destinationIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedIP.isEmpty ? "—" : trimmedIP
+    }
+
+    private var portSuffix: String? {
+        guard conn.destinationPort > 0 else { return nil }
+        return ":\(String(conn.destinationPort))"
+    }
+
     var body: some View {
         let outboundTint = colorForOutbound(conn.primaryOutbound)
+        let protocolTint = conn.network.lowercased() == "udp"
+            ? TsubasaXPalette.uploadChart(for: colorScheme)
+            : TsubasaXPalette.downloadChart(for: colorScheme)
+        let outboundName = OutboundDisplayName.displayName(for: conn.primaryOutbound)
         let down = ByteRateFormatter.formatDecimalBytes(UInt64(max(0, conn.download)))
         let up = ByteRateFormatter.formatDecimalBytes(UInt64(max(0, conn.upload)))
 
-        HStack(spacing: 10) {
-            TsubasaXIconBadge(symbolForOutbound(conn.primaryOutbound), tint: outboundTint, size: 28)
+        HStack(spacing: 11) {
+            TsubasaXIconBadge(symbolForOutbound(conn.primaryOutbound), tint: outboundTint, size: 32, style: .soft)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text("↓\(down)  ↑\(up)  ·  \(OutboundDisplayName.displayName(for: conn.primaryOutbound))")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                Text(conn.displayTarget)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    Text(hostTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let portSuffix {
+                        Text(portSuffix)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
 
                 HStack(spacing: 6) {
-                    TsubasaXCapabilityBadge(
-                        conn.network.uppercased(),
-                        tint: conn.network.lowercased() == "udp"
-                            ? TsubasaXPalette.uploadChart(for: colorScheme)
-                            : TsubasaXPalette.downloadChart(for: colorScheme)
-                    )
-                    Text(conn.rule)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+                    TsubasaXCapabilityBadge(conn.network.uppercased(), tint: protocolTint)
+                    TsubasaXCapabilityBadge(outboundName, tint: outboundTint)
+                    if !conn.rule.isEmpty {
+                        Text(conn.rule)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
                 }
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 6)
+
+            VStack(alignment: .trailing, spacing: 3) {
+                Text("↓ \(down)")
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.primary)
+                Text("↑ \(up)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: true, vertical: false)
 
             Image(systemName: "chevron.right")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.tertiary)
                 .accessibilityHidden(true)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
         .contentShape(Rectangle())
     }
 
     private func symbolForOutbound(_ tag: String) -> String {
         switch tag {
-        case TsubasaXConstants.outboundDirect:
-            return "arrow.forward"
-        case TsubasaXConstants.outboundBlock:
-            return "hand.raised.fill"
-        default:
-            return "arrow.up.right"
+        case TsubasaXConstants.outboundDirect: return "arrow.forward"
+        case TsubasaXConstants.outboundBlock: return "hand.raised.fill"
+        default: return "arrow.up.right"
         }
     }
 
     private func colorForOutbound(_ tag: String) -> Color {
         switch tag {
-        case TsubasaXConstants.outboundDirect:
-            return TsubasaXPalette.badgeGreen(for: colorScheme)
-        case TsubasaXConstants.outboundBlock:
-            return TsubasaXPalette.badgeRed(for: colorScheme)
-        default:
-            return TsubasaXPalette.badgeBlue(for: colorScheme)
+        case TsubasaXConstants.outboundDirect: return TsubasaXPalette.badgeGreen(for: colorScheme)
+        case TsubasaXConstants.outboundBlock: return TsubasaXPalette.badgeRed(for: colorScheme)
+        default: return TsubasaXPalette.badgeBlue(for: colorScheme)
         }
     }
 }
@@ -430,24 +432,35 @@ private struct LogEntryRow: View {
     let entry: TsubasaXLogEntry
 
     var body: some View {
-        VStack(alignment: .leading, spacing: TsubasaXSpacing.xs) {
-            HStack(spacing: 6) {
-                TsubasaXCapabilityBadge(entry.level.uppercased(), tint: levelColor)
-                Text(entry.event)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
-                Text(entry.timestamp.formatted(date: .omitted, time: .standard))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+        HStack(alignment: .top, spacing: 10) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(levelColor)
+                .frame(width: 3)
+                .padding(.vertical, 2)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    TsubasaXCapabilityBadge(entry.level.uppercased(), tint: levelColor)
+                    if !entry.event.isEmpty {
+                        Text(entry.event)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Text(entry.timestamp.formatted(date: .omitted, time: .standard))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                Text(entry.message)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
             }
-            Text(entry.message)
-                .font(.caption.monospaced())
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
         .contextMenu {
             Button("复制日志", systemImage: "doc.on.doc") {
                 UIPasteboard.general.string = "[\(entry.level.uppercased())] \(entry.event): \(entry.message)"
@@ -457,11 +470,13 @@ private struct LogEntryRow: View {
     }
 
     private var levelColor: Color {
-        switch entry.level {
+        switch entry.level.lowercased() {
         case "error", "fatal":
             return TsubasaXPalette.danger(for: colorScheme)
-        case "warn":
+        case "warn", "warning":
             return TsubasaXPalette.warning(for: colorScheme)
+        case "info":
+            return TsubasaXPalette.brand(for: colorScheme)
         default:
             return .secondary
         }

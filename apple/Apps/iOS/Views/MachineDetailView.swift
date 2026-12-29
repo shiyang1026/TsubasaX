@@ -1,9 +1,11 @@
 import SwiftUI
+import TsubasaXDesignSystem
 import TsubasaXShared
 import UIKit
 
 struct MachineDetailView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.colorScheme) private var colorScheme
     let instance: MeshInstanceView
     let node: MeshNodeView
 
@@ -11,6 +13,8 @@ struct MachineDetailView: View {
     @State private var showEditSheet = false
     @State private var showRevokeSheet = false
     @State private var showExitSheet = false
+    @State private var showInviteSheet = false
+    @State private var copyFeedbackTick = 0
 
     private var liveNode: MeshNodeView {
         appState.meshStatus?.primary?.nodes.first(where: { $0.id == node.id }) ?? node
@@ -25,161 +29,88 @@ struct MachineDetailView: View {
         let currentInstance = liveInstance
         let lang = appState.config.settings.language
         let presence = currentInstance.presenceState(for: current)
-        let things = appState.meshNodeThings[current.name] ?? []
-        let isLoadingThings = appState.loadingMeshThingsNode == current.name
+        let isSelf = current.id == currentInstance.selfID
         let existingExit = appState.meshExitConfig(for: current)
         let relayCandidates = currentInstance.relayCandidates(for: current)
 
-        List {
-            Section("设备信息") {
-                LabeledContent("内网域名") {
-                    Text(current.displayTitle(language: lang))
-                        .font(.subheadline.monospaced())
-                }
-                LabeledContent("内网 IP") {
-                    Text(current.displayAddressSubtitle(presence: presence, language: lang))
-                        .font(.subheadline.monospaced())
-                }
-                LabeledContent("连接状态", value: currentInstance.pathSummary(for: current, language: lang))
-                LabeledContent("设备角色", value: currentInstance.roleSummary(for: current))
+        ScrollView {
+            VStack(spacing: 14) {
+                heroCard(for: current, instance: currentInstance, presence: presence, isSelf: isSelf, language: lang)
 
-                if current.hasSyncedName {
-                    Button {
-                        UIPasteboard.general.string = current.internalHostname
-                        appState.showToast("已复制 \(current.internalHostname)", style: .success)
-                    } label: {
-                        Label("复制内网域名", systemImage: "doc.on.doc")
-                    }
-                }
+                MachineAddressCard(
+                    hostname: current.hasSyncedName ? current.internalHostname : nil,
+                    hostnameFallback: current.displayTitle(language: lang),
+                    insideIP: current.inside.isEmpty ? nil : current.inside,
+                    insideFallback: current.displayAddressSubtitle(presence: presence, language: lang),
+                    onCopy: { value, label in copyToPasteboard(value, label: label) }
+                )
 
-                if !current.inside.isEmpty {
-                    Button {
-                        UIPasteboard.general.string = current.inside
-                        appState.showToast("已复制 \(current.inside)", style: .success)
-                    } label: {
-                        Label("复制内网 IP", systemImage: "number")
-                    }
-                }
-            }
+                MachineServicesCard(
+                    node: current,
+                    things: appState.meshNodeThings[current.name] ?? [],
+                    isLoading: appState.loadingMeshThingsNode == current.name,
+                    onRefresh: { Task { await appState.loadMeshNodeThings(nodeName: current.name) } },
+                    onCopy: { value, label in copyToPasteboard(value, label: label) }
+                )
 
-            if current.id != currentInstance.selfID, current.isExitCapable {
-                Section("代理出口（出站）") {
-                    if let existingExit {
-                        LabeledContent("出口路径") {
-                            Text(existingExit.routeSummary)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(AppStrings.text(.meshExitSwitchHint, language: lang))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        if !relayCandidates.isEmpty {
-                            Button {
-                                showExitSheet = true
-                            } label: {
-                                Label("修改出口路径", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
-                            }
-                        }
-                        Button(role: .destructive) {
-                            appState.removeMeshExit(id: existingExit.id)
-                        } label: {
-                            Label("移出代理出口列表", systemImage: "minus.circle")
-                        }
-                    } else if relayCandidates.isEmpty {
-                        Button {
+                if !isSelf {
+                    MachineRemoteAndExitCard(
+                        node: current,
+                        language: lang,
+                        existingExit: existingExit,
+                        relayCandidates: relayCandidates,
+                        snapshot: appState.meshRemoteSnapshots[current.name],
+                        isLoadingRemote: appState.loadingMeshRemoteNode == current.name,
+                        isSwitchingRemote: appState.switchingMeshRemoteNode == current.name,
+                        onRefreshRemote: { Task { await appState.loadMeshRemoteOverview(nodeName: current.name) } },
+                        onQuickAddExit: {
+                            copyFeedbackTick += 1
                             appState.saveMeshExit(exitName: current.name, viaNode: "")
-                        } label: {
-                            Label("一键添加为代理出口", systemImage: "plus.circle")
-                        }
-                        Text(AppStrings.text(.meshExitSwitchHint, language: lang))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button {
-                            showExitSheet = true
-                        } label: {
-                            Label("添加为代理出口…", systemImage: "plus.circle")
-                        }
-                        Text(AppStrings.text(.meshExitSwitchHint, language: lang))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-
-            if current.id != currentInstance.selfID {
-                remoteViewSection(for: current)
-            }
-
-            Section("远端服务端口") {
-                Button {
-                    Task { await appState.loadMeshNodeThings(nodeName: current.name) }
-                } label: {
-                    HStack {
-                        Label(isLoadingThings ? "正在扫描服务…" : "刷新可用服务", systemImage: "arrow.clockwise")
-                        Spacer()
-                        if isLoadingThings {
-                            ProgressView()
-                        }
-                    }
-                }
-                .disabled(isLoadingThings)
-
-                ForEach(things) { thing in
-                    let endpoint = "\(current.internalHostname):\(thing.port)"
-                    Button {
-                        UIPasteboard.general.string = endpoint
-                        appState.showToast("已复制 \(endpoint)", style: .success)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(thing.displayName)
-                                    .foregroundStyle(.primary)
-                                Text(":\(thing.port)")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
+                        },
+                        onEditExit: { showExitSheet = true },
+                        onRemoveExit: { exitID in appState.removeMeshExit(id: exitID) },
+                        onSwitchRemoteOutbound: { group, target in
+                            Task {
+                                await appState.switchMeshRemoteOutbound(
+                                    nodeName: current.name,
+                                    group: group,
+                                    target: target
+                                )
                             }
-                            Spacer()
-                            Image(systemName: "doc.on.doc")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
-                    }
+                    )
                 }
+
+                if !current.behind.isEmpty {
+                    behindSubnetsCard(cidrs: current.behind)
+                }
+
+                MachineManagementCard(
+                    isSelf: isSelf,
+                    onShare: { showShareSheet = true },
+                    onEdit: { showEditSheet = true },
+                    onRevoke: { showRevokeSheet = true }
+                )
             }
-
-            if !current.behind.isEmpty {
-                Section("后方局域网网段") {
-                    ForEach(current.behind, id: \.self) { cidr in
-                        Text(cidr)
-                            .font(.subheadline.monospaced())
-                    }
-                }
-            }
-
-            Section("分享与管理") {
-                Button {
-                    showShareSheet = true
-                } label: {
-                    Label("临时分享此设备（24 小时）", systemImage: "qrcode")
-                }
-
-                Button {
-                    showEditSheet = true
-                } label: {
-                    Label("编辑名称、权限与子网", systemImage: "slider.horizontal.3")
-                }
-
-                if current.id != currentInstance.selfID {
-                    Button(role: .destructive) {
-                        showRevokeSheet = true
-                    } label: {
-                        Label("吊销此设备权限", systemImage: "person.fill.xmark")
-                    }
-                }
+            .padding(.horizontal, TsubasaXSpacing.lg)
+            .padding(.top, TsubasaXSpacing.md)
+            .padding(.bottom, 36)
+            .tsubasaxReadableWidth()
+        }
+        .background(TsubasaXPalette.canvasBackground(for: colorScheme).ignoresSafeArea())
+        .task(id: current.name) {
+            if appState.isTunnelActive, appState.meshNodeThings[current.name] == nil {
+                await appState.loadMeshNodeThings(nodeName: current.name)
             }
         }
-        .listStyle(.insetGrouped)
+        .refreshable {
+            await appState.refreshMeshStatus(silent: true)
+            await appState.loadMeshNodeThings(nodeName: current.name)
+            if !isSelf {
+                await appState.loadMeshRemoteOverview(nodeName: current.name)
+            }
+        }
+        .sensoryFeedback(.success, trigger: copyFeedbackTick)
         .navigationTitle(current.hasSyncedName ? current.name : current.displayTitle(language: lang))
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showShareSheet) {
@@ -192,87 +123,356 @@ struct MachineDetailView: View {
             IOSMeshRevokeSheet(node: current).environment(appState)
         }
         .sheet(isPresented: $showExitSheet) {
-            IOSMeshExitSheet(
-                exitName: current.name,
-                existing: existingExit,
-                relayCandidates: relayCandidates
-            )
-            .environment(appState)
+            IOSMeshExitSheet(exitName: current.name, existing: existingExit, relayCandidates: relayCandidates)
+                .environment(appState)
+        }
+        .sheet(isPresented: $showInviteSheet) {
+            IOSMeshInviteSheet(initialServerRole: false, canManage: currentInstance.canManage)
+                .environment(appState)
+        }
+    }
+
+    private func heroCard(
+        for current: MeshNodeView,
+        instance: MeshInstanceView,
+        presence: MeshNodePresenceState,
+        isSelf: Bool,
+        language: AppLanguage
+    ) -> some View {
+        let statusStyle = MachinePresenceVisual.resolve(for: presence, colorScheme: colorScheme)
+        let roleBadges = instance.roleSummary(for: current)
+            .split(separator: "·")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let title = current.hasSyncedName ? current.name : current.displayTitle(language: language)
+        let subtitle = current.hasSyncedName ? current.internalHostname : nil
+
+        return TsubasaXHeroHeaderCard(
+            symbol: current.deviceSymbolName,
+            symbolTint: statusStyle.badgeTint,
+            symbolStyle: .soft,
+            title: title,
+            subtitle: subtitle,
+            statusTitle: instance.pathSummary(for: current, language: language),
+            statusSymbol: statusStyle.symbol,
+            statusTint: statusStyle.tint,
+            badges: roleBadges
+        ) {
+            HStack(spacing: 10) {
+                if isSelf {
+                    TsubasaXHeroActionButton("邀请设备", symbol: "person.badge.plus", prominence: .prominent) {
+                        showInviteSheet = true
+                    }
+                    if current.hasSyncedName {
+                        TsubasaXHeroActionButton("复制域名", symbol: "doc.on.doc", prominence: .regular) {
+                            copyToPasteboard(current.internalHostname, label: current.internalHostname)
+                        }
+                    } else {
+                        TsubasaXHeroActionButton(
+                            "复制 IP",
+                            symbol: "number",
+                            prominence: .regular,
+                            isDisabled: current.inside.isEmpty
+                        ) {
+                            copyToPasteboard(current.inside, label: current.inside)
+                        }
+                    }
+                } else {
+                    TsubasaXHeroActionButton(
+                        "复制域名",
+                        symbol: "doc.on.doc",
+                        prominence: .prominent,
+                        isDisabled: !current.hasSyncedName
+                    ) {
+                        copyToPasteboard(current.internalHostname, label: current.internalHostname)
+                    }
+                    TsubasaXHeroActionButton(
+                        "复制 IP",
+                        symbol: "number",
+                        prominence: .regular,
+                        isDisabled: current.inside.isEmpty
+                    ) {
+                        copyToPasteboard(current.inside, label: current.inside)
+                    }
+                }
+            }
+        }
+    }
+
+    private func behindSubnetsCard(cidrs: [String]) -> some View {
+        TsubasaXSurfaceCard(padding: TsubasaXSpacing.lg) {
+            VStack(alignment: .leading, spacing: TsubasaXSpacing.md) {
+                TsubasaXSectionHeader("后方局域网网段", count: cidrs.count)
+                VStack(spacing: 0) {
+                    ForEach(Array(cidrs.enumerated()), id: \.element) { idx, cidr in
+                        if idx > 0 { Divider() }
+                        Button {
+                            copyToPasteboard(cidr, label: cidr)
+                        } label: {
+                            HStack(spacing: TsubasaXSpacing.md) {
+                                Text(cidr)
+                                    .font(.subheadline.monospaced())
+                                    .foregroundStyle(.primary)
+                                Spacer(minLength: 8)
+                                Image(systemName: "doc.on.doc")
+                                    .font(.footnote)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .frame(minHeight: 42)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private func copyToPasteboard(_ value: String, label: String) {
+        guard !value.isEmpty else { return }
+        UIPasteboard.general.string = value
+        copyFeedbackTick += 1
+        appState.showToast("已复制 \(label)", style: .success)
+    }
+}
+
+private struct MachineAddressCard: View {
+    let hostname: String?
+    let hostnameFallback: String
+    let insideIP: String?
+    let insideFallback: String
+    let onCopy: @MainActor (String, String) -> Void
+
+    var body: some View {
+        TsubasaXSurfaceCard(padding: TsubasaXSpacing.lg) {
+            VStack(alignment: .leading, spacing: TsubasaXSpacing.sm) {
+                TsubasaXSectionHeader("网络地址")
+                VStack(spacing: 0) {
+                    addressRow(title: "内网域名", value: hostname, fallback: hostnameFallback)
+                    Divider()
+                    addressRow(title: "内网 IP", value: insideIP, fallback: insideFallback)
+                }
+            }
+        }
+    }
+
+    private func addressRow(title: String, value: String?, fallback: String) -> some View {
+        Button {
+            if let value { onCopy(value, value) }
+        } label: {
+            HStack(spacing: TsubasaXSpacing.md) {
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Text(value ?? fallback)
+                    .font(.subheadline.monospaced())
+                    .foregroundStyle(value == nil ? .secondary : .primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if value != nil {
+                    Image(systemName: "doc.on.doc")
+                        .font(.footnote)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(value == nil)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(value == nil ? "" : "轻点复制\(title)")
+    }
+}
+
+private struct MachineServicesCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let node: MeshNodeView
+    let things: [MeshNodeThing]
+    let isLoading: Bool
+    let onRefresh: @MainActor () -> Void
+    let onCopy: @MainActor (String, String) -> Void
+
+    @State private var showSystemDaemons = false
+
+    var body: some View {
+        let host = node.hasSyncedName ? node.internalHostname : node.inside
+        let partitioned = MeshServicePresentation.partition(things, host: host)
+
+        TsubasaXSurfaceCard(padding: TsubasaXSpacing.lg) {
+            VStack(alignment: .leading, spacing: TsubasaXSpacing.md) {
+                TsubasaXSectionHeader(
+                    "可用服务端口",
+                    count: things.isEmpty ? nil : things.count,
+                    actionSymbol: "arrow.clockwise",
+                    actionAccessibilityLabel: "刷新可用服务",
+                    isLoading: isLoading,
+                    action: onRefresh
+                )
+
+                if things.isEmpty {
+                    Text(isLoading ? "正在扫描此设备开放的端口…" : "暂无已扫描服务，轻点右上角刷新探测开放端口。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 4)
+                } else {
+                    if !partitioned.primary.isEmpty {
+                        serviceList(partitioned.primary)
+                    } else {
+                        Text("未发现用户应用端口，仅检测到系统后台端口。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if !partitioned.systemDaemons.isEmpty {
+                        systemDaemonDisclosure(partitioned.systemDaemons)
+                    }
+                }
+            }
+        }
+    }
+
+    private func serviceList(_ items: [MeshServicePresentation]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                if idx > 0 { Divider() }
+                serviceRow(for: item)
+            }
+        }
+    }
+
+    private func serviceRow(for item: MeshServicePresentation) -> some View {
+        let copyPayload = item.sshCommand ?? item.endpointAddress
+        let copyLabel = item.sshCommand == nil ? "复制地址" : "复制 SSH 命令"
+        let copySymbol = item.sshCommand == nil ? "doc.on.doc" : "terminal"
+
+        return TsubasaXServiceRow(
+            symbol: item.symbolName,
+            symbolTint: categoryTint(item.category),
+            title: item.displayTitle,
+            portLabel: item.portLabel,
+            subtitle: item.subtitle,
+            openSymbol: "safari",
+            openAccessibilityLabel: "在浏览器中打开",
+            onOpen: item.openableURL.map { url in { openURL(url) } },
+            copySymbol: copySymbol,
+            copyAccessibilityLabel: copyLabel,
+            onCopy: { onCopy(copyPayload, copyPayload) }
+        )
+    }
+
+    private func systemDaemonDisclosure(_ daemons: [MeshServicePresentation]) -> some View {
+        let countText = String(daemons.count)
+        return VStack(alignment: .leading, spacing: TsubasaXSpacing.sm) {
+            Divider()
+            Button {
+                let anim: Animation = reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.28, bounce: 0)
+                withAnimation(anim) { showSystemDaemons.toggle() }
+            } label: {
+                HStack(spacing: TsubasaXSpacing.sm) {
+                    Image(systemName: "gearshape")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text("系统后台端口 (\(countText))")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(showSystemDaemons ? 90 : 0))
+                }
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showSystemDaemons {
+                serviceList(daemons)
+            }
+        }
+    }
+
+    private func categoryTint(_ category: MeshServiceCategory) -> Color {
+        switch category {
+        case .web: return TsubasaXPalette.badgeBlue(for: colorScheme)
+        case .ssh: return TsubasaXPalette.badgeGreen(for: colorScheme)
+        case .fileShare: return TsubasaXPalette.badgeGold(for: colorScheme)
+        case .generic: return TsubasaXPalette.badgeOrange(for: colorScheme)
+        case .systemDaemon: return .secondary
         }
     }
 }
 
-private extension MachineDetailView {
-    @ViewBuilder
-    func remoteViewSection(for node: MeshNodeView) -> some View {
-        let snapshot = appState.meshRemoteSnapshots[node.name]
-        let isLoading = appState.loadingMeshRemoteNode == node.name
-        let isSwitching = appState.switchingMeshRemoteNode == node.name
-        let lang = appState.config.settings.language
-        Section(AppStrings.text(.meshRemoteSection, language: lang)) {
-            Button {
-                Task { await appState.loadMeshRemoteOverview(nodeName: node.name) }
-            } label: {
-                HStack {
-                    Label(
-                        isLoading ? "正在查询远端状态…" : AppStrings.text(.meshRemoteRefresh, language: lang),
-                        systemImage: "antenna.radiowaves.left.and.right"
-                    )
-                    Spacer()
-                    if isLoading {
-                        ProgressView()
-                    }
-                }
-            }
-            .disabled(isLoading || isSwitching)
+private struct MachineManagementCard: View {
+    @Environment(\.colorScheme) private var colorScheme
 
-            if let snapshot {
-                if snapshot.remoteManageDisabled {
-                    Text(AppStrings.text(.meshRemoteDisabled, language: lang))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                } else if let serverObs = snapshot.serverObservation {
-                    LabeledContent("节点类型", value: "服务端（只读观测）")
-                    LabeledContent("在线用户", value: "\(serverObs.usersCount)")
-                    LabeledContent("活跃流", value: "\(serverObs.flowsCount)")
-                } else if let err = snapshot.errorMessage, snapshot.status == nil {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    if let status = snapshot.status, !status.version.isEmpty {
-                        LabeledContent("核心版本", value: status.version)
-                    }
-                    LabeledContent("活跃连接", value: "\(snapshot.activeConnectionsCount) 条")
-                    if let status = snapshot.status, !status.primarySelectedOutbound.isEmpty {
-                        LabeledContent("当前出口", value: status.primarySelectedOutbound)
-                    }
-                    if let selector = snapshot.groups.first(where: { $0.type == "selector" && !$0.all.isEmpty }) {
-                        Menu {
-                            ForEach(selector.all, id: \.self) { member in
-                                Button {
-                                    Task {
-                                        await appState.switchMeshRemoteOutbound(
-                                            nodeName: node.name,
-                                            group: selector.tag,
-                                            target: member
-                                        )
-                                    }
-                                } label: {
-                                    if member == selector.now {
-                                        Label(member, systemImage: "checkmark")
-                                    } else {
-                                        Text(member)
-                                    }
-                                }
-                            }
-                        } label: {
-                            LabeledContent("切换出口（\(selector.tag)）", value: isSwitching ? "切换中…" : selector.now)
-                        }
-                        .disabled(isSwitching)
+    let isSelf: Bool
+    let onShare: @MainActor () -> Void
+    let onEdit: @MainActor () -> Void
+    let onRevoke: @MainActor () -> Void
+
+    var body: some View {
+        TsubasaXSurfaceCard(padding: TsubasaXSpacing.lg) {
+            VStack(alignment: .leading, spacing: TsubasaXSpacing.sm) {
+                TsubasaXSectionHeader("管理与分享")
+                VStack(spacing: 0) {
+                    actionRow(
+                        title: "临时分享 24 小时",
+                        symbol: "qrcode",
+                        tint: TsubasaXPalette.badgeBlue(for: colorScheme),
+                        isDestructive: false,
+                        action: onShare
+                    )
+                    Divider()
+                    actionRow(
+                        title: "编辑名称、权限与子网",
+                        symbol: "slider.horizontal.3",
+                        tint: TsubasaXPalette.badgeGold(for: colorScheme),
+                        isDestructive: false,
+                        action: onEdit
+                    )
+                    if !isSelf {
+                        Divider()
+                        actionRow(
+                            title: "吊销此设备权限",
+                            symbol: "person.fill.xmark",
+                            tint: TsubasaXPalette.badgeRed(for: colorScheme),
+                            isDestructive: true,
+                            action: onRevoke
+                        )
                     }
                 }
             }
         }
+    }
+
+    private func actionRow(
+        title: String,
+        symbol: String,
+        tint: Color,
+        isDestructive: Bool,
+        action: @escaping @MainActor () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: TsubasaXSpacing.md) {
+                TsubasaXIconBadge(symbol, tint: tint, size: 30, style: .soft)
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(isDestructive ? TsubasaXPalette.danger(for: colorScheme) : .primary)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(minHeight: 46)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

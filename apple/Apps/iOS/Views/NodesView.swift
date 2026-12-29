@@ -113,47 +113,69 @@ extension NodesView {
         let displayGroups = effectiveGroups
 
         return ScrollView {
-            VStack(spacing: 10) {
+            VStack(spacing: 14) {
                 modeSwitchBar
 
                 if displayGroups.isEmpty {
                     ContentUnavailableView {
                         Label("暂无策略组", systemImage: "square.stack.3d.up")
+                    } description: {
+                        Text("导入订阅或节点后将自动生成分流策略组")
                     } actions: {
-                        Button("添加订阅链接") {
+                        Button {
                             activeSheet = .addSubscription
+                        } label: {
+                            Label("添加订阅链接", systemImage: "icloud.and.arrow.down.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(TsubasaXPalette.prominentBrandFill(for: colorScheme))
+                        .tsubasaxGlassButtonStyle(
+                            .prominent,
+                            tint: TsubasaXPalette.prominentBrandFill(for: colorScheme)
+                        )
                     }
                     .padding(.top, 48)
                 } else {
-                    ForEach(displayGroups) { group in
-                        let custom = appState.config.customGroups.first(where: { $0.tag == group.tag })
-                        NavigationLink {
-                            PolicyGroupDetailView(group: group)
-                        } label: {
-                            TsubasaXPolicyGroupCard(
-                                title: group.tag,
-                                chainText: chainLabel(for: group),
-                                typeLabel: OutboundDisplayName.groupTypeTitle(for: group.type),
-                                delayMS: resolvedDelay(for: group),
-                                isCustom: custom != nil
-                            )
-                        }
-                        .buttonStyle(TsubasaXCardPressButtonStyle())
-                        .contextMenu {
-                            if appState.config.hasActiveNodes, !appState.isTransitioning {
-                                Button("测速该组", systemImage: "speedometer") {
-                                    Task { await appState.testGroupDelay(groupTag: group.tag) }
-                                }
+                    TsubasaXSectionHeader(
+                        "出站策略组",
+                        count: displayGroups.count,
+                        actionSymbol: "speedometer",
+                        actionAccessibilityLabel: "测试默认组延迟",
+                        isDisabled: appState.isTransitioning || !appState.config.hasActiveNodes
+                    ) {
+                        Task { await appState.testGroupDelay(groupTag: TsubasaXConstants.groupDefault) }
+                    }
+
+                    VStack(spacing: 12) {
+                        ForEach(displayGroups) { group in
+                            let custom = appState.config.customGroups.first(where: { $0.tag == group.tag })
+                            NavigationLink {
+                                PolicyGroupDetailView(group: group)
+                            } label: {
+                                PolicyGroupSummaryCard(
+                                    tag: group.tag,
+                                    groupType: group.type,
+                                    chainText: chainLabel(for: group),
+                                    typeLabel: OutboundDisplayName.groupTypeTitle(for: group.type),
+                                    delayMS: resolvedDelay(for: group),
+                                    isCustom: custom != nil
+                                )
                             }
-                            if let custom {
-                                Button("编辑策略组", systemImage: "slider.horizontal.3") {
-                                    activeSheet = .editCustomGroup(custom)
+                            .buttonStyle(TsubasaXCardPressButtonStyle())
+                            .contextMenu {
+                                if appState.config.hasActiveNodes, !appState.isTransitioning {
+                                    Button("测速该组", systemImage: "speedometer") {
+                                        Task { await appState.testGroupDelay(groupTag: group.tag) }
+                                    }
                                 }
-                                Button("删除策略组", systemImage: "trash", role: .destructive) {
-                                    groupPendingDeletion = custom
+                                if let custom {
+                                    Button("编辑策略组", systemImage: "slider.horizontal.3") {
+                                        activeSheet = .editCustomGroup(custom)
+                                    }
+                                    Button("删除策略组", systemImage: "trash", role: .destructive) {
+                                        groupPendingDeletion = custom
+                                    }
                                 }
                             }
                         }
@@ -162,7 +184,7 @@ extension NodesView {
             }
             .padding(.horizontal, TsubasaXSpacing.lg)
             .padding(.top, TsubasaXSpacing.xs)
-            .padding(.bottom, TsubasaXSpacing.xxl)
+            .padding(.bottom, 40)
             .tsubasaxReadableWidth(TsubasaXLayout.compactReadableMaxWidth)
         }
         .background(TsubasaXPalette.canvasBackground(for: colorScheme))
@@ -206,6 +228,7 @@ extension NodesView {
             manualNodesSection(manualNodes: manualNodes, totalVisible: visibleNodes.count)
         }
         .listStyle(.insetGrouped)
+        .contentMargins(.bottom, 28, for: .scrollContent)
         .searchable(text: $searchText, prompt: "搜索节点或订阅")
         .refreshable {
             let ok = await appState.refreshAllSubscriptions()
@@ -242,9 +265,7 @@ extension NodesView {
                 Menu {
                     Section("排序") {
                         ForEach(NodeSortOrder.allCases) { order in
-                            Button {
-                                sortOrder = order
-                            } label: {
+                            Button { sortOrder = order } label: {
                                 if sortOrder == order {
                                     Label(order.displayTitle, systemImage: "checkmark")
                                 } else {
@@ -255,9 +276,7 @@ extension NodesView {
                     }
                     Section("筛选") {
                         ForEach(NodeFilterMode.allCases) { mode in
-                            Button {
-                                filterMode = mode
-                            } label: {
+                            Button { filterMode = mode } label: {
                                 if filterMode == mode {
                                     Label(mode.displayTitle, systemImage: "checkmark")
                                 } else {
@@ -273,23 +292,13 @@ extension NodesView {
             }
 
             Menu {
-                Button("扫描二维码", systemImage: "qrcode.viewfinder") {
-                    activeSheet = .qrScanner
-                }
-                Button("添加订阅链接", systemImage: "icloud.and.arrow.down") {
-                    activeSheet = .addSubscription
-                }
-                Button("粘贴节点链接", systemImage: "link") {
-                    activeSheet = .importURI
-                }
-                Button("手动填写节点", systemImage: "plus.circle") {
-                    activeSheet = .addManualNode
-                }
+                Button("扫描二维码", systemImage: "qrcode.viewfinder") { activeSheet = .qrScanner }
+                Button("添加订阅链接", systemImage: "icloud.and.arrow.down") { activeSheet = .addSubscription }
+                Button("粘贴节点链接", systemImage: "link") { activeSheet = .importURI }
+                Button("手动填写节点", systemImage: "plus.circle") { activeSheet = .addManualNode }
                 Divider()
-                Button("新建策略组", systemImage: "square.stack.3d.up") {
-                    activeSheet = .addCustomGroup
-                }
-                .disabled(!appState.config.hasActiveNodes)
+                Button("新建策略组", systemImage: "square.stack.3d.up") { activeSheet = .addCustomGroup }
+                    .disabled(!appState.config.hasActiveNodes)
             } label: {
                 Image(systemName: "plus")
             }
@@ -300,12 +309,9 @@ extension NodesView {
     @ViewBuilder
     private func sheetContent(for sheet: ActiveSheet) -> some View {
         switch sheet {
-        case .addSubscription:
-            AddSubscriptionSheet().environment(appState)
-        case .importURI:
-            ImportURISheet().environment(appState)
-        case .addManualNode:
-            AddManualNodeSheet().environment(appState)
+        case .addSubscription: AddSubscriptionSheet().environment(appState)
+        case .importURI: ImportURISheet().environment(appState)
+        case .addManualNode: AddManualNodeSheet().environment(appState)
         case .qrScanner:
             QRScannerSheet { payload in
                 Task {
@@ -313,25 +319,17 @@ extension NodesView {
                     appState.presentPendingVPNAuthorizationIfNeeded()
                 }
             }
-        case .addCustomGroup:
-            CustomGroupEditorSheet(existing: nil).environment(appState)
-        case let .editCustomGroup(grp):
-            CustomGroupEditorSheet(existing: grp).environment(appState)
-        case let .inspectNode(node):
-            NodeDetailSheet(node: node).environment(appState)
-        case let .editSubscription(sub):
-            SubscriptionEditSheet(subscription: sub).environment(appState)
+        case .addCustomGroup: CustomGroupEditorSheet(existing: nil).environment(appState)
+        case let .editCustomGroup(grp): CustomGroupEditorSheet(existing: grp).environment(appState)
+        case let .inspectNode(node): NodeDetailSheet(node: node).environment(appState)
+        case let .editSubscription(sub): SubscriptionEditSheet(subscription: sub).environment(appState)
         }
     }
 
     private func deletionBinding(_ storage: Binding<(some Any)?>) -> Binding<Bool> {
         Binding(
             get: { storage.wrappedValue != nil },
-            set: { presented in
-                if !presented {
-                    storage.wrappedValue = nil
-                }
-            }
+            set: { if !$0 { storage.wrappedValue = nil } }
         )
     }
 
@@ -410,7 +408,7 @@ extension NodesView {
                         Button(appState.isUpdatingSubscriptions ? "更新中…" : "全部更新") {
                             Task { await appState.refreshAllSubscriptions() }
                         }
-                        .font(.caption)
+                        .font(.caption.weight(.medium))
                         .disabled(appState.isUpdatingSubscriptions)
                     }
                 }
