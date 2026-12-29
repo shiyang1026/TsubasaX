@@ -149,6 +149,7 @@ data class MeshShareCodeDisplay(
     val title: String,
     val code: String,
     val subtitle: String,
+    val isServerInvite: Boolean = false,
 )
 
 data class PendingForceSwitch(

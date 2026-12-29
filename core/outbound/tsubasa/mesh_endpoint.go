@@ -34,6 +34,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	boxlog "github.com/sagernet/sing-box/log"
 	tun "github.com/sagernet/sing-tun"
@@ -69,6 +70,13 @@ const (
 	lowMemMeshMaxConnWindow           = 1 << 20
 	lowMemMeshDefaultStreamSendBuffer = 32 << 10
 	lowMemMeshMaxStreamSendBuffer     = 32 << 10
+	finderAttemptMaxTimeout           = 2500 * time.Millisecond
+	finderAttemptMinTimeout           = 500 * time.Millisecond
+)
+
+var (
+	defaultFakeIPv4Prefix = netip.MustParsePrefix("198.18.0.0/15")
+	defaultFakeIPv6Prefix = netip.MustParsePrefix("fc00::/18")
 )
 
 var (
@@ -182,15 +190,18 @@ type localListenerCache struct {
 
 type MeshEndpoint struct {
 	endpoint.Adapter
-	ctx        context.Context
-	router     adapter.Router
-	outbounds  adapter.OutboundManager
-	history    *urltest.HistoryStorage
-	trafficMgr *trafficcontrol.Manager
-	clashMode  *clashmode.Manager
-	boxLogger  boxlog.ContextLogger
-	slogLogger *slog.Logger
-	networkMgr adapter.NetworkManager
+	ctx            context.Context
+	router         adapter.Router
+	outbounds      adapter.OutboundManager
+	dnsRouter      adapter.DNSRouter
+	dnsTransports  adapter.DNSTransportManager
+	systemResolver func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	history        *urltest.HistoryStorage
+	trafficMgr     *trafficcontrol.Manager
+	clashMode      *clashmode.Manager
+	boxLogger      boxlog.ContextLogger
+	slogLogger     *slog.Logger
+	networkMgr     adapter.NetworkManager
 
 	stateDir          string
 	transport         string
@@ -334,6 +345,8 @@ func NewMeshEndpoint(ctx context.Context, router adapter.Router, logger boxlog.C
 		ctx:               ctx,
 		router:            router,
 		outbounds:         service.FromContext[adapter.OutboundManager](ctx),
+		dnsRouter:         service.FromContext[adapter.DNSRouter](ctx),
+		dnsTransports:     service.FromContext[adapter.DNSTransportManager](ctx),
 		history:           service.PtrFromContext[urltest.HistoryStorage](ctx),
 		trafficMgr:        service.PtrFromContext[trafficcontrol.Manager](ctx),
 		clashMode:         service.PtrFromContext[clashmode.Manager](ctx),
@@ -581,9 +594,7 @@ func (e *MeshEndpoint) startInstance(id string, isShare bool, dir mesh.Dir) (*me
 		x.Find = &relay.Finder{
 			Known: dir.Table(),
 			Keep:  dir.KeepTable,
-			Names: func(ctx context.Context, host string) ([]netip.Addr, error) {
-				return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			},
+			Names: e.resolveFinderHost,
 		}
 	}
 	if e.providerEnabled() {
@@ -767,10 +778,10 @@ func (e *MeshEndpoint) refreshRouteSnapshot() {
 			if _, exists := snap.byDomain[nameLower]; !exists {
 				snap.byDomain[nameLower] = target
 			}
+			if _, exists := snap.byNodeIP[n.In]; !exists {
+				snap.byNodeIP[n.In] = target
+			}
 			if !isSelf {
-				if _, exists := snap.byNodeIP[n.In]; !exists {
-					snap.byNodeIP[n.In] = target
-				}
 				for _, pfx := range n.Cert.Behind {
 					if _, allowed := allowedBehind[pfx]; !allowed {
 						continue
@@ -855,8 +866,8 @@ func (e *MeshEndpoint) PreferredDomain(_ *adapter.InboundContext, domain string)
 	if snap == nil {
 		return false
 	}
-	target, found := snap.byDomain[label]
-	return found && !target.isSelf
+	_, found := snap.byDomain[label]
+	return found
 }
 
 func (e *MeshEndpoint) PreferredAddress(_ *adapter.InboundContext, address netip.Addr) bool {
@@ -878,64 +889,104 @@ func (e *MeshEndpoint) matchesPreferredAddr(address netip.Addr) bool {
 	return snap.behindIPSet != nil && snap.behindIPSet.Contains(addr)
 }
 
-func (e *MeshEndpoint) resolveDestination(destination M.Socksaddr) (*meshInstance, mesh.ID, string, error) {
+func (e *MeshEndpoint) matchesRemotePreferredAddr(address netip.Addr) bool {
+	if !address.IsValid() {
+		return false
+	}
+	addr := address.Unmap()
+	snap := e.routeSnap.Load()
+	if snap == nil {
+		return false
+	}
+	if target, ok := snap.byNodeIP[addr]; ok {
+		return !target.isSelf
+	}
+	return snap.behindIPSet != nil && snap.behindIPSet.Contains(addr)
+}
+
+func (e *MeshEndpoint) resolveDestination(destination M.Socksaddr) (meshRouteTarget, string, error) {
 	snap := e.routeSnap.Load()
 	if snap == nil || len(snap.instances) == 0 {
-		return nil, mesh.ID{}, "", errors.New("tsubasa-mesh: no active mesh network")
+		return meshRouteTarget{}, "", errors.New("tsubasa-mesh: no active mesh network")
 	}
 
 	if destination.IsDomain() {
 		label, ok := normalizeMeshInternalLabel(destination.Fqdn)
 		if !ok {
-			return nil, mesh.ID{}, "", fmt.Errorf("tsubasa-mesh: unsupported domain %q", destination.Fqdn)
+			return meshRouteTarget{}, "", fmt.Errorf("tsubasa-mesh: unsupported domain %q", destination.Fqdn)
 		}
 		target, found := snap.byDomain[label]
-		if !found || target.isSelf {
-			return nil, mesh.ID{}, "", fmt.Errorf("tsubasa-mesh: unknown remote node %q", label)
+		if !found {
+			return meshRouteTarget{}, "", fmt.Errorf("tsubasa-mesh: unknown mesh node %q", label)
 		}
-		return target.inst, target.nodeID, ":" + strconv.Itoa(int(destination.Port)), nil
+		return target, ":" + strconv.Itoa(int(destination.Port)), nil
 	}
 
 	addr := destination.Addr.Unmap()
 	if target, ok := snap.byNodeIP[addr]; ok {
-		return target.inst, target.nodeID, ":" + strconv.Itoa(int(destination.Port)), nil
+		return target, ":" + strconv.Itoa(int(destination.Port)), nil
 	}
 	for _, behind := range snap.behindPrefixes {
 		if behind.prefix.Contains(addr) {
-			return behind.inst, behind.nodeID, netip.AddrPortFrom(addr, destination.Port).String(), nil
+			return meshRouteTarget{
+				inst:   behind.inst,
+				nodeID: behind.nodeID,
+			}, netip.AddrPortFrom(addr, destination.Port).String(), nil
 		}
 	}
-	return nil, mesh.ID{}, "", fmt.Errorf("tsubasa-mesh: destination %s is not in any active mesh", destination.AddrString())
+	return meshRouteTarget{}, "", fmt.Errorf("tsubasa-mesh: destination %s is not in any active mesh", destination.AddrString())
+}
+
+func (e *MeshEndpoint) dialSelfLocal(ctx context.Context, network string, port uint16) (net.Conn, error) {
+	if !e.providerEnabled() {
+		return nil, errMeshSelfServiceDisabled
+	}
+	localTarget, err := e.resolveExposedLocalTarget(ctx, network, port)
+	if err != nil {
+		return nil, err
+	}
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, network, localTarget.String())
 }
 
 func (e *MeshEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	inst, nodeID, what, err := e.resolveDestination(destination)
+	target, what, err := e.resolveDestination(destination)
 	if err != nil {
 		return nil, err
 	}
 	netName := N.NetworkName(network)
+	if target.isSelf {
+		return e.dialSelfLocal(ctx, netName, destination.Port)
+	}
 	switch netName {
 	case N.NetworkTCP:
-		return inst.mesh.Dial(ctx, nodeID, "tcp", what)
+		return target.inst.mesh.Dial(ctx, target.nodeID, "tcp", what)
 	case N.NetworkUDP:
-		return inst.mesh.Dial(ctx, nodeID, "udp", what)
+		return target.inst.mesh.Dial(ctx, target.nodeID, "udp", what)
 	default:
 		return nil, fmt.Errorf("tsubasa-mesh: unsupported network %q", network)
 	}
 }
 
 func (e *MeshEndpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	inst, nodeID, what, err := e.resolveDestination(destination)
+	target, what, err := e.resolveDestination(destination)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := inst.mesh.Dial(ctx, nodeID, "udp", what)
+	var conn net.Conn
+	if target.isSelf {
+		conn, err = e.dialSelfLocal(ctx, N.NetworkUDP, destination.Port)
+	} else {
+		conn, err = target.inst.mesh.Dial(ctx, target.nodeID, "udp", what)
+	}
 	if err != nil {
 		return nil, err
 	}
 	remoteAddr := destination.UDPAddr()
 	if remoteAddr == nil || len(remoteAddr.IP) == 0 {
-		if ip, ok := e.LookupDomainIP(destination.Fqdn); ok {
+		if target.ip.IsValid() {
+			remoteAddr = &net.UDPAddr{IP: target.ip.AsSlice(), Port: int(destination.Port)}
+		} else if ip, ok := e.LookupDomainIP(destination.Fqdn); ok {
 			remoteAddr = &net.UDPAddr{IP: ip.AsSlice(), Port: int(destination.Port)}
 		}
 	}
@@ -951,7 +1002,9 @@ func (e *MeshEndpoint) PreMatchFlow(_ string, destination netip.Addr) adapter.Pr
 	if !destination.IsValid() {
 		return adapter.PreMatchFlow
 	}
-	if e.matchesPreferredAddr(destination) {
+	// Route self inside IP through L4 DialContext/ListenPacket rather than L3 FromHere,
+	// because upstream relay.Mesh.Has only matches remote peers and behind prefixes.
+	if e.matchesRemotePreferredAddr(destination) {
 		return adapter.PreMatchFlow
 	}
 	return adapter.PreMatchContinue
@@ -1713,9 +1766,205 @@ func (e *MeshEndpoint) logWarn(msg string, args ...any) {
 	}
 }
 
+func (e *MeshEndpoint) resolveFinderHost(ctx context.Context, host string) ([]netip.Addr, error) {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return nil, errors.New("tsubasa-mesh: empty DHT bootstrap host")
+	}
+	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		filtered := e.filterFinderAddrs([]netip.Addr{ip})
+		if len(filtered) == 0 {
+			err = fmt.Errorf("tsubasa-mesh: DHT bootstrap literal %q filtered out as unusable or fakeip", trimmed)
+			e.logWarn("failed to resolve mesh DHT bootstrap host",
+				logging.KeyEvent, "mesh_dht_dns_failed",
+				"host", trimmed,
+				logging.KeyErr, err,
+			)
+			return nil, err
+		}
+		e.logDebug("resolved mesh DHT bootstrap host",
+			logging.KeyEvent, "mesh_dht_dns_resolved",
+			"host", trimmed,
+			"transport", "literal",
+			"count", len(filtered),
+		)
+		return filtered, nil
+	}
+
+	var lastErr error
+	candidates := e.finderDNSTransports()
+	for idx, tr := range candidates {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		hasFallback := idx < len(candidates)-1
+		attemptCtx, cancel := finderAttemptContext(ctx, hasFallback)
+		addrs, err := e.dnsRouter.Lookup(attemptCtx, trimmed, adapter.DNSQueryOptions{
+			Transport:             tr,
+			DisableReverseMapping: true,
+		})
+		cancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		filtered := e.filterFinderAddrs(addrs)
+		if len(filtered) > 0 {
+			e.logDebug("resolved mesh DHT bootstrap host",
+				logging.KeyEvent, "mesh_dht_dns_resolved",
+				"host", trimmed,
+				"transport", tr.Tag(),
+				"transport_type", tr.Type(),
+				"count", len(filtered),
+			)
+			return filtered, nil
+		}
+		lastErr = fmt.Errorf("tsubasa-mesh: dns transport %q returned no usable addresses for %q", tr.Tag(), trimmed)
+	}
+
+	if ctx.Err() == nil {
+		lookupFn := e.systemResolver
+		if lookupFn == nil {
+			lookupFn = net.DefaultResolver.LookupNetIP
+		}
+		addrs, err := lookupFn(ctx, "ip", trimmed)
+		if err == nil {
+			filtered := e.filterFinderAddrs(addrs)
+			if len(filtered) > 0 {
+				e.logDebug("resolved mesh DHT bootstrap host",
+					logging.KeyEvent, "mesh_dht_dns_resolved",
+					"host", trimmed,
+					"transport", "system",
+					"count", len(filtered),
+				)
+				return filtered, nil
+			}
+			lastErr = fmt.Errorf("tsubasa-mesh: system resolver returned no usable addresses for %q", trimmed)
+		} else {
+			lastErr = err
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = ctx.Err()
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("tsubasa-mesh: no usable addresses resolved for %q", trimmed)
+	}
+	e.logWarn("failed to resolve mesh DHT bootstrap host",
+		logging.KeyEvent, "mesh_dht_dns_failed",
+		"host", trimmed,
+		logging.KeyErr, lastErr,
+	)
+	return nil, lastErr
+}
+
+func (e *MeshEndpoint) finderDNSTransports() []adapter.DNSTransport {
+	if e.dnsRouter == nil || e.dnsTransports == nil {
+		return nil
+	}
+	registered := e.dnsTransports.Transports()
+	out := make([]adapter.DNSTransport, 0, len(registered))
+	seen := make(map[string]struct{}, len(registered))
+	appendIfAllowed := func(tr adapter.DNSTransport) {
+		if !isAllowedFinderTransport(tr) {
+			return
+		}
+		key := tr.Tag()
+		if key != "" {
+			if _, dup := seen[key]; dup {
+				return
+			}
+			seen[key] = struct{}{}
+		}
+		out = append(out, tr)
+	}
+	for _, preferredTag := range []string{profile.DNSServerRemote, profile.DNSServerDirect} {
+		if tr, ok := e.dnsTransports.Transport(preferredTag); ok {
+			appendIfAllowed(tr)
+		}
+	}
+	for _, tr := range registered {
+		appendIfAllowed(tr)
+	}
+	return out
+}
+
+func isAllowedFinderTransport(tr adapter.DNSTransport) bool {
+	if tr == nil {
+		return false
+	}
+	switch tr.Type() {
+	case C.DNSTypeFakeIP, C.DNSTypeLocal, MeshDNSType:
+		return false
+	default:
+		return true
+	}
+}
+
+func finderAttemptContext(ctx context.Context, hasFallback bool) (context.Context, context.CancelFunc) {
+	if !hasFallback {
+		return ctx, func() {}
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithTimeout(ctx, finderAttemptMaxTimeout)
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return ctx, func() {}
+	}
+	budget := min(remaining/2, finderAttemptMaxTimeout)
+	if remaining >= finderAttemptMinTimeout && budget < finderAttemptMinTimeout {
+		budget = finderAttemptMinTimeout
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+func (e *MeshEndpoint) filterFinderAddrs(addrs []netip.Addr) []netip.Addr {
+	if len(addrs) == 0 {
+		return nil
+	}
+	var fakeIPStore adapter.FakeIPStore
+	if e.dnsTransports != nil {
+		if ft := e.dnsTransports.FakeIP(); ft != nil {
+			fakeIPStore = ft.Store()
+		}
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	seen := make(map[netip.Addr]struct{}, len(addrs))
+	for _, raw := range addrs {
+		ip := raw.Unmap()
+		if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			continue
+		}
+		if defaultFakeIPv4Prefix.Contains(ip) || defaultFakeIPv6Prefix.Contains(ip) {
+			continue
+		}
+		if fakeIPStore != nil && fakeIPStore.Contains(ip) {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	return out
+}
+
 func defaultMeshNodeName() string {
 	host, _ := os.Hostname()
-	return profile.NormalizeMeshNodeName(host, profile.DefaultMeshNodeName)
+	return normalizeDefaultMeshHostName(host)
+}
+
+func normalizeDefaultMeshHostName(host string) string {
+	name := profile.NormalizeMeshNodeName(host, profile.DefaultMeshNodeName)
+	if name == "" || name == "localhost" {
+		return profile.DefaultMeshNodeName
+	}
+	return name
 }
 
 func generateShareID() (string, error) {
@@ -1764,13 +2013,14 @@ func isMeshAlreadyJoinedDirError(err error) bool {
 }
 
 var (
-	errMeshNotJoined        = errors.New("tsubasa-mesh: primary mesh network is not initialized")
-	errMeshAlreadyJoined    = errors.New("tsubasa-mesh: primary mesh network is already initialized")
-	errMeshNetworkNotFound  = errors.New("tsubasa-mesh: mesh network not found")
-	errMeshInvalidJoinLine  = errors.New("invalid mesh invitation line")
-	errMeshInvalidShareLine = errors.New("invalid mesh share line")
-	errMeshIO               = errors.New("tsubasa-mesh: state storage error")
-	errMeshPortNotExposed   = errors.New("tsubasa-mesh: port is not exposed on a non-loopback local listener")
+	errMeshNotJoined           = errors.New("tsubasa-mesh: primary mesh network is not initialized")
+	errMeshAlreadyJoined       = errors.New("tsubasa-mesh: primary mesh network is already initialized")
+	errMeshNetworkNotFound     = errors.New("tsubasa-mesh: mesh network not found")
+	errMeshInvalidJoinLine     = errors.New("invalid mesh invitation line")
+	errMeshInvalidShareLine    = errors.New("invalid mesh share line")
+	errMeshIO                  = errors.New("tsubasa-mesh: state storage error")
+	errMeshPortNotExposed      = errors.New("tsubasa-mesh: port is not exposed on a non-loopback local listener")
+	errMeshSelfServiceDisabled = errors.New("tsubasa-mesh: local service sharing is disabled on this device")
 )
 
 type meshPacketConn struct {

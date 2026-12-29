@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::dialog::{DialogButtonProps, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::Notification;
@@ -26,7 +26,10 @@ use crate::control_api::{GroupInfo, MeshNetworkView, MeshPeerNode, MeshServiceTh
 use crate::i18n::{TextKey, t};
 use crate::model::{Language, UiInboundMode};
 use crate::presentation::{
-    default_windows_mesh_node_name, format_mesh_node_name_error, normalize_mesh_node_name,
+    MeshConnectivityDiagnostic, MeshPeerPresence, classify_mesh_peer_presence,
+    default_windows_mesh_node_name, diagnose_mesh_connectivity, format_mesh_node_name_error,
+    format_mesh_peer_presence_label, format_mesh_peer_secondary_line, format_mesh_peer_title,
+    format_mesh_server_invite_guidance, format_mesh_service_http_url, normalize_mesh_node_name,
     validate_mesh_node_name,
 };
 use crate::qr::generate_qr_png;
@@ -43,6 +46,7 @@ pub fn render_toolbar(
     cx: &mut Context<TsubasaXAppView>,
 ) -> AnyElement {
     let pal = theme::palette(cx);
+    let lang = view.snapshot.config.settings.language;
     let has_primary = view.snapshot.mesh_status.primary.is_some();
     let inspector_btn = Button::new("machines-toggle-inspector")
         .with_size(Size::Small)
@@ -69,12 +73,12 @@ pub fn render_toolbar(
     if has_primary {
         bar = bar.child(
             Button::new("machines-invite-btn")
-                .outline()
+                .primary()
                 .with_size(Size::Small)
                 .icon(LucideIcon::Plus)
-                .label("邀请设备")
+                .label(t(lang, TextKey::MeshAddDeviceButton))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_mesh_invite_dialog(window, cx);
+                    this.open_mesh_invite_dialog(false, window, cx);
                 })),
         );
     }
@@ -83,7 +87,11 @@ pub fn render_toolbar(
             .ghost()
             .with_size(Size::Small)
             .icon(LucideIcon::Link)
-            .label("加入或接收分享")
+            .label(if has_primary {
+                t(lang, TextKey::MeshAcceptShareButton)
+            } else {
+                t(lang, TextKey::MeshJoinSecondaryButton)
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_mesh_join_dialog(window, cx);
             })),
@@ -120,7 +128,7 @@ pub fn render_machines(
         {
             return render_core_stopped_mesh_state(lang, cx).into_any_element();
         }
-        return render_unjoined_state(cx).into_any_element();
+        return render_unjoined_state(lang, cx).into_any_element();
     }
 
     let compact = window.viewport_size().width < px(1020.0);
@@ -133,6 +141,11 @@ pub fn render_machines(
     }
 
     if let Some(primary) = &mesh.primary {
+        let dht_active = view.snapshot.config.mesh.enable_dht || mesh.enable_dht;
+        let diag = diagnose_mesh_connectivity(primary, dht_active);
+        if diag != MeshConnectivityDiagnostic::Healthy {
+            left_col = left_col.child(render_connectivity_diagnostic_banner(diag, lang, cx));
+        }
         left_col = left_col.child(render_network_list_section(view, "我的设备", primary, cx));
     }
 
@@ -268,7 +281,85 @@ fn render_system_proxy_mesh_banner(lang: Language, cx: &mut Context<TsubasaXAppV
         )
 }
 
-fn render_unjoined_state(cx: &mut Context<TsubasaXAppView>) -> Div {
+fn render_connectivity_diagnostic_banner(
+    diag: MeshConnectivityDiagnostic,
+    lang: Language,
+    cx: &mut Context<TsubasaXAppView>,
+) -> Div {
+    let pal = theme::palette(cx);
+    let (title, desc, action_label, btn_id) = match diag {
+        MeshConnectivityDiagnostic::NeedsDht => (
+            t(lang, TextKey::MeshDiagNeedsDhtTitle),
+            t(lang, TextKey::MeshDiagNeedsDhtDesc),
+            t(lang, TextKey::MeshDiagNeedsDhtAction),
+            "mesh-diag-enable-dht",
+        ),
+        MeshConnectivityDiagnostic::SuggestPublicAnchor | MeshConnectivityDiagnostic::Healthy => (
+            t(lang, TextKey::MeshDiagSuggestAnchorTitle),
+            t(lang, TextKey::MeshDiagSuggestAnchorDesc),
+            t(lang, TextKey::MeshDiagSuggestAnchorAction),
+            "mesh-diag-add-server",
+        ),
+    };
+    let tint = match diag {
+        MeshConnectivityDiagnostic::NeedsDht => pal.warning,
+        MeshConnectivityDiagnostic::SuggestPublicAnchor | MeshConnectivityDiagnostic::Healthy => {
+            pal.brand
+        }
+    };
+    let action_btn = Button::new(btn_id)
+        .outline()
+        .xsmall()
+        .label(action_label)
+        .on_click(cx.listener(move |this, _, window, cx| match diag {
+            MeshConnectivityDiagnostic::NeedsDht => {
+                this.controller.send(UiCommand::SetMeshConfig {
+                    enabled: None,
+                    enable_dht: Some(true),
+                    expose_local_ports: None,
+                    transport: None,
+                });
+            }
+            MeshConnectivityDiagnostic::SuggestPublicAnchor => {
+                this.open_mesh_invite_dialog(true, window, cx);
+            }
+            MeshConnectivityDiagnostic::Healthy => {}
+        }));
+
+    h_flex()
+        .w_full()
+        .px(px(14.0))
+        .py(px(10.0))
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .rounded(layout::CARD_RADIUS)
+        .bg(tint.opacity(0.08))
+        .border_1()
+        .border_color(tint.opacity(0.30))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tint)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_secondary)
+                        .child(desc),
+                ),
+        )
+        .child(action_btn)
+}
+
+fn render_unjoined_state(lang: Language, cx: &mut Context<TsubasaXAppView>) -> Div {
     let pal = theme::palette(cx);
     v_flex()
         .w_full()
@@ -307,6 +398,35 @@ fn render_unjoined_state(cx: &mut Context<TsubasaXAppView>) -> Div {
                 ),
         )
         .child(
+            v_flex()
+                .w(px(380.0))
+                .gap(px(6.0))
+                .px(px(14.0))
+                .py(px(12.0))
+                .rounded(layout::CARD_RADIUS)
+                .bg(pal.card)
+                .border_1()
+                .border_color(pal.separator)
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_secondary)
+                        .child(t(lang, TextKey::MeshOnboardingStep1)),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_secondary)
+                        .child(t(lang, TextKey::MeshOnboardingStep2)),
+                )
+                .child(
+                    div()
+                        .text_size(text_size(TextRole::Caption))
+                        .text_color(pal.text_secondary)
+                        .child(t(lang, TextKey::MeshOnboardingStep3)),
+                ),
+        )
+        .child(
             h_flex()
                 .gap(px(10.0))
                 .items_center()
@@ -314,7 +434,7 @@ fn render_unjoined_state(cx: &mut Context<TsubasaXAppView>) -> Div {
                     Button::new("mesh-empty-create")
                         .primary()
                         .icon(LucideIcon::Plus)
-                        .label("创建网络")
+                        .label(t(lang, TextKey::MeshCreatePrimaryButton))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_mesh_create_dialog(window, cx);
                         })),
@@ -323,7 +443,7 @@ fn render_unjoined_state(cx: &mut Context<TsubasaXAppView>) -> Div {
                     Button::new("mesh-empty-join")
                         .outline()
                         .icon(LucideIcon::Link)
-                        .label("加入或接收分享")
+                        .label(t(lang, TextKey::MeshJoinSecondaryButton))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_mesh_join_dialog(window, cx);
                         })),
@@ -339,20 +459,32 @@ fn render_network_list_section(
     cx: &mut Context<TsubasaXAppView>,
 ) -> Div {
     let pal = theme::palette(cx);
-    let self_node = network.nodes.iter().find(|n| n.id == network.self_id);
+    let lang = view.snapshot.config.settings.language;
+    let provider_on =
+        view.snapshot.config.mesh.expose_local_ports || view.snapshot.mesh_status.provider_mode;
     let mut rows = v_flex().w_full();
 
     for (idx, node) in network.nodes.iter().enumerate() {
         let is_self = node.id == network.self_id;
+        let selection_key = if node.has_synced_name() {
+            node.name.clone()
+        } else {
+            node.id.clone()
+        };
         let selected = view
             .selected_machine
             .as_ref()
-            .is_some_and(|(net_id, name)| net_id == &network.id && name == &node.name);
-        let (dot_color, path_text) = summarize_peer_link(node, self_node, is_self, &pal);
-        let secondary = summarize_peer_secondary(node, is_self);
+            .is_some_and(|(net_id, key)| net_id == &network.id && key == &selection_key);
+        let presence = classify_mesh_peer_presence(network, node);
+        let dot_color = peer_presence_color(&presence, &pal);
+        let path_text = format_mesh_peer_presence_label(&presence, lang);
+        let title_text = format_mesh_peer_title(node, lang);
+        let secondary = format_mesh_peer_secondary_line(network, node, lang);
 
         let net_id_click = network.id.clone();
+        let selection_key_click = selection_key;
         let node_name_click = node.name.clone();
+        let should_fetch_things = node.has_synced_name() && (!is_self || provider_on);
         let row_id = SharedString::from(format!("mesh-node-{}-{}", network.id, node.id));
         let hover_bg = pal.subtle_fill;
         let selected_bg = pal.selection;
@@ -366,9 +498,9 @@ fn render_network_list_section(
             .justify_between()
             .gap_3()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected_machine = Some((net_id_click.clone(), node_name_click.clone()));
+                this.selected_machine = Some((net_id_click.clone(), selection_key_click.clone()));
                 this.machine_inspector_open = true;
-                if !is_self {
+                if should_fetch_things {
                     this.controller.send(UiCommand::MeshFetchNodeThings {
                         node_name: node_name_click.clone(),
                         network: Some(net_id_click.clone()),
@@ -405,7 +537,7 @@ fn render_network_list_section(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text_primary)
                                     .truncate()
-                                    .child(format!("{}.internal", node.name)),
+                                    .child(title_text),
                             ),
                     )
                     .child(
@@ -425,6 +557,8 @@ fn render_network_list_section(
                     .text_size(text_size(TextRole::Caption))
                     .text_color(if is_self {
                         pal.brand
+                    } else if matches!(presence, MeshPeerPresence::AwaitingHandshake) {
+                        pal.warning
                     } else {
                         pal.text_secondary
                     })
@@ -775,10 +909,13 @@ struct SelectedMachine<'a> {
 
 fn resolve_selected_machine(view: &TsubasaXAppView) -> Option<SelectedMachine<'_>> {
     let mesh = &view.snapshot.mesh_status;
-    if let Some((net_id, name)) = &view.selected_machine {
+    if let Some((net_id, key)) = &view.selected_machine {
         if let Some(primary) = &mesh.primary
             && &primary.id == net_id
-            && let Some(node) = primary.nodes.iter().find(|n| &n.name == name)
+            && let Some(node) = primary
+                .nodes
+                .iter()
+                .find(|n| &n.name == key || &n.id == key)
         {
             return Some(SelectedMachine {
                 network: primary,
@@ -788,7 +925,7 @@ fn resolve_selected_machine(view: &TsubasaXAppView) -> Option<SelectedMachine<'_
         }
         for share in &mesh.shares {
             if &share.id == net_id
-                && let Some(node) = share.nodes.iter().find(|n| &n.name == name)
+                && let Some(node) = share.nodes.iter().find(|n| &n.name == key || &n.id == key)
             {
                 return Some(SelectedMachine {
                     network: share,
@@ -814,6 +951,7 @@ fn render_machine_inspector(
     cx: &mut Context<TsubasaXAppView>,
 ) -> AnyElement {
     let pal = theme::palette(cx);
+    let lang = view.snapshot.config.settings.language;
     let Some(sel) = selected else {
         return v_flex()
             .w_full()
@@ -831,14 +969,12 @@ fn render_machine_inspector(
     };
 
     let node = sel.node;
-    let fqdn = format!("{}.internal", node.name);
-    let fqdn_copy = fqdn.clone();
-    let self_node = sel
-        .network
-        .nodes
-        .iter()
-        .find(|n| n.id == sel.network.self_id);
-    let (_, link_summary) = summarize_peer_link(node, self_node, sel.is_self, &pal);
+    let has_synced_name = node.has_synced_name();
+    let title_text = format_mesh_peer_title(node, lang);
+    let fqdn_copy = has_synced_name.then(|| format!("{}.internal", node.name.trim()));
+    let inside_ip_copy = (!node.inside.trim().is_empty()).then(|| node.inside.trim().to_string());
+    let presence = classify_mesh_peer_presence(sel.network, node);
+    let link_summary = format_mesh_peer_presence_label(&presence, lang);
     let role_summary = human_role_summary(node, sel.is_self);
     let behind_summary = if node.behind.is_empty() {
         "无".to_string()
@@ -853,27 +989,41 @@ fn render_machine_inspector(
             .iter()
             .any(|e| e.name == node.name || e.id == node.id);
 
+    let provider_on =
+        view.snapshot.config.mesh.expose_local_ports || view.snapshot.mesh_status.provider_mode;
+    let can_query_things = has_synced_name && (!sel.is_self || provider_on);
     let node_name_things = node.name.clone();
     let net_id_things = sel.network.id.clone();
-    let things: Vec<MeshServiceThing> = view
-        .snapshot
-        .mesh_things
-        .get(&node.name)
-        .cloned()
-        .unwrap_or_default();
-    let things_loading = view
-        .snapshot
-        .mesh_things_loading
-        .as_deref()
-        .is_some_and(|n| n == node.name);
+    let things: Vec<MeshServiceThing> = if has_synced_name {
+        view.snapshot
+            .mesh_things
+            .get(&node.name)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let things_loading = has_synced_name
+        && view
+            .snapshot
+            .mesh_things_loading
+            .as_deref()
+            .is_some_and(|n| n == node.name);
 
     let mut things_box = v_flex().w_full().gap(px(4.0));
-    if things_loading {
+    if sel.is_self && !provider_on {
         things_box = things_box.child(
             div()
                 .text_size(text_size(TextRole::Caption))
                 .text_color(pal.text_tertiary)
-                .child("正在查询远端服务…"),
+                .child(t(lang, TextKey::MeshLocalServicesDisabledHint)),
+        );
+    } else if things_loading {
+        things_box = things_box.child(
+            div()
+                .text_size(text_size(TextRole::Caption))
+                .text_color(pal.text_tertiary)
+                .child("正在查询服务端口…"),
         );
     } else if things.is_empty() {
         things_box = things_box.child(
@@ -884,8 +1034,7 @@ fn render_machine_inspector(
         );
     } else {
         for (idx, item) in things.iter().enumerate() {
-            let addr = format!("{fqdn}:{}", item.port);
-            let addr_copy = addr.clone();
+            let addr_copy = format_mesh_service_http_url(&node.name, item.port);
             let desc = format_thing_label(item);
             things_box = things_box.child(
                 h_flex()
@@ -930,6 +1079,14 @@ fn render_machine_inspector(
                     ),
             );
         }
+    }
+    if sel.is_self {
+        things_box = things_box.child(
+            div()
+                .text_size(text_size(TextRole::Micro))
+                .text_color(pal.text_tertiary)
+                .child(t(lang, TextKey::MeshLocalServicesLoopbackNote)),
+        );
     }
 
     let node_for_exit = node.name.clone();
@@ -1053,9 +1210,9 @@ fn render_machine_inspector(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(pal.text_primary)
                                 .truncate()
-                                .child(fqdn),
+                                .child(title_text),
                         )
-                        .child(
+                        .children(fqdn_copy.map(|fqdn_val| {
                             Button::new("mesh-insp-copy-fqdn")
                                 .ghost()
                                 .xsmall()
@@ -1063,30 +1220,53 @@ fn render_machine_inspector(
                                 .tooltip("复制 .internal 地址")
                                 .on_click(move |_, window, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
-                                        fqdn_copy.clone(),
+                                        fqdn_val.clone(),
                                     ));
                                     window.push_notification(
-                                        Notification::success(format!("已复制 {fqdn_copy}")),
+                                        Notification::success(format!("已复制 {fqdn_val}")),
                                         cx,
                                     );
-                                }),
-                        ),
+                                })
+                        })),
                 )
                 .child(div().h(px(1.0)).w_full().bg(pal.separator))
                 .child(
                     v_flex()
                         .w_full()
                         .gap(px(8.0))
-                        .child(inspector_kv_row(
-                            "内网地址",
-                            if node.inside.is_empty() {
-                                "-"
-                            } else {
-                                &node.inside
-                            },
-                            true,
-                            cx,
-                        ))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(inspector_kv_row(
+                                    "内网地址",
+                                    if node.inside.is_empty() {
+                                        t(lang, TextKey::MeshPeerAwaitingInsideIp)
+                                    } else {
+                                        &node.inside
+                                    },
+                                    true,
+                                    cx,
+                                )))
+                                .children(inside_ip_copy.map(|ip_val| {
+                                    Button::new("mesh-insp-copy-inside-ip")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(LucideIcon::Copy)
+                                        .tooltip(t(lang, TextKey::MeshCopyInsideIpTooltip))
+                                        .on_click(move |_, window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                ip_val.clone(),
+                                            ));
+                                            window.push_notification(
+                                                Notification::success(format!("已复制 {ip_val}")),
+                                                cx,
+                                            );
+                                        })
+                                })),
+                        )
                         .child(inspector_kv_row("路径状态", &link_summary, false, cx))
                         .child(inspector_kv_row("角色能力", &role_summary, false, cx))
                         .child(inspector_kv_row("后方子网", &behind_summary, true, cx)),
@@ -1106,14 +1286,18 @@ fn render_machine_inspector(
                                         .text_size(text_size(TextRole::Caption))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.text_secondary)
-                                        .child("远端服务清单"),
+                                        .child(if sel.is_self {
+                                            t(lang, TextKey::MeshLocalServicesTitle)
+                                        } else {
+                                            "远端服务清单"
+                                        }),
                                 )
                                 .child(
                                     Button::new("mesh-insp-refresh-things")
                                         .ghost()
                                         .xsmall()
                                         .icon(LucideIcon::RefreshCw)
-                                        .disabled(sel.is_self || things_loading)
+                                        .disabled(!can_query_things || things_loading)
                                         .on_click(cx.listener(move |this, _, _, _| {
                                             this.controller.send(UiCommand::MeshFetchNodeThings {
                                                 node_name: node_name_things.clone(),
@@ -1355,50 +1539,14 @@ fn inspector_kv_row(label: &str, value: &str, mono: bool, cx: &App) -> Div {
         .child(val_el)
 }
 
-fn summarize_peer_link(
-    node: &MeshPeerNode,
-    self_node: Option<&MeshPeerNode>,
-    is_self: bool,
-    pal: &theme::Palette,
-) -> (gpui_kit::Hsla, String) {
-    if is_self {
-        return (pal.connected, "本机".to_string());
-    }
-    if let Some(me) = self_node
-        && let Some(link) = me
-            .links
-            .iter()
-            .find(|l| l.to == node.id || l.name == node.name)
-    {
-        let rtt = if link.rtt_ms > 0.0 {
-            format!(" {:.0}ms", link.rtt_ms)
-        } else {
-            String::new()
-        };
-        if !link.by.is_empty() {
-            return (pal.warning, format!("经 {} 中转{rtt}", link.by));
+fn peer_presence_color(presence: &MeshPeerPresence, pal: &theme::Palette) -> gpui_kit::Hsla {
+    match presence {
+        MeshPeerPresence::SelfNode | MeshPeerPresence::Online { via: None, .. } => pal.connected,
+        MeshPeerPresence::AwaitingHandshake | MeshPeerPresence::Online { via: Some(_), .. } => {
+            pal.warning
         }
-        return (pal.connected, format!("直连{rtt}"));
+        MeshPeerPresence::Offline => pal.text_tertiary,
     }
-    (pal.text_tertiary, "离线".to_string())
-}
-
-fn summarize_peer_secondary(node: &MeshPeerNode, is_self: bool) -> String {
-    let ip = if node.inside.is_empty() {
-        "未分配内网 IP"
-    } else {
-        &node.inside
-    };
-    let role = if is_self {
-        "本机"
-    } else if node.guest {
-        "临时访客"
-    } else if node.can.contains("exit") {
-        "可用作出口"
-    } else {
-        "成员设备"
-    };
-    format!("{ip} · {role}")
 }
 
 fn human_role_summary(node: &MeshPeerNode, is_self: bool) -> String {
@@ -1593,10 +1741,15 @@ impl TsubasaXAppView {
 
     pub fn open_mesh_join_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.snapshot.config.settings.language;
+        let default_name = default_windows_mesh_node_name();
         let line_in = cx.new(|cx| {
             InputState::new(window, cx).placeholder("粘贴 tsubasa-join:... 或 tsubasa-share:...")
         });
-        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("本机名称（可选）"));
+        let name_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 home-pc")
+                .default_value(default_name)
+        });
         let focus_once = Cell::new(true);
         let ctrl = self.controller.clone();
 
@@ -1630,14 +1783,17 @@ impl TsubasaXAppView {
                     window.push_notification(Notification::error("请粘贴邀请码或分享链接"), cx);
                     return false;
                 }
-                let name = n_ok.read(cx).value().trim().to_string();
-                if !name.is_empty()
-                    && let Err(err) = validate_mesh_node_name(&name)
-                {
-                    let msg = format_mesh_node_name_error(&name, err, lang);
-                    window.push_notification(Notification::error(msg), cx);
-                    return false;
-                }
+                let raw_name = n_ok.read(cx).value().trim().to_string();
+                let name = if raw_name.is_empty() {
+                    default_windows_mesh_node_name()
+                } else {
+                    if let Err(err) = validate_mesh_node_name(&raw_name) {
+                        let msg = format_mesh_node_name_error(&raw_name, err, lang);
+                        window.push_notification(Notification::error(msg), cx);
+                        return false;
+                    }
+                    raw_name
+                };
                 ctrl_ok.send(UiCommand::MeshJoin { line, name });
                 true
             });
@@ -1650,7 +1806,7 @@ impl TsubasaXAppView {
                         .gap_2()
                         .child(Label::new("邀请码或临时分享链接").text_xs())
                         .child(Input::new(&line_in).small())
-                        .child(Label::new("本机名称（可选，留空自动规范化主机名）").text_xs())
+                        .child(Label::new("本机名称（留空自动使用默认设备名）").text_xs())
                         .child(Input::new(&name_in).small())
                         .child(
                             div()
@@ -1669,8 +1825,23 @@ impl TsubasaXAppView {
         });
     }
 
-    pub fn open_mesh_invite_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let role_state = cx.new(|_| "own".to_string());
+    #[allow(clippy::too_many_lines)]
+    pub fn open_mesh_invite_dialog(
+        &self,
+        default_server_role: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.snapshot.config.settings.language;
+        let can_manage = self
+            .snapshot
+            .mesh_status
+            .primary
+            .as_ref()
+            .is_some_and(MeshNetworkView::effective_can_manage);
+        let initial_role = if default_server_role { "server" } else { "own" };
+        let role_state = cx.new(|_| initial_role.to_string());
+        let adv_open = cx.new(|_| !can_manage);
         let owner_in = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("若本机非管理员，请粘贴所有者根密钥（可选）")
@@ -1681,7 +1852,9 @@ impl TsubasaXAppView {
         window.open_dialog(cx, move |dialog, _window, cx| {
             let role_val = role_state.read(cx).clone();
             let role_idx = usize::from(role_val == "server");
+            let show_owner_input = *adv_open.read(cx);
             let role_tab = role_state.clone();
+            let adv_toggle = adv_open.clone();
             let r_ok = role_state.clone();
             let o_ok = owner_in.clone();
             let ctrl_ok = ctrl.clone();
@@ -1695,9 +1868,39 @@ impl TsubasaXAppView {
             });
             let on_key = Rc::clone(&on_confirm);
 
+            let owner_section = if can_manage {
+                let mut container = v_flex().gap_1().child(
+                    Button::new("mesh-invite-toggle-adv")
+                        .ghost()
+                        .xsmall()
+                        .icon(if show_owner_input {
+                            LucideIcon::ChevronDown
+                        } else {
+                            LucideIcon::ChevronRight
+                        })
+                        .label(t(lang, TextKey::MeshInviteAdvancedToggle))
+                        .on_click(move |_, window, cx| {
+                            adv_toggle.update(cx, |open, cx| {
+                                *open = !*open;
+                                cx.notify();
+                            });
+                            window.refresh();
+                        }),
+                );
+                if show_owner_input {
+                    container = container.child(Input::new(&owner_in).small());
+                }
+                container
+            } else {
+                v_flex()
+                    .gap_1()
+                    .child(Label::new("所有者根密钥（本机非管理员时必填）").text_xs())
+                    .child(Input::new(&owner_in).small())
+            };
+
             dialog
                 .w(px(440.0))
-                .title("邀请新设备加入")
+                .title(t(lang, TextKey::MeshAddDeviceButton))
                 .child(
                     v_flex()
                         .gap_3()
@@ -1721,15 +1924,10 @@ impl TsubasaXAppView {
                                             window.refresh();
                                         })
                                         .child(Tab::new().label("个人设备"))
-                                        .child(Tab::new().label("出口服务器")),
+                                        .child(Tab::new().label("服务器节点（VPS / 中转）")),
                                 ),
                         )
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(Label::new("所有者根密钥（按需填写）").text_xs())
-                                .child(Input::new(&owner_in).small()),
-                        ),
+                        .child(owner_section),
                 )
                 .button_props(
                     DialogButtonProps::default()
@@ -1954,6 +2152,7 @@ impl TsubasaXAppView {
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn open_mesh_owner_key_dialog(
         &self,
         node_name: String,
@@ -1961,21 +2160,47 @@ impl TsubasaXAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.snapshot.config.settings.language;
         let key_copy = owner_key.clone();
         let ctrl_clear = self.controller.clone();
+        let entity = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let pal = theme::palette(cx);
             let k_copy = key_copy.clone();
             let c_ok = ctrl_clear.clone();
             let c_cancel_key = ctrl_clear.clone();
             let c_cancel_btn = ctrl_clear.clone();
+            let c_add_btn = ctrl_clear.clone();
+            let entity_add = entity.clone();
             let on_confirm: DialogConfirmFn = Rc::new(move |_, _| {
                 c_ok.send(UiCommand::ClearMeshOneTimeSecret);
                 true
             });
             let on_key = Rc::clone(&on_confirm);
+            let footer = DialogFooter::new()
+                .child(Button::new("dialog-cancel").label("完成").on_click(
+                    move |_, window, cx| {
+                        c_cancel_btn.send(UiCommand::ClearMeshOneTimeSecret);
+                        window.close_dialog(cx);
+                    },
+                ))
+                .child(
+                    Button::new("mesh-owner-key-add-device")
+                        .primary()
+                        .icon(LucideIcon::Plus)
+                        .label(t(lang, TextKey::MeshOwnerKeySaveAndAddDevice))
+                        .on_click(move |_, window, cx| {
+                            c_add_btn.send(UiCommand::ClearMeshOneTimeSecret);
+                            window.close_dialog(cx);
+                            if let Some(view) = entity_add.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.open_mesh_invite_dialog(false, window, cx);
+                                });
+                            }
+                        }),
+                );
             dialog
-                .w(px(480.0))
+                .w(px(500.0))
                 .title("请立即离线保存所有者根密钥")
                 .child(
                     v_flex()
@@ -2025,15 +2250,7 @@ impl TsubasaXAppView {
                         })
                         .on_ok(move |_, window, cx| on_key(window, cx)),
                 )
-                .footer(build_dialog_footer_with_cancel(
-                    "关闭",
-                    "我已保存",
-                    false,
-                    Some(Rc::new(move |_, _| {
-                        c_cancel_btn.send(UiCommand::ClearMeshOneTimeSecret);
-                    })),
-                    on_confirm,
-                ))
+                .footer(footer)
         });
     }
 
@@ -2098,17 +2315,22 @@ impl TsubasaXAppView {
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn open_mesh_share_line_dialog(
         &self,
         title: String,
         line: String,
+        is_server_invite: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.snapshot.config.settings.language;
         let qr_image = generate_qr_png(&line, 8)
             .ok()
             .map(|bytes| Arc::new(GpuiImage::from_bytes(GpuiImageFormat::Png, bytes)));
         let line_copy = line.clone();
+        let server_guidance =
+            is_server_invite.then(|| format_mesh_server_invite_guidance(&line, lang));
         let ctrl_clear = self.controller.clone();
 
         window.open_dialog(cx, move |dialog, _window, cx| {
@@ -2157,8 +2379,53 @@ impl TsubasaXAppView {
                         }),
                 );
 
+            if let Some(guidance) = server_guidance.clone() {
+                let g_copy = guidance.clone();
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(pal.subtle_fill)
+                        .border_1()
+                        .border_color(pal.separator)
+                        .child(
+                            div()
+                                .text_size(text_size(TextRole::Caption))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(t(lang, TextKey::MeshServerGuidanceTitle)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .font(theme::mono_font(cx))
+                                .text_size(text_size(TextRole::Micro))
+                                .text_color(pal.text_secondary)
+                                .child(guidance),
+                        )
+                        .child(
+                            Button::new("mesh-copy-server-guidance")
+                                .outline()
+                                .xsmall()
+                                .icon(LucideIcon::Copy)
+                                .label(t(lang, TextKey::MeshServerGuidanceCopy))
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        g_copy.clone(),
+                                    ));
+                                    window.push_notification(
+                                        Notification::success("已复制服务器接入指引"),
+                                        cx,
+                                    );
+                                }),
+                        ),
+                );
+            }
+
             dialog
-                .w(px(460.0))
+                .w(px(480.0))
                 .title(title.clone())
                 .child(body)
                 .button_props(

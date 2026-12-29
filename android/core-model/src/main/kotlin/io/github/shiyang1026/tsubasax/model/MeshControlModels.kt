@@ -45,9 +45,15 @@ data class MeshNetworkView(
     @SerialName("handed_on_bytes")
     val handedOnBytes: Long = 0L,
     @SerialName("in")
-    val joined: Boolean = false,
+    val joined: Boolean = true,
     @SerialName("late")
     val late: Boolean = false,
+    @SerialName("has_public_anchor")
+    val hasPublicAnchor: Boolean? = null,
+    @SerialName("can_manage")
+    val canManage: Boolean? = null,
+    @SerialName("pending_peer_count")
+    val pendingPeerCount: Int? = null,
     @SerialName("inside")
     val inside: List<String> = emptyList(),
     @SerialName("nodes")
@@ -60,6 +66,23 @@ data class MeshNetworkView(
     fun selfNode(): MeshPeerNode? = nodes.firstOrNull { it.id == self }
 
     fun linkFromSelfTo(peerId: String): MeshPeerLink? = selfNode()?.links?.firstOrNull { it.to == peerId }
+
+    fun effectiveHasPublicAnchor(): Boolean = hasPublicAnchor ?: nodes.any { it.at.isNotEmpty() && !it.isRevoked() }
+
+    fun effectiveCanManage(): Boolean =
+        canManage
+            ?: if (!joined) {
+                false
+            } else {
+                selfNode()?.let { node ->
+                    !node.isRevoked() &&
+                        !node.hasCapability("invited") &&
+                        (node.hasCapability("admit") || node.hasCapability("admin") || node.hasCapability("own"))
+                } ?: false
+            }
+
+    fun effectivePendingPeerCount(): Int =
+        pendingPeerCount ?: nodes.count { it.id != self && !it.isRevoked() && it.isAwaitingSync() }
 
     fun eligibleRelayPeers(target: MeshPeerNode): List<MeshPeerNode> =
         nodes.filter { peer ->
@@ -114,6 +137,12 @@ data class MeshPeerNode(
     fun hasCapability(token: String): Boolean = token.lowercase(Locale.ROOT) in capabilityTokens()
 
     fun isExitEligible(): Boolean = hasCapability("exit") && !hasCapability("revoked") && !hasCapability("invited")
+
+    fun isRevoked(): Boolean = hasCapability("revoked")
+
+    fun isAwaitingSync(): Boolean = name.isBlank() || inside.isBlank()
+
+    fun shortFingerprint(): String = id.trim().take(8)
 
     fun internalFqdn(): String = if (name.isBlank()) id else "$name.internal"
 }

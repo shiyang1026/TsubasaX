@@ -63,6 +63,13 @@ pub struct PendingForceSwitch {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MeshGeneratedLine {
+    pub title: String,
+    pub line: String,
+    pub is_server_invite: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MeshRemoteNodeSnapshot {
     pub status: Option<MeshRemoteStatusResponse>,
@@ -152,7 +159,7 @@ pub struct RuntimeSnapshot {
     pub mesh_remote: BTreeMap<String, MeshRemoteNodeSnapshot>,
     pub mesh_remote_loading: Option<String>,
     pub mesh_last_owner_key: Option<(String, String)>,
-    pub mesh_last_generated_line: Option<(String, String)>,
+    pub mesh_last_generated_line: Option<MeshGeneratedLine>,
     pub mesh_last_renamed: Option<(String, String)>,
     pub revision: u64,
 }
@@ -1563,6 +1570,20 @@ impl ControllerState {
                 })
                 .await;
                 self.cmd_refresh_mesh_status().await;
+                if expose_local_ports == Some(true)
+                    && let Some((net_id, self_name)) = self.snapshot.read().ok().and_then(|s| {
+                        let primary = s.mesh_status.primary.as_ref()?;
+                        let name = primary
+                            .self_node()
+                            .map(|n| n.name.trim())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| primary.self_name.trim());
+                        (!name.is_empty()).then(|| (primary.id.clone(), name.to_string()))
+                    })
+                {
+                    self.cmd_mesh_fetch_node_things(self_name, Some(net_id))
+                        .await;
+                }
             }
             UiCommand::MeshCreate { name } => self.cmd_mesh_create(name).await,
             UiCommand::MeshJoin { line, name } => self.cmd_mesh_join(line, name).await,
@@ -3415,11 +3436,19 @@ impl ControllerState {
             at: Vec::new(),
             owner_key: owner_key.trim().to_string(),
         };
+        let is_server = req.can.eq_ignore_ascii_case("server");
         match client.mesh_invite(&req).await {
             Ok(resp) => {
                 self.update_snapshot(|s| {
-                    s.mesh_last_generated_line =
-                        Some(("邀请新设备（24 小时有效）".to_string(), resp.line));
+                    s.mesh_last_generated_line = Some(MeshGeneratedLine {
+                        title: if is_server {
+                            "添加服务器节点（24 小时有效）".to_string()
+                        } else {
+                            "添加新设备（24 小时有效）".to_string()
+                        },
+                        line: resp.line,
+                        is_server_invite: is_server,
+                    });
                 });
                 tracing::info!(
                     component = "windows_ui",
@@ -3462,7 +3491,11 @@ impl ControllerState {
         match client.mesh_share(&req).await {
             Ok(resp) => {
                 self.update_snapshot(|s| {
-                    s.mesh_last_generated_line = Some(("24 小时临时分享".to_string(), resp.line));
+                    s.mesh_last_generated_line = Some(MeshGeneratedLine {
+                        title: "24 小时临时分享".to_string(),
+                        line: resp.line,
+                        is_server_invite: false,
+                    });
                 });
                 tracing::info!(
                     component = "windows_ui",
@@ -3776,7 +3809,7 @@ impl ControllerState {
             via_node = %via_for_log,
             "configured mesh exit outbound"
         );
-        self.set_notice(true, "已添加组网出口至策略组");
+        self.set_notice(true, "已添加组网出口，可在「策略」页切换使用");
     }
 
     async fn cmd_remove_mesh_exit(&mut self, tag: String) {

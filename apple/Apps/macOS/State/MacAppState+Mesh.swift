@@ -120,6 +120,13 @@ extension MacAppState {
                 if selectedMeshNodeID == nil || !primary.nodes.contains(where: { $0.id == selectedMeshNodeID }) {
                     selectedMeshNodeID = primary.selfID.isEmpty ? primary.nodes.first?.id : primary.selfID
                 }
+                if config.settings.mesh.exposeLocalPorts,
+                   let selfName = primary.selfNode?.name,
+                   !selfName.isEmpty,
+                   meshNodeThings[selfName] == nil
+                {
+                    await loadMeshNodeThings(nodeName: selfName, silent: true)
+                }
             } else {
                 selectedMeshNodeID = nil
             }
@@ -311,7 +318,7 @@ extension MacAppState {
         }
     }
 
-    func loadMeshNodeThings(nodeName: String, network: String? = nil) async {
+    func loadMeshNodeThings(nodeName: String, network: String? = nil, silent: Bool = false) async {
         guard let client = controlClient else { return }
         loadingMeshThingsNode = nodeName
         defer {
@@ -333,7 +340,9 @@ extension MacAppState {
                 message: "获取设备服务清单失败（设备：\(nodeName)）：\(TsubasaXLogging.redactText(error.localizedDescription))",
                 event: "mesh_things_failed"
             )
-            presentError(error, context: "获取远端服务清单失败")
+            if !silent {
+                presentError(error, context: "获取设备服务清单失败")
+            }
         }
     }
 
@@ -348,6 +357,13 @@ extension MacAppState {
         )
         if isActive {
             await reloadRunningCoreIfNeeded()
+        }
+        if let selfName = meshStatus?.primary?.selfNode?.name, !selfName.isEmpty {
+            if enabled {
+                await loadMeshNodeThings(nodeName: selfName, silent: true)
+            } else {
+                meshNodeThings.removeValue(forKey: selfName)
+            }
         }
         showToast(enabled ? "已开启本机服务共享" : "已关闭本机服务共享", style: .info)
     }
@@ -404,7 +420,9 @@ extension MacAppState {
             await reloadRunningCoreIfNeeded()
         }
         showToast(
-            isUpdate ? "已更新「\(trimmedExit)」出口路径" : "已将「\(trimmedExit)」添加为代理出口",
+            isUpdate
+                ? "已更新「\(trimmedExit)」出口路径，可在「策略」页切换使用"
+                : "已将「\(trimmedExit)」添加为代理出口，可在「策略」页切换使用",
             style: .success
         )
     }

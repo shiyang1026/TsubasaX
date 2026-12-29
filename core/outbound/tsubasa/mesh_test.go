@@ -1085,6 +1085,177 @@ func TestMeshThingsDiscoveryProviderVsConsumer(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rawConsumerThings, &consumerResp))
 	assert.Equal(t, "consumer-b", consumerResp.Node)
 	assert.Empty(t, consumerResp.Things, "consumer node must return empty things list")
+
+	// Provider A queries its own things endpoint: non-loopback exposed port is returned, loopback-only port is excluded.
+	rawSelfProviderThings, err := instA.InvokeControlRoute(http.MethodGet, "/tsubasax/mesh/nodes/provider-a/things", nil)
+	require.NoError(t, err)
+	var selfProviderResp struct {
+		Node   string `json:"node"`
+		Things []struct {
+			Port uint16 `json:"port"`
+		} `json:"things"`
+	}
+	require.NoError(t, json.Unmarshal(rawSelfProviderThings, &selfProviderResp))
+	assert.Equal(t, "provider-a", selfProviderResp.Node)
+	selfPorts := make([]int, 0, len(selfProviderResp.Things))
+	for _, item := range selfProviderResp.Things {
+		selfPorts = append(selfPorts, int(item.Port))
+	}
+	assert.Contains(t, selfPorts, openTCPPort)
+	assert.NotContains(t, selfPorts, loopbackTCPPort)
+
+	// Consumer B queries its own things endpoint: must return an empty list without advertising local ports.
+	rawSelfConsumerThings, err := instB.InvokeControlRoute(http.MethodGet, "/tsubasax/mesh/nodes/consumer-b/things", nil)
+	require.NoError(t, err)
+	var selfConsumerResp struct {
+		Node   string `json:"node"`
+		Things []any  `json:"things"`
+	}
+	require.NoError(t, json.Unmarshal(rawSelfConsumerThings, &selfConsumerResp))
+	assert.Equal(t, "consumer-b", selfConsumerResp.Node)
+	assert.Empty(t, selfConsumerResp.Things)
+}
+
+func TestMeshSelfInternalRoutingAndStatusDiagnostics(t *testing.T) {
+	if engine.IsLowMemory() {
+		t.Skip("desktop provider self-routing test skipped under with_low_memory build")
+	}
+
+	openTCPPort, loopbackTCPPort, openUDPPort := startExternalProviderEchoHelper(t)
+
+	instProvider := startPureMeshCoreInstance(t, t.TempDir(), true)
+	instConsumer := startPureMeshCoreInstance(t, t.TempDir(), false)
+
+	code, rawCreate := meshControlRequest(t, instProvider, http.MethodPost, "/tsubasax/mesh/create", map[string]any{
+		"name": "self-provider",
+		"can":  "own,relay",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawCreate))
+	var created struct {
+		OwnerKey string `json:"owner_key"`
+	}
+	require.NoError(t, json.Unmarshal(rawCreate, &created))
+
+	// Check status diagnostics right after creating network without public anchor.
+	readPrimaryDiag := func(t *testing.T, inst *engine.Instance) (inNet, hasAnchor, canManage bool, pending int) {
+		t.Helper()
+		rawStatus, err := inst.InvokeControlRoute(http.MethodGet, "/tsubasax/mesh/status", nil)
+		require.NoError(t, err)
+		var st struct {
+			Primary struct {
+				In               bool `json:"in"`
+				HasPublicAnchor  bool `json:"has_public_anchor"`
+				CanManage        bool `json:"can_manage"`
+				PendingPeerCount int  `json:"pending_peer_count"`
+			} `json:"primary"`
+		}
+		require.NoError(t, json.Unmarshal(rawStatus, &st))
+		return st.Primary.In, st.Primary.HasPublicAnchor, st.Primary.CanManage, st.Primary.PendingPeerCount
+	}
+
+	inNet, hasAnchor, canManage, pending := readPrimaryDiag(t, instProvider)
+	assert.True(t, inNet)
+	assert.False(t, hasAnchor)
+	assert.True(t, canManage)
+	assert.Equal(t, 0, pending)
+
+	getMeshEndpoint := func(t *testing.T, inst *engine.Instance) *tsubasa.MeshEndpoint {
+		t.Helper()
+		rawEp, loaded := inst.Box().Endpoint().Get(profile.MeshEndpointTag)
+		require.True(t, loaded)
+		return rawEp.(*tsubasa.MeshEndpoint)
+	}
+
+	// Self domain and self inside IP must be matched by PreferredDomain/PreferredAddress,
+	// while PreMatchFlow skips self inside IP so it takes the L4 DialContext/ListenPacket path.
+	epProvider := getMeshEndpoint(t, instProvider)
+	selfIP, ok := epProvider.LookupDomainIP("self-provider.internal")
+	require.True(t, ok)
+	assert.True(t, epProvider.PreferredDomain(nil, "self-provider.internal"))
+	assert.True(t, epProvider.PreferredAddress(nil, selfIP))
+	assert.Equal(t, adapter.PreMatchContinue, epProvider.PreMatchFlow(N.NetworkTCP, selfIP))
+
+	// Provider dials <self>.internal and <selfIP> over TCP to exposed port.
+	for _, dst := range []M.Socksaddr{
+		{Fqdn: "self-provider.internal", Port: uint16(openTCPPort)},
+		{Addr: selfIP, Port: uint16(openTCPPort)},
+	} {
+		conn, err := epProvider.DialContext(t.Context(), N.NetworkTCP, dst)
+		require.NoError(t, err, "self TCP dial to %v should succeed", dst)
+		_, err = conn.Write([]byte("ping-self"))
+		require.NoError(t, err)
+		wantReply := "open-tcp:ping-self"
+		buf := make([]byte, len(wantReply))
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+		_, err = io.ReadFull(conn, buf)
+		require.NoError(t, err)
+		assert.Equal(t, wantReply, string(buf))
+		_ = conn.Close()
+	}
+
+	// Provider dials <self>.internal over UDP to exposed UDP port.
+	pconn, err := epProvider.ListenPacket(t.Context(), M.Socksaddr{Fqdn: "self-provider.internal", Port: uint16(openUDPPort)})
+	require.NoError(t, err)
+	_, err = pconn.WriteTo([]byte("udp-self"), &net.UDPAddr{IP: selfIP.AsSlice(), Port: openUDPPort})
+	require.NoError(t, err)
+	require.NoError(t, pconn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	udpBuf := make([]byte, 64)
+	n, _, err := pconn.ReadFrom(udpBuf)
+	require.NoError(t, err)
+	assert.Equal(t, "open-udp:udp-self", string(udpBuf[:n]))
+	_ = pconn.Close()
+
+	// Provider must still block loopback-only port on <self>.internal.
+	_, err = epProvider.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{Fqdn: "self-provider.internal", Port: uint16(loopbackTCPPort)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not exposed")
+
+	// Add a fixed address to provider, then join a consumer without admit rights to verify diagnostics & disabled self-dial.
+	portA := reserveFreeLoopbackUDPPort(t)
+	code, rawChange := meshControlRequest(t, instProvider, http.MethodPost, "/tsubasax/mesh/change", map[string]any{
+		"who":       "self-provider",
+		"owner_key": created.OwnerKey,
+		"at":        []string{fmt.Sprintf("127.0.0.1:%d", portA)},
+	})
+	require.Equal(t, http.StatusOK, code, string(rawChange))
+	_, hasAnchor, _, _ = readPrimaryDiag(t, instProvider)
+	assert.True(t, hasAnchor)
+
+	code, rawInv := meshControlRequest(t, instProvider, http.MethodPost, "/tsubasax/mesh/invite", map[string]any{
+		"owner_key": created.OwnerKey,
+		"can":       "open,relay",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawInv))
+	var inv struct {
+		Line string `json:"line"`
+	}
+	require.NoError(t, json.Unmarshal(rawInv, &inv))
+
+	code, rawJoin := meshControlRequest(t, instConsumer, http.MethodPost, "/tsubasax/mesh/join", map[string]any{
+		"line": inv.Line,
+		"name": "self-consumer",
+	})
+	require.Equal(t, http.StatusOK, code, string(rawJoin))
+
+	require.Eventually(t, func() bool {
+		inC, hasAnchorC, canManageC, pendingC := readPrimaryDiag(t, instConsumer)
+		return inC && hasAnchorC && !canManageC && pendingC == 0
+	}, 15*time.Second, 100*time.Millisecond)
+
+	// Consumer matches <self>.internal and <selfIP> locally (never leaks to proxy) and returns explicit local disabled error.
+	epConsumer := getMeshEndpoint(t, instConsumer)
+	consumerSelfIP, ok := epConsumer.LookupDomainIP("self-consumer.internal")
+	require.True(t, ok)
+	assert.True(t, epConsumer.PreferredDomain(nil, "self-consumer.internal"))
+	assert.True(t, epConsumer.PreferredAddress(nil, consumerSelfIP))
+
+	_, err = epConsumer.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{Fqdn: "self-consumer.internal", Port: uint16(openTCPPort)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "local service sharing is disabled")
+
+	_, err = epConsumer.ListenPacket(t.Context(), M.Socksaddr{Addr: consumerSelfIP, Port: uint16(openUDPPort)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "local service sharing is disabled")
 }
 
 func TestProfileMeshNodeNameMatchesUpstreamGoodName(t *testing.T) {

@@ -23,6 +23,8 @@ struct MachineDetailView: View {
     var body: some View {
         let current = liveNode
         let currentInstance = liveInstance
+        let lang = appState.config.settings.language
+        let presence = currentInstance.presenceState(for: current)
         let things = appState.meshNodeThings[current.name] ?? []
         let isLoadingThings = appState.loadingMeshThingsNode == current.name
         let existingExit = appState.meshExitConfig(for: current)
@@ -31,23 +33,23 @@ struct MachineDetailView: View {
         List {
             Section("设备信息") {
                 LabeledContent("内网域名") {
-                    Text(current.internalHostname)
+                    Text(current.displayTitle(language: lang))
                         .font(.subheadline.monospaced())
                 }
-                if !current.inside.isEmpty {
-                    LabeledContent("内网 IP") {
-                        Text(current.inside)
-                            .font(.subheadline.monospaced())
-                    }
+                LabeledContent("内网 IP") {
+                    Text(current.displayAddressSubtitle(presence: presence, language: lang))
+                        .font(.subheadline.monospaced())
                 }
-                LabeledContent("连接状态", value: currentInstance.pathSummary(for: current))
+                LabeledContent("连接状态", value: currentInstance.pathSummary(for: current, language: lang))
                 LabeledContent("设备角色", value: currentInstance.roleSummary(for: current))
 
-                Button {
-                    UIPasteboard.general.string = current.internalHostname
-                    appState.showToast("已复制 \(current.internalHostname)", style: .success)
-                } label: {
-                    Label("复制内网域名", systemImage: "doc.on.doc")
+                if current.hasSyncedName {
+                    Button {
+                        UIPasteboard.general.string = current.internalHostname
+                        appState.showToast("已复制 \(current.internalHostname)", style: .success)
+                    } label: {
+                        Label("复制内网域名", systemImage: "doc.on.doc")
+                    }
                 }
 
                 if !current.inside.isEmpty {
@@ -68,6 +70,9 @@ struct MachineDetailView: View {
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                         }
+                        Text(AppStrings.text(.meshExitSwitchHint, language: lang))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                         if !relayCandidates.isEmpty {
                             Button {
                                 showExitSheet = true
@@ -86,12 +91,18 @@ struct MachineDetailView: View {
                         } label: {
                             Label("一键添加为代理出口", systemImage: "plus.circle")
                         }
+                        Text(AppStrings.text(.meshExitSwitchHint, language: lang))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     } else {
                         Button {
                             showExitSheet = true
                         } label: {
                             Label("添加为代理出口…", systemImage: "plus.circle")
                         }
+                        Text(AppStrings.text(.meshExitSwitchHint, language: lang))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -169,7 +180,7 @@ struct MachineDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(current.name)
+        .navigationTitle(current.hasSyncedName ? current.name : current.displayTitle(language: lang))
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showShareSheet) {
             IOSMeshShareSheet(node: current).environment(appState)
@@ -189,9 +200,11 @@ struct MachineDetailView: View {
             .environment(appState)
         }
     }
+}
 
+private extension MachineDetailView {
     @ViewBuilder
-    private func remoteViewSection(for node: MeshNodeView) -> some View {
+    func remoteViewSection(for node: MeshNodeView) -> some View {
         let snapshot = appState.meshRemoteSnapshots[node.name]
         let isLoading = appState.loadingMeshRemoteNode == node.name
         let isSwitching = appState.switchingMeshRemoteNode == node.name

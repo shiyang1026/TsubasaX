@@ -1402,8 +1402,34 @@ pub struct MeshPeerNode {
     pub links: Vec<MeshPeerLink>,
     #[serde(default)]
     pub guest: bool,
+    #[serde(default)]
+    pub revoked: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub only: Vec<MeshShareGrant>,
+}
+
+impl MeshPeerNode {
+    #[must_use]
+    pub fn can_has_token(&self, token: &str) -> bool {
+        self.can
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .any(|part| !part.is_empty() && part.eq_ignore_ascii_case(token))
+    }
+
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.revoked || self.can_has_token("revoked")
+    }
+
+    #[must_use]
+    pub fn has_synced_name(&self) -> bool {
+        !self.name.trim().is_empty()
+    }
+
+    #[must_use]
+    pub fn short_id(&self) -> String {
+        self.id.trim().chars().take(8).collect()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
@@ -1432,7 +1458,7 @@ pub struct MeshExitSummary {
     pub relay_eligible: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct MeshNetworkView {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
@@ -1452,10 +1478,16 @@ pub struct MeshNetworkView {
     pub sent: u64,
     #[serde(default)]
     pub handed_on_bytes: u64,
-    #[serde(rename = "in", default)]
+    #[serde(rename = "in", default = "default_true")]
     pub is_in: bool,
     #[serde(default)]
     pub late: bool,
+    #[serde(default)]
+    pub has_public_anchor: Option<bool>,
+    #[serde(default)]
+    pub can_manage: Option<bool>,
+    #[serde(default)]
+    pub pending_peer_count: usize,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub inside: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -1464,6 +1496,77 @@ pub struct MeshNetworkView {
     pub invitations: Vec<MeshInvitation>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub exits: Vec<MeshExitSummary>,
+}
+
+impl Default for MeshNetworkView {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            is_share: false,
+            self_id: String::new(),
+            self_name: String::new(),
+            digest: String::new(),
+            sent: 0,
+            handed_on_bytes: 0,
+            is_in: true,
+            late: false,
+            has_public_anchor: None,
+            can_manage: None,
+            pending_peer_count: 0,
+            inside: Vec::new(),
+            nodes: Vec::new(),
+            invitations: Vec::new(),
+            exits: Vec::new(),
+        }
+    }
+}
+
+impl MeshNetworkView {
+    #[must_use]
+    pub fn self_node(&self) -> Option<&MeshPeerNode> {
+        if self.self_id.is_empty() {
+            return None;
+        }
+        self.nodes.iter().find(|n| n.id == self.self_id)
+    }
+
+    #[must_use]
+    pub fn effective_has_public_anchor(&self) -> bool {
+        self.has_public_anchor.unwrap_or_else(|| {
+            self.nodes
+                .iter()
+                .any(|n| !n.is_revoked() && (!n.at.is_empty() || !n.signed_at.is_empty()))
+        })
+    }
+
+    #[must_use]
+    pub fn effective_can_manage(&self) -> bool {
+        self.can_manage.unwrap_or_else(|| {
+            self.is_in
+                && self.self_node().is_some_and(|n| {
+                    !n.is_revoked()
+                        && !n.can_has_token("invited")
+                        && (n.can_has_token("admit")
+                            || n.can_has_token("admin")
+                            || n.can_has_token("own"))
+                })
+        })
+    }
+
+    #[must_use]
+    pub fn effective_pending_peer_count(&self) -> usize {
+        if self.pending_peer_count > 0 {
+            return self.pending_peer_count;
+        }
+        self.nodes
+            .iter()
+            .filter(|n| {
+                n.id != self.self_id
+                    && !n.is_revoked()
+                    && (n.name.trim().is_empty() || n.inside.trim().is_empty())
+            })
+            .count()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]

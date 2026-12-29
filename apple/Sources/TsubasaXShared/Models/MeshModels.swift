@@ -234,7 +234,7 @@ public struct MeshNodeView: Codable, Sendable, Equatable, Identifiable {
     }
 
     public var isAdminCapable: Bool {
-        canTokens.contains("admit")
+        canTokens.contains("admit") || canTokens.contains("admin") || canTokens.contains("own")
     }
 
     public var isRelayCapable: Bool {
@@ -312,12 +312,19 @@ public struct MeshInstanceView: Codable, Sendable, Equatable, Identifiable {
     public let selfID: String
     public let selfName: String
     public let digest: String
-    public let isInNetwork: Bool
+    public let inNetwork: Bool
     public let isLate: Bool
     public let inside: [String]
     public let nodes: [MeshNodeView]
     public let invitations: [MeshInvitationView]
     public let exits: [MeshExitSummary]
+    public let hasPublicAnchor: Bool
+    public let canManage: Bool
+    public let pendingPeerCount: Int
+
+    public var isInNetwork: Bool {
+        inNetwork
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -325,12 +332,15 @@ public struct MeshInstanceView: Codable, Sendable, Equatable, Identifiable {
         case selfID = "self"
         case selfName = "self_name"
         case digest
-        case isInNetwork = "in"
+        case inNetwork = "in"
         case isLate = "late"
         case inside
         case nodes
         case invitations
         case exits
+        case hasPublicAnchor = "has_public_anchor"
+        case canManage = "can_manage"
+        case pendingPeerCount = "pending_peer_count"
     }
 
     public init(
@@ -339,24 +349,32 @@ public struct MeshInstanceView: Codable, Sendable, Equatable, Identifiable {
         selfID: String = "",
         selfName: String = "",
         digest: String = "",
-        isInNetwork: Bool = false,
+        isInNetwork: Bool = true,
         isLate: Bool = false,
         inside: [String] = [],
         nodes: [MeshNodeView] = [],
         invitations: [MeshInvitationView] = [],
-        exits: [MeshExitSummary] = []
+        exits: [MeshExitSummary] = [],
+        hasPublicAnchor: Bool? = nil,
+        canManage: Bool? = nil,
+        pendingPeerCount: Int = 0
     ) {
         self.id = id
         self.isShare = isShare
         self.selfID = selfID
         self.selfName = selfName
         self.digest = digest
-        self.isInNetwork = isInNetwork
+        inNetwork = isInNetwork
         self.isLate = isLate
         self.inside = inside
         self.nodes = nodes
         self.invitations = invitations
         self.exits = exits
+        self.hasPublicAnchor = hasPublicAnchor
+            ?? Self.fallbackHasPublicAnchor(nodes: nodes)
+        self.canManage = canManage
+            ?? Self.fallbackCanManage(inNetwork: isInNetwork, selfID: selfID, nodes: nodes)
+        self.pendingPeerCount = max(0, pendingPeerCount)
     }
 
     public init(from decoder: any Decoder) throws {
@@ -366,12 +384,18 @@ public struct MeshInstanceView: Codable, Sendable, Equatable, Identifiable {
         selfID = try c.decodeIfPresent(String.self, forKey: .selfID) ?? ""
         selfName = try c.decodeIfPresent(String.self, forKey: .selfName) ?? ""
         digest = try c.decodeIfPresent(String.self, forKey: .digest) ?? ""
-        isInNetwork = try c.decodeIfPresent(Bool.self, forKey: .isInNetwork) ?? false
+        inNetwork = try c.decodeIfPresent(Bool.self, forKey: .inNetwork) ?? true
         isLate = try c.decodeIfPresent(Bool.self, forKey: .isLate) ?? false
         inside = try c.decodeIfPresent([String].self, forKey: .inside) ?? []
-        nodes = try c.decodeIfPresent([MeshNodeView].self, forKey: .nodes) ?? []
+        let decodedNodes = try c.decodeIfPresent([MeshNodeView].self, forKey: .nodes) ?? []
+        nodes = decodedNodes
         invitations = try c.decodeIfPresent([MeshInvitationView].self, forKey: .invitations) ?? []
         exits = try c.decodeIfPresent([MeshExitSummary].self, forKey: .exits) ?? []
+        hasPublicAnchor = try c.decodeIfPresent(Bool.self, forKey: .hasPublicAnchor)
+            ?? Self.fallbackHasPublicAnchor(nodes: decodedNodes)
+        canManage = try c.decodeIfPresent(Bool.self, forKey: .canManage)
+            ?? Self.fallbackCanManage(inNetwork: inNetwork, selfID: selfID, nodes: decodedNodes)
+        pendingPeerCount = try max(0, c.decodeIfPresent(Int.self, forKey: .pendingPeerCount) ?? 0)
     }
 
     public var selfNode: MeshNodeView? {
@@ -380,13 +404,6 @@ public struct MeshInstanceView: Codable, Sendable, Equatable, Identifiable {
 
     public func linkFromSelf(to nodeID: String) -> MeshLinkView? {
         selfNode?.links.first(where: { $0.to == nodeID })
-    }
-
-    public func isNodeOnline(_ node: MeshNodeView) -> Bool {
-        if node.id == selfID {
-            return true
-        }
-        return linkFromSelf(to: node.id) != nil
     }
 
     public func relayCandidates(for target: MeshNodeView) -> [MeshNodeView] {
@@ -399,40 +416,22 @@ public struct MeshInstanceView: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
-    public func pathSummary(for node: MeshNodeView) -> String {
-        if node.id == selfID {
-            return "本机"
-        }
-        guard let link = linkFromSelf(to: node.id) else {
-            return "离线"
-        }
-        let rtt = Int(link.rttMS.rounded())
-        if let relayBy = link.by, !relayBy.isEmpty {
-            return rtt > 0 ? "经 \(relayBy) 中转 · \(rtt) ms" : "经 \(relayBy) 中转"
-        }
-        if link.via {
-            return rtt > 0 ? "中转 · \(rtt) ms" : "中转"
-        }
-        return rtt > 0 ? "直连 · \(rtt) ms" : "直连"
+    private static func fallbackHasPublicAnchor(nodes: [MeshNodeView]) -> Bool {
+        nodes.contains { !$0.at.isEmpty && !$0.isRevoked }
     }
 
-    public func roleSummary(for node: MeshNodeView) -> String {
-        if node.id == selfID {
-            return node.isAdminCapable ? "本机 · 管理员" : "本机"
+    private static func fallbackCanManage(
+        inNetwork: Bool,
+        selfID: String,
+        nodes: [MeshNodeView]
+    ) -> Bool {
+        guard inNetwork,
+              let me = nodes.first(where: { $0.id == selfID }),
+              !me.isRevoked
+        else {
+            return false
         }
-        if node.guest {
-            return "临时访客"
-        }
-        if node.isAdminCapable, node.isExitCapable {
-            return "管理员 · 可作出口"
-        }
-        if node.isAdminCapable {
-            return "管理员"
-        }
-        if node.isExitCapable {
-            return "可作出口"
-        }
-        return "普通设备"
+        return me.isAdminCapable
     }
 }
 

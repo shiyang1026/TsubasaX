@@ -10,6 +10,7 @@ import io.github.shiyang1026.tsubasax.model.MeshConfig
 import io.github.shiyang1026.tsubasax.model.MeshCreateRequest
 import io.github.shiyang1026.tsubasax.model.MeshCreateResponse
 import io.github.shiyang1026.tsubasax.model.MeshInviteRequest
+import io.github.shiyang1026.tsubasax.model.MeshInviteResponse
 import io.github.shiyang1026.tsubasax.model.MeshJoinRequest
 import io.github.shiyang1026.tsubasax.model.MeshJoinResponse
 import io.github.shiyang1026.tsubasax.model.MeshLeaveRequest
@@ -26,9 +27,11 @@ import io.github.shiyang1026.tsubasax.model.MeshRevokeRequest
 import io.github.shiyang1026.tsubasax.model.MeshShareRequest
 import io.github.shiyang1026.tsubasax.model.MeshStatusResponse
 import io.github.shiyang1026.tsubasax.ui.machines.SelectedMeshMachine
+import io.github.shiyang1026.tsubasax.ui.machines.buildServerJoinGuideCommand
 import io.github.shiyang1026.tsubasax.ui.machines.defaultAndroidMeshName
 import io.github.shiyang1026.tsubasax.ui.machines.formatPeerLinkTrailing
 import io.github.shiyang1026.tsubasax.ui.machines.formatPeerSupportingLine
+import io.github.shiyang1026.tsubasax.ui.machines.resolveJoinDeviceName
 import io.github.shiyang1026.tsubasax.ui.machines.resolveLiveSelectedMachine
 import io.github.shiyang1026.tsubasax.vpn.FallbackCoreSsotGateway
 import io.github.shiyang1026.tsubasax.vpn.FallbackMeshControlGateway
@@ -647,6 +650,57 @@ class MeshActionsAndClientTest {
         assertEquals(listOf("192.168.1.0/24"), resolved.node.behind)
         assertEquals(15.0, resolved.linkFromSelf?.rttMs ?: 0.0, 0.01)
     }
+
+    @Test
+    fun joinEmptyNameFallbackAwaitingHandshakeLabelAndServerInviteFlag() =
+        runTest {
+            assertEquals("pixel-9-pro", resolveJoinDeviceName("", "Pixel 9 Pro"))
+            assertEquals("android", resolveJoinDeviceName("   ", "中文机型"))
+            assertEquals("custom-phone", resolveJoinDeviceName(" custom-phone ", "Pixel 9 Pro"))
+
+            val unsyncedNode = MeshPeerNode(id = "1412f9539af0b822", name = "", inside = "")
+            assertEquals(
+                "等待首次握手",
+                formatPeerLinkTrailing(isSelf = false, link = null, node = unsyncedNode, inNetwork = true),
+            )
+            assertEquals(
+                "等待首次握手",
+                formatPeerLinkTrailing(isSelf = false, link = null, inNetwork = false),
+            )
+
+            val guide = buildServerJoinGuideCommand("tsubasa-join:SRV1")
+            assertTrue(guide.contains("tsubasax-node mesh join 'tsubasa-join:SRV1'"))
+            assertTrue(guide.contains("-at <PUBLIC_IP:PORT>"))
+
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val host = FakeMeshActionHost()
+            val fakeMesh =
+                object : FallbackMeshControlGateway() {
+                    override suspend fun invite(request: MeshInviteRequest): Result<MeshInviteResponse> =
+                        Result.success(MeshInviteResponse(line = "tsubasa-join:ROLE_${request.can}"))
+                }
+            val actions =
+                MeshActions(
+                    scope = this,
+                    vpnBridge =
+                        VpnRuntimeBridge(
+                            FallbackTunnelGateway(),
+                            FallbackObservabilityGateway(),
+                            FallbackCoreSsotGateway(),
+                            fakeMesh,
+                        ),
+                    host = host,
+                    ioDispatcher = dispatcher,
+                )
+
+            actions.inviteDevice(role = "server")
+            advanceUntilIdle()
+            assertTrue(host.state.pendingShareCode?.isServerInvite == true)
+
+            actions.inviteDevice(role = "own")
+            advanceUntilIdle()
+            assertFalse(host.state.pendingShareCode?.isServerInvite == true)
+        }
 
     private class FakeRemoteMeshGateway : FallbackMeshControlGateway() {
         var proxiesCalled: Boolean = false

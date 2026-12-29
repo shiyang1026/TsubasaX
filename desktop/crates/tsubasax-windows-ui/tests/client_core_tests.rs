@@ -3081,3 +3081,279 @@ fn mesh_exit_rename_and_persisted_state_detection_work() {
         }
     }
 }
+
+#[test]
+fn mesh_status_v2_contract_fallback_four_states_and_diagnostics() {
+    use tsubasax_windows_ui::control_api::MeshNetworkView;
+    use tsubasax_windows_ui::model::Language;
+    use tsubasax_windows_ui::presentation::{
+        MeshConnectivityDiagnostic, MeshPeerPresence, classify_mesh_peer_presence,
+        diagnose_mesh_connectivity, format_mesh_peer_secondary_line, format_mesh_peer_title,
+    };
+
+    // Legacy core response omitting `in`, `has_public_anchor`, `can_manage`, `pending_peer_count`
+    let legacy_json = r#"{
+        "id": "primary",
+        "self": "aaaa1111bbbb2222",
+        "self_name": "home-pc",
+        "nodes": [
+            {"id": "aaaa1111bbbb2222", "name": "home-pc", "can": "own", "inside": "10.0.0.1"},
+            {"id": "1412f9539af0b822", "name": "", "can": "own", "inside": ""},
+            {"id": "cccc3333dddd4444", "name": "tokyo-vps", "can": "server", "inside": "10.0.0.2", "at": ["203.0.113.10:443"]}
+        ]
+    }"#;
+    let Ok(legacy): Result<MeshNetworkView, _> = serde_json::from_str(legacy_json) else {
+        panic!("legacy MeshNetworkView decode failed");
+    };
+    assert!(legacy.is_in);
+    assert!(legacy.effective_has_public_anchor());
+    assert!(legacy.effective_can_manage());
+    assert_eq!(legacy.effective_pending_peer_count(), 1);
+    assert_eq!(
+        diagnose_mesh_connectivity(&legacy, false),
+        MeshConnectivityDiagnostic::Healthy
+    );
+
+    // Explicit v2 diagnostic fields from updated core
+    let v2_json = r#"{
+        "id": "primary",
+        "in": false,
+        "has_public_anchor": false,
+        "can_manage": false,
+        "pending_peer_count": 2,
+        "self": "self111122223333",
+        "self_name": "laptop",
+        "nodes": [
+            {"id": "self111122223333", "name": "laptop", "can": "member", "inside": "10.0.0.1"},
+            {"id": "1412f9539af0b822", "name": "", "can": "member", "inside": ""}
+        ]
+    }"#;
+    let Ok(v2): Result<MeshNetworkView, _> = serde_json::from_str(v2_json) else {
+        panic!("v2 MeshNetworkView decode failed");
+    };
+    assert!(!v2.is_in);
+    assert!(!v2.effective_has_public_anchor());
+    assert!(!v2.effective_can_manage());
+    assert_eq!(v2.effective_pending_peer_count(), 2);
+    assert_eq!(
+        diagnose_mesh_connectivity(&v2, false),
+        MeshConnectivityDiagnostic::NeedsDht
+    );
+    assert_eq!(
+        diagnose_mesh_connectivity(&v2, true),
+        MeshConnectivityDiagnostic::SuggestPublicAnchor
+    );
+
+    // Four-state presence & unsynced peer title formatting
+    let pending_peer = &v2.nodes[1];
+    assert_eq!(
+        classify_mesh_peer_presence(&v2, &v2.nodes[0]),
+        MeshPeerPresence::SelfNode
+    );
+    assert_eq!(
+        classify_mesh_peer_presence(&v2, pending_peer),
+        MeshPeerPresence::AwaitingHandshake
+    );
+    assert_eq!(
+        format_mesh_peer_title(pending_peer, Language::ZhCn),
+        "等待同步设备名 (1412f953)"
+    );
+    assert_eq!(
+        format_mesh_peer_title(pending_peer, Language::En),
+        "Syncing device name (1412f953)"
+    );
+    assert!(
+        format_mesh_peer_secondary_line(&v2, pending_peer, Language::ZhCn)
+            .contains("等待握手分配内网 IP")
+    );
+}
+
+#[test]
+fn mesh_four_state_presence_formatting() {
+    use tsubasax_windows_ui::control_api::{MeshNetworkView, MeshPeerLink, MeshPeerNode};
+    use tsubasax_windows_ui::model::Language;
+    use tsubasax_windows_ui::presentation::{
+        MeshPeerPresence, classify_mesh_peer_presence, format_mesh_peer_presence_label,
+        format_mesh_server_invite_guidance, format_mesh_service_http_url,
+    };
+
+    let online_net = MeshNetworkView {
+        id: "primary".to_string(),
+        self_id: "me".to_string(),
+        self_name: "win".to_string(),
+        is_in: true,
+        nodes: vec![
+            MeshPeerNode {
+                id: "me".to_string(),
+                name: "win".to_string(),
+                inside: "10.0.0.1".to_string(),
+                links: vec![
+                    MeshPeerLink {
+                        to: "p1".to_string(),
+                        name: "nas".to_string(),
+                        rtt_ms: 18.0,
+                        ..MeshPeerLink::default()
+                    },
+                    MeshPeerLink {
+                        to: "p2".to_string(),
+                        name: "phone".to_string(),
+                        rtt_ms: 42.0,
+                        by: "tokyo".to_string(),
+                        ..MeshPeerLink::default()
+                    },
+                ],
+                ..MeshPeerNode::default()
+            },
+            MeshPeerNode {
+                id: "p1".to_string(),
+                name: "nas".to_string(),
+                inside: "10.0.0.2".to_string(),
+                ..MeshPeerNode::default()
+            },
+            MeshPeerNode {
+                id: "p2".to_string(),
+                name: "phone".to_string(),
+                inside: "10.0.0.3".to_string(),
+                ..MeshPeerNode::default()
+            },
+            MeshPeerNode {
+                id: "p3".to_string(),
+                name: "sleeping".to_string(),
+                inside: "10.0.0.4".to_string(),
+                ..MeshPeerNode::default()
+            },
+        ],
+        ..MeshNetworkView::default()
+    };
+    let direct_state = classify_mesh_peer_presence(&online_net, &online_net.nodes[1]);
+    let relay_state = classify_mesh_peer_presence(&online_net, &online_net.nodes[2]);
+    let offline_state = classify_mesh_peer_presence(&online_net, &online_net.nodes[3]);
+    assert_eq!(
+        format_mesh_peer_presence_label(&direct_state, Language::ZhCn),
+        "直连 · 18 ms"
+    );
+    assert_eq!(
+        format_mesh_peer_presence_label(&relay_state, Language::ZhCn),
+        "经 tokyo 中转 · 42 ms"
+    );
+    assert_eq!(offline_state, MeshPeerPresence::Offline);
+    assert_eq!(
+        format_mesh_service_http_url("home-pc", 8080),
+        "http://home-pc.internal:8080"
+    );
+    for lang in [Language::ZhCn, Language::En, Language::Ja] {
+        let guide = format_mesh_server_invite_guidance("tsubasa-join:abc", lang);
+        assert!(
+            guide.contains("tsubasax-node mesh join 'tsubasa-join:abc' -name <node-name>"),
+            "missing executable mesh join step for {lang:?}: {guide}"
+        );
+        assert!(
+            guide.contains("tsubasax-node mesh change <node-name> -at <PUBLIC_IP:PORT>"),
+            "missing executable mesh change -at step for {lang:?}: {guide}"
+        );
+        assert!(
+            !guide.contains("mesh join 'tsubasa-join:abc' -at"),
+            "invalid -at flag on mesh join for {lang:?}: {guide}"
+        );
+    }
+}
+
+#[test]
+fn mesh_default_name_rejects_localhost_and_can_manage_requires_in_network() {
+    use tsubasax_windows_ui::control_api::MeshNetworkView;
+    use tsubasax_windows_ui::presentation::default_windows_mesh_node_name_from_host;
+
+    for raw in [
+        "",
+        "   ",
+        "localhost",
+        "LOCALHOST",
+        "localhost.localdomain",
+        "LOCALHOST.LOCALDOMAIN",
+        "...",
+    ] {
+        assert_eq!(
+            default_windows_mesh_node_name_from_host(raw),
+            "windows",
+            "expected localhost/empty host {raw:?} to fall back to windows"
+        );
+    }
+    assert_eq!(
+        default_windows_mesh_node_name_from_host("DESKTOP-7K2A9P"),
+        "desktop-7k2a9p"
+    );
+    assert_eq!(
+        default_windows_mesh_node_name_from_host("workstation.corp.local"),
+        "workstation"
+    );
+
+    let cases = [
+        (true, "admit,relay", false, true),
+        (false, "admit,relay", false, false),
+        (true, "admit,invited", false, false),
+        (true, "admit,revoked", false, false),
+        (true, "admit,relay", true, false),
+        (true, "open,relay", false, false),
+    ];
+    for (is_in, can, revoked, expected) in cases {
+        let payload = format!(
+            r#"{{
+                "id": "primary",
+                "in": {is_in},
+                "self": "self-node-id",
+                "self_name": "win",
+                "nodes": [
+                    {{"id": "self-node-id", "name": "win", "can": "{can}", "revoked": {revoked}, "inside": "10.0.0.1"}}
+                ]
+            }}"#
+        );
+        let Ok(net): Result<MeshNetworkView, _> = serde_json::from_str(&payload) else {
+            panic!("MeshNetworkView decode failed");
+        };
+        assert_eq!(
+            net.effective_can_manage(),
+            expected,
+            "unexpected effective_can_manage for in={is_in}, can={can}, revoked={revoked}"
+        );
+    }
+}
+
+#[test]
+fn mesh_redesign_trilingual_i18n_keys_non_empty() {
+    use tsubasax_windows_ui::i18n::{TextKey, t};
+    use tsubasax_windows_ui::model::Language;
+
+    let new_keys = [
+        TextKey::MeshAddDeviceButton,
+        TextKey::MeshAcceptShareButton,
+        TextKey::MeshOnboardingStep1,
+        TextKey::MeshOnboardingStep2,
+        TextKey::MeshOnboardingStep3,
+        TextKey::MeshCreatePrimaryButton,
+        TextKey::MeshJoinSecondaryButton,
+        TextKey::MeshOwnerKeySaveAndAddDevice,
+        TextKey::MeshInviteAdvancedToggle,
+        TextKey::MeshServerGuidanceTitle,
+        TextKey::MeshServerGuidanceCopy,
+        TextKey::MeshDiagNeedsDhtTitle,
+        TextKey::MeshDiagNeedsDhtDesc,
+        TextKey::MeshDiagNeedsDhtAction,
+        TextKey::MeshDiagSuggestAnchorTitle,
+        TextKey::MeshDiagSuggestAnchorDesc,
+        TextKey::MeshDiagSuggestAnchorAction,
+        TextKey::MeshPeerSyncingName,
+        TextKey::MeshPeerStateSelf,
+        TextKey::MeshPeerStateAwaitingHandshake,
+        TextKey::MeshPeerStateOffline,
+        TextKey::MeshPeerAwaitingInsideIp,
+        TextKey::MeshLocalServicesTitle,
+        TextKey::MeshLocalServicesDisabledHint,
+        TextKey::MeshLocalServicesLoopbackNote,
+        TextKey::MeshCopyInsideIpTooltip,
+    ];
+    for lang in [Language::ZhCn, Language::En, Language::Ja] {
+        for key in new_keys {
+            assert_ne!(t(lang, key).trim(), "");
+        }
+    }
+}

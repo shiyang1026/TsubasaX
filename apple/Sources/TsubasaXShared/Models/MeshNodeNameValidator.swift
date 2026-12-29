@@ -65,10 +65,23 @@ public enum MeshNodeNameValidator {
         return safeFallback.isEmpty ? "machine" : safeFallback
     }
 
+    public static func defaultDeviceName(
+        from rawHost: String,
+        fallback: String,
+        stripFQDN: Bool = false
+    ) -> String {
+        let normalized = normalize(rawHost, fallback: fallback, stripFQDN: stripFQDN)
+        if normalized == "localhost" {
+            let safeFallback = sanitizeToDNSLabel(fallback.trimmingCharacters(in: .whitespacesAndNewlines))
+            return safeFallback.isEmpty ? "machine" : safeFallback
+        }
+        return normalized
+    }
+
     public static func defaultMacOSHostName() -> String {
         // ProcessInfo.hostName reads the local kernel hostname without blocking the main thread on DNS.
         let rawHost = ProcessInfo.processInfo.hostName
-        return normalize(rawHost, fallback: "mac", stripFQDN: true)
+        return defaultDeviceName(from: rawHost, fallback: "mac", stripFQDN: true)
     }
 
     private static func sanitizeToDNSLabel(_ input: String) -> String {

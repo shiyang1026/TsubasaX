@@ -35,8 +35,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.AppMeshExitInput
+import io.github.shiyang1026.tsubasax.model.MeshDiagnostics
 import io.github.shiyang1026.tsubasax.model.MeshPeerLink
 import io.github.shiyang1026.tsubasax.model.MeshPeerNode
+import io.github.shiyang1026.tsubasax.model.MeshPeerStatus
 import io.github.shiyang1026.tsubasax.model.MeshServiceThing
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
 import io.github.shiyang1026.tsubasax.ui.theme.tabularNumbers
@@ -50,6 +52,7 @@ data class SelectedMeshMachine(
     val node: MeshPeerNode,
     val linkFromSelf: MeshPeerLink?,
     val relayPeers: List<MeshPeerNode> = emptyList(),
+    val inNetwork: Boolean = true,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -135,14 +138,23 @@ private fun MachineDetailSheetBody(
                 .padding(bottom = TsubasaXSpacing.Xl),
     ) {
         val deviceAddrLabel = stringResource(R.string.mesh_detail_device_addr_label)
+        val insideIpLabel = stringResource(R.string.mesh_detail_inside_ip_label)
         val serviceAddrLabel = stringResource(R.string.mesh_detail_service_addr_label)
+        val displayTitle =
+            MeshDiagnostics.resolveNodeDisplayTitle(selected.node) { fp ->
+                stringResource(R.string.mesh_peer_pending_name, fp)
+            }
         MachineSheetHeader(
-            fqdn = fqdn,
+            displayTitle = displayTitle,
+            canCopyDomain = selected.node.name.isNotBlank(),
             insideIp = selected.node.inside,
             onCopyAddress = { onCopyText(deviceAddrLabel, fqdn) },
         )
         HorizontalDivider()
-        MachineSheetMetadata(selected = selected)
+        MachineSheetMetadata(
+            selected = selected,
+            onCopyInsideIp = { ip -> onCopyText(insideIpLabel, ip) },
+        )
         MachineDetailPeerSections(
             selected = selected,
             fqdn = fqdn,
@@ -209,14 +221,15 @@ private fun MachineDetailPeerSections(
 
 @Composable
 private fun MachineSheetHeader(
-    fqdn: String,
+    displayTitle: String,
+    canCopyDomain: Boolean,
     insideIp: String,
     onCopyAddress: () -> Unit,
 ) {
     ListItem(
         headlineContent = {
             Text(
-                text = fqdn,
+                text = displayTitle,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
@@ -230,30 +243,61 @@ private fun MachineSheetHeader(
             )
         },
         trailingContent = {
-            IconButton(onClick = onCopyAddress) {
-                Icon(
-                    Icons.Filled.ContentCopy,
-                    contentDescription = stringResource(R.string.mesh_detail_cd_copy_addr),
-                )
+            if (canCopyDomain) {
+                IconButton(onClick = onCopyAddress) {
+                    Icon(
+                        Icons.Filled.ContentCopy,
+                        contentDescription = stringResource(R.string.mesh_detail_cd_copy_addr),
+                    )
+                }
             }
         },
     )
 }
 
 @Composable
-private fun MachineSheetMetadata(selected: SelectedMeshMachine) {
+private fun MachineSheetMetadata(
+    selected: SelectedMeshMachine,
+    onCopyInsideIp: (String) -> Unit,
+) {
     val node = selected.node
     val link = selected.linkFromSelf
     val relayBy = link?.by?.takeIf { it.isNotBlank() }
+    val status =
+        MeshDiagnostics.resolvePeerStatus(
+            node = node,
+            isSelf = selected.isSelf,
+            inNetwork = selected.inNetwork,
+            link = link,
+        )
     val connectionText =
-        when {
-            selected.isSelf -> stringResource(R.string.mesh_detail_current_device)
-            link == null -> stringResource(R.string.mesh_detail_no_session)
-            link.via && relayBy != null ->
-                stringResource(R.string.mesh_detail_path_via, relayBy, link.rttMs.roundToInt())
-            link.via -> stringResource(R.string.mesh_detail_path_relay, link.rttMs.roundToInt())
-            else -> stringResource(R.string.mesh_detail_path_direct, link.rttMs.roundToInt())
+        when (status) {
+            MeshPeerStatus.SELF -> stringResource(R.string.mesh_detail_current_device)
+            MeshPeerStatus.AWAITING_HANDSHAKE -> stringResource(R.string.mesh_peer_awaiting_handshake)
+            MeshPeerStatus.OFFLINE -> stringResource(R.string.mesh_detail_no_session)
+            MeshPeerStatus.ONLINE_RELAY ->
+                if (relayBy != null) {
+                    stringResource(R.string.mesh_detail_path_via, relayBy, link!!.rttMs.roundToInt())
+                } else {
+                    stringResource(R.string.mesh_detail_path_relay, link!!.rttMs.roundToInt())
+                }
+            MeshPeerStatus.ONLINE_DIRECT ->
+                stringResource(R.string.mesh_detail_path_direct, link!!.rttMs.roundToInt())
         }
+    if (node.inside.isNotBlank()) {
+        ListItem(
+            headlineContent = { Text(stringResource(R.string.mesh_detail_inside_ip_label)) },
+            supportingContent = { Text(node.inside, style = MaterialTheme.typography.bodySmall.tabularNumbers()) },
+            trailingContent = {
+                IconButton(onClick = { onCopyInsideIp(node.inside) }) {
+                    Icon(
+                        Icons.Filled.ContentCopy,
+                        contentDescription = stringResource(R.string.mesh_detail_cd_copy_ip),
+                    )
+                }
+            },
+        )
+    }
     ListItem(
         headlineContent = { Text(stringResource(R.string.mesh_detail_connection_path)) },
         supportingContent = { Text(connectionText, style = MaterialTheme.typography.bodySmall.tabularNumbers()) },
@@ -401,6 +445,13 @@ private fun MachineSheetActions(
                     stringResource(
                         if (alreadyExit) R.string.mesh_detail_exit_added else R.string.mesh_detail_add_exit,
                     ),
+                )
+            }
+            if (alreadyExit) {
+                Text(
+                    text = stringResource(R.string.mesh_detail_exit_switch_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }

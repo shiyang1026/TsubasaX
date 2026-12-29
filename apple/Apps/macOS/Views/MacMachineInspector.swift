@@ -50,32 +50,42 @@ struct MacMachineInspectorPanel: View {
     }
 
     private func header(_ node: MeshNodeView) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(node.internalHostname)
+        let lang = appState.config.settings.language
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(node.displayTitle(language: lang))
                 .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(MacPalette.primaryText(scheme))
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Text("\(instance.pathSummary(for: node)) · \(instance.roleSummary(for: node))")
+            Text("\(instance.pathSummary(for: node, language: lang)) · \(instance.roleSummary(for: node))")
                 .font(.system(size: 11.5))
                 .foregroundStyle(MacPalette.secondaryText(scheme))
         }
     }
 
     private func addressSection(_ node: MeshNodeView) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            kvRow(key: "内网域名", value: node.internalHostname) {
-                appState.copyText(node.internalHostname, toastMessage: "已复制 \(node.internalHostname)")
+        let lang = appState.config.settings.language
+        let presence = instance.presenceState(for: node)
+        return VStack(alignment: .leading, spacing: 6) {
+            if node.hasSyncedName {
+                kvRow(key: "内网域名", value: node.internalHostname) {
+                    appState.copyText(node.internalHostname, toastMessage: "已复制 \(node.internalHostname)")
+                }
+            } else {
+                kvStaticRow(key: "内网域名", value: node.displayTitle(language: lang))
             }
             if !node.inside.isEmpty {
                 kvRow(key: "内网 IP", value: node.inside) {
                     appState.copyText(node.inside, toastMessage: "已复制 \(node.inside)")
                 }
+            } else {
+                kvStaticRow(key: "内网 IP", value: node.displayAddressSubtitle(presence: presence, language: lang))
             }
         }
     }
 
     private func exitActionSection(_ node: MeshNodeView) -> some View {
+        let lang = appState.config.settings.language
         let existing = appState.meshExitConfig(for: node)
         let relayCandidates = instance.relayCandidates(for: node)
         return VStack(alignment: .leading, spacing: 6) {
@@ -84,6 +94,9 @@ struct MacMachineInspectorPanel: View {
                 Text(existing.routeSummary)
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(MacPalette.secondaryText(scheme))
+                Text(AppStrings.text(.meshExitSwitchHint, language: lang))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(MacPalette.tertiaryText(scheme))
                 HStack(spacing: 6) {
                     if !relayCandidates.isEmpty {
                         Button("修改路径") {
@@ -105,6 +118,9 @@ struct MacMachineInspectorPanel: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                Text(AppStrings.text(.meshExitSwitchHint, language: lang))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(MacPalette.tertiaryText(scheme))
             } else {
                 Button("添加为代理出口…") {
                     onConfigureExit(node)
@@ -112,55 +128,88 @@ struct MacMachineInspectorPanel: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                Text(AppStrings.text(.meshExitSwitchHint, language: lang))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(MacPalette.tertiaryText(scheme))
             }
         }
     }
+}
 
-    private func servicesSection(_ node: MeshNodeView) -> some View {
+private extension MacMachineInspectorPanel {
+    func servicesSection(_ node: MeshNodeView) -> some View {
+        let isSelf = node.id == instance.selfID
+        let lang = appState.config.settings.language
         let things = appState.meshNodeThings[node.name] ?? []
         let isLoading = appState.loadingMeshThingsNode == node.name
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                sectionTitle("远端服务端口")
+                sectionTitle(isSelf ? AppStrings.text(.meshLocalServicesTitle, language: lang) : "远端服务端口")
                 Spacer()
-                Button(isLoading ? "扫描中…" : "刷新") {
-                    Task { await appState.loadMeshNodeThings(nodeName: node.name) }
+                if !isSelf || appState.config.settings.mesh.exposeLocalPorts {
+                    Button(isLoading ? "扫描中…" : "刷新") {
+                        Task { await appState.loadMeshNodeThings(nodeName: node.name) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundStyle(MacPalette.brand(scheme))
+                    .disabled(isLoading)
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 11))
-                .foregroundStyle(MacPalette.brand(scheme))
-                .disabled(isLoading)
             }
-            if things.isEmpty {
-                Text("点击刷新获取该设备当前对外可见的服务端口")
+            if isSelf, !appState.config.settings.mesh.exposeLocalPorts {
+                Text("当前未开启本机服务共享；开启后网内其他设备可访问本机非回环端口。")
                     .font(.system(size: 11))
                     .foregroundStyle(MacPalette.tertiaryText(scheme))
+                Button("开启本机服务共享") {
+                    Task { await appState.setMeshExposeLocalPorts(true) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             } else {
-                ForEach(things) { thing in
-                    let endpoint = "\(node.internalHostname):\(thing.port)"
-                    HStack {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(thing.displayName)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(MacPalette.primaryText(scheme))
-                                .lineLimit(1)
-                            Text(":\(thing.port)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(MacPalette.secondaryText(scheme))
+                if isSelf {
+                    Text(AppStrings.text(.meshLocalServicesLoopbackHint, language: lang))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(MacPalette.tertiaryText(scheme))
+                }
+                if things.isEmpty {
+                    Text(isSelf ? "暂未检测到对外监听的非回环端口" : "点击刷新获取该设备当前对外可见的服务端口")
+                        .font(.system(size: 11))
+                        .foregroundStyle(MacPalette.tertiaryText(scheme))
+                } else {
+                    ForEach(things) { thing in
+                        let endpoint = isSelf
+                            ? node.httpServiceURL(port: thing.port)
+                            : "\(node.internalHostname):\(thing.port)"
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(thing.displayName)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(MacPalette.primaryText(scheme))
+                                    .lineLimit(1)
+                                Text(isSelf ? endpoint : ":\(thing.port)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(MacPalette.secondaryText(scheme))
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button("复制") {
+                                appState.copyText(endpoint, toastMessage: "已复制 \(endpoint)")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
                         }
-                        Spacer()
-                        Button("复制") {
-                            appState.copyText(endpoint, toastMessage: "已复制 \(endpoint)")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
                     }
                 }
             }
         }
+        .task(id: "\(node.id)-\(appState.config.settings.mesh.exposeLocalPorts)") {
+            if isSelf, appState.config.settings.mesh.exposeLocalPorts, !node.name.isEmpty {
+                await appState.loadMeshNodeThings(nodeName: node.name, silent: true)
+            }
+        }
     }
 
-    private func subnetsSection(_ node: MeshNodeView) -> some View {
+    func subnetsSection(_ node: MeshNodeView) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             sectionTitle("后方局域网网段")
             ForEach(node.behind, id: \.self) { cidr in
@@ -171,7 +220,7 @@ struct MacMachineInspectorPanel: View {
         }
     }
 
-    private func managementActions(_ node: MeshNodeView) -> some View {
+    func managementActions(_ node: MeshNodeView) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             sectionTitle("操作与管理")
             Button("临时分享此设备（24 小时）") {
@@ -196,13 +245,13 @@ struct MacMachineInspectorPanel: View {
         }
     }
 
-    private func sectionTitle(_ text: String) -> some View {
+    func sectionTitle(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(MacPalette.secondaryText(scheme))
     }
 
-    private func kvRow(key: String, value: String, onCopy: @escaping () -> Void) -> some View {
+    func kvRow(key: String, value: String, onCopy: @escaping () -> Void) -> some View {
         HStack(spacing: 6) {
             Text(key)
                 .font(.system(size: 11))
@@ -222,9 +271,7 @@ struct MacMachineInspectorPanel: View {
             .help("复制")
         }
     }
-}
 
-private extension MacMachineInspectorPanel {
     func remoteViewSection(_ node: MeshNodeView) -> some View {
         let snapshot = appState.meshRemoteSnapshots[node.name]
         let isLoading = appState.loadingMeshRemoteNode == node.name

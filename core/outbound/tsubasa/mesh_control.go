@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/AFK-in-RL/tsubasa/mesh"
+	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/sagernet/sing-box/adapter"
 
 	"github.com/shiyang1026/TsubasaX/core/profile"
@@ -227,6 +228,11 @@ func buildMeshInstanceStatusView(inst *meshInstance) (map[string]any, []meshExit
 	view["in"] = st.In
 	view["late"] = st.Late
 
+	hasPublicAnchor, canManage, pendingPeerCount := summarizeMeshStateDiagnostics(st)
+	view["has_public_anchor"] = hasPublicAnchor
+	view["can_manage"] = canManage
+	view["pending_peer_count"] = pendingPeerCount
+
 	inside := make([]string, 0, len(st.Inside))
 	for _, pfx := range st.Inside {
 		inside = append(inside, pfx.String())
@@ -250,6 +256,28 @@ func buildMeshInstanceStatusView(inst *meshInstance) (map[string]any, []meshExit
 	}
 	view["exits"] = exits
 	return view, exits
+}
+
+// summarizeMeshStateDiagnostics computes read-only status diagnostics from MeshState.
+// Upstream mesh/order.go (Map.signs) requires st.In && self.Can&mesh.Admit != 0 to issue
+// invitations or mutate peer certificates without supplying the network owner key.
+func summarizeMeshStateDiagnostics(st relay.MeshState) (hasPublicAnchor, canManage bool, pendingPeerCount int) {
+	for _, n := range st.Nodes {
+		active := n.Cert.Can&(mesh.Revoked|mesh.Invited) == 0
+		if active && len(n.Cert.At) > 0 {
+			hasPublicAnchor = true
+		}
+		if n.ID == st.Self {
+			if st.In && n.Cert.Can&(mesh.Admit|mesh.Revoked|mesh.Invited) == mesh.Admit {
+				canManage = true
+			}
+			continue
+		}
+		if active && (strings.TrimSpace(n.Cert.Name) == "" || !n.In.IsValid()) {
+			pendingPeerCount++
+		}
+	}
+	return hasPublicAnchor, canManage, pendingPeerCount
 }
 
 func handleMeshCreate(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) {
@@ -673,6 +701,19 @@ func handleMeshNodeThings(w http.ResponseWriter, r *http.Request, ep *MeshEndpoi
 			logging.KeyErr, logging.RedactURI(err.Error()),
 		)
 		writeMeshCodedError(w, http.StatusNotFound, code, err.Error(), "")
+		return
+	}
+	if nodeID == inst.mesh.State().Self && !ep.providerEnabled() {
+		ep.logInfo("mesh node things queried",
+			logging.KeyEvent, "mesh_things_queried",
+			"node", nodeName,
+			"self", true,
+			"count", 0,
+		)
+		writeMeshJSONOK(w, map[string]any{
+			"node":   nodeName,
+			"things": []any{},
+		})
 		return
 	}
 	things, err := inst.mesh.ThingsOf(r.Context(), nodeID)

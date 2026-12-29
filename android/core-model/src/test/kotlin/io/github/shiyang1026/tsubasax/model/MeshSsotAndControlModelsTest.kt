@@ -428,4 +428,204 @@ class MeshSsotAndControlModelsTest {
         assertEquals("invalid mesh node name", structuredErr.message)
         assertEquals("sia-phone", structuredErr.suggestion)
     }
+
+    @Test
+    fun meshNetworkViewDecodesNewDiagnosticFieldsAndFallsBackSafelyForLegacyCore() {
+        val modernJson =
+            """
+            {
+              "id": "primary",
+              "self": "n-self",
+              "in": false,
+              "has_public_anchor": true,
+              "can_manage": true,
+              "pending_peer_count": 2,
+              "nodes": []
+            }
+            """.trimIndent()
+        val modern = TsubasaJson.codec.decodeFromString<MeshNetworkView>(modernJson)
+        assertFalse(modern.joined)
+        assertTrue(modern.effectiveHasPublicAnchor())
+        assertTrue(modern.effectiveCanManage())
+        assertEquals(2, modern.effectivePendingPeerCount())
+
+        val legacyJson =
+            """
+            {
+              "id": "primary",
+              "self": "n-self",
+              "nodes": [
+                {"id": "n-self", "name": "pixel", "can": "open,own", "inside": "10.0.0.1"},
+                {"id": "n-revoked", "name": "old-vps", "can": "exit,revoked", "at": ["1.2.3.4:443"]},
+                {"id": "1412f9539af0b822", "name": "", "can": "open", "inside": ""}
+              ]
+            }
+            """.trimIndent()
+        val legacy = TsubasaJson.codec.decodeFromString<MeshNetworkView>(legacyJson)
+        assertTrue(legacy.joined)
+        assertFalse(legacy.effectiveHasPublicAnchor())
+        assertTrue(legacy.effectiveCanManage())
+        assertEquals(1, legacy.effectivePendingPeerCount())
+
+        val legacyWithAnchor =
+            legacy.copy(
+                nodes =
+                    legacy.nodes +
+                        MeshPeerNode(id = "n-vps", name = "vps", can = "exit,relay", at = listOf("198.51.100.1:443")),
+            )
+        assertTrue(legacyWithAnchor.effectiveHasPublicAnchor())
+
+        val nonAdmin =
+            legacy.copy(
+                nodes =
+                    listOf(
+                        MeshPeerNode(id = "n-self", name = "pixel", can = "open", inside = "10.0.0.1"),
+                    ),
+            )
+        assertFalse(nonAdmin.effectiveCanManage())
+    }
+
+    @Test
+    fun meshNetworkViewEffectiveCanManageFallbackMatchesUpstreamAdmitCapabilities() {
+        val admitJson =
+            """
+            {
+              "id": "primary",
+              "self": "n-self",
+              "in": true,
+              "nodes": [
+                {"id": "n-self", "name": "pixel", "can": "admit,relay", "inside": "10.0.0.1"}
+              ]
+            }
+            """.trimIndent()
+        val admitView = TsubasaJson.codec.decodeFromString<MeshNetworkView>(admitJson)
+        assertTrue(admitView.effectiveCanManage())
+
+        val notJoinedView = admitView.copy(joined = false)
+        assertFalse(notJoinedView.effectiveCanManage())
+
+        val revokedAdmitView =
+            admitView.copy(
+                nodes = listOf(MeshPeerNode(id = "n-self", name = "pixel", can = "admit,revoked", inside = "10.0.0.1")),
+            )
+        assertFalse(revokedAdmitView.effectiveCanManage())
+
+        val invitedAdmitView =
+            admitView.copy(
+                nodes = listOf(MeshPeerNode(id = "n-self", name = "pixel", can = "admit,invited", inside = "10.0.0.1")),
+            )
+        assertFalse(invitedAdmitView.effectiveCanManage())
+    }
+
+    @Test
+    fun meshDiagnosticsResolvesFourPeerStatesAndDisplayTitle() {
+        val syncedPeer = MeshPeerNode(id = "abcd1234efgh", name = "nas", inside = "10.0.0.2")
+        val unsyncedPeer = MeshPeerNode(id = "1412f9539af0b822", name = "", inside = "")
+        val directLink = MeshPeerLink(to = "abcd1234efgh", rttMs = 12.0, via = false)
+        val relayLink = MeshPeerLink(to = "abcd1234efgh", rttMs = 45.0, via = true, by = "vps")
+
+        assertEquals(
+            MeshPeerStatus.SELF,
+            MeshDiagnostics.resolvePeerStatus(syncedPeer, isSelf = true, inNetwork = false, link = null),
+        )
+        assertEquals(
+            MeshPeerStatus.ONLINE_DIRECT,
+            MeshDiagnostics.resolvePeerStatus(syncedPeer, isSelf = false, inNetwork = true, link = directLink),
+        )
+        assertEquals(
+            MeshPeerStatus.ONLINE_RELAY,
+            MeshDiagnostics.resolvePeerStatus(syncedPeer, isSelf = false, inNetwork = true, link = relayLink),
+        )
+        assertEquals(
+            MeshPeerStatus.AWAITING_HANDSHAKE,
+            MeshDiagnostics.resolvePeerStatus(unsyncedPeer, isSelf = false, inNetwork = true, link = null),
+        )
+        assertEquals(
+            MeshPeerStatus.AWAITING_HANDSHAKE,
+            MeshDiagnostics.resolvePeerStatus(syncedPeer, isSelf = false, inNetwork = false, link = null),
+        )
+        assertEquals(
+            MeshPeerStatus.OFFLINE,
+            MeshDiagnostics.resolvePeerStatus(syncedPeer, isSelf = false, inNetwork = true, link = null),
+        )
+
+        assertEquals(
+            "nas.internal",
+            MeshDiagnostics.resolveNodeDisplayTitle(syncedPeer) { "等待同步设备名 ($it)" },
+        )
+        assertEquals(
+            "等待同步设备名 (1412f953)",
+            MeshDiagnostics.resolveNodeDisplayTitle(unsyncedPeer) { "等待同步设备名 ($it)" },
+        )
+    }
+
+    @Test
+    fun meshDiagnosticsResolvesConnectivityDiagnosticStates() {
+        val syncedPeer = MeshPeerNode(id = "abcd1234efgh", name = "nas", inside = "10.0.0.2")
+        val directLink = MeshPeerLink(to = "abcd1234efgh", rttMs = 12.0, via = false)
+        val selfOnly =
+            MeshStatusResponse(
+                configured = true,
+                running = true,
+                primary =
+                    MeshNetworkView(
+                        id = "primary",
+                        self = "n-self",
+                        joined = true,
+                        hasPublicAnchor = false,
+                        pendingPeerCount = 0,
+                        nodes = listOf(MeshPeerNode(id = "n-self", name = "pixel", inside = "10.0.0.1")),
+                    ),
+            )
+        assertEquals(
+            MeshConnectivityDiagnostic.HEALTHY,
+            MeshDiagnostics.resolveConnectivityDiagnostic(selfOnly, enableDht = false),
+        )
+
+        val twoNodesNoAnchor =
+            selfOnly.copy(
+                primary =
+                    selfOnly.primary!!.copy(
+                        nodes = listOf(MeshPeerNode(id = "n-self", name = "pixel", inside = "10.0.0.1"), syncedPeer),
+                    ),
+            )
+        assertEquals(
+            MeshConnectivityDiagnostic.NEEDS_DHT,
+            MeshDiagnostics.resolveConnectivityDiagnostic(twoNodesNoAnchor, enableDht = false),
+        )
+        assertEquals(
+            MeshConnectivityDiagnostic.SUGGEST_PUBLIC_ANCHOR,
+            MeshDiagnostics.resolveConnectivityDiagnostic(twoNodesNoAnchor, enableDht = true),
+        )
+
+        val twoNodesOnline =
+            twoNodesNoAnchor.copy(
+                primary =
+                    twoNodesNoAnchor.primary!!.copy(
+                        nodes =
+                            listOf(
+                                MeshPeerNode(
+                                    id = "n-self",
+                                    name = "pixel",
+                                    inside = "10.0.0.1",
+                                    links = listOf(directLink),
+                                ),
+                                syncedPeer,
+                            ),
+                    ),
+            )
+        assertEquals(
+            MeshConnectivityDiagnostic.HEALTHY,
+            MeshDiagnostics.resolveConnectivityDiagnostic(twoNodesOnline, enableDht = true),
+        )
+
+        val withPublicAnchor =
+            twoNodesNoAnchor.copy(
+                primary = twoNodesNoAnchor.primary!!.copy(hasPublicAnchor = true),
+            )
+        assertEquals(
+            MeshConnectivityDiagnostic.HEALTHY,
+            MeshDiagnostics.resolveConnectivityDiagnostic(withPublicAnchor, enableDht = false),
+        )
+    }
 }

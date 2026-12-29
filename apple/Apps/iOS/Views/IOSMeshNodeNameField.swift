@@ -8,7 +8,7 @@ enum IOSMeshNameDefaults {
     @MainActor
     static func defaultDeviceName() -> String {
         let fallback = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
-        return MeshNodeNameValidator.normalize(UIDevice.current.name, fallback: fallback)
+        return MeshNodeNameValidator.defaultDeviceName(from: UIDevice.current.name, fallback: fallback)
     }
 }
 

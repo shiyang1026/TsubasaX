@@ -258,6 +258,7 @@ class MeshActions(
                             ownerKey = ownerKey.trim().ifEmpty { null },
                         ),
                     ).getOrThrow()
+            val isServerRole = role.trim().equals("server", ignoreCase = true)
             host.updateState {
                 it.copy(
                     pendingShareCode =
@@ -265,6 +266,7 @@ class MeshActions(
                             title = "设备邀请码（24 小时有效）",
                             code = resp.line,
                             subtitle = "新设备可扫描二维码或粘贴邀请码加入当前网络。",
+                            isServerInvite = isServerRole,
                         ),
                 )
             }
@@ -451,7 +453,7 @@ class MeshActions(
                 cleanExit,
                 cleanVia.orEmpty(),
             )
-            host.showMessage("已添加代理出口 $tag")
+            host.showMessage("已添加代理出口 $tag，可在「节点」页策略组中切换使用")
         }
     }
 

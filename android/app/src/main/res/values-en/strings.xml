@@ -409,6 +409,35 @@
     <string name="mesh_dialog_add_exit_via">Via %1$s</string>
     <string name="mesh_dialog_add_exit_confirm">Add Exit</string>
 
+    <string name="mesh_guide_step1_title">1. Create a private network</string>
+    <string name="mesh_guide_step1_desc">Create a network on your first device and back up the owner key offline</string>
+    <string name="mesh_guide_step2_title">2. Add other devices</string>
+    <string name="mesh_guide_step2_desc">Scan the QR code or paste the invite code on other devices</string>
+    <string name="mesh_guide_step3_title">3. Access services and exits</string>
+    <string name="mesh_guide_step3_desc">Reach services via &lt;device&gt;.internal or route traffic through an exit node</string>
+    <string name="mesh_create_network_primary">Create My Network (1st Device)</string>
+    <string name="mesh_join_existing_network">Join Existing Network (Other Devices)</string>
+    <string name="mesh_action_add_device">Add Device</string>
+    <string name="mesh_action_receive_share">Accept Share</string>
+    <string name="mesh_peer_awaiting_handshake">Awaiting handshake</string>
+    <string name="mesh_peer_pending_name">Syncing device name (%1$s)</string>
+    <string name="mesh_diag_needs_dht_title">Serverless Discovery Required</string>
+    <string name="mesh_diag_needs_dht_desc">No public server anchor is configured in this network. Enable serverless discovery (DHT) to find other devices.</string>
+    <string name="mesh_diag_enable_dht_action">Enable Serverless Discovery</string>
+    <string name="mesh_diag_suggest_anchor_title">Add a Public Server Anchor</string>
+    <string name="mesh_diag_suggest_anchor_desc">Direct peer discovery may be blocked by strict NAT or routers. Add a public VPS server node for reliable relay.</string>
+    <string name="mesh_diag_add_server_action">Add Server Node</string>
+    <string name="mesh_dialog_owner_key_continue_add">Save &amp; Add Other Devices</string>
+    <string name="mesh_dialog_owner_key_done">Done</string>
+    <string name="mesh_dialog_role_server_anchor">Server Node (VPS / Relay)</string>
+    <string name="mesh_dialog_advanced_owner_key">Advanced: Enter owner key manually</string>
+    <string name="mesh_dialog_server_guide_title">Server (VPS) Setup Guide</string>
+    <string name="mesh_dialog_server_guide_desc">Run the command below on your VPS to join, set its public address via -at &lt;PUBLIC_IP:PORT&gt;, and allow that UDP port in the firewall:</string>
+    <string name="mesh_dialog_copy_server_cmd">Copy Setup Command</string>
+    <string name="mesh_detail_inside_ip_label">Internal IP</string>
+    <string name="mesh_detail_cd_copy_ip">Copy internal IP</string>
+    <string name="mesh_detail_exit_switch_hint">Added as a proxy exit. Switch to it in the Nodes policy groups.</string>
+
     <string name="telemetry_title">Tsubasa Protocol Telemetry</string>
     <string name="telemetry_default_channel">Default Channel</string>
     <string name="telemetry_fallback_pill">AnyTLS Fallback (%1$s)</string>

@@ -421,7 +421,12 @@ extension AppState {
                 "via_node": effectiveVia.isEmpty ? "direct" : effectiveVia,
             ]
         )
-        showToast(isUpdate ? "已更新「\(trimmedExit)」出口路径" : "已添加「\(trimmedExit)」为出口", style: .success)
+        showToast(
+            isUpdate
+                ? "已更新「\(trimmedExit)」出口路径，可在「策略」页切换使用"
+                : "已添加「\(trimmedExit)」为代理出口，可在「策略」页切换使用",
+            style: .success
+        )
     }
 
     func removeMeshExit(id: UUID) {
