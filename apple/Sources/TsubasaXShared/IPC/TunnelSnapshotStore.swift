@@ -31,19 +31,43 @@ public struct ExtensionSentinel: Codable, Sendable, Equatable {
     public let lastFootprintBytes: UInt64
     public let cleanShutdown: Bool
     public let stopReason: Int?
+    public let lastCleanStopReason: Int?
+    public let lastCleanStopAt: Date?
 
     public init(
         pid: Int32,
         startedAt: Date = Date(),
         lastFootprintBytes: UInt64 = 0,
         cleanShutdown: Bool = false,
-        stopReason: Int? = nil
+        stopReason: Int? = nil,
+        lastCleanStopReason: Int? = nil,
+        lastCleanStopAt: Date? = nil
     ) {
         self.pid = pid
         self.startedAt = startedAt
         self.lastFootprintBytes = lastFootprintBytes
         self.cleanShutdown = cleanShutdown
         self.stopReason = stopReason
+        self.lastCleanStopReason = lastCleanStopReason
+        self.lastCleanStopAt = lastCleanStopAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pid = try c.decode(Int32.self, forKey: .pid)
+        startedAt = try c.decode(Date.self, forKey: .startedAt)
+        lastFootprintBytes = try c.decodeIfPresent(UInt64.self, forKey: .lastFootprintBytes) ?? 0
+        cleanShutdown = try c.decodeIfPresent(Bool.self, forKey: .cleanShutdown) ?? false
+        stopReason = try c.decodeIfPresent(Int.self, forKey: .stopReason)
+        lastCleanStopReason = try c.decodeIfPresent(Int.self, forKey: .lastCleanStopReason)
+        lastCleanStopAt = try c.decodeIfPresent(Date.self, forKey: .lastCleanStopAt)
+    }
+
+    public var effectiveCleanStopReason: Int? {
+        if let lastCleanStopReason {
+            return lastCleanStopReason
+        }
+        return cleanShutdown ? stopReason : nil
     }
 }
 
@@ -124,6 +148,37 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
             ?? CrashHistoryRecord()
     }
 
+    public func readExtensionSentinel() -> ExtensionSentinel? {
+        try? AtomicFileStore.readAndDecode(ExtensionSentinel.self, from: paths.sharedSentinelURL)
+    }
+
+    // Consumes any pending clean-stop marker after app disarm or before a new user connect while
+    // preserving unclean sentinels (cleanShutdown == false) so Jetsam OOM detection stays intact.
+    public func consumeCleanStopMarker() {
+        guard let existing = readExtensionSentinel() else { return }
+        if existing.cleanShutdown {
+            try? fileManager.removeItem(at: paths.sharedSentinelURL)
+            return
+        }
+        guard existing.lastCleanStopReason != nil || existing.lastCleanStopAt != nil else {
+            return
+        }
+        let updated = ExtensionSentinel(
+            pid: existing.pid,
+            startedAt: existing.startedAt,
+            lastFootprintBytes: existing.lastFootprintBytes,
+            cleanShutdown: false,
+            stopReason: existing.stopReason,
+            lastCleanStopReason: nil,
+            lastCleanStopAt: nil
+        )
+        try? AtomicFileStore.encodeAndWriteAtomic(
+            updated,
+            to: paths.sharedSentinelURL,
+            fileManager: fileManager
+        )
+    }
+
     public func resetCrashHistory() {
         try? fileManager.removeItem(at: paths.sharedCrashHistoryURL)
         try? fileManager.removeItem(at: paths.sharedSentinelURL)
@@ -138,10 +193,12 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
         var history = readCrashHistory()
         var detectedCrash = false
         var summary: String?
+        let previousSentinel = readExtensionSentinel()
+        let carriedCleanStopReason = previousSentinel?.effectiveCleanStopReason
+        let carriedCleanStopAt = previousSentinel?.lastCleanStopAt
+            ?? (previousSentinel?.cleanShutdown == true ? previousSentinel?.startedAt : nil)
 
-        if let prev = try? AtomicFileStore.readAndDecode(ExtensionSentinel.self, from: paths.sharedSentinelURL),
-           !prev.cleanShutdown, prev.pid != pid
-        {
+        if let prev = previousSentinel, !prev.cleanShutdown, prev.pid != pid {
             detectedCrash = true
             history.abnormalExitTimestamps.append(now)
             let footprintText = ByteRateFormatter.formatBytes(prev.lastFootprintBytes)
@@ -153,7 +210,9 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
                 startedAt: prev.startedAt,
                 lastFootprintBytes: prev.lastFootprintBytes,
                 cleanShutdown: true,
-                stopReason: -2
+                stopReason: -2,
+                lastCleanStopReason: carriedCleanStopReason,
+                lastCleanStopAt: carriedCleanStopAt
             )
             try? AtomicFileStore.encodeAndWriteAtomic(
                 consumed,
@@ -185,7 +244,13 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
         )
 
         if !tripped {
-            let sentinel = ExtensionSentinel(pid: pid, startedAt: now, cleanShutdown: false)
+            let sentinel = ExtensionSentinel(
+                pid: pid,
+                startedAt: now,
+                cleanShutdown: false,
+                lastCleanStopReason: carriedCleanStopReason,
+                lastCleanStopAt: carriedCleanStopAt
+            )
             try? AtomicFileStore.encodeAndWriteAtomic(
                 sentinel,
                 to: paths.sharedSentinelURL,
@@ -209,7 +274,9 @@ public extension TunnelStateCoordinator {
             pid: pid,
             startedAt: existing?.startedAt ?? Date(),
             lastFootprintBytes: bytes,
-            cleanShutdown: false
+            cleanShutdown: false,
+            lastCleanStopReason: existing?.lastCleanStopReason,
+            lastCleanStopAt: existing?.lastCleanStopAt
         )
         try? AtomicFileStore.encodeAndWriteAtomic(
             sentinel,
@@ -239,20 +306,26 @@ public extension TunnelStateCoordinator {
             to: paths.sharedCrashHistoryURL,
             fileManager: fileManager
         )
-        markExtensionCleanStop(stopReason: -1, lastFootprintBytes: lastFootprintBytes, pid: pid)
+        markExtensionCleanStop(stopReason: -1, lastFootprintBytes: lastFootprintBytes, pid: pid, now: now)
     }
 
     func markExtensionCleanStop(
         stopReason: Int,
         lastFootprintBytes: UInt64,
-        pid: Int32 = ProcessInfo.processInfo.processIdentifier
+        pid: Int32 = ProcessInfo.processInfo.processIdentifier,
+        now: Date = Date()
     ) {
+        let existing = readExtensionSentinel()
+        let nextCleanReason = stopReason >= 0 ? stopReason : existing?.effectiveCleanStopReason
+        let nextCleanAt = stopReason >= 0 ? now : existing?.lastCleanStopAt
         let sentinel = ExtensionSentinel(
             pid: pid,
-            startedAt: Date(),
+            startedAt: now,
             lastFootprintBytes: lastFootprintBytes,
             cleanShutdown: true,
-            stopReason: stopReason
+            stopReason: stopReason,
+            lastCleanStopReason: nextCleanReason,
+            lastCleanStopAt: nextCleanAt
         )
         try? AtomicFileStore.encodeAndWriteAtomic(
             sentinel,

@@ -23,13 +23,22 @@ extension AppState {
                     Task { await refreshMeshStatus(silent: true) }
                 }
             }
+            if !isAppInitiatedConnect, !isAppInitiatedDisconnect, !isReconnectingToApplyChanges {
+                Task { await reconcileSystemOnDemandIfNeeded() }
+            }
         case .connecting:
             if lifecycleState != .authorizing {
                 lifecycleState = .connecting
             }
+            if !isAppInitiatedConnect, !isAppInitiatedDisconnect, !isReconnectingToApplyChanges {
+                Task { await reconcileSystemOnDemandIfNeeded() }
+            }
         case .reasserting:
             lifecycleState = .recovering
             telemetry.pauseDeltaSampling()
+            if !isAppInitiatedConnect, !isAppInitiatedDisconnect, !isReconnectingToApplyChanges {
+                Task { await reconcileSystemOnDemandIfNeeded() }
+            }
         case .disconnecting:
             telemetry.captureSessionSummaryIfNeeded(startedAt: connectedSince)
             lifecycleState = .disconnecting
@@ -53,11 +62,80 @@ extension AppState {
             }
             emitHapticIfNeeded(lifecycleState: .disconnected, didFail: didFail)
             loadPersistedLogsIfEmpty(forceReload: true)
+            if !isAppInitiatedDisconnect, !isReconnectingToApplyChanges {
+                Task { await reconcileSystemOnDemandIfNeeded() }
+            }
         @unknown default:
             lifecycleState = .disconnected
             connectedSince = nil
             stopPolling()
         }
+    }
+
+    func setOnDemandEnabled(_ enabled: Bool) async {
+        config.settings.mobileNetwork.onDemandEnabled = enabled
+        saveConfig(requiresReconnect: false)
+        if enabled {
+            stateCoordinator.consumeCleanStopMarker()
+        }
+        do {
+            try await tunnelClient.syncOnDemandPreference(enabled)
+            recordAppLog(
+                level: "info",
+                event: "on_demand_updated",
+                message: enabled ? "已开启按需自动连接并同步至系统 VPN 配置" : "已关闭按需自动连接并同步至系统 VPN 配置",
+                context: ["enabled": "\(enabled)"]
+            )
+        } catch {
+            recordAppLog(
+                level: "warn",
+                event: "on_demand_sync_failed",
+                message: "同步系统按需连接配置失败：\(error.localizedDescription)",
+                context: ["enabled": "\(enabled)"]
+            )
+            if isTunnelActive {
+                hasPendingConfigChanges = true
+            }
+        }
+    }
+
+    func reconcileSystemOnDemandIfNeeded() async {
+        guard !isConfiguringVPNPreferences,
+              !isAppInitiatedConnect,
+              !isAppInitiatedDisconnect,
+              !isReconnectingToApplyChanges
+        else {
+            return
+        }
+        let systemOnDemand = await tunnelClient.refreshSystemOnDemandState()
+        let input = TunnelOnDemandEvaluationInput(
+            userPreferenceEnabled: config.settings.mobileNetwork.onDemandEnabled,
+            systemOnDemandEnabled: systemOnDemand,
+            sentinel: stateCoordinator.readExtensionSentinel(),
+            crashHistory: crashHistory,
+            isAppInitiatedConnect: isAppInitiatedConnect,
+            isAppInitiatedDisconnect: isAppInitiatedDisconnect,
+            isAppReconnecting: isReconnectingToApplyChanges
+        )
+        guard let reason = TunnelOnDemandCoordinator.disarmReason(for: input) else {
+            return
+        }
+        let shouldStopReconnecting = reason != .preferenceDisabledMismatch
+        await tunnelClient.disarmOnDemandAndStopIfNeeded(stopIfReconnecting: shouldStopReconnecting)
+        if reason == .externalUserInitiatedStop {
+            stateCoordinator.consumeCleanStopMarker()
+        }
+        let reasonLabel = switch reason {
+        case .crashLoopCircuitTripped: "crash_loop_circuit_tripped"
+        case .externalUserInitiatedStop: "external_user_initiated_stop"
+        case .preferenceDisabledMismatch: "preference_disabled_mismatch"
+        }
+        recordAppLog(
+            level: "info",
+            event: "on_demand_disarmed",
+            message: "已自动解除系统按需连接规则，防止异常或手动断开后反复重连",
+            context: ["reason": reasonLabel]
+        )
     }
 
     func emitHapticIfNeeded(lifecycleState: ConnectionLifecycleState, didFail: Bool) {

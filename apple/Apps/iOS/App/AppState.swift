@@ -134,6 +134,9 @@ final class AppState {
     let decoder = AtomicFileStore.makeDefaultDecoder()
     var outcomeTracker = TunnelOutcomeTracker()
     var isConfiguringVPNPreferences = false
+    var isAppInitiatedConnect = false
+    var isAppInitiatedDisconnect = false
+    var isReconnectingToApplyChanges = false
     var pollingGeneration: UInt64 = 0
     var pollingTask: Task<Void, Never>?
     var offlineProbeTask: Task<Void, Never>?
@@ -265,6 +268,7 @@ final class AppState {
         if let status = try? await tunnelClient.loadExistingManager() {
             hasConfiguredVPNProfile = tunnelClient.hasInstalledManager
             handleNEStatusChange(status)
+            await reconcileSystemOnDemandIfNeeded()
         }
 
         await ensureBaselineRulesetsAsync()
@@ -286,6 +290,7 @@ final class AppState {
                 if let status = try? await tunnelClient.loadExistingManager() {
                     hasConfiguredVPNProfile = tunnelClient.hasInstalledManager
                     handleNEStatusChange(status)
+                    await reconcileSystemOnDemandIfNeeded()
                 }
                 if isTunnelActive {
                     connectedSince = tunnelClient.connectedDate ?? connectedSince
@@ -333,6 +338,8 @@ extension AppState {
         lastErrorMessage = nil
         vpnPermissionDenied = false
         outcomeTracker.markUserConnectRequested()
+        isAppInitiatedConnect = true
+        defer { isAppInitiatedConnect = false }
         isConfiguringVPNPreferences = true
         defer { isConfiguringVPNPreferences = false }
         // Only display authorizing on first-time VPN profile installation to avoid status flicker.
@@ -340,6 +347,7 @@ extension AppState {
 
         do {
             try await prepareRuntimeFilesForTunnel()
+            stateCoordinator.consumeCleanStopMarker()
             try await tunnelClient.configureAndStart(
                 networkSettings: config.settings.mobileNetwork
             ) { [weak self] in
@@ -373,6 +381,8 @@ extension AppState {
     }
 
     func disconnect(clearPendingChanges: Bool = true, userInitiated: Bool = true) async {
+        isAppInitiatedDisconnect = true
+        defer { isAppInitiatedDisconnect = false }
         if userInitiated {
             outcomeTracker.markUserDisconnectRequested()
         } else {
@@ -382,6 +392,7 @@ extension AppState {
         lifecycleState = .disconnecting
         stopPolling()
         await tunnelClient.stopAndWait()
+        stateCoordinator.consumeCleanStopMarker()
         telemetry.resetForDisconnect()
         meshStatus = nil
         meshNodeThings = [:]
@@ -396,6 +407,8 @@ extension AppState {
 
     func reconnectToApplyChanges() async {
         guard !isTransitioning else { return }
+        isReconnectingToApplyChanges = true
+        defer { isReconnectingToApplyChanges = false }
         if isTunnelActive {
             // Keep pending-change flag until connect() succeeds so failed reconnects still warn the user.
             await disconnect(clearPendingChanges: false, userInitiated: false)
