@@ -208,8 +208,11 @@ extension AppState {
         if let selected = telemetry.nodeDelays[selectedDefaultMember], selected > 0 {
             return selected
         }
-        if telemetry.tsubasaTelemetry.rttMS > 0 {
-            return Int(telemetry.tsubasaTelemetry.rttMS.rounded())
+        if let displayed = telemetry.displayedRTTMS, displayed > 0 {
+            return displayed
+        }
+        if let rtt = telemetry.coreStatus.primaryTsubasaTelemetry?.rttMS, rtt > 0 {
+            return Int(rtt.rounded())
         }
         return nil
     }
