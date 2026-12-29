@@ -5,6 +5,7 @@ import TsubasaXShared
 
 struct OverviewView: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let appState: MacAppState
     let telemetry: MacTelemetryStore
     @State private var showTelemetryDetails = false
@@ -25,6 +26,7 @@ struct OverviewView: View {
 
                     if appState.isActive, showTelemetryDetails, let detailTelemetry = telemetry.tsubasaTelemetry {
                         MacTsubasaTelemetryDetailsCard(telemetry: detailTelemetry)
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                     }
 
                     activitySection
@@ -42,6 +44,7 @@ struct OverviewView: View {
                 .padding(.horizontal, MacLayout.pageHorizontalPadding)
                 .padding(.top, 2)
                 .padding(.bottom, MacLayout.pageBottomPadding)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: showTelemetryDetails)
             }
             .scrollIndicators(.automatic)
         }
@@ -109,12 +112,18 @@ extension OverviewView {
     private var statusControlCard: some View {
         MacCard(padding: 16) {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 7) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
                             statusHeadline
                             if appState.isActive, let indicator = appState.channelIndicator {
-                                MacCapabilityTag(text: indicator.title, tint: indicator.tint(for: scheme))
+                                TsubasaXStatusPill(
+                                    indicator.title,
+                                    symbol: appState.isTCPFallback
+                                        ? "exclamationmark.triangle.fill"
+                                        : "bolt.shield.fill",
+                                    tint: indicator.tint(for: scheme)
+                                )
                             }
                         }
                         HStack(spacing: 6) {
@@ -122,6 +131,7 @@ extension OverviewView {
                             Text(statusSubtitle)
                                 .font(.system(size: 12).monospacedDigit())
                                 .foregroundStyle(MacPalette.secondaryText(scheme))
+                                .lineLimit(1)
                         }
                     }
                     Spacer(minLength: 8)
@@ -131,10 +141,15 @@ extension OverviewView {
                 Spacer(minLength: 4)
 
                 HStack(spacing: 8) {
-                    Text("入站模式")
-                        .font(.system(size: 12))
-                        .foregroundStyle(MacPalette.secondaryText(scheme))
-                    Spacer()
+                    HStack(spacing: 5) {
+                        Image(systemName: appState.activeInboundMode == .tun ? "shield.lefthalf.filled" : "network")
+                            .font(.system(size: 11))
+                            .foregroundStyle(MacPalette.tertiaryText(scheme))
+                        Text("入站模式")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(MacPalette.secondaryText(scheme))
+                    }
+                    Spacer(minLength: 8)
                     MacInlineSegmented(
                         options: [DesktopInboundMode.systemProxy, .tun],
                         selection: appState.activeInboundMode,
@@ -156,10 +171,15 @@ extension OverviewView {
             if appState.isActive, let since = appState.connectedSince {
                 if appState.isMainWindowVisible {
                     TimelineView(.periodic(from: since, by: 1)) { context in
-                        Text(DesktopElapsedFormat.clock(seconds: Int(context.date.timeIntervalSince(since))))
+                        Text(
+                            verbatim: DesktopElapsedFormat.clock(
+                                seconds: Int(context.date.timeIntervalSince(since))
+                            )
+                        )
+                        .contentTransition(.numericText())
                     }
                 } else {
-                    Text(DesktopElapsedFormat.clock(seconds: Int(Date().timeIntervalSince(since))))
+                    Text(verbatim: DesktopElapsedFormat.clock(seconds: Int(Date().timeIntervalSince(since))))
                 }
             } else if appState.isTransitioning {
                 Text(appState.lifecycleState.displayTitle(isTCPFallback: appState.isTCPFallback))
@@ -175,14 +195,14 @@ extension OverviewView {
     @ViewBuilder
     private var statusGlyph: some View {
         if appState.isActive {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 11))
+            Image(systemName: appState.lifecycleState.symbolName(isTCPFallback: appState.isTCPFallback))
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(TsubasaXPalette.statusColor(for: appState.lifecycleState, colorScheme: scheme))
         } else {
             Circle()
                 .fill(appState.isTransitioning ? MacPalette.brand(scheme) : MacPalette.tertiaryText(scheme))
                 .frame(width: 7, height: 7)
-                .frame(width: 11, height: 11)
+                .frame(width: 11.5, height: 11.5)
         }
     }
 
@@ -193,9 +213,9 @@ extension OverviewView {
         }
         if appState.isActive {
             let title = appState.lifecycleState.displayTitle(isTCPFallback: appState.isTCPFallback)
-            return "\(title) · \(count) 个可用节点"
+            return "\(title) · \(String(count)) 个可用节点"
         }
-        return count == 0 ? "导入节点或创建组网后即可连接" : "已就绪 · \(count) 个可用节点"
+        return count == 0 ? "导入节点或创建组网后即可连接" : "已就绪 · \(String(count)) 个可用节点"
     }
 
     private var powerButton: some View {
@@ -215,9 +235,9 @@ extension OverviewView {
         }
         let glow: Color = if isActive {
             (scheme == .dark ? MacPalette.brand(scheme) : MacPalette.connected(scheme))
-                .opacity(scheme == .dark ? 0.34 : 0.26)
+                .opacity(scheme == .dark ? 0.34 : 0.24)
         } else {
-            canStart ? MacPalette.brand(scheme).opacity(0.26) : .clear
+            canStart ? MacPalette.brand(scheme).opacity(0.24) : .clear
         }
 
         return Button {

@@ -25,7 +25,12 @@ struct PoliciesSubscriptionsSection: View {
                 } else {
                     ForEach(Array(appState.config.subscriptions.enumerated()), id: \.element.id) { index, sub in
                         if index > 0 { rowDivider }
-                        subscriptionRow(sub)
+                        SubscriptionSourceRow(
+                            subscription: sub,
+                            onEdit: { onEditSubscription(sub) },
+                            onRefresh: { Task { await appState.refreshSubscription(id: sub.id) } },
+                            onDelete: { Task { await appState.deleteSubscription(id: sub.id) } }
+                        )
                     }
                 }
             }
@@ -41,7 +46,30 @@ struct PoliciesSubscriptionsSection: View {
                 } else {
                     ForEach(Array(appState.config.nodes.enumerated()), id: \.element.id) { index, node in
                         if index > 0 { rowDivider }
-                        nodeRow(node)
+                        SubscriptionNodeRow(
+                            node: node,
+                            delayMS: appState.nodeDelays[node.name].flatMap(\.self),
+                            isTesting: appState.testingNodes.contains(node.name),
+                            lookSummary: AppStrings.nodeLookSummary(
+                                look: node.look,
+                                sni: node.sni,
+                                language: appState.config.settings.language
+                            ),
+                            onToggleEnabled: { enabled in
+                                var updated = node
+                                updated.enabled = enabled
+                                let snapshot = updated
+                                let state = appState
+                                Task { @MainActor in
+                                    await state.saveManualNode(snapshot, password: "", viaPassword: "")
+                                }
+                            },
+                            onTestDelay: delayTapAction(for: node),
+                            onCopyShareURI: { appState.copyNodeShareURI(node) },
+                            onShowQRCode: { onShowQRCode(node) },
+                            onEdit: { onEditNode(node) },
+                            onDelete: { Task { await appState.deleteNode(id: node.id) } }
+                        )
                     }
                 }
             }
@@ -62,15 +90,8 @@ struct PoliciesSubscriptionsSection: View {
         action: @escaping () -> Void,
         @ViewBuilder rows: () -> some View
     ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(MacPalette.primaryText(scheme))
-                Text("\(count) 项")
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(MacPalette.tertiaryText(scheme))
-                Spacer()
+        VStack(alignment: .leading, spacing: 10) {
+            MacCardHeader(title, count: count) {
                 MacSmallButton(title: actionTitle, systemImage: "plus", action: action)
             }
             MacCard(padding: 0, cornerRadius: 12) {
@@ -88,69 +109,80 @@ struct PoliciesSubscriptionsSection: View {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    private func delayTapAction(for node: TsubasaNode) -> (@MainActor () -> Void)? {
+        guard node.enabled else { return nil }
+        let state = appState
+        let name = node.name
+        return { Task { @MainActor in await state.testSingleNodeDelay(name: name) } }
+    }
 }
 
-private extension PoliciesSubscriptionsSection {
-    func subscriptionRow(_ sub: SubscriptionSource) -> some View {
+private struct SubscriptionSourceRow: View {
+    @Environment(\.colorScheme) private var scheme
+    @State private var isHovered = false
+    let subscription: SubscriptionSource
+    let onEdit: () -> Void
+    let onRefresh: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(sub.name)
+                        Text(subscription.name)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(MacPalette.primaryText(scheme))
-                        Text(sub.cadence.desktopTitle)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(MacPalette.secondaryText(scheme))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(MacPalette.subtleFill(scheme), in: Capsule())
-                        if !sub.enabled {
-                            Text("已停用")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(MacPalette.warning(scheme))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(MacPalette.warning(scheme).opacity(0.14), in: Capsule())
-                        }
-                        if let err = sub.lastError, !err.isEmpty {
+                            .lineLimit(1)
+                        TsubasaXCapabilityBadge(subscription.cadence.desktopTitle, tint: .secondary)
+                        if !subscription.enabled {
+                            TsubasaXCapabilityBadge("已停用", tint: MacPalette.warning(scheme))
+                        } else if let err = subscription.lastError, !err.isEmpty {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 11))
                                 .foregroundStyle(MacPalette.warning(scheme))
                                 .help(err)
                         }
                     }
-                    Text(TsubasaXLogging.redactText(sub.url))
+                    Text(verbatim: TsubasaXLogging.redactText(subscription.url))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(MacPalette.secondaryText(scheme))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                .opacity(sub.enabled ? 1 : 0.65)
+                .opacity(subscription.enabled ? 1 : 0.65)
+
                 Spacer(minLength: 12)
-                Text("\(sub.nodeCount) 节点")
+
+                Text(verbatim: "\(String(subscription.nodeCount)) 节点")
                     .font(.system(size: 11.5).monospacedDigit())
                     .foregroundStyle(MacPalette.secondaryText(scheme))
-                rowIconButton("pencil", help: "编辑订阅") {
-                    onEditSubscription(sub)
-                }
-                rowIconButton("arrow.clockwise", help: "刷新订阅") {
-                    Task { await appState.refreshSubscription(id: sub.id) }
-                }
-                rowIconButton("trash", help: "删除订阅及其节点", destructive: true) {
-                    Task { await appState.deleteSubscription(id: sub.id) }
+                    .fixedSize()
+
+                HStack(spacing: 2) {
+                    SubscriptionRowIconButton(symbol: "pencil", help: "编辑订阅", action: onEdit)
+                    SubscriptionRowIconButton(symbol: "arrow.clockwise", help: "刷新订阅", action: onRefresh)
+                    SubscriptionRowIconButton(
+                        symbol: "trash",
+                        help: "删除订阅及其节点",
+                        destructive: true,
+                        action: onDelete
+                    )
                 }
             }
 
-            if let info = sub.userInfo {
-                subscriptionQuotaRow(info)
+            if let info = subscription.userInfo {
+                quotaBar(info)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
+        .background(isHovered ? MacPalette.insetFill(scheme).opacity(0.65) : .clear)
+        .onHover { isHovered = $0 }
     }
 
-    func subscriptionQuotaRow(_ info: SubscriptionUserInfo) -> some View {
+    private func quotaBar(_ info: SubscriptionUserInfo) -> some View {
         let fraction = info.usageFraction
         let isExpired = info.isExpired()
         let barTint: Color = if isExpired || (fraction ?? 0) >= 0.95 {
@@ -169,7 +201,7 @@ private extension PoliciesSubscriptionsSection {
                             .fill(MacPalette.subtleFill(scheme))
                         Capsule()
                             .fill(barTint)
-                            .frame(width: max(3, proxy.size.width * CGFloat(fraction)))
+                            .frame(width: max(3, proxy.size.width * CGFloat(min(max(fraction, 0), 1))))
                     }
                 }
                 .frame(height: 5)
@@ -179,15 +211,15 @@ private extension PoliciesSubscriptionsSection {
                 if info.hasQuota {
                     let used = ByteRateFormatter.formatBytes(info.usedBytes)
                     let total = ByteRateFormatter.formatBytes(info.total)
-                    Text("已用 \(used) / \(total)")
+                    Text(verbatim: "已用 \(used) / \(total)")
                         .foregroundStyle(MacPalette.secondaryText(scheme))
                 } else if info.usedBytes > 0 {
-                    Text("已用 \(ByteRateFormatter.formatBytes(info.usedBytes))")
+                    Text(verbatim: "已用 \(ByteRateFormatter.formatBytes(info.usedBytes))")
                         .foregroundStyle(MacPalette.secondaryText(scheme))
                 }
                 Spacer()
                 if let expiryText = formatExpiry(info) {
-                    Text(expiryText)
+                    Text(verbatim: expiryText)
                         .foregroundStyle(isExpired ? MacPalette.danger(scheme) : MacPalette.tertiaryText(scheme))
                 }
             }
@@ -195,101 +227,122 @@ private extension PoliciesSubscriptionsSection {
         }
     }
 
-    func formatExpiry(_ info: SubscriptionUserInfo) -> String? {
+    private func formatExpiry(_ info: SubscriptionUserInfo) -> String? {
         guard let expire = info.expire else { return nil }
+        let dateStr = expire.formatted(date: .numeric, time: .omitted)
         if info.isExpired() {
-            return "已过期（\(expire.formatted(date: .numeric, time: .omitted))）"
+            return "已过期（\(dateStr)）"
         }
         if let days = info.daysUntilExpiry() {
             if days == 0 {
                 return "今日到期"
             }
             if days <= 30 {
-                return "剩余 \(days) 天（\(expire.formatted(date: .numeric, time: .omitted))）"
+                return "剩余 \(String(days)) 天（\(dateStr)）"
             }
         }
-        return "到期 \(expire.formatted(date: .numeric, time: .omitted))"
+        return "到期 \(dateStr)"
     }
+}
 
-    func nodeRow(_ node: TsubasaNode) -> some View {
-        let delay = appState.nodeDelays[node.name].flatMap(\.self)
-        let isTesting = appState.testingNodes.contains(node.name)
-        let lookSummary = AppStrings.nodeLookSummary(
-            look: node.look,
-            sni: node.sni,
-            language: appState.config.settings.language
-        )
-        let subtitleText = if let lookSummary {
-            "\(node.transport.uppercased()) · \(lookSummary) · \(node.server)"
+private struct SubscriptionNodeRow: View {
+    @Environment(\.colorScheme) private var scheme
+    @State private var isHovered = false
+    let node: TsubasaNode
+    let delayMS: Int?
+    let isTesting: Bool
+    let lookSummary: String?
+    let onToggleEnabled: (Bool) -> Void
+    let onTestDelay: (@MainActor () -> Void)?
+    let onCopyShareURI: () -> Void
+    let onShowQRCode: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        let serverLine = if let lookSummary, !lookSummary.isEmpty {
+            "\(lookSummary) · \(node.server)"
         } else {
-            "\(node.transport.uppercased()) · \(node.server)"
+            node.server
         }
-        return HStack(spacing: 10) {
-            MacCheckbox(isOn: node.enabled, label: "启用 \(node.name)") { enabled in
-                var updated = node
-                updated.enabled = enabled
-                let snapshot = updated
-                let state = appState
-                Task { @MainActor in await state.saveManualNode(snapshot, password: "", viaPassword: "") }
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(node.name)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(MacPalette.primaryText(scheme))
-                Text(subtitleText)
+
+        HStack(spacing: 10) {
+            MacCheckbox(isOn: node.enabled, label: "启用 \(node.name)", onToggle: onToggleEnabled)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(node.name)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MacPalette.primaryText(scheme))
+                        .lineLimit(1)
+                    TsubasaXCapabilityBadge(node.transport.uppercased(), tint: MacPalette.brand(scheme))
+                    if node.subscriptionID != nil {
+                        TsubasaXCapabilityBadge("订阅", tint: .secondary)
+                    }
+                }
+                Text(verbatim: serverLine)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(MacPalette.secondaryText(scheme))
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .opacity(node.enabled ? 1 : 0.6)
+
             Spacer(minLength: 10)
-            if node.subscriptionID != nil {
-                Text("订阅")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(MacPalette.tertiaryText(scheme))
-            }
+
             PolicyDelayText(
                 member: node.name,
-                delayMS: delay,
+                delayMS: delayMS,
                 isTesting: isTesting,
-                onTap: delayTapAction(for: node)
+                onTap: onTestDelay
             )
-            rowIconButton("link", help: "复制分享链接") {
-                appState.copyNodeShareURI(node)
-            }
-            rowIconButton("qrcode", help: "显示节点二维码") {
-                onShowQRCode(node)
-            }
-            MacSmallButton(title: "编辑") { onEditNode(node) }
-            rowIconButton("trash", help: "删除节点", destructive: true) {
-                Task { await appState.deleteNode(id: node.id) }
+
+            HStack(spacing: 2) {
+                SubscriptionRowIconButton(symbol: "link", help: "复制分享链接", action: onCopyShareURI)
+                SubscriptionRowIconButton(symbol: "qrcode", help: "显示节点二维码", action: onShowQRCode)
+                MacSmallButton(title: "编辑", action: onEdit)
+                    .padding(.horizontal, 2)
+                SubscriptionRowIconButton(
+                    symbol: "trash",
+                    help: "删除节点",
+                    destructive: true,
+                    action: onDelete
+                )
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+        .background(isHovered ? MacPalette.insetFill(scheme).opacity(0.65) : .clear)
+        .onHover { isHovered = $0 }
     }
+}
 
-    func delayTapAction(for node: TsubasaNode) -> (@MainActor () -> Void)? {
-        guard node.enabled else { return nil }
-        let state = appState
-        let name = node.name
-        return { Task { @MainActor in await state.testSingleNodeDelay(name: name) } }
-    }
+private struct SubscriptionRowIconButton: View {
+    @Environment(\.colorScheme) private var scheme
+    @State private var isHovered = false
+    let symbol: String
+    let help: String
+    var destructive = false
+    let action: () -> Void
 
-    func rowIconButton(
-        _ symbol: String,
-        help: String,
-        destructive: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let tint = destructive ? MacPalette.danger(scheme) : MacPalette.secondaryText(scheme)
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(destructive ? MacPalette.danger(scheme) : MacPalette.secondaryText(scheme))
+                .foregroundStyle(isHovered && !destructive ? MacPalette.primaryText(scheme) : tint)
                 .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
+                .background(
+                    isHovered
+                        ? (destructive ? MacPalette.danger(scheme).opacity(0.12) : MacPalette.subtleFill(scheme))
+                        : .clear,
+                    in: shape
+                )
+                .contentShape(shape)
         }
-        .buttonStyle(MacPressableStyle())
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
         .help(help)
         .accessibilityLabel(help)
     }

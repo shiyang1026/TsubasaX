@@ -4,6 +4,12 @@ import TsubasaXDesignSystem
 import TsubasaXDesktopCore
 import TsubasaXShared
 
+@MainActor
+private enum MeshThingsLoadTracker {
+    static var activeToken: UUID?
+    static var inFlightNodes: Set<String> = []
+}
+
 extension MacAppState {
     var selectedMeshNode: MeshNodeView? {
         guard let primary = meshStatus?.primary else { return nil }
@@ -103,6 +109,7 @@ extension MacAppState {
     func refreshMeshStatus(silent: Bool = false) async {
         guard let client = controlClient else {
             meshStatus = nil
+            clearMeshThingsLoadingState()
             return
         }
         if !silent {
@@ -123,12 +130,14 @@ extension MacAppState {
                 if config.settings.mesh.exposeLocalPorts,
                    let selfName = primary.selfNode?.name,
                    !selfName.isEmpty,
-                   meshNodeThings[selfName] == nil
+                   meshNodeThings[selfName] == nil,
+                   !MeshThingsLoadTracker.inFlightNodes.contains(selfName)
                 {
                     await loadMeshNodeThings(nodeName: selfName, silent: true)
                 }
             } else {
                 selectedMeshNodeID = nil
+                clearMeshThingsLoadingState()
             }
         } catch {
             recordAppLog(
@@ -296,6 +305,10 @@ extension MacAppState {
             if id == nil || id == "primary" {
                 config.settings.mesh.exits.removeAll()
                 config.disableOrphanedUserRules()
+                meshNodeThings.removeAll()
+                clearMeshThingsLoadingState(clearInFlight: true)
+                meshRemoteSnapshots.removeAll()
+                loadingMeshRemoteNode = nil
                 persistConfig()
                 if isActive {
                     await reloadRunningCoreIfNeeded()
@@ -319,11 +332,22 @@ extension MacAppState {
     }
 
     func loadMeshNodeThings(nodeName: String, network: String? = nil, silent: Bool = false) async {
-        guard let client = controlClient else { return }
+        guard !nodeName.isEmpty else { return }
+        guard let client = controlClient else {
+            clearMeshThingsLoadingState()
+            return
+        }
+        guard !MeshThingsLoadTracker.inFlightNodes.contains(nodeName) else { return }
+
+        let token = UUID()
+        MeshThingsLoadTracker.inFlightNodes.insert(nodeName)
+        MeshThingsLoadTracker.activeToken = token
         loadingMeshThingsNode = nodeName
         defer {
-            if loadingMeshThingsNode == nodeName {
-                loadingMeshThingsNode = nil
+            MeshThingsLoadTracker.inFlightNodes.remove(nodeName)
+            if MeshThingsLoadTracker.activeToken == token {
+                MeshThingsLoadTracker.activeToken = nil
+                if loadingMeshThingsNode == nodeName { loadingMeshThingsNode = nil }
             }
         }
         do {
@@ -335,15 +359,20 @@ extension MacAppState {
                 event: "mesh_things_queried"
             )
         } catch {
+            if Task.isCancelled || error is CancellationError { return }
             recordAppLog(
                 level: "warn",
                 message: "获取设备服务清单失败（设备：\(nodeName)）：\(TsubasaXLogging.redactText(error.localizedDescription))",
                 event: "mesh_things_failed"
             )
-            if !silent {
-                presentError(error, context: "获取设备服务清单失败")
-            }
+            if !silent { presentError(error, context: "获取设备服务清单失败") }
         }
+    }
+
+    private func clearMeshThingsLoadingState(clearInFlight: Bool = false) {
+        loadingMeshThingsNode = nil
+        MeshThingsLoadTracker.activeToken = nil
+        if clearInFlight { MeshThingsLoadTracker.inFlightNodes.removeAll() }
     }
 
     func setMeshExposeLocalPorts(_ enabled: Bool) async {
@@ -355,14 +384,13 @@ extension MacAppState {
             message: "已更新本机服务共享设置（enabled=\(enabled)）",
             event: "mesh_setting_updated"
         )
-        if isActive {
-            await reloadRunningCoreIfNeeded()
-        }
+        if isActive { await reloadRunningCoreIfNeeded() }
         if let selfName = meshStatus?.primary?.selfNode?.name, !selfName.isEmpty {
             if enabled {
                 await loadMeshNodeThings(nodeName: selfName, silent: true)
             } else {
                 meshNodeThings.removeValue(forKey: selfName)
+                if loadingMeshThingsNode == selfName { clearMeshThingsLoadingState() }
             }
         }
         showToast(enabled ? "已开启本机服务共享" : "已关闭本机服务共享", style: .info)

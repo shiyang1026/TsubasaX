@@ -45,7 +45,7 @@ struct MacLANDeviceKeysSection: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(device.name)
                                 .font(.system(size: 12.5, weight: .medium))
-                            Text("\(LANDeviceKeyGenerator.keyPrefix)•••••••• · \(lanHost):\(mixedPort)")
+                            Text("\(LANDeviceKeyGenerator.keyPrefix)•••••••• · \(lanHost):\(String(mixedPort))")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }

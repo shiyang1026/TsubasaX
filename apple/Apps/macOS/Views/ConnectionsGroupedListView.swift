@@ -56,6 +56,8 @@ struct ConnectionsGroupedListView: View {
 
 private struct ProcessGroupHeaderRow: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
     let group: ProcessConnectionGroup
     let isExpanded: Bool
     let isStriped: Bool
@@ -63,48 +65,56 @@ private struct ProcessGroupHeaderRow: View {
     let onDisconnectAll: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
+        let totalTrafficText = "↓\(DesktopByteFormat.bytes(group.downloadTotal))  "
+            + "↑\(DesktopByteFormat.bytes(group.uploadTotal))"
+        let rateText = "↓\(DesktopByteFormat.rate(Double(group.downloadRate)))  "
+            + "↑\(DesktopByteFormat.rate(Double(group.uploadRate)))"
+
+        HStack(spacing: 10) {
             Button(action: onToggle) {
                 HStack(spacing: 8) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    Image(systemName: "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(MacPalette.tertiaryText(scheme))
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isExpanded)
                         .frame(width: 12)
+
                     Image(nsImage: ProcessIconCache.shared.icon(forProcessPath: group.processPath))
                         .resizable()
                         .interpolation(.high)
-                        .frame(width: 19, height: 19)
+                        .frame(width: 20, height: 20)
                         .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
-                    VStack(alignment: .leading, spacing: 1.5) {
+
+                    VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(group.processName)
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(MacPalette.primaryText(scheme))
                                 .lineLimit(1)
-                            Text("\(group.connectionCount) 条")
-                                .font(.system(size: 10.5).monospacedDigit())
-                                .foregroundStyle(MacPalette.tertiaryText(scheme))
+                            Text(verbatim: "\(String(group.connectionCount)) 条")
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(MacPalette.secondaryText(scheme))
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1)
+                                .background(MacPalette.subtleFill(scheme), in: Capsule())
                         }
-                        Text("\(group.primaryOutboundSummary) · \(group.primaryRuleSummary)")
+                        Text(verbatim: "\(group.primaryOutboundSummary) · \(group.primaryRuleSummary)")
                             .font(.system(size: 10.5))
                             .foregroundStyle(MacPalette.secondaryText(scheme))
                             .lineLimit(1)
                     }
+
                     Spacer(minLength: 8)
-                    VStack(alignment: .trailing, spacing: 1.5) {
-                        Text(
-                            "↓\(DesktopByteFormat.bytes(group.downloadTotal))  "
-                                + "↑\(DesktopByteFormat.bytes(group.uploadTotal))"
-                        )
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(MacPalette.primaryText(scheme))
+
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(verbatim: totalTrafficText)
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(MacPalette.primaryText(scheme))
                         if group.totalRate > 0 {
-                            Text(
-                                "↓\(DesktopByteFormat.rate(Double(group.downloadRate)))  "
-                                    + "↑\(DesktopByteFormat.rate(Double(group.uploadRate)))"
-                            )
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(MacPalette.tertiaryText(scheme))
+                            Text(verbatim: rateText)
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(MacPalette.tertiaryText(scheme))
                         }
                     }
                 }
@@ -112,54 +122,87 @@ private struct ProcessGroupHeaderRow: View {
             }
             .buttonStyle(.plain)
 
-            Button("断开", action: onDisconnectAll)
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+            MacSmallButton(title: "断开", role: .destructive, action: onDisconnectAll)
                 .help("断开「\(group.processName)」的全部活跃连接")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(isStriped ? MacPalette.zebraStripe(scheme) : .clear)
+        .padding(.vertical, 8)
+        .background(
+            isHovered
+                ? MacPalette.subtleFill(scheme).opacity(0.65)
+                : (isStriped ? MacPalette.zebraStripe(scheme) : .clear)
+        )
+        .onHover { isHovered = $0 }
     }
 }
 
 private struct GroupedChildConnectionRow: View {
     @Environment(\.colorScheme) private var scheme
+    @State private var isHovered = false
     let connection: DesktopActiveConnection
     let isSelected: Bool
 
     var body: some View {
+        let targetText = ConnectionEndpointFormatter.displayTarget(for: connection)
         HStack(spacing: 8) {
-            Text(connection.displayTarget)
+            Rectangle()
+                .fill(isSelected ? MacPalette.brand(scheme) : MacPalette.separator(scheme))
+                .frame(width: 1.5, height: 14)
+                .padding(.trailing, 4)
+
+            Text(verbatim: targetText)
                 .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(MacPalette.primaryText(scheme))
                 .lineLimit(1)
                 .truncationMode(.middle)
+
             if connection.metadata.network.lowercased() == "udp" {
-                Text("UDP")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(MacPalette.tertiaryText(scheme))
+                Text(verbatim: "UDP")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(MacPalette.secondaryText(scheme))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        MacPalette.subtleFill(scheme),
+                        in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    )
+                    .fixedSize()
             }
+
             Spacer(minLength: 8)
-            Text(ConnectionChainText.label(for: connection))
-                .font(.system(size: 11))
-                .foregroundStyle(
-                    connection.isDirect ? MacPalette.secondaryText(scheme) : MacPalette.primaryText(scheme)
-                )
-                .lineLimit(1)
-            Text(DesktopByteFormat.bytes(connection.totalTraffic))
+
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(connection.isDirect ? MacPalette.tertiaryText(scheme) : MacPalette.brand(scheme))
+                    .frame(width: 5, height: 5)
+                Text(ConnectionChainText.label(for: connection))
+                    .font(.system(size: 11))
+                    .foregroundStyle(
+                        connection.isDirect ? MacPalette.secondaryText(scheme) : MacPalette.primaryText(scheme)
+                    )
+                    .lineLimit(1)
+            }
+
+            Text(verbatim: DesktopByteFormat.bytes(connection.totalTraffic))
                 .font(.system(size: 11).monospacedDigit())
                 .foregroundStyle(MacPalette.secondaryText(scheme))
-                .frame(width: 66, alignment: .trailing)
+                .frame(width: 68, alignment: .trailing)
         }
-        .padding(.leading, 46)
+        .padding(.leading, 36)
         .padding(.trailing, 14)
-        .frame(height: 28)
-        .background(
-            isSelected
-                ? MacPalette.brand(scheme).opacity(scheme == .dark ? 0.20 : 0.12)
-                : MacPalette.insetFill(scheme).opacity(0.45)
-        )
+        .frame(height: 29)
+        .background(rowFill)
         .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+    }
+
+    private var rowFill: Color {
+        if isSelected {
+            return MacPalette.brand(scheme).opacity(scheme == .dark ? 0.20 : 0.12)
+        }
+        if isHovered {
+            return MacPalette.subtleFill(scheme).opacity(0.65)
+        }
+        return MacPalette.insetFill(scheme).opacity(0.45)
     }
 }

@@ -17,28 +17,28 @@ struct PolicyNodeGrid: View {
         let members = orderedMembers
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text(group.tag)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(MacPalette.primaryText(scheme))
-                Text("\(members.count) 项")
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(MacPalette.tertiaryText(scheme))
-                if !group.isSelectable {
-                    Text("\(group.displayType)（自动调度）")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(MacPalette.secondaryText(scheme))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(MacPalette.subtleFill(scheme), in: Capsule())
+                MacCardHeader(
+                    group.tag,
+                    count: members.count,
+                    subtitle: group.isSelectable ? nil : "\(group.displayType)（自动调度）"
+                ) {
+                    HStack(spacing: 8) {
+                        filterField
+                        sortButton
+                        testAllButton
+                    }
                 }
-                Spacer()
-                filterField
-                sortButton
-                testAllButton
             }
 
             if members.isEmpty {
-                emptyState
+                MacEmptyStateView(
+                    symbol: "network.slash",
+                    title: group.members.isEmpty ? "暂无可用节点" : "无匹配节点",
+                    detail: group.members.isEmpty
+                        ? "点击右上角 + 导入订阅或手动添加节点"
+                        : "请调整筛选关键字后重试"
+                )
+                .frame(minHeight: 200)
             } else {
                 let nodesByName = Dictionary(
                     appState.config.activeNodes.map { ($0.name, $0) },
@@ -46,7 +46,26 @@ struct PolicyNodeGrid: View {
                 )
                 LazyVGrid(columns: columns, spacing: 10) {
                     ForEach(members, id: \.self) { member in
-                        tile(member, node: nodesByName[OutboundDisplayName.logicalTag(for: member)])
+                        let node = nodesByName[OutboundDisplayName.logicalTag(for: member)]
+                        let delay = MacOutboundNaming.delay(for: member, groupTag: group.tag, appState: appState)
+                        let refreshTarget = MacOutboundNaming.delayRefreshTarget(for: member, appState: appState)
+                        PolicyNodeTileView(
+                            member: member,
+                            node: node,
+                            tags: compactTags(for: member, node: node),
+                            isSelected: member == group.now,
+                            isSelectable: group.isSelectable,
+                            delayMS: delay,
+                            isTesting: isTileDelayRefreshing(for: refreshTarget),
+                            onSelect: {
+                                guard group.isSelectable else { return }
+                                Task { await appState.selectGroupMember(groupTag: group.tag, memberTag: member) }
+                            },
+                            onRefreshDelay: tileDelayRefreshAction(for: refreshTarget),
+                            contextMenuContent: {
+                                tileContextMenu(node: node, refreshTarget: refreshTarget)
+                            }
+                        )
                     }
                 }
             }
@@ -82,9 +101,20 @@ struct PolicyNodeGrid: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 11.5))
                 .foregroundStyle(MacPalette.primaryText(scheme))
+            if !filterText.isEmpty {
+                Button {
+                    filterText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(MacPalette.tertiaryText(scheme))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除筛选")
+            }
         }
         .padding(.horizontal, 9)
-        .frame(width: 132, height: 26)
+        .frame(width: 148, height: 26)
         .background(fieldFill, in: shape)
         .overlay(shape.strokeBorder(MacPalette.separator(scheme), lineWidth: 0.6))
     }
@@ -148,107 +178,48 @@ struct PolicyNodeGrid: View {
     private var fieldFill: Color {
         scheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.85)
     }
-
-    private var emptyState: some View {
-        VStack(spacing: 6) {
-            Image(systemName: "network.slash")
-                .font(.system(size: 20))
-                .foregroundStyle(MacPalette.tertiaryText(scheme))
-            Text(group.members.isEmpty ? "暂无可用节点" : "无匹配节点")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(MacPalette.primaryText(scheme))
-            Text(group.members.isEmpty ? "点击右上角 + 导入订阅或手动添加节点" : "请调整筛选关键字")
-                .font(.system(size: 11.5))
-                .foregroundStyle(MacPalette.secondaryText(scheme))
-        }
-        .frame(maxWidth: .infinity, minHeight: 200)
-    }
 }
 
 private extension PolicyNodeGrid {
-    func tile(_ member: String, node: TsubasaNode?) -> some View {
-        let isSelected = member == group.now
-        let delay = MacOutboundNaming.delay(for: member, groupTag: group.tag, appState: appState)
-        let refreshTarget = MacOutboundNaming.delayRefreshTarget(for: member, appState: appState)
-        let testing = isTileDelayRefreshing(for: refreshTarget)
-        let refreshAction = tileDelayRefreshAction(for: refreshTarget)
-
-        return Button {
-            guard group.isSelectable else { return }
-            Task { await appState.selectGroupMember(groupTag: group.tag, memberTag: member) }
-        } label: {
-            tileCardBody(
-                member: member,
-                node: node,
-                isSelected: isSelected,
-                delay: delay,
-                testing: testing
-            )
-        }
-        .buttonStyle(TsubasaXCardPressButtonStyle())
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .overlay(alignment: .bottomTrailing) {
-            PolicyDelayText(
-                member: member,
-                delayMS: delay,
-                isTesting: testing,
-                onTap: refreshAction
-            )
-            .padding(.bottom, 11)
-            .padding(.trailing, 8)
-        }
-        .contextMenu {
-            tileContextMenu(node: node, refreshTarget: refreshTarget)
-        }
-    }
-
-    func tileCardBody(
-        member: String,
-        node: TsubasaNode?,
-        isSelected: Bool,
-        delay: Int?,
-        testing: Bool
-    ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let title = MacOutboundNaming.isDirect(member) ? "直连" : MacOutboundNaming.display(member)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(MacPalette.primaryText(scheme))
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                if isSelected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 13))
-                        .foregroundStyle(MacPalette.brand(scheme))
+    // Limit protocol metadata on node tiles to at most 1-2 restrained capsules to prevent visual clutter.
+    func compactTags(for member: String, node: TsubasaNode?) -> [PolicyNodeCapsuleTag] {
+        if let node {
+            var result = [PolicyNodeCapsuleTag(text: node.transport.uppercased(), isAccent: true)]
+            if let lookSummary = AppStrings.nodeLookSummary(
+                look: node.look,
+                sni: node.sni,
+                language: appState.config.settings.language
+            ), !lookSummary.isEmpty {
+                result.append(PolicyNodeCapsuleTag(text: lookSummary, isAccent: false))
+            } else {
+                let host = DesktopServerAddress.host(of: node.server)
+                if !host.isEmpty {
+                    result.append(PolicyNodeCapsuleTag(text: host, isAccent: false))
                 }
             }
-            HStack {
-                Text(subtitle(for: member, node: node))
-                    .font(.system(size: 11))
-                    .foregroundStyle(MacPalette.secondaryText(scheme))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                PolicyDelayText(member: member, delayMS: delay, isTesting: testing)
-                    .hidden()
-            }
+            return Array(result.prefix(2))
         }
-        .padding(13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(isSelected ? PolicyTileStyle.selectedFill(scheme) : MacPalette.cardSurface(scheme), in: shape)
-        .overlay(
-            shape.strokeBorder(
-                isSelected ? MacPalette.brand(scheme) : MacPalette.separator(scheme),
-                lineWidth: isSelected ? 1.4 : 0.7
-            )
-        )
-        .shadow(
-            color: scheme == .dark ? .clear : Color.black.opacity(isSelected ? 0.02 : 0.03),
-            radius: 6,
-            y: 2
-        )
-        .contentShape(shape)
+
+        switch member {
+        case TsubasaXConstants.groupAuto:
+            let best = appState.groups.first(where: { $0.tag == TsubasaXConstants.groupAuto })?.now ?? ""
+            var result = [PolicyNodeCapsuleTag(text: "自动测速", isAccent: true)]
+            if !best.isEmpty {
+                result.append(PolicyNodeCapsuleTag(text: MacOutboundNaming.display(best), isAccent: false))
+            }
+            return result
+        case TsubasaXConstants.groupFallback:
+            return [PolicyNodeCapsuleTag(text: "故障转移", isAccent: true)]
+        case TsubasaXConstants.outboundDirect, "direct":
+            return [PolicyNodeCapsuleTag(text: "Direct", isAccent: false)]
+        default:
+            let nested = appState.groups.first(where: { $0.tag == member })?.now ?? ""
+            var result = [PolicyNodeCapsuleTag(text: "策略组", isAccent: true)]
+            if !nested.isEmpty {
+                result.append(PolicyNodeCapsuleTag(text: MacOutboundNaming.display(nested), isAccent: false))
+            }
+            return result
+        }
     }
 
     @ViewBuilder
@@ -295,29 +266,124 @@ private extension PolicyNodeGrid {
             return false
         }
     }
+}
 
-    func subtitle(for member: String, node: TsubasaNode?) -> String {
-        if let node {
-            if let lookSummary = AppStrings.nodeLookSummary(
-                look: node.look,
-                sni: node.sni,
-                language: appState.config.settings.language
-            ) {
-                return "\(node.transport.uppercased()) · \(lookSummary)"
+private struct PolicyNodeCapsuleTag: Identifiable {
+    let text: String
+    let isAccent: Bool
+
+    var id: String {
+        "\(isAccent)-\(text)"
+    }
+}
+
+private struct PolicyNodeTileView<MenuContent: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    @State private var isHovered = false
+
+    let member: String
+    let node: TsubasaNode?
+    let tags: [PolicyNodeCapsuleTag]
+    let isSelected: Bool
+    let isSelectable: Bool
+    let delayMS: Int?
+    let isTesting: Bool
+    let onSelect: () -> Void
+    let onRefreshDelay: (@MainActor () -> Void)?
+    @ViewBuilder let contextMenuContent: () -> MenuContent
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let title = MacOutboundNaming.isDirect(member) ? "直连" : MacOutboundNaming.display(member)
+        let strokeColor: Color = if isSelected {
+            MacPalette.brand(scheme)
+        } else if isHovered, isSelectable {
+            MacPalette.brand(scheme).opacity(scheme == .dark ? 0.40 : 0.32)
+        } else {
+            MacPalette.separator(scheme)
+        }
+
+        Button(action: onSelect) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MacPalette.primaryText(scheme))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MacPalette.brand(scheme))
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 5) {
+                    HStack(spacing: 4) {
+                        ForEach(tags) { tag in
+                            nodeCapsule(tag)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    PolicyDelayText(member: member, delayMS: delayMS, isTesting: isTesting)
+                        .hidden()
+                }
             }
-            return "\(node.transport.uppercased()) · \(DesktopServerAddress.host(of: node.server))"
+            .padding(13)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                isSelected
+                    ? PolicyTileStyle.selectedFill(scheme)
+                    :
+                    (isHovered && isSelectable ? PolicyTileStyle.hoveredFill(scheme) : MacPalette
+                        .cardSurface(scheme)),
+                in: shape
+            )
+            .overlay(
+                shape.strokeBorder(
+                    strokeColor,
+                    lineWidth: isSelected ? 1.5 : (isHovered && isSelectable ? 1.0 : 0.7)
+                )
+            )
+            .shadow(
+                color: scheme == .dark ? .clear : Color.black.opacity(isSelected ? 0.02 : 0.03),
+                radius: 6,
+                y: 2
+            )
+            .contentShape(shape)
         }
-        switch member {
-        case TsubasaXConstants.groupAuto:
-            let best = appState.groups.first(where: { $0.tag == TsubasaXConstants.groupAuto })?.now ?? ""
-            return best.isEmpty ? "自动选择最低延迟" : "最低延迟 · \(MacOutboundNaming.display(best))"
-        case TsubasaXConstants.groupFallback:
-            return "按序自动切换"
-        case TsubasaXConstants.outboundDirect, "direct":
-            return "Direct"
-        default:
-            let nested = appState.groups.first(where: { $0.tag == member })?.now ?? ""
-            return nested.isEmpty ? "策略出口" : "策略组 · \(MacOutboundNaming.display(nested))"
+        .buttonStyle(TsubasaXCardPressButtonStyle())
+        .onHover { isHovered = $0 }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .overlay(alignment: .bottomTrailing) {
+            PolicyDelayText(
+                member: member,
+                delayMS: delayMS,
+                isTesting: isTesting,
+                onTap: onRefreshDelay
+            )
+            .padding(.bottom, 11)
+            .padding(.trailing, 11)
         }
+        .contextMenu {
+            contextMenuContent()
+        }
+    }
+
+    private func nodeCapsule(_ tag: PolicyNodeCapsuleTag) -> some View {
+        let tint = tag.isAccent ? MacPalette.brand(scheme) : MacPalette.secondaryText(scheme)
+        let fill = tag.isAccent
+            ? tint.opacity(scheme == .dark ? 0.16 : 0.09)
+            : MacPalette.subtleFill(scheme)
+        return Text(verbatim: tag.text)
+            .font(.system(size: 10, weight: tag.isAccent ? .semibold : .medium))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(fill, in: Capsule())
     }
 }

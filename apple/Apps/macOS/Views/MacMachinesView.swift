@@ -64,6 +64,7 @@ struct MacMachinesView: View {
             )
             .padding(.horizontal, MacLayout.pageHorizontalPadding)
             .padding(.bottom, MacLayout.pageBottomPadding)
+            .animation(MacMotion.sidebar, value: appState.isMeshInspectorPresented)
         }
         .task {
             if appState.isActive, appState.config.settings.mesh.enabled {
@@ -95,14 +96,19 @@ struct MacMachinesView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
 
-                Button(AppStrings.text(.meshReceiveShare, language: lang)) {
-                    activeSheet = .join
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
                 MacGlassIconGroup(height: 28) {
-                    MacGlassIconButton(systemImage: "arrow.clockwise", help: "刷新设备状态", fontSize: 12.5) {
+                    MacGlassIconButton(
+                        systemImage: "tray.and.arrow.down",
+                        help: AppStrings.text(.meshReceiveShare, language: lang),
+                        fontSize: 12.5
+                    ) {
+                        activeSheet = .join
+                    }
+                    MacGlassIconButton(
+                        systemImage: "arrow.clockwise",
+                        help: "刷新设备状态",
+                        fontSize: 12.5
+                    ) {
                         Task { await appState.refreshMeshStatus() }
                     }
                     .disabled(appState.isRefreshingMesh || !appState.isActive)
@@ -126,11 +132,13 @@ struct MacMachinesView: View {
                     if let primary = appState.meshStatus?.primary {
                         primaryMachinesSection(primary)
                     }
+                    if !appState.config.settings.mesh.exits.isEmpty {
+                        exitsSection
+                    }
                     if let shares = appState.meshStatus?.shares, !shares.isEmpty {
                         sharesSection(shares)
                     }
-                    exitsSection
-                    localSharingAndSettingsSection
+                    networkSettingsSection
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -154,8 +162,9 @@ struct MacMachinesView: View {
                         )
                     }
                 )
-                .frame(width: 280)
+                .frame(width: 316)
                 .background(MacPalette.windowBackground(scheme))
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
     }
@@ -180,50 +189,60 @@ struct MacMachinesView: View {
         let lang = appState.config.settings.language
         let isSelected = appState.selectedMeshNode?.id == node.id
         let presence = instance.presenceState(for: node)
-        let dotColor: Color = switch presence {
-        case .selfDevice, .online:
-            MacPalette.connected(scheme)
-        case .awaitingHandshake:
-            MacPalette.warning(scheme)
-        case .offline:
-            MacPalette.tertiaryText(scheme)
-        }
+        let visual = MacMeshPresenceVisual.resolve(for: presence, scheme: scheme)
+        let statusText = instance.pathSummary(for: node, language: lang)
+        let roles = MacMeshRoleHelper.deduplicatedRoles(for: node, in: instance, statusText: statusText)
+        let displayName = node.hasSyncedName ? node.name : node.displayTitle(language: lang)
+
         return Button {
             appState.selectedMeshNodeID = node.id
             if !appState.isMeshInspectorPresented {
                 appState.isMeshInspectorPresented = true
             }
         } label: {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
+            HStack(spacing: 11) {
+                TsubasaXIconBadge(node.deviceSymbolName, tint: visual.badgeTint, size: 32, style: .soft)
+
                 VStack(alignment: .leading, spacing: 2.5) {
-                    HStack(spacing: 8) {
-                        Text(node.displayTitle(language: lang))
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
-                            .foregroundStyle(MacPalette.primaryText(scheme))
-                            .lineLimit(1)
-                        Spacer(minLength: 8)
-                        Text(instance.pathSummary(for: node, language: lang))
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(MacPalette.secondaryText(scheme))
-                            .lineLimit(1)
-                    }
-                    HStack(spacing: 8) {
+                    Text(displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MacPalette.primaryText(scheme))
+                        .lineLimit(1)
+
+                    HStack(spacing: 5) {
                         Text(node.displayAddressSubtitle(presence: presence, language: lang))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(MacPalette.tertiaryText(scheme))
-                        Text(instance.roleSummary(for: node))
-                            .font(.system(size: 11))
+                            .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(MacPalette.secondaryText(scheme))
                             .lineLimit(1)
+                        if !roles.isEmpty {
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundStyle(MacPalette.tertiaryText(scheme))
+                            Text(roles.joined(separator: " · "))
+                                .font(.system(size: 11))
+                                .foregroundStyle(MacPalette.tertiaryText(scheme))
+                                .lineLimit(1)
+                        }
                     }
                 }
+
+                Spacer(minLength: 10)
+
+                TsubasaXStatusPill(statusText, symbol: visual.symbol, tint: visual.tint)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(isSelected ? MacPalette.brand(scheme).opacity(scheme == .dark ? 0.16 : 0.09) : .clear)
+            .background(
+                isSelected ? MacPalette.brand(scheme).opacity(scheme == .dark ? 0.16 : 0.085) : .clear
+            )
+            .overlay(alignment: .leading) {
+                if isSelected {
+                    Capsule()
+                        .fill(MacPalette.brand(scheme))
+                        .frame(width: 3, height: 22)
+                        .padding(.leading, 3)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -231,6 +250,60 @@ struct MacMachinesView: View {
 }
 
 private extension MacMachinesView {
+    var exitsSection: some View {
+        let exits = appState.config.settings.mesh.exits
+        return VStack(alignment: .leading, spacing: 0) {
+            sectionHeader(
+                title: "已添加的出口",
+                trailing: "\(exits.count) 个"
+            )
+            ForEach(Array(exits.enumerated()), id: \.element.id) { idx, exit in
+                if idx > 0 {
+                    rowDivider
+                }
+                let relayCandidates = appState.meshRelayCandidates(forExitName: exit.exitNode)
+                HStack(spacing: 10) {
+                    TsubasaXIconBadge(
+                        "arrow.up.forward.circle",
+                        tint: MacPalette.connected(scheme),
+                        size: 28,
+                        style: .soft
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(exit.tag)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MacPalette.primaryText(scheme))
+                            .lineLimit(1)
+                        Text(exit.routeSummary)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(MacPalette.secondaryText(scheme))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    if !relayCandidates.isEmpty {
+                        Button("路径") {
+                            activeSheet = .exitConfig(
+                                exitName: exit.exitNode,
+                                existing: exit,
+                                relayCandidates: relayCandidates
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Button("移出") {
+                        Task { await appState.removeMeshExit(id: exit.id) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+            }
+            sectionDivider
+        }
+    }
+
     func sharesSection(_ shares: [MeshInstanceView]) -> some View {
         let lang = appState.config.settings.language
         return VStack(alignment: .leading, spacing: 0) {
@@ -240,9 +313,7 @@ private extension MacMachinesView {
                     rowDivider
                 }
                 HStack(spacing: 10) {
-                    Circle()
-                        .fill(MacPalette.brand(scheme))
-                        .frame(width: 7, height: 7)
+                    TsubasaXIconBadge("person.2", tint: MacPalette.brand(scheme), size: 28, style: .soft)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(share.nodes.map { $0.displayTitle(language: lang) }.joined(separator: ", "))
                             .font(.system(size: 12.5, design: .monospaced))
@@ -266,98 +337,19 @@ private extension MacMachinesView {
         }
     }
 
-    var exitsSection: some View {
+    var networkSettingsSection: some View {
         VStack(alignment: .leading, spacing: 0) {
-            sectionHeader(
-                title: "已添加的出口设备（出站）",
-                trailing: "\(appState.config.settings.mesh.exits.count) 个"
-            )
-            if appState.config.settings.mesh.exits.isEmpty {
-                Text("在上方选择具备出口权限的设备后，可在右侧详情中一键添加为代理出口。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(MacPalette.secondaryText(scheme))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-            } else {
-                ForEach(Array(appState.config.settings.mesh.exits.enumerated()), id: \.element.id) { idx, exit in
-                    if idx > 0 {
-                        rowDivider
-                    }
-                    let relayCandidates = appState.meshRelayCandidates(forExitName: exit.exitNode)
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(exit.tag)
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(MacPalette.primaryText(scheme))
-                            Text(exit.routeSummary)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(MacPalette.secondaryText(scheme))
-                        }
-                        Spacer()
-                        if !relayCandidates.isEmpty {
-                            Button("路径") {
-                                activeSheet = .exitConfig(
-                                    exitName: exit.exitNode,
-                                    existing: exit,
-                                    relayCandidates: relayCandidates
-                                )
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                        Button("移出") {
-                            Task { await appState.removeMeshExit(id: exit.id) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                }
-            }
-            sectionDivider
-        }
-    }
-
-    var localSharingAndSettingsSection: some View {
-        let lang = appState.config.settings.language
-        return VStack(alignment: .leading, spacing: 0) {
-            sectionHeader(title: "本机服务共享与穿透（入站与连接）", trailing: nil)
+            sectionHeader(title: "网络设置", trailing: nil)
             settingToggleRow(
                 title: "共享本机服务",
-                subtitle: "允许同网络其他设备访问本机监听的局域网端口",
+                subtitle: "允许同网络其他设备访问本机监听的非回环端口",
                 isOn: appState.config.settings.mesh.exposeLocalPorts
             ) { enabled in
                 Task { await appState.setMeshExposeLocalPorts(enabled) }
             }
-            if appState.config.settings.mesh.exposeLocalPorts,
-               let selfNode = appState.meshStatus?.primary?.selfNode
-            {
-                rowDivider
-                MacMeshLocalServicesInlineList(
-                    selfNode: selfNode,
-                    things: appState.meshNodeThings[selfNode.name] ?? [],
-                    isLoading: appState.loadingMeshThingsNode == selfNode.name,
-                    language: lang,
-                    onRefresh: {
-                        Task { await appState.loadMeshNodeThings(nodeName: selfNode.name) }
-                    },
-                    onCopyURL: { urlText in
-                        appState.copyText(urlText, toastMessage: "已复制 \(urlText)")
-                    }
-                )
-            }
             rowDivider
             settingToggleRow(
-                title: AppStrings.text(.meshRemoteAllowToggle, language: lang),
-                subtitle: "默认关闭；仅授予已授权的管理设备查看状态与切换出口（含 1 分钟失联自动回滚）",
-                isOn: appState.config.settings.mesh.allowRemoteManage
-            ) { enabled in
-                Task { await appState.setMeshAllowRemoteManage(enabled) }
-            }
-            rowDivider
-            settingToggleRow(
-                title: "无服务器穿透",
+                title: "无服务器穿透 (DHT)",
                 subtitle: "缺少固定公网中转节点时自动尝试点对点发现",
                 isOn: appState.config.settings.mesh.enableDHT
             ) { enabled in
@@ -366,15 +358,13 @@ private extension MacMachinesView {
             if appState.meshStatus?.primary != nil {
                 rowDivider
                 HStack {
-                    Text("退出当前私有网络")
-                        .font(.system(size: 12.5))
+                    Text("退出当前网络")
+                        .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(MacPalette.danger(scheme))
                     Spacer()
-                    Button("退出网络", role: .destructive) {
+                    MacSmallButton(title: "退出当前网络", role: .destructive) {
                         confirmLeavePrimary = true
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)

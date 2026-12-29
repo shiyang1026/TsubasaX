@@ -4,34 +4,33 @@ import TsubasaXDesktopCore
 import TsubasaXShared
 
 struct OverviewQuickOutboundCard: View {
-    @Environment(\.colorScheme) private var scheme
     let appState: MacAppState
 
     var body: some View {
-        MacCard(padding: 15) {
+        MacCard(padding: 16) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("快捷出口")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(MacPalette.secondaryText(scheme))
-                    Spacer()
-                    Button {
+                MacCardHeader("快捷出口") {
+                    MacLinkButton(title: "全部策略", fontSize: 11.5, chevronSize: 9.5) {
                         appState.activeTab = .policies
-                    } label: {
-                        Text("全部策略 ›")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(MacPalette.brand(scheme))
                     }
-                    .buttonStyle(.plain)
                 }
-                groupRow(tag: TsubasaXConstants.groupDefault)
-                groupRow(tag: TsubasaXConstants.groupAI)
-                groupRow(tag: TsubasaXConstants.groupDirectCN)
+                VStack(spacing: 4) {
+                    QuickOutboundRow(tag: TsubasaXConstants.groupDefault, appState: appState)
+                    QuickOutboundRow(tag: TsubasaXConstants.groupAI, appState: appState)
+                    QuickOutboundRow(tag: TsubasaXConstants.groupDirectCN, appState: appState)
+                }
             }
         }
     }
+}
 
-    private func groupRow(tag: String) -> some View {
+private struct QuickOutboundRow: View {
+    @Environment(\.colorScheme) private var scheme
+    @State private var isHovered = false
+    let tag: String
+    let appState: MacAppState
+
+    var body: some View {
         let group = appState.groups.first(where: { $0.tag == tag })
         let members = group?.all ?? MacOutboundNaming.defaultMembers(
             for: tag,
@@ -41,12 +40,18 @@ struct OverviewQuickOutboundCard: View {
             ?? appState.config.selectedMembers[tag]
             ?? members.first
             ?? TsubasaXConstants.outboundDirect
+        let delayMS = MacOutboundNaming.delay(for: selected, groupTag: tag, appState: appState)
+        let refreshTarget = MacOutboundNaming.delayRefreshTarget(for: selected, appState: appState)
+        let isTesting = isRefreshing(refreshTarget)
 
-        return HStack(spacing: 8) {
+        HStack(spacing: 8) {
             Text(tag)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(MacPalette.primaryText(scheme))
+                .lineLimit(1)
+
             Spacer(minLength: 8)
+
             Menu {
                 ForEach(members, id: \.self) { member in
                     Button {
@@ -67,106 +72,146 @@ struct OverviewQuickOutboundCard: View {
             .menuIndicator(.hidden)
             .fixedSize()
 
-            delayLabel(selected: selected, delayMS: MacOutboundNaming.delay(
-                for: selected,
-                groupTag: tag,
-                appState: appState
-            ))
-            .frame(width: 48, alignment: .trailing)
+            MacSemanticLatencyPill(
+                member: selected,
+                delayMS: delayMS,
+                isTesting: isTesting,
+                directTitle: "直连",
+                compact: true,
+                onTap: refreshAction(refreshTarget)
+            )
+            .frame(minWidth: 64, alignment: .trailing)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 28)
+        .background(
+            isHovered ? MacPalette.insetFill(scheme) : .clear,
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .onHover { isHovered = $0 }
+    }
+
+    private func isRefreshing(_ target: MacDelayRefreshTarget?) -> Bool {
+        switch target {
+        case let .singleNode(name):
+            return appState.testingNodes.contains(name)
+        case .allNodes:
+            return appState.isTestingAllNodes || !appState.testingNodes.isEmpty
+        case nil:
+            return false
         }
     }
 
-    @ViewBuilder
-    private func delayLabel(selected: String, delayMS: Int?) -> some View {
-        let font = Font.system(size: 11.5, weight: .semibold).monospacedDigit()
-        if MacOutboundNaming.isDirect(selected) {
-            Text("直连").font(font).foregroundStyle(MacPalette.secondaryText(scheme))
-        } else if let delayMS {
-            Text(delayMS > 0 ? "\(delayMS) ms" : "超时").font(font).foregroundStyle(MacPalette.latency(delayMS, scheme))
-        } else {
-            Text("—").font(font).foregroundStyle(MacPalette.tertiaryText(scheme))
+    private func refreshAction(_ target: MacDelayRefreshTarget?) -> (@MainActor () -> Void)? {
+        guard let target else { return nil }
+        let state = appState
+        switch target {
+        case let .singleNode(name):
+            return { Task { @MainActor in await state.testSingleNodeDelay(name: name) } }
+        case .allNodes:
+            return { Task { @MainActor in await state.testAllNodesDelay() } }
         }
     }
 }
 
 struct OverviewLocalAccessCard: View {
     @Environment(\.colorScheme) private var scheme
+    @State private var isExportHovered = false
     let appState: MacAppState
 
     var body: some View {
         let shellTag = appState.config.settings.desktopPreferences.shellExportFormat == .fish ? "fish" : "zsh"
-        let modeTitle = appState.helperMode == .privilegedDaemon ? "系统特权服务" : "用户态零提权"
-        MacCard(padding: 15) {
+        let allowLAN = appState.config.settings.desktopNetwork.allowLAN
+        let isPrivileged = appState.helperMode == .privilegedDaemon
+        let modeTitle = isPrivileged ? "系统特权服务" : "用户态零提权"
+        let mixedAddr = formattedMixedAddr
+
+        MacCard(padding: 16) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("本地接入")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(MacPalette.secondaryText(scheme))
-                    Spacer()
-                    Text(appState.config.settings.desktopNetwork.allowLAN ? "允许局域网" : "仅本机")
-                        .font(.system(size: 11))
-                        .foregroundStyle(MacPalette.tertiaryText(scheme))
+                MacCardHeader("本地接入") {
+                    TsubasaXStatusPill(
+                        allowLAN ? "允许局域网" : "仅本机",
+                        symbol: allowLAN ? "network" : "lock.laptopcomputer",
+                        tint: allowLAN ? MacPalette.brand(scheme) : MacPalette.secondaryText(scheme)
+                    )
                 }
 
-                row("混合端口（HTTP / SOCKS5）") {
-                    Button {
-                        appState.copyText(appState.resolvedMixedAddr, toastMessage: "已复制本地监听地址")
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(appState.resolvedMixedAddr)
-                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                VStack(spacing: 4) {
+                    accessRow("混合端口（HTTP / SOCKS5）") {
+                        HStack(spacing: 4) {
+                            Text(verbatim: mixedAddr)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(MacPalette.primaryText(scheme))
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 11))
-                                .foregroundStyle(MacPalette.tertiaryText(scheme))
+                                .textSelection(.enabled)
+                            MacSoftCopyButton(help: "复制本地监听地址") {
+                                appState.copyText(mixedAddr, toastMessage: "已复制本地监听地址")
+                            }
                         }
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .help("复制本地监听地址")
-                }
 
-                row("终端代理命令") {
-                    Button {
-                        appState.copyShellExportCommand()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "terminal")
+                    accessRow("终端代理命令") {
+                        Button {
+                            appState.copyShellExportCommand()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "terminal")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Text("复制 export（\(shellTag)）")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(MacPalette.primaryText(scheme))
+                            .padding(.horizontal, 9)
+                            .frame(height: 24)
+                            .background(
+                                isExportHovered ? MacPalette.subtleFill(scheme) : MacPalette.insetFill(scheme),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(MacPalette.separator(scheme), lineWidth: 0.6)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { isExportHovered = $0 }
+                        .help("复制代理环境变量 (⌘⇧C)")
+                    }
+
+                    accessRow("后台模式") {
+                        HStack(spacing: 4) {
+                            Image(systemName: isPrivileged ? "checkmark.shield" : "person.crop.circle")
                                 .font(.system(size: 10.5))
-                            Text("复制 export（\(shellTag)）")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(
+                                    isPrivileged ? MacPalette.connected(scheme) : MacPalette.secondaryText(scheme)
+                                )
+                            Text(modeTitle)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(MacPalette.secondaryText(scheme))
                         }
-                        .foregroundStyle(MacPalette.primaryText(scheme))
-                        .padding(.horizontal, 9)
-                        .frame(height: 24)
-                        .background(
-                            MacPalette.subtleFill(scheme),
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.plain)
-                    .help("复制代理环境变量 (⌘⇧C)")
-                }
-
-                row("后台模式") {
-                    Text(modeTitle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(MacPalette.secondaryText(scheme))
                 }
             }
         }
     }
 
-    private func row(_ title: String, @ViewBuilder trailing: () -> some View) -> some View {
-        HStack {
+    private var formattedMixedAddr: String {
+        let raw = appState.resolvedMixedAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let colon = raw.lastIndex(of: ":") else { return raw }
+        let host = String(raw[..<colon])
+        let port = String(raw[raw.index(after: colon)...])
+        return MacPortDisplay.formatEndpoint(host: host, port: port)
+    }
+
+    private func accessRow(_ title: String, @ViewBuilder trailing: () -> some View) -> some View {
+        HStack(spacing: 8) {
             Text(title)
                 .font(.system(size: 12.5))
                 .foregroundStyle(MacPalette.secondaryText(scheme))
-            Spacer()
+                .lineLimit(1)
+            Spacer(minLength: 8)
             trailing()
         }
-        .frame(height: 22)
+        .frame(height: 28)
     }
 }
 
@@ -177,21 +222,38 @@ struct MacLastSessionCard: View {
     var body: some View {
         MacCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("上次会话")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(MacPalette.secondaryText(scheme))
-                    Spacer()
+                MacCardHeader("上次会话") {
                     Text(summary.endedAt, format: .dateTime.month().day().hour().minute())
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(MacPalette.tertiaryText(scheme))
                 }
-                HStack(spacing: 28) {
-                    metric("会话时长", durationText)
-                    metric("总下载", DesktopByteFormat.bytes(summary.downloadBytes))
-                    metric("总上传", DesktopByteFormat.bytes(summary.uploadBytes))
-                    metric("峰值连接", "\(summary.peakConnections)")
-                    Spacer()
+                Grid(alignment: .topLeading, horizontalSpacing: 10, verticalSpacing: 10) {
+                    GridRow {
+                        metricTile(
+                            title: "会话时长",
+                            value: durationText,
+                            symbol: "clock",
+                            tint: MacPalette.brand(scheme)
+                        )
+                        metricTile(
+                            title: "总下载",
+                            value: DesktopByteFormat.bytes(summary.downloadBytes),
+                            symbol: "arrow.down.circle",
+                            tint: MacPalette.downloadChart(scheme)
+                        )
+                        metricTile(
+                            title: "总上传",
+                            value: DesktopByteFormat.bytes(summary.uploadBytes),
+                            symbol: "arrow.up.circle",
+                            tint: MacPalette.uploadChart(scheme)
+                        )
+                        metricTile(
+                            title: "峰值连接",
+                            value: String(summary.peakConnections),
+                            symbol: "point.3.connected.trianglepath.dotted",
+                            tint: MacPalette.connected(scheme)
+                        )
+                    }
                 }
             }
         }
@@ -201,15 +263,30 @@ struct MacLastSessionCard: View {
         DesktopElapsedFormat.clock(seconds: Int(summary.endedAt.timeIntervalSince(summary.startedAt)))
     }
 
-    private func metric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 11))
-                .foregroundStyle(MacPalette.secondaryText(scheme))
-            Text(value)
+    private func metricTile(title: String, value: String, symbol: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(MacPalette.secondaryText(scheme))
+                    .lineLimit(1)
+            }
+            Text(verbatim: value)
                 .font(.system(size: 14, weight: .semibold).monospacedDigit())
                 .foregroundStyle(MacPalette.primaryText(scheme))
+                .lineLimit(1)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(MacPalette.insetFill(scheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(MacPalette.separator(scheme).opacity(0.7), lineWidth: 0.5)
+        )
     }
 }
 
@@ -321,7 +398,9 @@ enum MacOutboundNaming {
         var visited: Set<String> = [current]
         while true {
             let logical = OutboundDisplayName.logicalTag(for: current)
-            if let direct = appState.nodeDelays[current] ?? appState.nodeDelays[logical], let value = direct {
+            if let value = appState.nodeDelays[current].flatMap(\.self)
+                ?? appState.nodeDelays[logical].flatMap(\.self)
+            {
                 return value
             }
             if let nested = appState.groups.first(where: { $0.tag == current }), !nested.now.isEmpty,
@@ -329,8 +408,8 @@ enum MacOutboundNaming {
             {
                 let nestedLogical = OutboundDisplayName.logicalTag(for: nested.now)
                 if let nestedMS = nested.delays?[nested.now] ?? nested.delays?[nestedLogical] {
-                    if let cached = appState.nodeDelays[nested.now] ?? appState.nodeDelays[nestedLogical],
-                       let value = cached
+                    if let value = appState.nodeDelays[nested.now].flatMap(\.self)
+                        ?? appState.nodeDelays[nestedLogical].flatMap(\.self)
                     {
                         return value
                     }

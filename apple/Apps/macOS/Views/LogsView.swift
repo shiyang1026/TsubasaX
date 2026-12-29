@@ -17,11 +17,20 @@ struct LogsView: View {
                 VStack(spacing: 0) {
                     let entries = store.filteredEntries
                     if entries.isEmpty {
-                        emptyState
+                        MacEmptyStateView(
+                            symbol: "text.alignleft",
+                            title: store.entries.isEmpty ? "暂无日志输出" : "无匹配日志",
+                            detail: appState.isActive
+                                ? "实时日志将在有事件产生时自动显示"
+                                : "启动代理或触发操作后在此查看脱敏日志"
+                        )
                     } else {
                         stream(entries)
                     }
-                    footer
+                    Rectangle()
+                        .fill(MacPalette.separator(scheme).opacity(0.75))
+                        .frame(height: 0.5)
+                    footer(displayedCount: entries.count)
                 }
                 .frame(maxHeight: .infinity)
             }
@@ -58,7 +67,8 @@ struct LogsView: View {
                     help: store.isPaused ? "继续接收日志" : "暂停滚动输出",
                     fontSize: 10.5,
                     weight: .regular,
-                    width: 26
+                    width: 26,
+                    isHighlighted: store.isPaused
                 ) {
                     store.isPaused.toggle()
                 }
@@ -100,12 +110,16 @@ struct LogsView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(entries) { entry in
-                        LogLineRow(entry: entry)
-                            .id(entry.id)
+                        LogLineRow(entry: entry) {
+                            let time = LogTimestamp.string(from: entry.timestamp)
+                            let line = "\(time) [\(entry.badgeText)] \(entry.message)"
+                            appState.copyText(line, toastMessage: "已复制日志行")
+                        }
+                        .id(entry.id)
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 12)
+                .padding(.vertical, 10)
             }
             .onAppear { proxy.scrollTo(entries.last?.id, anchor: .bottom) }
             .onChange(of: entries.last?.id) { _, newLast in
@@ -115,39 +129,34 @@ struct LogsView: View {
         }
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 6) {
-            Image(systemName: "text.alignleft")
-                .font(.system(size: 20))
-                .foregroundStyle(MacPalette.tertiaryText(scheme))
-            Text(store.entries.isEmpty ? "暂无日志输出" : "无匹配日志")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(MacPalette.primaryText(scheme))
-            Text(appState.isActive ? "实时日志将在有事件产生时自动显示" : "启动代理或触发操作后在此查看脱敏日志")
-                .font(.system(size: 11.5))
-                .foregroundStyle(MacPalette.secondaryText(scheme))
+    private func footer(displayedCount: Int) -> some View {
+        let source = if store.isPaused {
+            "已暂停滚动"
+        } else if appState.isActive {
+            "实时流式接入"
+        } else {
+            "离线记录"
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var footer: some View {
-        let source = appState.isActive ? "实时流式接入" : "离线记录"
+        let dotColor: Color = if store.isPaused {
+            MacPalette.warning(scheme)
+        } else if appState.isActive {
+            MacPalette.connected(scheme)
+        } else {
+            MacPalette.tertiaryText(scheme)
+        }
         let usage = String(format: "%.1f", Double(store.diskUsageBytes) / 1_048_576)
+        let summary = "\(source) · \(String(displayedCount)) 条 · 滚动日志 \(usage) / 50 MiB（保留 7 天）"
         return HStack {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(appState.isActive ? MacPalette.connected(scheme) : MacPalette.tertiaryText(scheme))
+                    .fill(dotColor)
                     .frame(width: 6, height: 6)
-                Text("\(source) · 滚动日志 \(usage) / 50 MiB（保留 7 天）")
+                Text(verbatim: summary)
             }
             Spacer()
-            Button {
+            MacLinkButton(title: "在访达中显示", fontSize: 11, weight: .medium, chevronSize: 9) {
                 appState.revealLogsInFinder()
-            } label: {
-                Text("在访达中显示 ›")
-                    .foregroundStyle(MacPalette.brand(scheme))
             }
-            .buttonStyle(.plain)
         }
         .font(.system(size: 11).monospacedDigit())
         .foregroundStyle(MacPalette.tertiaryText(scheme))
@@ -158,43 +167,72 @@ struct LogsView: View {
 
 private struct LogLineRow: View {
     @Environment(\.colorScheme) private var scheme
+    @State private var isHovered = false
     let entry: MacLogLineItem
+    let onCopy: () -> Void
 
     var body: some View {
         let parsed = DesktopLogPayload(entry.message)
         let level = entry.normalizedLevel
         let accent = accentColor(level)
         let isHighlighted = level == .warning || level == .error
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        let timestamp = LogTimestamp.string(from: entry.timestamp)
+
+        HStack(alignment: .center, spacing: 8) {
             Capsule()
-                .fill(isHighlighted ? accent : Color.clear)
-                .frame(width: 2.5, height: 14)
-            Text(LogTimestamp.string(from: entry.timestamp))
+                .fill(isHighlighted ? accent : accent.opacity(scheme == .dark ? 0.25 : 0.18))
+                .frame(width: 2.5, height: 15)
+
+            Text(verbatim: timestamp)
+                .font(.system(size: 11, design: .monospaced).monospacedDigit())
                 .foregroundStyle(MacPalette.tertiaryText(scheme))
-                .frame(width: 90, alignment: .leading)
-            Text(entry.badgeText)
-                .fontWeight(.semibold)
+                .frame(width: 82, alignment: .leading)
+
+            Text(verbatim: entry.badgeText)
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                 .foregroundStyle(accent)
-                .frame(width: 38, alignment: .leading)
-            Text(parsed.module)
+                .frame(width: 38, height: 17)
+                .background(
+                    accent.opacity(scheme == .dark ? (isHighlighted ? 0.22 : 0.14) : (isHighlighted ? 0.14 : 0.09)),
+                    in: RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                )
+
+            Text(verbatim: parsed.module)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundStyle(MacPalette.secondaryText(scheme))
-                .frame(width: 56, alignment: .leading)
-            Text(parsed.message)
+                .frame(width: 60, alignment: .leading)
+                .lineLimit(1)
+
+            Text(verbatim: parsed.message)
+                .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(
                     isHighlighted && scheme == .dark ? Color.white.opacity(0.96) : MacPalette.primaryText(scheme)
                 )
                 .textSelection(.enabled)
-            Spacer(minLength: 0)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if isHovered {
+                MacSoftCopyButton(help: "复制日志行", action: onCopy)
+            }
         }
-        .lineLimit(1)
-        .font(.system(size: 11.5, design: .monospaced))
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .frame(height: 27)
         .background(
-            isHighlighted ? accent.opacity(0.09) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            rowFill(accent: accent, isHighlighted: isHighlighted),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .onHover { isHovered = $0 }
         .help(entry.message)
+    }
+
+    private func rowFill(accent: Color, isHighlighted: Bool) -> Color {
+        if isHighlighted {
+            return accent.opacity(isHovered ? (scheme == .dark ? 0.16 : 0.12) : (scheme == .dark ? 0.11 : 0.08))
+        }
+        return isHovered ? MacPalette.subtleFill(scheme).opacity(0.65) : .clear
     }
 
     private func accentColor(_ level: LogFilterLevel) -> Color {
