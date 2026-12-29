@@ -6,7 +6,7 @@ enum IOSMachineSheet: Identifiable {
     case create
     case ownerKey(MeshCreateResponse)
     case join
-    case invite
+    case invite(initialServerRole: Bool)
     case exitConfig(exitName: String, existing: MeshExitConfig?, relayCandidates: [MeshNodeView])
 
     var id: String {
@@ -14,7 +14,7 @@ enum IOSMachineSheet: Identifiable {
         case .create: return "create"
         case let .ownerKey(res): return "ownerKey-\(res.network)"
         case .join: return "join"
-        case .invite: return "invite"
+        case let .invite(serverRole): return "invite-\(serverRole)"
         case let .exitConfig(exitName, existing, _):
             return "exit-\(existing?.id.uuidString ?? exitName)"
         }
@@ -32,6 +32,7 @@ struct MachinesView: View {
     }
 
     var body: some View {
+        let lang = appState.config.settings.language
         NavigationStack {
             Group {
                 if hasJoinedNetwork {
@@ -44,20 +45,13 @@ struct MachinesView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 if hasJoinedNetwork {
-                    ToolbarItemGroup(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button {
-                            activeSheet = .invite
+                            activeSheet = .invite(initialServerRole: false)
                         } label: {
-                            Image(systemName: "person.badge.plus")
+                            Label(AppStrings.text(.meshAddDevice, language: lang), systemImage: "plus")
+                                .labelStyle(.titleAndIcon)
                         }
-                        .accessibilityLabel("邀请新设备")
-
-                        Button {
-                            activeSheet = .join
-                        } label: {
-                            Image(systemName: "qrcode.viewfinder")
-                        }
-                        .accessibilityLabel("扫码或粘贴加入")
                     }
                 }
             }
@@ -84,55 +78,84 @@ struct MachinesView: View {
     }
 
     private var unjoinedOnboarding: some View {
-        VStack(spacing: 20) {
-            Spacer()
-            Image(systemName: "laptopcomputer.and.iphone")
-                .font(.system(size: 40, weight: .light))
-                .foregroundStyle(.secondary)
-            VStack(spacing: 6) {
-                Text("私有设备组网")
-                    .font(.title3.weight(.semibold))
-                Text("将自有设备组成点对点私有网络，直接访问内网服务或按需使用远端出口。")
-                    .font(.subheadline)
+        let lang = appState.config.settings.language
+        return ScrollView {
+            VStack(spacing: 22) {
+                Image(systemName: "laptopcomputer.and.iphone")
+                    .font(.system(size: 40, weight: .light))
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
-            }
-            VStack(spacing: 10) {
-                Button {
-                    activeSheet = .create
-                } label: {
-                    Text("创建网络")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                    .padding(.top, 28)
 
-                Button {
-                    activeSheet = .join
-                } label: {
-                    Text("扫码或粘贴加入")
-                        .frame(maxWidth: .infinity)
+                VStack(spacing: 6) {
+                    Text(AppStrings.text(.meshTitle, language: lang))
+                        .font(.title3.weight(.semibold))
+                    Text("将自有设备组成点对点私有网络，直接访问内网服务或按需使用远端出口。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    onboardingStepRow(number: "1", text: AppStrings.text(.meshOnboardingStep1, language: lang))
+                    onboardingStepRow(number: "2", text: AppStrings.text(.meshOnboardingStep2, language: lang))
+                    onboardingStepRow(number: "3", text: AppStrings.text(.meshOnboardingStep3, language: lang))
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                VStack(spacing: 10) {
+                    Button {
+                        activeSheet = .create
+                    } label: {
+                        Text(AppStrings.text(.meshCreateFirstDevice, language: lang))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+
+                    Button {
+                        activeSheet = .join
+                    } label: {
+                        Text(AppStrings.text(.meshJoinExistingNetwork, language: lang))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                }
             }
-            .padding(.horizontal, 28)
-            Spacer()
+            .padding(.horizontal, 24)
+            .padding(.bottom, 28)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func onboardingStepRow(number: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(number)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.white)
+                .frame(width: 20, height: 20)
+                .background(Color.accentColor, in: Circle())
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var joinedList: some View {
-        List {
+        let lang = appState.config.settings.language
+        return List {
             if let primary = appState.meshStatus?.primary {
+                diagnosticSection(for: primary, language: lang)
+
                 Section("我的设备") {
                     ForEach(primary.nodes) { node in
                         NavigationLink {
                             MachineDetailView(instance: primary, node: node)
                                 .environment(appState)
                         } label: {
-                            machineRow(node: node, instance: primary)
+                            machineRow(node: node, instance: primary, language: lang)
                         }
                     }
                 }
@@ -172,11 +195,11 @@ struct MachinesView: View {
                 }
             }
 
-            if let shares = appState.meshStatus?.shares, !shares.isEmpty {
-                Section("收到的临时分享") {
+            Section("临时分享") {
+                if let shares = appState.meshStatus?.shares, !shares.isEmpty {
                     ForEach(shares) { share in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(share.nodes.map(\.internalHostname).joined(separator: ", "))
+                            Text(share.nodes.map { $0.displayTitle(language: lang) }.joined(separator: ", "))
                                 .font(.subheadline.monospaced())
                                 .lineLimit(1)
                             Text("24 小时临时访问 · \(share.nodes.count) 台设备")
@@ -190,11 +213,16 @@ struct MachinesView: View {
                         }
                     }
                 }
+                Button {
+                    activeSheet = .join
+                } label: {
+                    Label(AppStrings.text(.meshReceiveShare, language: lang), systemImage: "qrcode.viewfinder")
+                }
             }
 
             Section("组网连接") {
                 Toggle("无服务器穿透", isOn: dhtBinding)
-                Text(AppStrings.text(.meshDHTMemoryHint, language: appState.config.settings.language))
+                Text(AppStrings.text(.meshDHTMemoryHint, language: lang))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 if appState.meshStatus?.primary != nil {
@@ -206,34 +234,89 @@ struct MachinesView: View {
         }
         .listStyle(.insetGrouped)
     }
+}
 
-    private var dhtBinding: Binding<Bool> {
+private extension MachinesView {
+    var dhtBinding: Binding<Bool> {
         Binding(
             get: { appState.config.settings.mesh.enableDHT },
             set: { appState.setMeshEnableDHT($0) }
         )
     }
 
-    private func machineRow(node: MeshNodeView, instance: MeshInstanceView) -> some View {
-        let isOnline = instance.isNodeOnline(node)
-        let dotColor = isOnline ? TsubasaXPalette.connected(for: colorScheme) : Color.secondary.opacity(0.45)
+    @ViewBuilder
+    func diagnosticSection(for primary: MeshInstanceView, language: AppLanguage) -> some View {
+        let diag = primary.connectivityDiagnostic(enableDHT: appState.config.settings.mesh.enableDHT)
+        switch diag {
+        case .healthy:
+            EmptyView()
+        case .needsDHT:
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    TsubasaXInlineNoticeRow(
+                        style: .warning,
+                        message: AppStrings.text(.meshDiagnosticNeedsDHT, language: language)
+                    )
+                    Text(AppStrings.text(.meshDHTMemoryHint, language: language))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Button(AppStrings.text(.meshDiagnosticEnableDHT, language: language)) {
+                        appState.setMeshEnableDHT(true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 2)
+            }
+        case .suggestPublicAnchor:
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    TsubasaXInlineNoticeRow(
+                        style: .info,
+                        message: AppStrings.text(.meshDiagnosticSuggestAnchor, language: language)
+                    )
+                    Button(AppStrings.text(.meshDiagnosticAddServer, language: language)) {
+                        activeSheet = .invite(initialServerRole: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    func machineRow(
+        node: MeshNodeView,
+        instance: MeshInstanceView,
+        language: AppLanguage
+    ) -> some View {
+        let presence = instance.presenceState(for: node)
+        let dotColor: Color = switch presence {
+        case .selfDevice, .online:
+            TsubasaXPalette.connected(for: colorScheme)
+        case .awaitingHandshake:
+            TsubasaXPalette.warning(for: colorScheme)
+        case .offline:
+            Color.secondary.opacity(0.45)
+        }
         return HStack(spacing: 10) {
             Circle()
                 .fill(dotColor)
                 .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(node.internalHostname)
+                    Text(node.displayTitle(language: language))
                         .font(.subheadline.weight(.medium).monospaced())
                         .lineLimit(1)
                     Spacer(minLength: 6)
-                    Text(instance.pathSummary(for: node))
+                    Text(instance.pathSummary(for: node, language: language))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 HStack(spacing: 8) {
-                    Text(node.inside.isEmpty ? "分配中" : node.inside)
+                    Text(node.displayAddressSubtitle(presence: presence, language: language))
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                     Text(instance.roleSummary(for: node))
@@ -247,7 +330,7 @@ struct MachinesView: View {
     }
 
     @ViewBuilder
-    private func sheetView(for sheet: IOSMachineSheet) -> some View {
+    func sheetView(for sheet: IOSMachineSheet) -> some View {
         switch sheet {
         case .create:
             IOSMeshCreateSheet { created in
@@ -255,13 +338,16 @@ struct MachinesView: View {
             }
             .environment(appState)
         case let .ownerKey(created):
-            IOSMeshOwnerKeySheet(created: created)
-                .environment(appState)
+            IOSMeshOwnerKeySheet(created: created) {
+                activeSheet = .invite(initialServerRole: false)
+            }
+            .environment(appState)
         case .join:
             IOSMeshJoinSheet()
                 .environment(appState)
-        case .invite:
-            IOSMeshInviteSheet()
+        case let .invite(initialServerRole):
+            let canManage = appState.meshStatus?.primary?.canManage ?? true
+            IOSMeshInviteSheet(initialServerRole: initialServerRole, canManage: canManage)
                 .environment(appState)
         case let .exitConfig(exitName, existing, relayCandidates):
             IOSMeshExitSheet(

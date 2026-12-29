@@ -83,7 +83,9 @@ struct MacMeshCreateSheet: View {
 struct MacMeshOwnerKeySheet: View {
     @Environment(\.dismiss) private var dismiss
     let created: MeshCreateResponse
+    let language: AppLanguage
     let onCopy: (String, String) -> Void
+    let onAddOtherDevice: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -103,13 +105,18 @@ struct MacMeshOwnerKeySheet: View {
                     onCopy(created.ownerKey, "已复制所有者密钥")
                 }
                 Spacer()
-                Button("我已安全保存") { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
+                Button("完成") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(AppStrings.text(.meshSaveAndAddDevice, language: language)) {
+                    dismiss()
+                    onAddOtherDevice()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 500)
     }
 }
 
@@ -118,7 +125,7 @@ struct MacMeshJoinSheet: View {
     let appState: MacAppState
 
     @State private var line = ""
-    @State private var deviceName = ""
+    @State private var deviceName = MeshNodeNameValidator.defaultMacOSHostName()
     @State private var isSubmitting = false
     @State private var errorMessage: String?
     @State private var serverSuggestion: String?
@@ -134,11 +141,11 @@ struct MacMeshJoinSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                Section("加入网络或接收临时分享") {
+                Section("加入已有网络或接收临时分享") {
                     TextField("邀请码或分享码", text: $line, prompt: Text("粘贴邀请或分享文本"))
                     MacMeshNodeNameInputGroup(
-                        label: "本机名称（可选）",
-                        prompt: "留空自动命名",
+                        label: "本机名称",
+                        prompt: "留空将自动使用本机名称",
                         name: $deviceName,
                         allowEmpty: true,
                         fallback: "mac",
@@ -181,10 +188,11 @@ struct MacMeshJoinSheet: View {
         isSubmitting = true
         errorMessage = nil
         serverSuggestion = nil
+        let effectiveName = trimmedName.isEmpty ? MeshNodeNameValidator.defaultMacOSHostName() : trimmedName
         Task {
             defer { isSubmitting = false }
             do {
-                _ = try await appState.joinMesh(line: line, deviceName: trimmedName)
+                _ = try await appState.joinMesh(line: line, deviceName: effectiveName)
                 dismiss()
                 appState.showToast("已成功加入设备网络", style: .success)
             } catch let meshErr as MeshControlClientError {
@@ -200,23 +208,39 @@ struct MacMeshJoinSheet: View {
 struct MacMeshInviteSheet: View {
     @Environment(\.dismiss) private var dismiss
     let appState: MacAppState
+    let canManage: Bool
 
-    @State private var isServerRole = false
+    @State private var isServerRole: Bool
     @State private var ownerKey = ""
+    @State private var showAdvanced = false
     @State private var generatedLine: String?
+    @State private var generatedForServer = false
     @State private var qrImage: CGImage?
     @State private var isSubmitting = false
     @State private var errorMessage: String?
 
+    init(appState: MacAppState, initialServerRole: Bool = false, canManage: Bool = true) {
+        self.appState = appState
+        self.canManage = canManage
+        _isServerRole = State(initialValue: initialServerRole)
+    }
+
     var body: some View {
+        let lang = appState.config.settings.language
         VStack(spacing: 0) {
             Form {
                 Section("签发 24 小时一次性邀请码") {
                     Picker("设备角色", selection: $isServerRole) {
                         Text("个人设备").tag(false)
-                        Text("服务器节点（可作出口与中转）").tag(true)
+                        Text("服务器节点（VPS / 公网中转）").tag(true)
                     }
-                    SecureField("所有者密钥（本机非管理员时填写）", text: $ownerKey)
+                    if canManage {
+                        DisclosureGroup("高级选项", isExpanded: $showAdvanced) {
+                            SecureField("所有者密钥（留空使用本机管理权限）", text: $ownerKey)
+                        }
+                    } else {
+                        SecureField("所有者密钥（当前设备需填写）", text: $ownerKey)
+                    }
                 }
                 if let generatedLine {
                     Section("邀请码与二维码") {
@@ -237,6 +261,17 @@ struct MacMeshInviteSheet: View {
                             .font(.system(size: 11, design: .monospaced))
                             .textSelection(.enabled)
                     }
+                    if generatedForServer {
+                        let guide = MeshServerGuideFormatter.setupGuide(inviteLine: generatedLine, language: lang)
+                        Section(AppStrings.text(.meshServerGuideTitle, language: lang)) {
+                            Text(AppStrings.text(.meshServerGuideHint, language: lang))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(guide)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
                 }
                 if let errorMessage {
                     Section {
@@ -250,6 +285,12 @@ struct MacMeshInviteSheet: View {
                     Button("复制邀请码") {
                         appState.copyText(generatedLine, toastMessage: "已复制邀请码")
                     }
+                    if generatedForServer {
+                        let guide = MeshServerGuideFormatter.setupGuide(inviteLine: generatedLine, language: lang)
+                        Button(AppStrings.text(.meshServerGuideCopy, language: lang)) {
+                            appState.copyText(guide, toastMessage: "已复制服务器接入指引")
+                        }
+                    }
                 }
                 Spacer()
                 Button("关闭") { dismiss() }
@@ -260,17 +301,26 @@ struct MacMeshInviteSheet: View {
             }
             .padding(16)
         }
-        .frame(width: 460, height: generatedLine == nil ? 250 : 470)
+        .frame(width: 480, height: sheetHeight)
+    }
+
+    private var sheetHeight: CGFloat {
+        if generatedLine == nil {
+            return showAdvanced ? 270 : 230
+        }
+        return generatedForServer ? 600 : 470
     }
 
     private func generate() {
         isSubmitting = true
         errorMessage = nil
+        let selectedServer = isServerRole
         Task {
             defer { isSubmitting = false }
             do {
-                let line = try await appState.createMeshInvite(isServerRole: isServerRole, ownerKey: ownerKey)
+                let line = try await appState.createMeshInvite(isServerRole: selectedServer, ownerKey: ownerKey)
                 generatedLine = line
+                generatedForServer = selectedServer
                 qrImage = try? QRCodeCodec.makeImage(payload: line, moduleScale: 8)
             } catch {
                 errorMessage = TsubasaXLogging.redactText(error.localizedDescription)

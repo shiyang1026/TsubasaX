@@ -52,6 +52,23 @@
     "TsubasaX": {
       "comment": "App brand title"
     },
+    "临时分享": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Temporary Shares"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一時共有"
+          }
+        }
+      }
+    },
     "仅支持小写英文字母（a-z）、数字（0-9）与连字符（-），1–63 个字符，首尾不能为连字符。": {
       "localizations": {
         "en": {
@@ -548,6 +565,23 @@
         }
       }
     },
+    "开启本机服务共享": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Local Service Sharing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルサービス共有を有効化"
+          }
+        }
+      }
+    },
     "强制切换": {
       "localizations": {
         "en": {
@@ -724,6 +758,23 @@
         }
       }
     },
+    "服务器节点（VPS / 公网中转）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server Node (VPS / Public Relay)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サーバーノード（VPS / 公開中継）"
+          }
+        }
+      }
+    },
     "未连接": {
       "localizations": {
         "en": {
@@ -784,6 +835,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "アクティビティ"
+          }
+        }
+      }
+    },
+    "添加设备": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Device"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デバイスを追加"
           }
         }
       }
@@ -1073,6 +1141,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "リンクスコア"
+          }
+        }
+      }
+    },
+    "高级选项": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Advanced Options"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "詳細オプション"
           }
         }
       }

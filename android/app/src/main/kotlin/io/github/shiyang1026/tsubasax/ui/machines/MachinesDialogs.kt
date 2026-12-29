@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.AlertDialog
@@ -171,7 +173,7 @@ internal fun JoinMeshDialog(
         confirmButton = {
             TextButton(
                 enabled = !isSubmitting && code.isNotBlank() && nameValid,
-                onClick = { onJoin(code.trim(), trimmedName) },
+                onClick = { onJoin(code.trim(), resolveJoinDeviceName(deviceName)) },
             ) {
                 Text(stringResource(R.string.mesh_action_join))
             }
@@ -186,13 +188,16 @@ internal fun JoinMeshDialog(
 
 @Composable
 internal fun InviteDeviceDialog(
+    initialRole: String = "own",
+    canManage: Boolean = false,
     isSubmitting: Boolean = false,
     error: MeshModalError? = null,
     onDismiss: () -> Unit,
     onInvite: (role: String, ownerKey: String) -> Unit,
 ) {
-    var selectedRole by remember { mutableStateOf("own") }
+    var selectedRole by remember(initialRole) { mutableStateOf(initialRole) }
     var ownerKey by remember { mutableStateOf("") }
+    var showOwnerKeyField by remember(canManage) { mutableStateOf(!canManage) }
 
     AlertDialog(
         onDismissRequest = { if (!isSubmitting) onDismiss() },
@@ -204,7 +209,7 @@ internal fun InviteDeviceDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm)) {
+                Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs)) {
                     FilterChip(
                         enabled = !isSubmitting,
                         selected = selectedRole == "own",
@@ -215,17 +220,26 @@ internal fun InviteDeviceDialog(
                         enabled = !isSubmitting,
                         selected = selectedRole == "server",
                         onClick = { selectedRole = "server" },
-                        label = { Text(stringResource(R.string.mesh_dialog_role_server)) },
+                        label = { Text(stringResource(R.string.mesh_dialog_role_server_anchor)) },
                     )
                 }
-                OutlinedTextField(
-                    value = ownerKey,
-                    onValueChange = { ownerKey = it },
-                    enabled = !isSubmitting,
-                    label = { Text(stringResource(R.string.mesh_dialog_owner_key_admin_label)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (showOwnerKeyField) {
+                    OutlinedTextField(
+                        value = ownerKey,
+                        onValueChange = { ownerKey = it },
+                        enabled = !isSubmitting,
+                        label = { Text(stringResource(R.string.mesh_dialog_owner_key_admin_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    TextButton(
+                        enabled = !isSubmitting,
+                        onClick = { showOwnerKeyField = true },
+                    ) {
+                        Text(stringResource(R.string.mesh_dialog_advanced_owner_key))
+                    }
+                }
                 MeshInlineErrorNotice(error = error)
             }
         },
@@ -511,6 +525,7 @@ fun OwnerKeyRevealDialog(
     created: MeshCreateResponse,
     onDismiss: () -> Unit,
     onCopied: () -> Unit,
+    onContinueAddDevice: () -> Unit = onDismiss,
 ) {
     val context = LocalContext.current
     AlertDialog(
@@ -534,21 +549,25 @@ fun OwnerKeyRevealDialog(
                                 RoundedCornerShape(TsubasaXRadius.Sm),
                             ).padding(TsubasaXSpacing.Md),
                 )
+                OutlinedButton(
+                    onClick = {
+                        copyTextToClipboard(context, "Mesh Owner Key", created.ownerKey)
+                        onCopied()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.mesh_dialog_copy_owner_key))
+                }
             }
         },
         confirmButton = {
-            TextButton(
-                onClick = {
-                    copyTextToClipboard(context, "Mesh Owner Key", created.ownerKey)
-                    onCopied()
-                },
-            ) {
-                Text(stringResource(R.string.mesh_dialog_copy_owner_key))
+            TextButton(onClick = onContinueAddDevice) {
+                Text(stringResource(R.string.mesh_dialog_owner_key_continue_add))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.mesh_dialog_owner_key_backed_up))
+                Text(stringResource(R.string.mesh_dialog_owner_key_done))
             }
         },
     )
@@ -579,7 +598,7 @@ fun MeshCodeQrDialog(
         title = { Text(display.title) },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md),
             ) {
@@ -612,6 +631,15 @@ fun MeshCodeQrDialog(
                     overflow = TextOverflow.Ellipsis,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (display.isServerInvite) {
+                    ServerInviteGuideBox(
+                        inviteCode = display.code,
+                        onCopyCommand = { cmd ->
+                            copyTextToClipboard(context, "Mesh VPS Command", cmd)
+                            onCopied()
+                        },
+                    )
+                }
             }
         },
         confirmButton = {
@@ -632,6 +660,44 @@ fun MeshCodeQrDialog(
     )
 }
 
+@Composable
+private fun ServerInviteGuideBox(
+    inviteCode: String,
+    onCopyCommand: (String) -> Unit,
+) {
+    val command = remember(inviteCode) { buildServerJoinGuideCommand(inviteCode) }
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .background(
+                    MaterialTheme.colorScheme.surfaceContainerHigh,
+                    RoundedCornerShape(TsubasaXRadius.Sm),
+                ).padding(TsubasaXSpacing.Sm),
+        verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs),
+    ) {
+        Text(
+            text = stringResource(R.string.mesh_dialog_server_guide_title),
+            style = MaterialTheme.typography.labelLarge,
+        )
+        Text(
+            text = stringResource(R.string.mesh_dialog_server_guide_desc),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = command,
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+        )
+        OutlinedButton(
+            onClick = { onCopyCommand(command) },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(stringResource(R.string.mesh_dialog_copy_server_cmd))
+        }
+    }
+}
+
 internal fun copyTextToClipboard(
     context: Context,
     label: String,
@@ -647,6 +713,11 @@ internal fun defaultAndroidMeshName(model: String? = Build.MODEL): String =
         fallback = MeshNodeNameValidator.DEFAULT_ANDROID_FALLBACK,
         maxLength = MeshNodeNameValidator.DEFAULT_ANDROID_MAX_LENGTH,
     )
+
+internal fun resolveJoinDeviceName(
+    input: String,
+    model: String? = Build.MODEL,
+): String = input.trim().ifEmpty { defaultAndroidMeshName(model) }
 
 private fun inferRolePreset(node: MeshPeerNode): String =
     when {

@@ -3,31 +3,6 @@ import TsubasaXDesignSystem
 import TsubasaXDesktopCore
 import TsubasaXShared
 
-enum MacMachineActiveSheet: Identifiable {
-    case create
-    case join
-    case invite
-    case ownerKey(MeshCreateResponse)
-    case share(MeshNodeView)
-    case edit(MeshNodeView)
-    case revoke(MeshNodeView)
-    case exitConfig(exitName: String, existing: MeshExitConfig?, relayCandidates: [MeshNodeView])
-
-    var id: String {
-        switch self {
-        case .create: return "create"
-        case .join: return "join"
-        case .invite: return "invite"
-        case let .ownerKey(res): return "ownerKey-\(res.network)"
-        case let .share(node): return "share-\(node.id)"
-        case let .edit(node): return "edit-\(node.id)"
-        case let .revoke(node): return "revoke-\(node.id)"
-        case let .exitConfig(exitName, existing, _):
-            return "exit-\(existing?.id.uuidString ?? exitName)"
-        }
-    }
-}
-
 struct MacMachinesView: View {
     @Environment(\.colorScheme) private var scheme
     @Bindable var appState: MacAppState
@@ -39,18 +14,45 @@ struct MacMachinesView: View {
     }
 
     var body: some View {
+        let lang = appState.config.settings.language
         MacPageScaffold(title: MacNavigationTab.machines.title) {
             toolbar
         } content: {
             VStack(spacing: 0) {
                 if appState.activeInboundMode != .tun {
-                    systemProxyNoticeBar
+                    MacMeshSystemProxyNoticeBar(
+                        language: lang,
+                        isDisabled: appState.isTransitioning
+                    ) {
+                        Task { await appState.switchInboundMode(.tun) }
+                    }
                     sectionDivider
+                }
+                if let primary = appState.meshStatus?.primary {
+                    let diag = primary.connectivityDiagnostic(enableDHT: appState.config.settings.mesh.enableDHT)
+                    if diag != .healthy {
+                        MacMeshDiagnosticBanner(
+                            diagnostic: diag,
+                            language: lang,
+                            isDisabled: appState.isTransitioning,
+                            onEnableDHT: {
+                                Task { await appState.setMeshEnableDHT(true) }
+                            },
+                            onAddServer: {
+                                activeSheet = .invite(initialServerRole: true)
+                            }
+                        )
+                        sectionDivider
+                    }
                 }
                 if hasJoinedNetwork {
                     joinedWorkspace
                 } else {
-                    unjoinedOnboarding
+                    MacMeshOnboardingView(
+                        language: lang,
+                        onCreate: { activeSheet = .create },
+                        onJoin: { activeSheet = .join }
+                    )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -82,15 +84,24 @@ struct MacMachinesView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 10) {
+        let lang = appState.config.settings.language
+        return HStack(spacing: 8) {
             if hasJoinedNetwork {
+                Button {
+                    activeSheet = .invite(initialServerRole: false)
+                } label: {
+                    Label(AppStrings.text(.meshAddDevice, language: lang), systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button(AppStrings.text(.meshReceiveShare, language: lang)) {
+                    activeSheet = .join
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
                 MacGlassIconGroup(height: 28) {
-                    MacGlassIconButton(systemImage: "person.badge.plus", help: "邀请新设备", fontSize: 12.5) {
-                        activeSheet = .invite
-                    }
-                    MacGlassIconButton(systemImage: "link.badge.plus", help: "加入或接收分享", fontSize: 12.5) {
-                        activeSheet = .join
-                    }
                     MacGlassIconButton(systemImage: "arrow.clockwise", help: "刷新设备状态", fontSize: 12.5) {
                         Task { await appState.refreshMeshStatus() }
                     }
@@ -106,38 +117,6 @@ struct MacMachinesView: View {
                 }
             }
         }
-    }
-
-    private var unjoinedOnboarding: some View {
-        VStack(spacing: 18) {
-            Spacer()
-            Image(systemName: "laptopcomputer.and.iphone")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(MacPalette.secondaryText(scheme))
-            VStack(spacing: 6) {
-                Text("私有设备组网")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(MacPalette.primaryText(scheme))
-                Text("将自有设备组成点对点私有网络，互访内网服务或按需共享出口。")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(MacPalette.secondaryText(scheme))
-            }
-            HStack(spacing: 10) {
-                Button("创建网络") {
-                    activeSheet = .create
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-
-                Button("加入或接收分享") {
-                    activeSheet = .join
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-            }
-            Spacer()
-        }
-        .padding(32)
     }
 
     private var joinedWorkspace: some View {
@@ -198,9 +177,17 @@ struct MacMachinesView: View {
     }
 
     private func machineRow(node: MeshNodeView, instance: MeshInstanceView) -> some View {
+        let lang = appState.config.settings.language
         let isSelected = appState.selectedMeshNode?.id == node.id
-        let isOnline = instance.isNodeOnline(node)
-        let dotColor = isOnline ? MacPalette.connected(scheme) : MacPalette.tertiaryText(scheme)
+        let presence = instance.presenceState(for: node)
+        let dotColor: Color = switch presence {
+        case .selfDevice, .online:
+            MacPalette.connected(scheme)
+        case .awaitingHandshake:
+            MacPalette.warning(scheme)
+        case .offline:
+            MacPalette.tertiaryText(scheme)
+        }
         return Button {
             appState.selectedMeshNodeID = node.id
             if !appState.isMeshInspectorPresented {
@@ -213,18 +200,18 @@ struct MacMachinesView: View {
                     .frame(width: 7, height: 7)
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 8) {
-                        Text(node.internalHostname)
+                        Text(node.displayTitle(language: lang))
                             .font(.system(size: 13, weight: .medium, design: .monospaced))
                             .foregroundStyle(MacPalette.primaryText(scheme))
                             .lineLimit(1)
                         Spacer(minLength: 8)
-                        Text(instance.pathSummary(for: node))
+                        Text(instance.pathSummary(for: node, language: lang))
                             .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(MacPalette.secondaryText(scheme))
                             .lineLimit(1)
                     }
                     HStack(spacing: 8) {
-                        Text(node.inside.isEmpty ? "分配中" : node.inside)
+                        Text(node.displayAddressSubtitle(presence: presence, language: lang))
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(MacPalette.tertiaryText(scheme))
                         Text(instance.roleSummary(for: node))
@@ -245,7 +232,8 @@ struct MacMachinesView: View {
 
 private extension MacMachinesView {
     func sharesSection(_ shares: [MeshInstanceView]) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let lang = appState.config.settings.language
+        return VStack(alignment: .leading, spacing: 0) {
             sectionHeader(title: "收到的临时分享", trailing: "\(shares.count) 项")
             ForEach(Array(shares.enumerated()), id: \.element.id) { idx, share in
                 if idx > 0 {
@@ -256,7 +244,7 @@ private extension MacMachinesView {
                         .fill(MacPalette.brand(scheme))
                         .frame(width: 7, height: 7)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(share.nodes.map(\.internalHostname).joined(separator: ", "))
+                        Text(share.nodes.map { $0.displayTitle(language: lang) }.joined(separator: ", "))
                             .font(.system(size: 12.5, design: .monospaced))
                             .foregroundStyle(MacPalette.primaryText(scheme))
                             .lineLimit(1)
@@ -332,7 +320,8 @@ private extension MacMachinesView {
     }
 
     var localSharingAndSettingsSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let lang = appState.config.settings.language
+        return VStack(alignment: .leading, spacing: 0) {
             sectionHeader(title: "本机服务共享与穿透（入站与连接）", trailing: nil)
             settingToggleRow(
                 title: "共享本机服务",
@@ -341,9 +330,26 @@ private extension MacMachinesView {
             ) { enabled in
                 Task { await appState.setMeshExposeLocalPorts(enabled) }
             }
+            if appState.config.settings.mesh.exposeLocalPorts,
+               let selfNode = appState.meshStatus?.primary?.selfNode
+            {
+                rowDivider
+                MacMeshLocalServicesInlineList(
+                    selfNode: selfNode,
+                    things: appState.meshNodeThings[selfNode.name] ?? [],
+                    isLoading: appState.loadingMeshThingsNode == selfNode.name,
+                    language: lang,
+                    onRefresh: {
+                        Task { await appState.loadMeshNodeThings(nodeName: selfNode.name) }
+                    },
+                    onCopyURL: { urlText in
+                        appState.copyText(urlText, toastMessage: "已复制 \(urlText)")
+                    }
+                )
+            }
             rowDivider
             settingToggleRow(
-                title: AppStrings.text(.meshRemoteAllowToggle, language: appState.config.settings.language),
+                title: AppStrings.text(.meshRemoteAllowToggle, language: lang),
                 subtitle: "默认关闭；仅授予已授权的管理设备查看状态与切换出口（含 1 分钟失联自动回滚）",
                 isOn: appState.config.settings.mesh.allowRemoteManage
             ) { enabled in
@@ -428,29 +434,6 @@ private extension MacMachinesView {
             .frame(height: 0.5)
     }
 
-    var systemProxyNoticeBar: some View {
-        let lang = appState.config.settings.language
-        return HStack(spacing: 10) {
-            Image(systemName: "info.circle.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(MacPalette.warning(scheme))
-            Text(AppStrings.text(.meshSystemProxyNotice, language: lang))
-                .font(.system(size: 11.5))
-                .foregroundStyle(MacPalette.secondaryText(scheme))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            Button(AppStrings.text(.meshSwitchToTUNAction, language: lang)) {
-                Task { await appState.switchInboundMode(.tun) }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(appState.isTransitioning)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(MacPalette.warning(scheme).opacity(scheme == .dark ? 0.12 : 0.08))
-    }
-
     @ViewBuilder
     func sheetBody(for sheet: MacMachineActiveSheet) -> some View {
         switch sheet {
@@ -459,13 +442,25 @@ private extension MacMachinesView {
                 activeSheet = .ownerKey(created)
             }
         case let .ownerKey(created):
-            MacMeshOwnerKeySheet(created: created) { text, msg in
-                appState.copyText(text, toastMessage: msg)
-            }
+            MacMeshOwnerKeySheet(
+                created: created,
+                language: appState.config.settings.language,
+                onCopy: { text, msg in
+                    appState.copyText(text, toastMessage: msg)
+                },
+                onAddOtherDevice: {
+                    activeSheet = .invite(initialServerRole: false)
+                }
+            )
         case .join:
             MacMeshJoinSheet(appState: appState)
-        case .invite:
-            MacMeshInviteSheet(appState: appState)
+        case let .invite(initialServerRole):
+            let canManage = appState.meshStatus?.primary?.canManage ?? true
+            MacMeshInviteSheet(
+                appState: appState,
+                initialServerRole: initialServerRole,
+                canManage: canManage
+            )
         case let .share(node):
             MacMeshShareSheet(appState: appState, node: node)
         case let .edit(node):

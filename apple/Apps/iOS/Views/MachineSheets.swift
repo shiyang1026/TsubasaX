@@ -81,8 +81,10 @@ struct IOSMeshOwnerKeySheet: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
     let created: MeshCreateResponse
+    let onAddOtherDevice: () -> Void
 
     var body: some View {
+        let lang = appState.config.settings.language
         NavigationStack {
             List {
                 Section {
@@ -103,6 +105,15 @@ struct IOSMeshOwnerKeySheet: View {
                     } label: {
                         Label("复制所有者密钥", systemImage: "doc.on.doc")
                     }
+
+                    Button {
+                        dismiss()
+                        onAddOtherDevice()
+                    } label: {
+                        Text(AppStrings.text(.meshSaveAndAddDevice, language: lang))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
             }
             .listStyle(.insetGrouped)
@@ -110,7 +121,7 @@ struct IOSMeshOwnerKeySheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("我已保存") { dismiss() }
+                    Button("完成") { dismiss() }
                 }
             }
         }
@@ -122,7 +133,7 @@ struct IOSMeshJoinSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var line = ""
-    @State private var deviceName = ""
+    @State private var deviceName = IOSMeshNameDefaults.defaultDeviceName()
     @State private var showScanner = false
     @State private var isSubmitting = false
     @State private var errorMessage: String?
@@ -147,7 +158,7 @@ struct IOSMeshJoinSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     IOSMeshNodeNameInputGroup(
-                        label: "本机名称（留空自动命名）",
+                        label: "本机名称",
                         name: $deviceName,
                         allowEmpty: true,
                         fallback: fallback,
@@ -173,7 +184,7 @@ struct IOSMeshJoinSheet: View {
                     }
                 }
             }
-            .navigationTitle("加入或接收分享")
+            .navigationTitle("加入网络")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -204,8 +215,9 @@ struct IOSMeshJoinSheet: View {
         errorMessage = nil
         serverSuggestion = nil
         defer { isSubmitting = false }
+        let effectiveName = trimmedName.isEmpty ? IOSMeshNameDefaults.defaultDeviceName() : trimmedName
         do {
-            _ = try await appState.joinMesh(line: line, deviceName: trimmedName)
+            _ = try await appState.joinMesh(line: line, deviceName: effectiveName)
             appState.showToast("已成功加入设备网络", style: .success)
             dismiss()
         } catch let meshErr as MeshControlClientError {
@@ -221,22 +233,37 @@ struct IOSMeshInviteSheet: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
 
-    @State private var isServerRole = false
+    let canManage: Bool
+    @State private var isServerRole: Bool
     @State private var ownerKey = ""
+    @State private var showAdvanced = false
     @State private var generatedLine: String?
+    @State private var generatedForServer = false
     @State private var qrImage: UIImage?
     @State private var isSubmitting = false
     @State private var errorMessage: String?
 
+    init(initialServerRole: Bool = false, canManage: Bool = true) {
+        self.canManage = canManage
+        _isServerRole = State(initialValue: initialServerRole)
+    }
+
     var body: some View {
+        let lang = appState.config.settings.language
         NavigationStack {
             Form {
                 Section("24 小时一次性邀请") {
                     Picker("设备角色", selection: $isServerRole) {
                         Text("个人设备").tag(false)
-                        Text("服务器节点（可作出口与中转）").tag(true)
+                        Text("服务器节点（VPS / 公网中转）").tag(true)
                     }
-                    SecureField("所有者密钥（非管理员时填写）", text: $ownerKey)
+                    if canManage {
+                        DisclosureGroup("高级选项", isExpanded: $showAdvanced) {
+                            SecureField("所有者密钥（留空使用本机管理权限）", text: $ownerKey)
+                        }
+                    } else {
+                        SecureField("所有者密钥（当前设备需填写）", text: $ownerKey)
+                    }
                     Button(isSubmitting ? "生成中…" : "生成邀请二维码") {
                         Task { await generate() }
                     }
@@ -252,6 +279,22 @@ struct IOSMeshInviteSheet: View {
                         UIPasteboard.general.string = generatedLine
                         appState.showToast("已复制邀请码", style: .success)
                     }
+
+                    if generatedForServer {
+                        let guide = MeshServerGuideFormatter.setupGuide(inviteLine: generatedLine, language: lang)
+                        Section(AppStrings.text(.meshServerGuideTitle, language: lang)) {
+                            Text(AppStrings.text(.meshServerGuideHint, language: lang))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(guide)
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                            Button(AppStrings.text(.meshServerGuideCopy, language: lang)) {
+                                UIPasteboard.general.string = guide
+                                appState.showToast("已复制服务器接入指引", style: .success)
+                            }
+                        }
+                    }
                 }
 
                 if let errorMessage {
@@ -260,7 +303,7 @@ struct IOSMeshInviteSheet: View {
                     }
                 }
             }
-            .navigationTitle("邀请新设备")
+            .navigationTitle(AppStrings.text(.meshAddDevice, language: lang))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -274,9 +317,11 @@ struct IOSMeshInviteSheet: View {
         isSubmitting = true
         errorMessage = nil
         defer { isSubmitting = false }
+        let selectedServer = isServerRole
         do {
-            let line = try await appState.createMeshInvite(isServerRole: isServerRole, ownerKey: ownerKey)
+            let line = try await appState.createMeshInvite(isServerRole: selectedServer, ownerKey: ownerKey)
             generatedLine = line
+            generatedForServer = selectedServer
             qrImage = QRCodeImageRenderer.renderImage(from: line)
         } catch {
             errorMessage = TsubasaXLogging.redactText(error.localizedDescription)

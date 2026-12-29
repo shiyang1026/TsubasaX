@@ -409,6 +409,35 @@
     <string name="mesh_dialog_add_exit_via">经 %1$s 中转</string>
     <string name="mesh_dialog_add_exit_confirm">添加出口</string>
 
+    <string name="mesh_guide_step1_title">1. 创建私有网络</string>
+    <string name="mesh_guide_step1_desc">在第 1 台设备创建网络并离线备份根密钥</string>
+    <string name="mesh_guide_step2_title">2. 加入其他设备</string>
+    <string name="mesh_guide_step2_desc">在其他设备扫描二维码或粘贴邀请码加入</string>
+    <string name="mesh_guide_step3_title">3. 互访与共用出口</string>
+    <string name="mesh_guide_step3_desc">通过 &lt;设备名&gt;.internal 访问服务，或将服务器设为代理出口</string>
+    <string name="mesh_create_network_primary">创建我的网络（第 1 台设备）</string>
+    <string name="mesh_join_existing_network">加入已有网络（其他设备）</string>
+    <string name="mesh_action_add_device">添加设备</string>
+    <string name="mesh_action_receive_share">接收分享</string>
+    <string name="mesh_peer_awaiting_handshake">等待首次握手</string>
+    <string name="mesh_peer_pending_name">等待同步设备名 (%1$s)</string>
+    <string name="mesh_diag_needs_dht_title">需要开启无服务器穿透</string>
+    <string name="mesh_diag_needs_dht_desc">当前网络没有公网服务器节点，开启无服务器穿透（DHT）后才能发现其他设备。</string>
+    <string name="mesh_diag_enable_dht_action">开启无服务器穿透</string>
+    <string name="mesh_diag_suggest_anchor_title">建议添加公网服务器节点</string>
+    <string name="mesh_diag_suggest_anchor_desc">无服务器穿透受路由器或宽带 NAT 限制时可能无法直连，建议添加一台公网 VPS 作为稳定中转锚点。</string>
+    <string name="mesh_diag_add_server_action">添加服务器节点</string>
+    <string name="mesh_dialog_owner_key_continue_add">保存并立即添加其他设备</string>
+    <string name="mesh_dialog_owner_key_done">完成</string>
+    <string name="mesh_dialog_role_server_anchor">服务器节点（VPS / 公网中转）</string>
+    <string name="mesh_dialog_advanced_owner_key">高级选项：手动填写网络根密钥</string>
+    <string name="mesh_dialog_server_guide_title">服务器（VPS）接入指引</string>
+    <string name="mesh_dialog_server_guide_desc">在 VPS 上执行以下命令加入，并通过 -at &lt;公网IP:端口&gt; 声明公网地址，同时在防火墙放行对应 UDP 端口：</string>
+    <string name="mesh_dialog_copy_server_cmd">复制接入命令</string>
+    <string name="mesh_detail_inside_ip_label">内网 IP</string>
+    <string name="mesh_detail_cd_copy_ip">复制内网 IP</string>
+    <string name="mesh_detail_exit_switch_hint">已设为代理出口，请前往「节点」页策略组中切换使用。</string>
+
     <string name="telemetry_title">Tsubasa 协议遥测</string>
     <string name="telemetry_default_channel">默认通道</string>
     <string name="telemetry_fallback_pill">AnyTLS 回退 (%1$s)</string>

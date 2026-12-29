@@ -22,6 +22,30 @@ public enum AppStringKey: String, CaseIterable, Sendable {
     case meshNameApplySuggestion = "mesh.name.apply_suggestion"
     case meshSystemProxyNotice = "mesh.system_proxy.notice"
     case meshSwitchToTUNAction = "mesh.system_proxy.switch_tun"
+    case meshOnboardingStep1 = "mesh.onboarding.step1"
+    case meshOnboardingStep2 = "mesh.onboarding.step2"
+    case meshOnboardingStep3 = "mesh.onboarding.step3"
+    case meshCreateFirstDevice = "mesh.onboarding.create_first"
+    case meshJoinExistingNetwork = "mesh.onboarding.join_existing"
+    case meshSaveAndAddDevice = "mesh.owner_key.save_and_add"
+    case meshAddDevice = "mesh.action.add_device"
+    case meshReceiveShare = "mesh.action.receive_share"
+    case meshStatusSelf = "mesh.status.self"
+    case meshStatusAwaitingHandshake = "mesh.status.awaiting_handshake"
+    case meshStatusOffline = "mesh.status.offline"
+    case meshPendingDeviceName = "mesh.node.pending_name"
+    case meshAddressPendingHandshake = "mesh.node.address_pending"
+    case meshAddressUnassigned = "mesh.node.address_unassigned"
+    case meshDiagnosticNeedsDHT = "mesh.diagnostic.needs_dht"
+    case meshDiagnosticEnableDHT = "mesh.diagnostic.enable_dht"
+    case meshDiagnosticSuggestAnchor = "mesh.diagnostic.suggest_anchor"
+    case meshDiagnosticAddServer = "mesh.diagnostic.add_server"
+    case meshServerGuideTitle = "mesh.server_guide.title"
+    case meshServerGuideHint = "mesh.server_guide.hint"
+    case meshServerGuideCopy = "mesh.server_guide.copy"
+    case meshLocalServicesTitle = "mesh.local_services.title"
+    case meshLocalServicesLoopbackHint = "mesh.local_services.loopback_hint"
+    case meshExitSwitchHint = "mesh.exit.switch_hint"
     case connectionsDetail = "connections.detail"
     case connectionsByApp = "connections.by_app"
     case connectionsHoverPaused = "connections.hover_paused"
@@ -88,6 +112,30 @@ public enum AppStrings {
         .meshNameApplySuggestion: "使用建议名称",
         .meshSystemProxyNotice: "当前处于系统代理模式，仅浏览器等代理应用可访问 *.internal；SSH、SMB、Ping 与内网 IP 互访需切换至 TUN 增强模式。",
         .meshSwitchToTUNAction: "切换 TUN 模式",
+        .meshOnboardingStep1: "在第 1 台设备创建私有网络",
+        .meshOnboardingStep2: "在其他设备扫码或粘贴邀请码加入",
+        .meshOnboardingStep3: "通过 <设备名>.internal 互访服务或共用出口",
+        .meshCreateFirstDevice: "创建我的网络（第 1 台设备）",
+        .meshJoinExistingNetwork: "加入已有网络（其他设备）",
+        .meshSaveAndAddDevice: "保存并立即添加其他设备",
+        .meshAddDevice: "添加设备",
+        .meshReceiveShare: "接收他人临时分享",
+        .meshStatusSelf: "本机",
+        .meshStatusAwaitingHandshake: "等待首次握手",
+        .meshStatusOffline: "离线",
+        .meshPendingDeviceName: "等待同步设备名",
+        .meshAddressPendingHandshake: "等待分配内网 IP",
+        .meshAddressUnassigned: "未分配",
+        .meshDiagnosticNeedsDHT: "当前网络没有公网服务器节点，开启无服务器穿透后才能发现其他设备。",
+        .meshDiagnosticEnableDHT: "开启无服务器穿透",
+        .meshDiagnosticSuggestAnchor: "无服务器穿透受路由器或宽带 NAT 限制时可能无法直连，建议添加一台公网 VPS 作为稳定中转锚点。",
+        .meshDiagnosticAddServer: "添加服务器节点",
+        .meshServerGuideTitle: "服务器公网接入指引",
+        .meshServerGuideHint: "请在 VPS 上配置公网 -at <公网IP:端口> 并放行对应 UDP 端口，即可作为稳定中转锚点。",
+        .meshServerGuideCopy: "复制接入指引",
+        .meshLocalServicesTitle: "本机已共享服务",
+        .meshLocalServicesLoopbackHint: "仅对外暴露非回环端口；只监听 127.0.0.1 的本地端口不会对外暴露。",
+        .meshExitSwitchHint: "设为代理出口后，可在「策略」页选择该设备出站。",
         .connectionsDetail: "明细",
         .connectionsByApp: "按应用",
         .connectionsHoverPaused: "已暂停排序",
@@ -120,8 +168,10 @@ public enum AppStrings {
         .macDaemonAuthCancelledKeptSystemProxy: "已取消管理员授权，当前保持系统代理模式",
         .macDaemonAuthCancelled: "已取消管理员授权",
     ]
+}
 
-    private static let enTable: [AppStringKey: String] = [
+private extension AppStrings {
+    static let enTable: [AppStringKey: String] = [
         .navOverview: "Overview",
         .navNodes: "Proxies",
         .navMachines: "Machines",
@@ -149,6 +199,34 @@ public enum AppStrings {
             "System Proxy mode only routes *.internal for proxy-aware apps; "
             + "switch to TUN mode for SSH, SMB, ping, and direct 10.x mesh IP access.",
         .meshSwitchToTUNAction: "Switch to TUN",
+        .meshOnboardingStep1: "Create a private network on your first device",
+        .meshOnboardingStep2: "Join from other devices by scanning QR or pasting an invite",
+        .meshOnboardingStep3: "Access services via <device>.internal or share exit nodes",
+        .meshCreateFirstDevice: "Create My Network (1st Device)",
+        .meshJoinExistingNetwork: "Join Existing Network (Other Device)",
+        .meshSaveAndAddDevice: "Save and Add Other Devices",
+        .meshAddDevice: "Add Device",
+        .meshReceiveShare: "Receive Temporary Share",
+        .meshStatusSelf: "This Device",
+        .meshStatusAwaitingHandshake: "Awaiting Handshake",
+        .meshStatusOffline: "Offline",
+        .meshPendingDeviceName: "Syncing device name",
+        .meshAddressPendingHandshake: "Awaiting Mesh IP",
+        .meshAddressUnassigned: "Unassigned",
+        .meshDiagnosticNeedsDHT:
+            "No public server anchor is configured; enable serverless discovery (DHT) to find other devices.",
+        .meshDiagnosticEnableDHT: "Enable Serverless Discovery",
+        .meshDiagnosticSuggestAnchor:
+            "Serverless discovery may fail behind strict NAT; add a public VPS server as a reliable relay anchor.",
+        .meshDiagnosticAddServer: "Add Server Node",
+        .meshServerGuideTitle: "VPS Public Anchor Guide",
+        .meshServerGuideHint:
+            "Configure -at <PUBLIC_IP:PORT> on your VPS and allow the UDP port in its firewall.",
+        .meshServerGuideCopy: "Copy Setup Guide",
+        .meshLocalServicesTitle: "Shared Local Services",
+        .meshLocalServicesLoopbackHint:
+            "Only non-loopback ports are exposed; services bound to 127.0.0.1 stay private.",
+        .meshExitSwitchHint: "After adding an exit node, select it in the Proxies tab.",
         .connectionsDetail: "Detail",
         .connectionsByApp: "By App",
         .connectionsHoverPaused: "Sorting Paused",
@@ -188,8 +266,10 @@ public enum AppStrings {
             "Administrator authorization cancelled; staying in System Proxy mode",
         .macDaemonAuthCancelled: "Administrator authorization cancelled",
     ]
+}
 
-    private static let jaTable: [AppStringKey: String] = [
+private extension AppStrings {
+    static let jaTable: [AppStringKey: String] = [
         .navOverview: "概要",
         .navNodes: "プロキシ",
         .navMachines: "デバイス",
@@ -213,6 +293,31 @@ public enum AppStrings {
             "システムプロキシモードではプロキシ対応アプリからの *.internal のみ到達可能です。"
             + "SSH・SMB・Ping や内網 IP への直接アクセスには TUN モードへ切り替えてください。",
         .meshSwitchToTUNAction: "TUN モードに切替",
+        .meshOnboardingStep1: "1 台目のデバイスでプライベートネットワークを作成",
+        .meshOnboardingStep2: "他のデバイスから QR スキャンまたは招待コード貼り付けで参加",
+        .meshOnboardingStep3: "<デバイス名>.internal でサービスへアクセス・出口ノードを共有",
+        .meshCreateFirstDevice: "ネットワークを作成（1 台目）",
+        .meshJoinExistingNetwork: "既存ネットワークに参加（他のデバイス）",
+        .meshSaveAndAddDevice: "保存して他のデバイスを追加",
+        .meshAddDevice: "デバイスを追加",
+        .meshReceiveShare: "一時共有を受け取る",
+        .meshStatusSelf: "このデバイス",
+        .meshStatusAwaitingHandshake: "初回ハンドシェイク待ち",
+        .meshStatusOffline: "オフライン",
+        .meshPendingDeviceName: "デバイス名同期待ち",
+        .meshAddressPendingHandshake: "メッシュ IP 割当待ち",
+        .meshAddressUnassigned: "未割当",
+        .meshDiagnosticNeedsDHT: "公開サーバーアンカーがありません。他のデバイスを探索するにはサーバーレス探索（DHT）を有効にしてください。",
+        .meshDiagnosticEnableDHT: "サーバーレス探索を有効化",
+        .meshDiagnosticSuggestAnchor:
+            "厳格な NAT 環境では直接接続できない場合があります。安定した中継アンカーとして公開 VPS サーバーの追加を推奨します。",
+        .meshDiagnosticAddServer: "サーバーノードを追加",
+        .meshServerGuideTitle: "VPS 公開アンカー接続ガイド",
+        .meshServerGuideHint: "VPS で公開アドレス -at <公開IP:ポート> を指定し、対応する UDP ポートを開放してください。",
+        .meshServerGuideCopy: "接続ガイドをコピー",
+        .meshLocalServicesTitle: "共有中のローカルサービス",
+        .meshLocalServicesLoopbackHint: "非ループバックポートのみ公開されます。127.0.0.1 のみにバインドされたポートは公開されません。",
+        .meshExitSwitchHint: "プロキシ出口に追加後、「プロキシ」タブから切り替えて利用できます。",
         .connectionsDetail: "詳細",
         .connectionsByApp: "アプリ別",
         .connectionsHoverPaused: "並び替え一時停止中",

@@ -443,10 +443,16 @@ impl TsubasaXAppView {
                         self.mesh_secret_shown = Some(owner_key.clone());
                         self.open_mesh_owner_key_dialog(node_name, owner_key, window, cx);
                     }
-                } else if let Some((title, line)) = self.snapshot.mesh_last_generated_line.clone() {
-                    if self.mesh_secret_shown.as_deref() != Some(line.as_str()) {
-                        self.mesh_secret_shown = Some(line.clone());
-                        self.open_mesh_share_line_dialog(title, line, window, cx);
+                } else if let Some(generated) = self.snapshot.mesh_last_generated_line.clone() {
+                    if self.mesh_secret_shown.as_deref() != Some(generated.line.as_str()) {
+                        self.mesh_secret_shown = Some(generated.line.clone());
+                        self.open_mesh_share_line_dialog(
+                            generated.title,
+                            generated.line,
+                            generated.is_server_invite,
+                            window,
+                            cx,
+                        );
                     }
                 } else {
                     self.mesh_secret_shown = None;

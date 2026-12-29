@@ -15,12 +15,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,10 +48,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.shiyang1026.tsubasax.R
 import io.github.shiyang1026.tsubasax.model.AppMeshExitInput
+import io.github.shiyang1026.tsubasax.model.MeshDiagnostics
 import io.github.shiyang1026.tsubasax.model.MeshInvitation
 import io.github.shiyang1026.tsubasax.model.MeshNetworkView
 import io.github.shiyang1026.tsubasax.model.MeshPeerLink
 import io.github.shiyang1026.tsubasax.model.MeshPeerNode
+import io.github.shiyang1026.tsubasax.model.MeshPeerStatus
 import io.github.shiyang1026.tsubasax.model.MeshStatusResponse
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.ui.components.ConfirmActionDialog
@@ -65,7 +69,7 @@ import kotlin.math.roundToInt
 private data class MachinesModalState(
     val showCreate: Boolean = false,
     val showJoin: Boolean = false,
-    val showInvite: Boolean = false,
+    val inviteInitialRole: String? = null,
     val selectedMachine: SelectedMeshMachine? = null,
     val addExitTarget: Pair<MeshPeerNode, List<MeshPeerNode>>? = null,
     val shareTarget: Pair<MeshPeerNode, String?>? = null,
@@ -157,7 +161,10 @@ private fun MachinesScreenContent(
                     enableDht = uiState.config.mesh.enableDht,
                     exits = uiState.config.mesh.exits,
                     onRefresh = { actions.refreshStatus(silent = false) },
-                    onInvite = { onUpdateModals(currentModals().copy(showInvite = true, modalError = null)) },
+                    onInvite = { onUpdateModals(currentModals().copy(inviteInitialRole = "own", modalError = null)) },
+                    onInviteServer = {
+                        onUpdateModals(currentModals().copy(inviteInitialRole = "server", modalError = null))
+                    },
                     onJoin = { onUpdateModals(currentModals().copy(showJoin = true, modalError = null)) },
                     onSelectMachine = {
                         onUpdateModals(currentModals().copy(selectedMachine = it, modalError = null))
@@ -238,9 +245,9 @@ private fun MachinesUnjoinedView(
     onJoinOrReceiveShare: () -> Unit,
     onToggleDht: (Boolean) -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = TsubasaXSpacing.Xl, vertical = 40.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = TsubasaXSpacing.Xl, vertical = 28.dp),
             verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Md),
         ) {
             Text(
@@ -248,6 +255,7 @@ private fun MachinesUnjoinedView(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
             )
+            MeshOnboardingStepsCard()
             if (!meshError.isNullOrBlank()) {
                 Text(
                     text = meshError,
@@ -255,12 +263,12 @@ private fun MachinesUnjoinedView(
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-            Spacer(modifier = Modifier.height(TsubasaXSpacing.Sm))
+            Spacer(modifier = Modifier.height(TsubasaXSpacing.Xs))
             Button(onClick = onCreateNetwork, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.mesh_create_network))
+                Text(stringResource(R.string.mesh_create_network_primary))
             }
             OutlinedButton(onClick = onJoinOrReceiveShare, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.mesh_join_or_share))
+                Text(stringResource(R.string.mesh_join_existing_network))
             }
         }
         HorizontalDivider()
@@ -275,6 +283,7 @@ private fun MachinesJoinedList(
     exits: List<AppMeshExitInput>,
     onRefresh: () -> Unit,
     onInvite: () -> Unit,
+    onInviteServer: () -> Unit,
     onJoin: () -> Unit,
     onSelectMachine: (SelectedMeshMachine) -> Unit,
     onRevokeInvitation: (MeshInvitation) -> Unit,
@@ -284,10 +293,21 @@ private fun MachinesJoinedList(
     onToggleDht: (Boolean) -> Unit,
 ) {
     val primary = status.primary
+    val diagnostic =
+        remember(status, enableDht) {
+            MeshDiagnostics.resolveConnectivityDiagnostic(status = status, enableDht = enableDht)
+        }
     LazyColumn(modifier = Modifier.fillMaxSize()) {
         item(key = "status_strip") {
             MeshTopStatusStrip(status = status, onInvite = onInvite, onJoin = onJoin, onRefresh = onRefresh)
             HorizontalDivider()
+        }
+        item(key = "diagnostic_banner") {
+            MeshDiagnosticBanner(
+                diagnostic = diagnostic,
+                onEnableDht = { onToggleDht(true) },
+                onAddServerNode = onInviteServer,
+            )
         }
         if (primary != null) {
             primaryPeerItems(primary = primary, onSelectMachine = onSelectMachine)
@@ -331,6 +351,7 @@ private fun LazyListScope.primaryPeerItems(
             node = node,
             isSelf = isSelf,
             isShare = false,
+            inNetwork = primary.joined,
             link = link,
             onClick = {
                 onSelectMachine(
@@ -341,6 +362,7 @@ private fun LazyListScope.primaryPeerItems(
                         node = node,
                         linkFromSelf = link,
                         relayPeers = primary.eligibleRelayPeers(node),
+                        inNetwork = primary.joined,
                     ),
                 )
             },
@@ -364,6 +386,7 @@ private fun LazyListScope.sharePeerItems(
                 node = node,
                 isSelf = false,
                 isShare = true,
+                inNetwork = shareNet.joined,
                 link = link,
                 onClick = {
                     onSelectMachine(
@@ -373,6 +396,7 @@ private fun LazyListScope.sharePeerItems(
                             isSelf = false,
                             node = node,
                             linkFromSelf = link,
+                            inNetwork = shareNet.joined,
                         ),
                     )
                 },
@@ -480,14 +504,17 @@ private fun MeshTopStatusStrip(
                 )
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs),
+        ) {
             if (primary != null) {
-                IconButton(onClick = onInvite) {
-                    Icon(Icons.Filled.PersonAdd, contentDescription = stringResource(R.string.mesh_cd_invite))
+                FilledTonalButton(onClick = onInvite) {
+                    Text(stringResource(R.string.mesh_action_add_device), maxLines = 1)
                 }
             }
             TextButton(onClick = onJoin) {
-                Text(stringResource(R.string.mesh_action_join))
+                Text(stringResource(R.string.mesh_action_receive_share), maxLines = 1)
             }
             IconButton(onClick = onRefresh) {
                 Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.mesh_cd_refresh_devices))
@@ -501,20 +528,32 @@ private fun MachinePeerRow(
     node: MeshPeerNode,
     isSelf: Boolean,
     isShare: Boolean,
+    inNetwork: Boolean,
     link: MeshPeerLink?,
     onClick: () -> Unit,
 ) {
+    val peerStatus =
+        MeshDiagnostics.resolvePeerStatus(
+            node = node,
+            isSelf = isSelf,
+            inNetwork = inNetwork,
+            link = link,
+        )
     val dotColor =
-        if (isSelf || link != null) {
-            MaterialTheme.tsubasaColors.connected
-        } else {
-            MaterialTheme.colorScheme.outlineVariant
+        when (peerStatus) {
+            MeshPeerStatus.SELF,
+            MeshPeerStatus.ONLINE_DIRECT,
+            MeshPeerStatus.ONLINE_RELAY,
+            -> MaterialTheme.tsubasaColors.connected
+            MeshPeerStatus.AWAITING_HANDSHAKE -> MaterialTheme.tsubasaColors.warning
+            MeshPeerStatus.OFFLINE -> MaterialTheme.colorScheme.outlineVariant
         }
 
     val peerLabels =
         PeerRowLabels(
             selfLabel = stringResource(R.string.mesh_peer_self),
             offlineLabel = stringResource(R.string.mesh_peer_offline),
+            awaitingHandshakeLabel = stringResource(R.string.mesh_peer_awaiting_handshake),
             directLabel = stringResource(R.string.mesh_peer_direct),
             relayLabel = stringResource(R.string.mesh_peer_relay),
             guestShareLabel = stringResource(R.string.mesh_peer_guest_share),
@@ -523,10 +562,20 @@ private fun MachinePeerRow(
         )
     val relayBy = link?.by?.takeIf { it.isNotBlank() }
     val trailingText =
-        if (!isSelf && link != null && link.via && relayBy != null) {
-            stringResource(R.string.mesh_peer_via_relay, link.rttMs.roundToInt(), relayBy)
+        if (peerStatus == MeshPeerStatus.ONLINE_RELAY && relayBy != null) {
+            stringResource(R.string.mesh_peer_via_relay, link!!.rttMs.roundToInt(), relayBy)
         } else {
-            formatPeerLinkTrailing(isSelf = isSelf, link = link, labels = peerLabels)
+            formatPeerLinkTrailing(
+                isSelf = isSelf,
+                link = link,
+                labels = peerLabels,
+                node = node,
+                inNetwork = inNetwork,
+            )
+        }
+    val headlineText =
+        MeshDiagnostics.resolveNodeDisplayTitle(node) { fp ->
+            stringResource(R.string.mesh_peer_pending_name, fp)
         }
 
     ListItem(
@@ -535,7 +584,7 @@ private fun MachinePeerRow(
             Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(dotColor))
         },
         headlineContent = {
-            Text(text = node.internalFqdn(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(text = headlineText, maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
         supportingContent = {
             Text(
@@ -660,16 +709,18 @@ private fun MachinesModalHost(
             onShowMessage = onShowMessage,
         )
     }
-    if (modals.showInvite) {
+    modals.inviteInitialRole?.let { initialRole ->
         InviteDeviceDialog(
+            initialRole = initialRole,
+            canManage = uiState.meshStatus?.primary?.effectiveCanManage() == true,
             isSubmitting = uiState.isMeshMutating,
             error = modals.modalError,
-            onDismiss = { onUpdateModals(modals.copy(showInvite = false, modalError = null)) },
+            onDismiss = { onUpdateModals(modals.copy(inviteInitialRole = null, modalError = null)) },
             onInvite = { role, key ->
                 onUpdateModals(modals.copy(modalError = null))
                 actions.inviteDevice(role = role, ownerKey = key) { result ->
                     result
-                        .onSuccess { onUpdateModals(modals.copy(showInvite = false, modalError = null)) }
+                        .onSuccess { onUpdateModals(modals.copy(inviteInitialRole = null, modalError = null)) }
                         .onFailure { err ->
                             onUpdateModals(modals.copy(modalError = MeshModalError.fromThrowable(err)))
                         }
@@ -898,6 +949,10 @@ private fun MachinesConfirmAndRevealDialogs(
             created = created,
             onDismiss = actions::dismissOwnerKeyReveal,
             onCopied = { onShowMessage(ownerKeyCopiedMsg) },
+            onContinueAddDevice = {
+                actions.dismissOwnerKeyReveal()
+                onUpdateModals(modals.copy(inviteInitialRole = "own", modalError = null))
+            },
         )
     }
     uiState.pendingShareCode?.let { display ->
@@ -912,6 +967,7 @@ private fun MachinesConfirmAndRevealDialogs(
 internal data class PeerRowLabels(
     val selfLabel: String = "本机",
     val offlineLabel: String = "离线",
+    val awaitingHandshakeLabel: String = "等待首次握手",
     val directLabel: String = "直连",
     val relayLabel: String = "中转",
     val guestShareLabel: String = "访客分享",
@@ -923,13 +979,20 @@ internal fun formatPeerLinkTrailing(
     isSelf: Boolean,
     link: MeshPeerLink?,
     labels: PeerRowLabels = PeerRowLabels(),
+    node: MeshPeerNode = MeshPeerNode(name = "peer", inside = "10.0.0.2"),
+    inNetwork: Boolean = true,
 ): String =
-    when {
-        isSelf -> labels.selfLabel
-        link == null -> labels.offlineLabel
-        link.via && !link.by.isNullOrBlank() -> "${link.rttMs.roundToInt()} ms · 经 ${link.by} 中转"
-        link.via -> "${link.rttMs.roundToInt()} ms · ${labels.relayLabel}"
-        else -> "${link.rttMs.roundToInt()} ms · ${labels.directLabel}"
+    when (MeshDiagnostics.resolvePeerStatus(node = node, isSelf = isSelf, inNetwork = inNetwork, link = link)) {
+        MeshPeerStatus.SELF -> labels.selfLabel
+        MeshPeerStatus.AWAITING_HANDSHAKE -> labels.awaitingHandshakeLabel
+        MeshPeerStatus.OFFLINE -> labels.offlineLabel
+        MeshPeerStatus.ONLINE_RELAY ->
+            if (!link?.by.isNullOrBlank()) {
+                "${link!!.rttMs.roundToInt()} ms · 经 ${link.by} 中转"
+            } else {
+                "${link!!.rttMs.roundToInt()} ms · ${labels.relayLabel}"
+            }
+        MeshPeerStatus.ONLINE_DIRECT -> "${link!!.rttMs.roundToInt()} ms · ${labels.directLabel}"
     }
 
 internal fun formatPeerSupportingLine(

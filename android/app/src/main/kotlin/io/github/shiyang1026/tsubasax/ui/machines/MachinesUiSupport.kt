@@ -3,19 +3,26 @@ package io.github.shiyang1026.tsubasax.ui.machines
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import io.github.shiyang1026.tsubasax.R
+import io.github.shiyang1026.tsubasax.model.MeshConnectivityDiagnostic
 import io.github.shiyang1026.tsubasax.model.MeshNodeNameError
 import io.github.shiyang1026.tsubasax.model.MeshNodeNameValidation
 import io.github.shiyang1026.tsubasax.model.MeshNodeNameValidator
 import io.github.shiyang1026.tsubasax.model.MeshStatusResponse
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
+import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXRadius
 import io.github.shiyang1026.tsubasax.ui.theme.TsubasaXSpacing
 import io.github.shiyang1026.tsubasax.vpn.MeshApiErrorCode
 import io.github.shiyang1026.tsubasax.vpn.MeshApiException
@@ -58,10 +65,117 @@ internal fun resolveLiveSelectedMachine(
     val updatedRelays = if (selected.isShare) emptyList() else network.eligibleRelayPeers(updatedNode)
     return selected.copy(
         isSelf = isSelf,
+        inNetwork = network.joined,
         node = updatedNode,
         linkFromSelf = updatedLink,
         relayPeers = updatedRelays,
     )
+}
+
+internal fun buildServerJoinGuideCommand(inviteCode: String): String =
+    "tsubasax-node mesh join '$inviteCode'\n" +
+        "tsubasax-node mesh change <node-name> -at <PUBLIC_IP:PORT>"
+
+@Composable
+internal fun MeshOnboardingStepsCard() {
+    val steps =
+        listOf(
+            R.string.mesh_guide_step1_title to R.string.mesh_guide_step1_desc,
+            R.string.mesh_guide_step2_title to R.string.mesh_guide_step2_desc,
+            R.string.mesh_guide_step3_title to R.string.mesh_guide_step3_desc,
+        )
+    Surface(
+        shape = RoundedCornerShape(TsubasaXRadius.Tile),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(TsubasaXSpacing.Md),
+            verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
+        ) {
+            steps.forEach { (titleRes, descRes) ->
+                Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs)) {
+                    Text(
+                        text = stringResource(titleRes),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = stringResource(descRes),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun MeshDiagnosticBanner(
+    diagnostic: MeshConnectivityDiagnostic,
+    onEnableDht: () -> Unit,
+    onAddServerNode: () -> Unit,
+) {
+    if (diagnostic == MeshConnectivityDiagnostic.HEALTHY) return
+    val isNeedsDht = diagnostic == MeshConnectivityDiagnostic.NEEDS_DHT
+    val containerColor =
+        if (isNeedsDht) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.tertiaryContainer
+        }
+    val contentColor =
+        if (isNeedsDht) {
+            MaterialTheme.colorScheme.onSecondaryContainer
+        } else {
+            MaterialTheme.colorScheme.onTertiaryContainer
+        }
+    Surface(
+        shape = RoundedCornerShape(TsubasaXRadius.Tile),
+        color = containerColor,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = TsubasaXSpacing.Lg, vertical = TsubasaXSpacing.Sm),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(TsubasaXSpacing.Md),
+            verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Sm),
+        ) {
+            Text(
+                text =
+                    stringResource(
+                        if (isNeedsDht) R.string.mesh_diag_needs_dht_title else R.string.mesh_diag_suggest_anchor_title,
+                    ),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = contentColor,
+            )
+            Text(
+                text =
+                    stringResource(
+                        if (isNeedsDht) R.string.mesh_diag_needs_dht_desc else R.string.mesh_diag_suggest_anchor_desc,
+                    ),
+                style = MaterialTheme.typography.bodySmall,
+                color = contentColor,
+            )
+            Button(
+                onClick = if (isNeedsDht) onEnableDht else onAddServerNode,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    stringResource(
+                        if (isNeedsDht) {
+                            R.string.mesh_diag_enable_dht_action
+                        } else {
+                            R.string.mesh_diag_add_server_action
+                        },
+                    ),
+                )
+            }
+        }
+    }
 }
 
 @Composable

@@ -144,6 +144,32 @@ pub enum TextKey {
     MeshSystemProxyBannerTitle,
     MeshSystemProxyBannerDesc,
     MeshSystemProxyBannerSwitchTun,
+    MeshAddDeviceButton,
+    MeshAcceptShareButton,
+    MeshOnboardingStep1,
+    MeshOnboardingStep2,
+    MeshOnboardingStep3,
+    MeshCreatePrimaryButton,
+    MeshJoinSecondaryButton,
+    MeshOwnerKeySaveAndAddDevice,
+    MeshInviteAdvancedToggle,
+    MeshServerGuidanceTitle,
+    MeshServerGuidanceCopy,
+    MeshDiagNeedsDhtTitle,
+    MeshDiagNeedsDhtDesc,
+    MeshDiagNeedsDhtAction,
+    MeshDiagSuggestAnchorTitle,
+    MeshDiagSuggestAnchorDesc,
+    MeshDiagSuggestAnchorAction,
+    MeshPeerSyncingName,
+    MeshPeerStateSelf,
+    MeshPeerStateAwaitingHandshake,
+    MeshPeerStateOffline,
+    MeshPeerAwaitingInsideIp,
+    MeshLocalServicesTitle,
+    MeshLocalServicesDisabledHint,
+    MeshLocalServicesLoopbackNote,
+    MeshCopyInsideIpTooltip,
 }
 
 #[must_use]
@@ -722,6 +748,134 @@ pub const fn t(lang: Language, key: TextKey) -> &'static str {
         (Language::ZhCn, TextKey::MeshSystemProxyBannerSwitchTun) => "切换至 TUN 模式",
         (Language::En, TextKey::MeshSystemProxyBannerSwitchTun) => "Switch to TUN Mode",
         (Language::Ja, TextKey::MeshSystemProxyBannerSwitchTun) => "TUN モードに切替",
+        (Language::ZhCn, TextKey::MeshAddDeviceButton) => "添加设备",
+        (Language::En, TextKey::MeshAddDeviceButton) => "Add Device",
+        (Language::Ja, TextKey::MeshAddDeviceButton) => "デバイスを追加",
+        (Language::ZhCn, TextKey::MeshAcceptShareButton) => "接收他人临时分享",
+        (Language::En, TextKey::MeshAcceptShareButton) => "Accept Temporary Share",
+        (Language::Ja, TextKey::MeshAcceptShareButton) => "一時共有を受け取る",
+        (Language::ZhCn, TextKey::MeshOnboardingStep1) => "1. 在第 1 台设备创建私有网络",
+        (Language::En, TextKey::MeshOnboardingStep1) => {
+            "1. Create a private network on your first device"
+        }
+        (Language::Ja, TextKey::MeshOnboardingStep1) => {
+            "1. 1 台目のデバイスでプライベートネットワークを作成"
+        }
+        (Language::ZhCn, TextKey::MeshOnboardingStep2) => "2. 在其他设备扫码或粘贴邀请码加入",
+        (Language::En, TextKey::MeshOnboardingStep2) => {
+            "2. Join from other devices via QR code or invite link"
+        }
+        (Language::Ja, TextKey::MeshOnboardingStep2) => {
+            "2. 他のデバイスから QR コードまたは招待リンクで参加"
+        }
+        (Language::ZhCn, TextKey::MeshOnboardingStep3) => {
+            "3. 通过 <设备名>.internal 互访服务或共用代理出口"
+        }
+        (Language::En, TextKey::MeshOnboardingStep3) => {
+            "3. Reach services via <name>.internal or share exit nodes"
+        }
+        (Language::Ja, TextKey::MeshOnboardingStep3) => {
+            "3. <デバイス名>.internal でサービスへアクセス・出口を共有"
+        }
+        (Language::ZhCn, TextKey::MeshCreatePrimaryButton) => "创建我的网络（第 1 台设备）",
+        (Language::En, TextKey::MeshCreatePrimaryButton) => "Create My Network (1st Device)",
+        (Language::Ja, TextKey::MeshCreatePrimaryButton) => "ネットワークを作成（1 台目）",
+        (Language::ZhCn, TextKey::MeshJoinSecondaryButton) => "加入已有网络（其他设备）",
+        (Language::En, TextKey::MeshJoinSecondaryButton) => "Join Existing Network (Other Device)",
+        (Language::Ja, TextKey::MeshJoinSecondaryButton) => "既存ネットワークに参加（他の端末）",
+        (Language::ZhCn, TextKey::MeshOwnerKeySaveAndAddDevice) => "保存并立即添加其他设备",
+        (Language::En, TextKey::MeshOwnerKeySaveAndAddDevice) => "Saved, Add Another Device",
+        (Language::Ja, TextKey::MeshOwnerKeySaveAndAddDevice) => "保存して他のデバイスを追加",
+        (Language::ZhCn, TextKey::MeshInviteAdvancedToggle) => "高级选项（手动填写所有者密钥）",
+        (Language::En, TextKey::MeshInviteAdvancedToggle) => "Advanced (Owner Key Override)",
+        (Language::Ja, TextKey::MeshInviteAdvancedToggle) => "詳細設定（所有者ルートキー）",
+        (Language::ZhCn, TextKey::MeshServerGuidanceTitle) => {
+            "公网服务器接入指引（VPS / 中转锚点）"
+        }
+        (Language::En, TextKey::MeshServerGuidanceTitle) => "Public Server Onboarding (VPS Anchor)",
+        (Language::Ja, TextKey::MeshServerGuidanceTitle) => "公開サーバー接続ガイド（VPS 中継）",
+        (Language::ZhCn, TextKey::MeshServerGuidanceCopy) => "复制服务器接入指引",
+        (Language::En, TextKey::MeshServerGuidanceCopy) => "Copy Server Setup Guide",
+        (Language::Ja, TextKey::MeshServerGuidanceCopy) => "サーバー設定ガイドをコピー",
+        (Language::ZhCn, TextKey::MeshDiagNeedsDhtTitle) => "需要开启无服务器穿透以发现设备",
+        (Language::En, TextKey::MeshDiagNeedsDhtTitle) => {
+            "Enable Serverless Discovery to Find Peers"
+        }
+        (Language::Ja, TextKey::MeshDiagNeedsDhtTitle) => {
+            "デバイス検出にはサーバーレス透過が必要です"
+        }
+        (Language::ZhCn, TextKey::MeshDiagNeedsDhtDesc) => {
+            "当前网络未配置公网服务器节点，开启无服务器穿透后才能发现并连接其他设备。"
+        }
+        (Language::En, TextKey::MeshDiagNeedsDhtDesc) => {
+            "No public server anchor is configured in this network. Enable serverless discovery (DHT) to locate and connect peers."
+        }
+        (Language::Ja, TextKey::MeshDiagNeedsDhtDesc) => {
+            "公開サーバーノードが未設定のため、他のデバイスを検出するにはサーバーレス透過を有効にしてください。"
+        }
+        (Language::ZhCn, TextKey::MeshDiagNeedsDhtAction) => "开启无服务器穿透",
+        (Language::En, TextKey::MeshDiagNeedsDhtAction) => "Enable Discovery",
+        (Language::Ja, TextKey::MeshDiagNeedsDhtAction) => "サーバーレス透過を有効化",
+        (Language::ZhCn, TextKey::MeshDiagSuggestAnchorTitle) => {
+            "建议添加一台公网服务器作为稳定锚点"
+        }
+        (Language::En, TextKey::MeshDiagSuggestAnchorTitle) => {
+            "Consider Adding a Public Server Anchor"
+        }
+        (Language::Ja, TextKey::MeshDiagSuggestAnchorTitle) => {
+            "安定した接続のため公開サーバーの追加を推奨"
+        }
+        (Language::ZhCn, TextKey::MeshDiagSuggestAnchorDesc) => {
+            "无服务器穿透受路由器或宽带 NAT 限制时可能无法直连，添加一台公网 VPS 可提供稳定握手与中转。"
+        }
+        (Language::En, TextKey::MeshDiagSuggestAnchorDesc) => {
+            "Serverless discovery may be blocked by strict router or ISP NAT. Add a public VPS node for reliable handshakes and relay."
+        }
+        (Language::Ja, TextKey::MeshDiagSuggestAnchorDesc) => {
+            "ルーターや回線の NAT 制限により直結できない場合があります。公開 VPS を追加すると安定した中継が可能になります。"
+        }
+        (Language::ZhCn, TextKey::MeshDiagSuggestAnchorAction) => "添加服务器节点",
+        (Language::En, TextKey::MeshDiagSuggestAnchorAction) => "Add Server Node",
+        (Language::Ja, TextKey::MeshDiagSuggestAnchorAction) => "サーバーノードを追加",
+        (Language::ZhCn, TextKey::MeshPeerSyncingName) => "等待同步设备名",
+        (Language::En, TextKey::MeshPeerSyncingName) => "Syncing device name",
+        (Language::Ja, TextKey::MeshPeerSyncingName) => "デバイス名同期中",
+        (Language::ZhCn, TextKey::MeshPeerStateSelf) => "本机",
+        (Language::En, TextKey::MeshPeerStateSelf) => "This Device",
+        (Language::Ja, TextKey::MeshPeerStateSelf) => "この端末",
+        (Language::ZhCn, TextKey::MeshPeerStateAwaitingHandshake) => "等待首次握手",
+        (Language::En, TextKey::MeshPeerStateAwaitingHandshake) => "Awaiting First Handshake",
+        (Language::Ja, TextKey::MeshPeerStateAwaitingHandshake) => "初回ハンドシェイク待ち",
+        (Language::ZhCn, TextKey::MeshPeerStateOffline) => "离线",
+        (Language::En, TextKey::MeshPeerStateOffline) => "Offline",
+        (Language::Ja, TextKey::MeshPeerStateOffline) => "オフライン",
+        (Language::ZhCn, TextKey::MeshPeerAwaitingInsideIp) => "等待握手分配内网 IP",
+        (Language::En, TextKey::MeshPeerAwaitingInsideIp) => "Awaiting mesh IP assignment",
+        (Language::Ja, TextKey::MeshPeerAwaitingInsideIp) => "内網 IP 割り当て待ち",
+        (Language::ZhCn, TextKey::MeshLocalServicesTitle) => "本机对外暴露服务",
+        (Language::En, TextKey::MeshLocalServicesTitle) => "Exposed Local Services",
+        (Language::Ja, TextKey::MeshLocalServicesTitle) => "公開中のローカルサービス",
+        (Language::ZhCn, TextKey::MeshLocalServicesDisabledHint) => {
+            "开启「本机服务共享」后，此处将显示可供同网设备访问的非回环端口。"
+        }
+        (Language::En, TextKey::MeshLocalServicesDisabledHint) => {
+            "Enable local service sharing to view non-loopback ports reachable by peers."
+        }
+        (Language::Ja, TextKey::MeshLocalServicesDisabledHint) => {
+            "ローカルサービス共有を有効にすると、他端末からアクセス可能なポートが表示されます。"
+        }
+        (Language::ZhCn, TextKey::MeshLocalServicesLoopbackNote) => {
+            "仅监听 127.0.0.1 / ::1 的本地端口不会对外暴露。"
+        }
+        (Language::En, TextKey::MeshLocalServicesLoopbackNote) => {
+            "Ports bound only to 127.0.0.1 / ::1 are never exposed."
+        }
+        (Language::Ja, TextKey::MeshLocalServicesLoopbackNote) => {
+            "127.0.0.1 / ::1 のみで待ち受けるポートは公開されません。"
+        }
+        (Language::ZhCn, TextKey::MeshCopyInsideIpTooltip) => "复制内网 IP",
+        (Language::En, TextKey::MeshCopyInsideIpTooltip) => "Copy Mesh IP",
+        (Language::Ja, TextKey::MeshCopyInsideIpTooltip) => "内網 IP をコピー",
     }
 }
 

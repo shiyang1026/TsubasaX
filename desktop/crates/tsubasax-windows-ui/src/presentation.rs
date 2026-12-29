@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use url::Url;
 
-use crate::control_api::{ControlApiError, GroupInfo, OutboundTelemetry, PathTelemetry};
+use crate::control_api::{
+    ControlApiError, GroupInfo, MeshNetworkView, MeshPeerNode, OutboundTelemetry, PathTelemetry,
+};
 use crate::i18n::{TextKey, t};
 use crate::model::{
     AppConfig, GROUP_AI, GROUP_AUTO, GROUP_DEFAULT, GROUP_DIRECT_CN, GROUP_FALLBACK, Language,
@@ -802,19 +804,33 @@ pub fn normalize_mesh_node_name(raw: &str, fallback: &str) -> String {
     "machine".to_string()
 }
 
+fn is_usable_default_host_label(label: &str) -> bool {
+    !label.is_empty() && label != "localhost"
+}
+
+/// Derives a valid default Windows Mesh node name from a raw host name,
+/// falling back to `"windows"` when empty or resolving to `"localhost"`.
+#[must_use]
+pub fn default_windows_mesh_node_name_from_host(raw: &str) -> String {
+    let candidate = sanitize_dns_label(raw);
+    if is_usable_default_host_label(&candidate) {
+        return candidate;
+    }
+    "windows".to_string()
+}
+
 /// Derives a valid default Mesh node name from `COMPUTERNAME` / `HOSTNAME`, falling back to `"windows"`.
 #[must_use]
 pub fn default_windows_mesh_node_name() -> String {
-    let raw = std::env::var("COMPUTERNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("HOSTNAME")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_default();
-    normalize_mesh_node_name(&raw, "windows")
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let candidate = sanitize_dns_label(&val);
+            if is_usable_default_host_label(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    "windows".to_string()
 }
 
 /// Validates a Mesh node name against upstream `mesh.GoodName`:
@@ -1000,6 +1016,173 @@ pub fn rename_mesh_exits_for_node(
         }
     }
     changed
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MeshPeerPresence {
+    SelfNode,
+    AwaitingHandshake,
+    Online {
+        via: Option<String>,
+        rtt_ms: Option<f64>,
+    },
+    Offline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshConnectivityDiagnostic {
+    NeedsDht,
+    SuggestPublicAnchor,
+    Healthy,
+}
+
+#[must_use]
+pub fn classify_mesh_peer_presence(
+    network: &MeshNetworkView,
+    node: &MeshPeerNode,
+) -> MeshPeerPresence {
+    if !network.self_id.is_empty() && node.id == network.self_id {
+        return MeshPeerPresence::SelfNode;
+    }
+    if let Some(me) = network.self_node()
+        && let Some(link) = me.links.iter().find(|l| {
+            (!node.id.is_empty() && l.to == node.id)
+                || (!node.name.is_empty() && l.name == node.name)
+        })
+    {
+        let via = (!link.by.trim().is_empty()).then(|| link.by.trim().to_string());
+        let rtt_ms = (link.rtt_ms > 0.0).then_some(link.rtt_ms);
+        return MeshPeerPresence::Online { via, rtt_ms };
+    }
+    if !network.is_in || node.name.trim().is_empty() || node.inside.trim().is_empty() {
+        return MeshPeerPresence::AwaitingHandshake;
+    }
+    MeshPeerPresence::Offline
+}
+
+#[must_use]
+pub fn diagnose_mesh_connectivity(
+    network: &MeshNetworkView,
+    enable_dht: bool,
+) -> MeshConnectivityDiagnostic {
+    if network.effective_has_public_anchor() {
+        return MeshConnectivityDiagnostic::Healthy;
+    }
+    let pending = network.effective_pending_peer_count();
+    let mut has_remote_peer = false;
+    let mut has_unconnected_remote = !network.is_in || pending > 0;
+    for node in &network.nodes {
+        if node.id == network.self_id || node.is_revoked() {
+            continue;
+        }
+        has_remote_peer = true;
+        if matches!(
+            classify_mesh_peer_presence(network, node),
+            MeshPeerPresence::AwaitingHandshake | MeshPeerPresence::Offline
+        ) {
+            has_unconnected_remote = true;
+        }
+    }
+    if !enable_dht && (has_remote_peer || !network.is_in || pending > 0) {
+        return MeshConnectivityDiagnostic::NeedsDht;
+    }
+    if enable_dht && has_unconnected_remote {
+        return MeshConnectivityDiagnostic::SuggestPublicAnchor;
+    }
+    MeshConnectivityDiagnostic::Healthy
+}
+
+#[must_use]
+pub fn format_mesh_peer_title(node: &MeshPeerNode, lang: Language) -> String {
+    if node.has_synced_name() {
+        return format!("{}.internal", node.name.trim());
+    }
+    let short = node.short_id();
+    let prefix = t(lang, TextKey::MeshPeerSyncingName);
+    if short.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix} ({short})")
+    }
+}
+
+#[must_use]
+pub fn format_mesh_peer_presence_label(presence: &MeshPeerPresence, lang: Language) -> String {
+    match presence {
+        MeshPeerPresence::SelfNode => t(lang, TextKey::MeshPeerStateSelf).to_string(),
+        MeshPeerPresence::AwaitingHandshake => {
+            t(lang, TextKey::MeshPeerStateAwaitingHandshake).to_string()
+        }
+        MeshPeerPresence::Offline => t(lang, TextKey::MeshPeerStateOffline).to_string(),
+        MeshPeerPresence::Online { via, rtt_ms } => {
+            let rtt_suffix = rtt_ms.map_or_else(String::new, |ms| format!(" · {ms:.0} ms"));
+            match (lang, via.as_deref()) {
+                (Language::ZhCn, Some(relay)) => format!("经 {relay} 中转{rtt_suffix}"),
+                (Language::En, Some(relay)) => format!("Via {relay}{rtt_suffix}"),
+                (Language::Ja, Some(relay)) => format!("{relay} 経由{rtt_suffix}"),
+                (Language::ZhCn, None) => format!("直连{rtt_suffix}"),
+                (Language::En, None) => format!("Direct{rtt_suffix}"),
+                (Language::Ja, None) => format!("直結{rtt_suffix}"),
+            }
+        }
+    }
+}
+
+#[must_use]
+pub fn format_mesh_peer_secondary_line(
+    network: &MeshNetworkView,
+    node: &MeshPeerNode,
+    lang: Language,
+) -> String {
+    let presence = classify_mesh_peer_presence(network, node);
+    let ip = if node.inside.trim().is_empty() {
+        t(lang, TextKey::MeshPeerAwaitingInsideIp)
+    } else {
+        node.inside.trim()
+    };
+    let role = match (lang, presence == MeshPeerPresence::SelfNode, node.guest) {
+        (_, true, _) => t(lang, TextKey::MeshPeerStateSelf),
+        (Language::ZhCn, false, true) => "临时访客",
+        (Language::En, false, true) => "Guest",
+        (Language::Ja, false, true) => "ゲスト",
+        (Language::ZhCn, false, false) if node.can_has_token("exit") => "可用作出口",
+        (Language::En, false, false) if node.can_has_token("exit") => "Exit Node",
+        (Language::Ja, false, false) if node.can_has_token("exit") => "出口ノード",
+        (Language::ZhCn, false, false) => "成员设备",
+        (Language::En, false, false) => "Member",
+        (Language::Ja, false, false) => "メンバー",
+    };
+    format!("{ip} · {role}")
+}
+
+#[must_use]
+pub fn format_mesh_service_http_url(node_name: &str, port: u16) -> String {
+    format!("http://{}.internal:{port}", node_name.trim())
+}
+
+#[must_use]
+pub fn format_mesh_server_invite_guidance(invite_line: &str, lang: Language) -> String {
+    let line = invite_line.trim();
+    match lang {
+        Language::ZhCn => format!(
+            "在公网 VPS 上依次执行以下两条命令加入组网并配置公网地址：\n\
+             tsubasax-node mesh join '{line}' -name <node-name>\n\
+             tsubasax-node mesh change <node-name> -at <PUBLIC_IP:PORT>\n\
+             请将 <node-name> 替换为服务器节点名，<PUBLIC_IP:PORT> 替换为公网地址，并确保 VPS 安全组与防火墙已放行对应的 UDP 端口。"
+        ),
+        Language::En => format!(
+            "Run the following two commands on your public VPS to join and advertise its public endpoint:\n\
+             tsubasax-node mesh join '{line}' -name <node-name>\n\
+             tsubasax-node mesh change <node-name> -at <PUBLIC_IP:PORT>\n\
+             Replace <node-name> and <PUBLIC_IP:PORT>, and make sure the corresponding UDP port is allowed in your VPS firewall."
+        ),
+        Language::Ja => format!(
+            "公開 VPS 上で次の 2 つのコマンドを順に実行して参加し、公開エンドポイントを設定してください：\n\
+             tsubasax-node mesh join '{line}' -name <node-name>\n\
+             tsubasax-node mesh change <node-name> -at <PUBLIC_IP:PORT>\n\
+             <node-name> と <PUBLIC_IP:PORT> を置き換え、VPS のファイアウォールで該当 UDP ポートを許可してください。"
+        ),
+    }
 }
 
 #[cfg(test)]

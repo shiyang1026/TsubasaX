@@ -409,6 +409,35 @@
     <string name="mesh_dialog_add_exit_via">%1$s 経由</string>
     <string name="mesh_dialog_add_exit_confirm">出口を追加</string>
 
+    <string name="mesh_guide_step1_title">1. プライベートネットワークを作成</string>
+    <string name="mesh_guide_step1_desc">1 台目のデバイスでネットワークを作成し、オーナーキーをオフライン保管します</string>
+    <string name="mesh_guide_step2_title">2. 他のデバイスを追加</string>
+    <string name="mesh_guide_step2_desc">他のデバイスで QR コードを読み取るか招待コードを貼り付けて参加します</string>
+    <string name="mesh_guide_step3_title">3. サービス参照と出口共有</string>
+    <string name="mesh_guide_step3_desc">&lt;デバイス名&gt;.internal でサービスへ接続、またはサーバーを出口に設定できます</string>
+    <string name="mesh_create_network_primary">ネットワークを作成（1台目）</string>
+    <string name="mesh_join_existing_network">既存ネットワークに参加（2台目以降）</string>
+    <string name="mesh_action_add_device">デバイス追加</string>
+    <string name="mesh_action_receive_share">共有を受諾</string>
+    <string name="mesh_peer_awaiting_handshake">初回ハンドシェイク待ち</string>
+    <string name="mesh_peer_pending_name">デバイス名同期中 (%1$s)</string>
+    <string name="mesh_diag_needs_dht_title">サーバーレス探索が必要です</string>
+    <string name="mesh_diag_needs_dht_desc">このネットワークには公開サーバー拠点がありません。他デバイスを探索するにはサーバーレス探索 (DHT) を有効にしてください。</string>
+    <string name="mesh_diag_enable_dht_action">サーバーレス探索を有効化</string>
+    <string name="mesh_diag_suggest_anchor_title">公開サーバー拠点の追加を推奨</string>
+    <string name="mesh_diag_suggest_anchor_desc">NAT やルーターの制限で直接接続できない場合があります。安定した中継拠点として公開 VPS サーバーノードの追加を推奨します。</string>
+    <string name="mesh_diag_add_server_action">サーバーノードを追加</string>
+    <string name="mesh_dialog_owner_key_continue_add">保存して他デバイスを追加</string>
+    <string name="mesh_dialog_owner_key_done">完了</string>
+    <string name="mesh_dialog_role_server_anchor">サーバーノード（VPS / 中継）</string>
+    <string name="mesh_dialog_advanced_owner_key">詳細オプション: オーナーキーを手動入力</string>
+    <string name="mesh_dialog_server_guide_title">サーバー (VPS) 接続手順</string>
+    <string name="mesh_dialog_server_guide_desc">VPS で以下のコマンドを実行して参加し、-at &lt;公開IP:ポート&gt; で公開アドレスを設定して該当 UDP ポートを許可してください:</string>
+    <string name="mesh_dialog_copy_server_cmd">接続コマンドをコピー</string>
+    <string name="mesh_detail_inside_ip_label">内部 IP</string>
+    <string name="mesh_detail_cd_copy_ip">内部 IP をコピー</string>
+    <string name="mesh_detail_exit_switch_hint">プロキシ出口に追加しました。「ノード」タブのポリシーグループから切り替えられます。</string>
+
     <string name="telemetry_title">Tsubasa プロトコルテレメトリ</string>
     <string name="telemetry_default_channel">既定チャネル</string>
     <string name="telemetry_fallback_pill">AnyTLS フォールバック (%1$s)</string>
