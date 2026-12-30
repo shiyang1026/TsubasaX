@@ -363,7 +363,10 @@ struct UpdateSettingsTab: View {
                         Text("版本 \(appState.appVersionString) · Apple Silicon")
                             .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(.secondary)
-                        Text("内核 0.1.0 · Helper \(appState.helperStatus?.helperVersion ?? "0.1.0")")
+                        let shortVer = (Bundle.main.object(
+                            forInfoDictionaryKey: "CFBundleShortVersionString"
+                        ) as? String) ?? "1.0.0"
+                        Text("内核 \(shortVer) · Helper \(appState.helperStatus?.helperVersion ?? shortVer)")
                             .font(.system(size: 10.5).monospacedDigit())
                             .foregroundStyle(.tertiary)
                     }

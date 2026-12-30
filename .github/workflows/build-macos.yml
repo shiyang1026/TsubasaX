@@ -23,9 +23,9 @@ on:
         required: false
         default: 'macos-appcast'
       marketing_version:
-        description: 'CFBundleShortVersionString (e.g. 0.1.0)'
+        description: 'CFBundleShortVersionString (e.g. 1.0.0)'
         required: false
-        default: '0.1.0'
+        default: '1.0.0'
       build_number:
         description: 'CFBundleVersion positive integer (defaults to github.run_number)'
         required: false
@@ -167,7 +167,7 @@ jobs:
           dist = (os.environ.get("INPUT_DIST") or default_dist).strip()
           bundle_id = (os.environ.get("INPUT_BUNDLE_ID") or "io.github.shiyang1026.tsubasax.macos").strip()
           appcast_tag = (os.environ.get("INPUT_APPCAST_TAG") or "macos-appcast").strip()
-          marketing = (os.environ.get("INPUT_VERSION") or "0.1.0").strip()
+          marketing = (os.environ.get("INPUT_VERSION") or "1.0.0").strip()
           is_prerelease = False
           if is_tag_release:
               raw_ver = ref_name[len("macos-v"):]
@@ -176,7 +176,7 @@ jobs:
               if tag_ver:
                   marketing = tag_ver
           elif is_workflow_call:
-              raw_ver = (os.environ.get("INPUT_CALL_VERSION") or input_tag_name or "0.1.0").strip()
+              raw_ver = (os.environ.get("INPUT_CALL_VERSION") or input_tag_name or "1.0.0").strip()
               for prefix in ("macos-v", "v"):
                   if raw_ver.startswith(prefix):
                       raw_ver = raw_ver[len(prefix):]

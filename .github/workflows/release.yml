@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release tag/version (e.g. v0.1.0)'
+        description: 'Release tag/version (e.g. v1.0.0)'
         required: true
-        default: 'v0.1.0'
+        default: 'v1.0.0'
       without_tsubasa:
         description: 'Build commercial-clean client artifacts without PolyForm-Noncommercial tsubasa'
         type: boolean
@@ -64,7 +64,7 @@ jobs:
           ref_name = os.environ["REF_NAME"].strip()
           input_ver = os.environ.get("INPUT_VERSION", "").strip()
 
-          tag_name = ref_name if event_name == "push" else (input_ver or "v0.1.0")
+          tag_name = ref_name if event_name == "push" else (input_ver or "v1.0.0")
           if not tag_name.startswith("v"):
               tag_name = f"v{tag_name}"
 
@@ -152,6 +152,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout curated release notes
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: docs/releases
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Clean temporary release staging directories
         shell: bash
         run: rm -rf "${RUNNER_TEMP}/unified" "${RUNNER_TEMP}/publish"
@@ -181,6 +188,7 @@ jobs:
           path: ${{ runner.temp }}/unified/server
 
       - name: Assemble unified release directory, SHA256SUMS, and release notes
+        id: assemble
         shell: bash
         env:
           TAG_NAME: ${{ needs.meta.outputs.tag_name }}
@@ -191,18 +199,23 @@ jobs:
           MAC_DMG: ${{ needs.macos.outputs.dmg_name }}
           SERVER_TAG: ${{ needs.server.outputs.tag_name }}
           REPO_OWNER: ${{ github.repository_owner }}
+          REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
           stage_root="${RUNNER_TEMP}/unified"
           out_dir="${RUNNER_TEMP}/publish"
           mkdir -p "$out_dir"
 
+          # Exclude package-manager manifests and unused update metadata from public Release assets
+          # (they remain available in individual workflow artifacts for Winget / Homebrew tap updates).
           for sub in android windows macos server; do
             while IFS= read -r -d '' file; do
               base="$(basename "$file")"
-              if [ "$base" = "SHA256SUMS" ]; then
-                continue
-              fi
+              case "$base" in
+                SHA256SUMS|tsubasax.rb|tsubasax-android-update.json|shiyang1026.TsubasaX*.yaml)
+                  continue
+                  ;;
+              esac
               cp -f "$file" "${out_dir}/${base}"
             done < <(find "${stage_root}/${sub}" -type f -print0)
           done
@@ -215,46 +228,52 @@ jobs:
           )
 
           owner_lc="${REPO_OWNER,,}"
-          docker_line=""
+          docker_row=""
           if [ "$PUSH_DOCKER" = "true" ]; then
-            docker_line="- **GHCR Container Images**: \`ghcr.io/${owner_lc}/tsubasax-node-noncommercial:${SERVER_TAG}\`, \`ghcr.io/${owner_lc}/tsubasax-control:${SERVER_TAG}\`"
+            docker_row="| **Docker (GHCR)** | \`ghcr.io/${owner_lc}/tsubasax-node-noncommercial:${SERVER_TAG}\` · \`ghcr.io/${owner_lc}/tsubasax-control:${SERVER_TAG}\` | Multi-arch (\`linux/amd64\`, \`linux/arm64\`) |"
           fi
 
-          cat > "${RUNNER_TEMP}/unified-release-notes.md" <<EOF
-          ## TsubasaX ${TAG_NAME}
+          prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "${TAG_NAME}^" 2>/dev/null || git tag --list 'v*' --sort=-version:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)"
+          if [ -n "$prev_tag" ]; then
+            changelog_url="https://github.com/${REPO_FULL}/compare/${prev_tag}...${TAG_NAME}"
+          else
+            changelog_url="https://github.com/${REPO_FULL}/commits/${TAG_NAME}"
+          fi
 
-          ### Android (8.0+ / API 26+, 16 KB Page-Aligned)
-          - **Recommended (64-bit ARM devices)**: \`${ANDROID_PREFIX}-arm64-v8a.apk\`
-          - **32-bit ARM devices**: \`${ANDROID_PREFIX}-armeabi-v7a.apk\`
-          - **x86_64 Emulators / ChromeOS**: \`${ANDROID_PREFIX}-x86_64.apk\`
-          - **Update Metadata**: \`tsubasax-android-update.json\`
-          - **APK Signing Certificate SHA-256**: \`${ANDROID_CERT_SHA256}\`
+          curated_file="docs/releases/${TAG_NAME}.md"
+          notes_out="${RUNNER_TEMP}/unified-release-notes.md"
+          if [ -f "$curated_file" ]; then
+            cat "$curated_file" > "$notes_out"
+            printf '\n---\n\n' >> "$notes_out"
+            echo "has_curated_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            printf '## TsubasaX %s\n\n' "$TAG_NAME" > "$notes_out"
+            echo "has_curated_notes=false" >> "$GITHUB_OUTPUT"
+          fi
 
-          ### Windows (x64)
-          - **Installer**: \`${WIN_PREFIX}-setup.exe\`
-          - **Portable**: \`${WIN_PREFIX}-portable.zip\`
-          - **Update & Winget Manifests**: \`tsubasax-windows-update.json\`, \`shiyang1026.TsubasaX*.yaml\`
+          cat >> "$notes_out" <<EOF
+          ### Downloads & Verification / 下载与完整性校验
 
-          ### macOS (Apple Silicon arm64)
-          - **Installer DMG**: \`${MAC_DMG}\`
-          - **Homebrew Cask**: \`tsubasax.rb\`
-          - For ad-hoc / unsigned open-source DMG builds, remove quarantine once after copying to \`/Applications\`:
+          | Platform | Asset | Notes |
+          | :--- | :--- | :--- |
+          | **macOS (Apple Silicon)** | \`${MAC_DMG}\` | macOS 14+ (\`arm64\`), System Proxy, TUN & driverless FakeTCP |
+          | **Windows (x64 Installer)** | \`${WIN_PREFIX}-setup.exe\` | Installer with \`TsubasaXHelper\` Windows Service |
+          | **Windows (x64 Portable)** | \`${WIN_PREFIX}-portable.zip\` | Portable archive (no installation required) |
+          | **Android (Recommended)** | \`${ANDROID_PREFIX}-arm64-v8a.apk\` | Android 8.0+, 16 KB page-aligned, Obtainium-compatible |
+          | **Android (32-bit / x86_64)** | \`${ANDROID_PREFIX}-armeabi-v7a.apk\`, \`${ANDROID_PREFIX}-x86_64.apk\` | Legacy 32-bit ARM and x86_64 devices / emulators |
+          | **Linux Server (Node Bundle)** | \`tsubasax-node-tsubasa-noncommercial-${SERVER_TAG}-linux-{amd64,arm64}.tar.gz\` | \`tsubasax-node\` + \`tsubasa-tun\` (\`install.sh\`) |
+          | **Linux Server (Standalone)** | \`tsubasax-{node,control,ctl}-${SERVER_TAG}-linux-{amd64,arm64}.tar.gz\` | Commercial-clean server binaries without \`tsubasa\` |
+          ${docker_row}
+
+          - **Android APK Signing Certificate SHA-256**: \`${ANDROID_CERT_SHA256}\`
+          - **Integrity Verification**:
             \`\`\`bash
-            xattr -dr com.apple.quarantine /Applications/TsubasaX.app
+            sha256sum -c SHA256SUMS
             \`\`\`
 
-          ### Server (Linux amd64 / arm64)
-          - **Installer**: \`install.sh\`
-          - **Noncommercial Node Bundle**: \`tsubasax-node-tsubasa-noncommercial-${SERVER_TAG}-linux-{amd64,arm64}.tar.gz\`
-          - **Standalone Archives**: \`tsubasax-node-${SERVER_TAG}-linux-{amd64,arm64}.tar.gz\`, \`tsubasax-control-${SERVER_TAG}-linux-{amd64,arm64}.tar.gz\`, \`tsubasax-ctl-${SERVER_TAG}-linux-{amd64,arm64}.tar.gz\`
-          ${docker_line}
+          > **License Notice / 许可声明**: Licensed under GPL-3.0. Default builds bundle \`github.com/AFK-in-RL/tsubasa\` under \`PolyForm-Noncommercial-1.0.0\` (noncommercial use only); pass \`-tsubasa=false\` or \`without_tsubasa=true\` for commercial-clean builds.
 
-          ### Integrity Verification
-          \`\`\`bash
-          sha256sum -c SHA256SUMS
-          \`\`\`
-
-          > Noncommercial bundle notice: default builds include \`github.com/AFK-in-RL/tsubasa\` under \`PolyForm-Noncommercial-1.0.0\`.
+          **Full Changelog**: ${changelog_url}
           EOF
           ls -lh "$out_dir"
 
@@ -264,7 +283,7 @@ jobs:
           tag_name: ${{ needs.meta.outputs.tag_name }}
           name: TsubasaX ${{ needs.meta.outputs.tag_name }}
           body_path: ${{ runner.temp }}/unified-release-notes.md
-          generate_release_notes: true
+          generate_release_notes: ${{ steps.assemble.outputs.has_curated_notes != 'true' }}
           prerelease: ${{ needs.meta.outputs.is_prerelease == 'true' }}
           overwrite_files: true
           fail_on_unmatched_files: true

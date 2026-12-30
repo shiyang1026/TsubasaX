@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. android-v0.1.0 or v0.1.0)'
+        description: 'Release version tag (e.g. android-v1.0.0 or v1.0.0)'
         required: true
-        default: '0.1.0'
+        default: '1.0.0'
       without_tsubasa:
         description: 'Build commercial-clean APKs without PolyForm-Noncommercial tsubasa'
         type: boolean
@@ -112,7 +112,7 @@ jobs:
               tag_name = ref_name
               raw_ver = ref_name
           else:
-              tag_name = input_ver or "android-v0.1.0"
+              tag_name = input_ver or "android-v1.0.0"
               raw_ver = tag_name
 
           for label, val in (("tag_name", tag_name), ("version", raw_ver)):

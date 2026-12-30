@@ -54,7 +54,7 @@ val releaseVersionName =
     providers
         .gradleProperty("tsubasaxVersionName")
         .orElse(providers.environmentVariable("TSUBASAX_VERSION_NAME"))
-        .orElse("0.1.0")
+        .orElse("1.0.0")
         .get()
 val releaseVersionCodeBase =
     providers
@@ -63,7 +63,7 @@ val releaseVersionCodeBase =
         .orNull
         ?.toIntOrNull()
         ?.takeIf { it > 0 }
-        ?: 10099
+        ?: 1000099
 val enableAbiSplits =
     providers
         .gradleProperty("tsubasaxEnableAbiSplits")

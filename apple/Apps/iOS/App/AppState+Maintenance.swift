@@ -302,7 +302,7 @@ extension AppState {
         diagnosticExportError = nil
         defer { isExportingDiagnostic = false }
 
-        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let buildVer = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         let env = DiagnosticEnvironmentInfo(
             appVersion: "\(appVer) (\(buildVer))",
