@@ -19,6 +19,7 @@ import (
 	"unicode"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	tsubasamemory "github.com/AFK-in-RL/tsubasa/memory"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	C "github.com/sagernet/sing-box/constant"
@@ -168,6 +169,7 @@ type Options struct {
 	ReportInterval    *badoption.Duration `json:"report_interval,omitempty"`
 	DisableIdleQuiesc bool                `json:"disable_idle_quiesce,omitempty"`
 	EagerStart        bool                `json:"eager_start,omitempty"`
+	RenewFlows        *bool               `json:"renew_flows,omitempty"`
 	StreamWindow      uint64              `json:"stream_window,omitempty"`
 	ConnWindow        uint64              `json:"conn_window,omitempty"`
 	StreamSendBuffer  int                 `json:"stream_send_buffer,omitempty"`
@@ -220,6 +222,7 @@ type resolvedConfig struct {
 	reportInterval     time.Duration
 	disableIdleQuiesce bool
 	eagerStart         bool
+	renewFlows         bool
 	lowMemory          bool
 	streamWindow       uint64
 	connWindow         uint64
@@ -829,6 +832,7 @@ func resolveOptions(opts Options) (resolvedConfig, []clampWarning, error) {
 		rc.idleTimeout = durationOrDefault(opts.IdleTimeout, defaultIdleTimeout)
 	}
 	rc.eagerStart = opts.EagerStart
+	rc.renewFlows = boolOrTrue(opts.RenewFlows)
 
 	if opts.StreamSendBuffer < 0 {
 		return rc, nil, fmt.Errorf("stream_send_buffer %d must not be negative", opts.StreamSendBuffer)
@@ -979,37 +983,40 @@ func (rc resolvedConfig) relayTransport() string {
 
 func (rc resolvedConfig) buildRelayConfig(psk []byte, transport string, control func(network, address string, c syscallRawConn) error) relay.Config {
 	cfg := relay.Config{
-		PSK:              psk,
-		Win:              rc.window,
-		MaxWire:          rc.mtu,
-		Policy:           rc.policy,
-		Calibrate:        rc.calibrate,
-		FEC:              rc.fec,
-		Measure:          rc.measure || rc.cc || rc.autotune > 0,
-		CC:               rc.cc,
-		Obfs:             rc.obfs,
-		ObfsPrefix:       rc.obfsPrefix,
-		Autotune:         rc.autotune,
-		Look:             rc.look,
-		LookName:         "",
-		Sites:            sharedRelaySites,
-		TwoKeys:          rc.look != "" && rc.hello == "browser",
-		Hellos:           sharedRelayHellos,
-		Also:             slices.Clone(rc.also),
-		Transport:        transport,
-		Control:          control,
-		Reorder:          rc.reorder,
-		ReorderDepth:     rc.reorderDepth,
-		ReorderHold:      rc.reorderHold,
-		Report:           rc.reportInterval,
-		Paths:            rc.paths,
-		Hop:              rc.effectiveRelayHop(),
-		Rests:            rc.rests,
-		MaxRate:          rc.maxRate,
-		NoTailRepair:     rc.noTailRepair,
-		StreamWindow:     rc.streamWindow,
-		ConnWindow:       rc.connWindow,
-		StreamSendBuffer: rc.streamSendBuffer,
+		PSK:          psk,
+		Win:          rc.window,
+		MaxWire:      rc.mtu,
+		Policy:       rc.policy,
+		Calibrate:    rc.calibrate,
+		FEC:          rc.fec,
+		Measure:      rc.measure || rc.cc || rc.autotune > 0,
+		CC:           rc.cc,
+		Obfs:         rc.obfs,
+		ObfsPrefix:   rc.obfsPrefix,
+		Autotune:     rc.autotune,
+		Look:         rc.look,
+		LookName:     "",
+		Sites:        sharedRelaySites,
+		TwoKeys:      rc.look != "" && rc.hello == "browser",
+		Hellos:       sharedRelayHellos,
+		Also:         slices.Clone(rc.also),
+		Transport:    transport,
+		Control:      control,
+		Reorder:      rc.reorder,
+		ReorderDepth: rc.reorderDepth,
+		ReorderHold:  rc.reorderHold,
+		Report:       rc.reportInterval,
+		Paths:        rc.paths,
+		Hop:          rc.effectiveRelayHop(),
+		Rests:        rc.rests,
+		MaxRate:      rc.maxRate,
+		NoRenew:      !rc.renewFlows,
+		NoTailRepair: rc.noTailRepair,
+		StreamWindow: rc.streamWindow,
+		ConnWindow:   rc.connWindow,
+	}
+	if rc.lowMemory {
+		cfg.StreamRoom = tsubasamemory.Room
 	}
 	cfg.Calib.DiscoverMTU = rc.pmtu
 	if rc.look != "" {

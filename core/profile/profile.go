@@ -793,7 +793,7 @@ func buildAnyTLSOutboundFromTsubasa(tag, rawServer, password string, obj map[str
 		}
 	}
 
-	sni := strings.TrimSpace(stringField(obj, "sni"))
+	sni := firstCommaToken(stringField(obj, "sni"))
 	if sni == "" && net.ParseIP(host) == nil {
 		sni = host
 	}
@@ -842,6 +842,17 @@ func buildAnyTLSOutboundFromTsubasa(tag, rawServer, password string, obj map[str
 func stringField(obj map[string]any, key string) string {
 	v, _ := obj[key].(string)
 	return v
+}
+
+// firstCommaToken returns the first non-empty entry from a comma-separated host list
+// so multi-domain tsubasa look-name values still yield a single valid TLS SNI for AnyTLS fallback.
+func firstCommaToken(raw string) string {
+	for part := range strings.SplitSeq(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func numberField(obj map[string]any, key string) (int, bool) {

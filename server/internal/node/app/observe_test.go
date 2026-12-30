@@ -229,15 +229,16 @@ func TestDoctorNFTablesFeaturesCheckActiveAndDegraded(t *testing.T) {
 		checks[c.Name] = c
 	}
 	assert.True(t, checks["nftables_features"].OK)
-	assert.Contains(t, checks["nftables_features"].Detail, "lent_port_guard")
+	assert.Contains(t, checks["nftables_features"].Detail, "source_port_isolation")
+	assert.Contains(t, checks["nftables_features"].Detail, "confused_tcp_guard")
 	assert.Contains(t, checks["nftables_features"].Detail, "udp_flood_guard(tsubasa_443)")
 	assert.Contains(t, checks["nftables_features"].Detail, "free_port_fallback(tsubasa_443)")
 	assert.Contains(t, checks["nftables_features"].Detail, "open_nat")
 	assert.NotContains(t, checks["nftables_features"].Detail, "warning:")
 
-	// Simulate kernel-degraded live table: static lent fallback, missing delegated tsubasa table and open_nat.
+	// Simulate kernel-degraded live table: missing source_port_isolation, delegated tsubasa table, and open_nat.
 	logBuf.Reset()
-	runner.nftTableOut = "table inet tsubasax_node {\n    chain postrouting { ip saddr 10.9.0.0/24 udp sport { 443 } masquerade to :32768-60999 }\n}\n"
+	runner.nftTableOut = "table inet tsubasax_node {\n    chain postrouting { ip saddr 10.9.0.0/24 masquerade }\n}\n"
 	runner.tsubasaTableOut = nil
 	docDegraded := a.Doctor(context.Background())
 	degradedChecks := make(map[string]app.DoctorCheck, len(docDegraded.Checks))
@@ -248,7 +249,8 @@ func TestDoctorNFTablesFeaturesCheckActiveAndDegraded(t *testing.T) {
 	assert.Contains(t, degradedChecks["nftables_features"].Detail, "warning:")
 	assert.Contains(t, degradedChecks["nftables_features"].Detail, "free_port_fallback(tsubasa_443)")
 	assert.Contains(t, degradedChecks["nftables_features"].Detail, "open_nat")
-	assert.NotContains(t, degradedChecks["nftables_features"].Detail, "lent_port_guard")
+	assert.Contains(t, degradedChecks["nftables_features"].Detail, "source_port_isolation")
+	assert.Contains(t, degradedChecks["nftables_features"].Detail, "confused_tcp_guard")
 	assert.Contains(t, logBuf.String(), `"event":"doctor_check_warning"`)
 }
 

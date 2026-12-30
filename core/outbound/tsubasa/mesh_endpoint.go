@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	tsubasamemory "github.com/AFK-in-RL/tsubasa/memory"
 	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/AFK-in-RL/tsubasa/netstack"
 	"github.com/AFK-in-RL/tsubasa/procmatch"
@@ -568,22 +569,24 @@ func (e *MeshEndpoint) startInstance(id string, isShare bool, dir mesh.Dir) (*me
 		hop = -1
 	}
 	relayCfg := relay.Config{
-		PSK:              relay.NoClients(),
-		Win:              sizing.Window{Lo: 0, Hi: 0},
-		MaxWire:          e.mtu,
-		Policy:           sizing.Auto,
-		FEC:              relay.FECConfig{Enabled: !e.lowMemory, MaxGen: fecMaxGen},
-		Measure:          !e.lowMemory,
-		Paths:            e.paths,
-		Hop:              hop,
-		Transport:        e.transport,
-		Control:          ctrl,
-		Users:            relay.NewUsers(),
-		Streams:          true,
-		StreamWindow:     e.streamWindow,
-		ConnWindow:       e.connWindow,
-		StreamSendBuffer: e.streamSendBuffer,
-		Logger:           log.New(io.Discard, "", 0),
+		PSK:          relay.NoClients(),
+		Win:          sizing.Window{Lo: 0, Hi: 0},
+		MaxWire:      e.mtu,
+		Policy:       sizing.Auto,
+		FEC:          relay.FECConfig{Enabled: !e.lowMemory, MaxGen: fecMaxGen},
+		Measure:      !e.lowMemory,
+		Paths:        e.paths,
+		Hop:          hop,
+		Transport:    e.transport,
+		Control:      ctrl,
+		Users:        relay.NewUsers(),
+		Streams:      true,
+		StreamWindow: e.streamWindow,
+		ConnWindow:   e.connWindow,
+		Logger:       log.New(io.Discard, "", 0),
+	}
+	if e.lowMemory {
+		relayCfg.StreamRoom = tsubasamemory.Room
 	}
 
 	x := relay.NewMesh(m, dir.Keep, relayCfg)

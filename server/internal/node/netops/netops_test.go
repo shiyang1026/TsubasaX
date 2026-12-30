@@ -34,8 +34,10 @@ func TestRenderNFTablesIsolatedDualStackAndSafeCoexistence(t *testing.T) {
 
 	// Must never flush host ruleset or create a dropping input chain.
 	assert.NotContains(t, rules, "flush ruleset")
-	assert.NotContains(t, rules, "hook input")
+	assert.NotContains(t, rules, "policy drop")
+	assert.NotContains(t, rules, "chain input")
 	assert.NotContains(t, rules, "destroy table")
+	assert.Contains(t, rules, "chain host_icmp_guard")
 
 	// Cross-version atomic idempotent header.
 	assert.Contains(t, rules, "table inet tsubasax_node\ndelete table inet tsubasax_node\n")
@@ -496,7 +498,7 @@ func TestRenderNFTablesFakeTCPSYNRateLimit(t *testing.T) {
 }
 
 func TestRenderNFTablesUDPFloodGuardFreePortFallbackAndOpenNAT(t *testing.T) {
-	t.Run("default UDP flood guard emits stranger rate limit with hop_range and carry_listen", func(t *testing.T) {
+	t.Run("default UDP flood guard emits ingress rate limit with hop_range and carry_listen", func(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 
@@ -510,21 +512,22 @@ func TestRenderNFTablesUDPFloodGuardFreePortFallbackAndOpenNAT(t *testing.T) {
 
 		rules, err := netops.RenderNFTablesWithOptions(cfg, netops.NFTablesRenderOptions{Logger: logger})
 		require.NoError(t, err)
-		assert.Contains(t, rules, "set udp_stranger_seen4")
-		assert.Contains(t, rules, "set udp_stranger_seen6")
-		assert.Contains(t, rules, "chain udp_stranger")
-		assert.Contains(t, rules, "chain udp_flood_in")
-		assert.Contains(t, rules, "ct state new udp dport { 443, 16000-16002, 20000-21000 } fib daddr type local jump udp_stranger")
-		assert.Contains(t, rules, "ct mark 0x233300 jump udp_stranger")
-		assert.Contains(t, rules, "chain udp_flood_out")
-		assert.Contains(t, rules, "meta mark 0x233300 udp sport { 443, 16000-16002 } ct mark set meta mark")
-		assert.NotContains(t, rules, "chain free_port_fallback")
-		assert.NotContains(t, rules, "chain open_nat_comes")
+		assert.Contains(t, rules, "set udp_rate_v4")
+		assert.Contains(t, rules, "set udp_rate_v6")
+		assert.Contains(t, rules, "chain udp_ingress_guard")
+		assert.Contains(t, rules, "chain host_icmp_guard")
+		assert.Contains(t, rules, `iifname != "lo" meta nfproto ipv4 icmp type { destination-unreachable, source-quench, redirect, time-exceeded, parameter-problem } @th,160,32 0x7f000006 counter drop`)
+		assert.Contains(t, rules, "type filter hook prerouting priority mangle; policy accept;")
+		assert.Contains(t, rules, "        meta l4proto != udp return\n        ct state != new return\n")
+		assert.Contains(t, rules, "udp dport != { 443, 16000-16002, 20000-21000 } return")
+		assert.Contains(t, rules, "update @udp_rate_v4 { ip saddr limit rate over 250/second burst 500 packets } counter drop")
+		assert.Contains(t, rules, "update @udp_rate_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 250/second burst 500 packets } counter drop")
+		assert.NotContains(t, rules, "chain eim_nat_inbound")
 		assert.Contains(t, logBuf.String(), `"event":"nftables_rules_rendered"`)
 		assert.Contains(t, logBuf.String(), `"udp_flood_guard":true`)
 	})
 
-	t.Run("explicitly disabling UDP flood guard omits stranger chains", func(t *testing.T) {
+	t.Run("explicitly disabling UDP flood guard omits ingress rate limit chain", func(t *testing.T) {
 		off := false
 		cfg := config.DefaultNodeConfig()
 		cfg.PublicHost = "203.0.113.10"
@@ -532,11 +535,11 @@ func TestRenderNFTablesUDPFloodGuardFreePortFallbackAndOpenNAT(t *testing.T) {
 
 		rules, err := netops.RenderNFTables(cfg)
 		require.NoError(t, err)
-		assert.NotContains(t, rules, "chain udp_stranger")
-		assert.NotContains(t, rules, "chain udp_flood_in")
+		assert.NotContains(t, rules, "chain udp_ingress_guard")
+		assert.NotContains(t, rules, "set udp_rate_v4")
 	})
 
-	t.Run("free_port_fallback delegates firewall to tsubasa-tun and guards SparePorts 10000-32767", func(t *testing.T) {
+	t.Run("delegated free_port_fallback emits concatenated EIM OpenNAT maps and isolated NAT egress pool", func(t *testing.T) {
 		cfg := config.DefaultNodeConfig()
 		cfg.PublicHost = "203.0.113.10"
 		cfg.UDPPort = 443
@@ -547,41 +550,36 @@ func TestRenderNFTablesUDPFloodGuardFreePortFallbackAndOpenNAT(t *testing.T) {
 		cfg.OpenNAT = true
 
 		rules, err := netops.RenderNFTablesWithOptions(cfg, netops.NFTablesRenderOptions{
-			SystemPortRange: [2]int{32768, 60999},
+			SystemPortRange: [2]uint16{32768, 60999},
 		})
 		require.NoError(t, err)
-		// Delegated to table inet tsubasa_<port> via firewall=true; no duplicate chains in tsubasax_node.
-		assert.NotContains(t, rules, "chain free_port_fallback")
-		assert.NotContains(t, rules, "chain udp_flood_in")
+		assert.NotContains(t, rules, "chain udp_ingress_guard")
 
-		// OpenNAT still keeps udp_stranger helper chain and dual-stack DNAT maps.
-		assert.Contains(t, rules, "chain udp_stranger")
-		assert.Contains(t, rules, "map open_nat_ip_who")
-		assert.Contains(t, rules, "map open_nat_ip_port")
-		assert.Contains(t, rules, "map open_nat_ip6_who")
-		assert.Contains(t, rules, "map open_nat_ip6_port")
-		assert.Contains(t, rules, "chain open_nat_goes")
-		assert.Contains(t, rules, "type filter hook postrouting priority 110; policy accept;")
-		assert.Contains(t, rules, "chain open_nat_comes")
-		assert.Contains(t, rules, "type nat hook prerouting priority -95; policy accept;")
-		assert.Contains(t, rules, "dnat ip to udp dport map @open_nat_ip_who : udp dport map @open_nat_ip_port")
-		assert.Contains(t, rules, "dnat ip6 to udp dport map @open_nat_ip6_who : udp dport map @open_nat_ip6_port")
+		// RFC 4787 Endpoint-Independent Mapping via concatenated address . port dynamic maps.
+		assert.Contains(t, rules, "map eim_udp_v4")
+		assert.Contains(t, rules, "type inet_service : ipv4_addr . inet_service")
+		assert.Contains(t, rules, "timeout 3m")
+		assert.Contains(t, rules, "map eim_udp_v6")
+		assert.Contains(t, rules, "type inet_service : ipv6_addr . inet_service")
+		assert.Contains(t, rules, "chain eim_nat_learn")
+		assert.Contains(t, rules, "type filter hook postrouting priority srcnat + 10; policy accept;")
+		assert.NotContains(t, rules, "ct status != snat")
+		assert.Contains(t, rules, `meta nfproto ipv4 oifname "eth0" ct status snat ct original ip saddr 10.9.0.0/24 update @eim_udp_v4 { udp sport : ct original ip saddr . ct original proto-src }`)
+		assert.Contains(t, rules, `meta nfproto ipv6 oifname "eth0" ct status snat ct original ip6 saddr fd09::/64 update @eim_udp_v6 { udp sport : ct original ip6 saddr . ct original proto-src }`)
+		assert.Contains(t, rules, "chain eim_nat_inbound")
+		assert.Contains(t, rules, "type nat hook prerouting priority dstnat + 5; policy accept;")
+		assert.Contains(t, rules, "udp dport 443 return")
+		assert.Contains(t, rules, `meta nfproto ipv4 iifname "eth0" fib daddr type local dnat ip to udp dport map @eim_udp_v4`)
+		assert.Contains(t, rules, `meta nfproto ipv6 iifname "eth0" fib daddr type local dnat ip6 to udp dport map @eim_udp_v6`)
+		assert.Contains(t, rules, `oifname "tsub0" ct state new ct status dnat limit rate over 2000/second burst 2000 packets counter drop`)
 		assert.Contains(t, rules, `oifname "tsub0" ct status dnat accept`)
 
-		// CVE-2021-3773 dynamic port isolation guards own ports and delegated SparePorts 10000-32767.
-		assert.Contains(t, rules, "set lent_hosts")
-		assert.Contains(t, rules, "elements = { udp . 443, tcp . 443 }")
-		assert.Contains(t, rules, "chain lent_asked")
-		assert.Contains(t, rules, "type nat hook prerouting priority -94; policy accept;")
-		assert.Contains(t, rules, "chain lent_lends")
-		assert.Contains(t, rules, "type nat hook postrouting priority 99; policy accept;")
-		assert.Contains(t, rules, `ip saddr 10.9.0.0/24 oifname "eth0" udp sport 10000-32767 masquerade to :32768-60999`)
-		assert.Contains(t, rules, `ip6 saddr fd09::/64 oifname "eth0" udp sport 10000-32767 masquerade to :32768-60999`)
+		// Egress TCP/UDP source ports are pinned into the collision-free NAT pool.
 		assert.Contains(t, rules, `ip saddr 10.9.0.0/24 oifname "eth0" meta l4proto { tcp, udp } masquerade to :32768-60999`)
 		assert.Contains(t, rules, `ip6 saddr fd09::/64 oifname "eth0" meta l4proto { tcp, udp } masquerade to :32768-60999`)
 	})
 
-	t.Run("CVE-2021-3773 lent port range excludes own ports inside ephemeral range and clears SparePorts", func(t *testing.T) {
+	t.Run("NAT egress port pool subtracts server listening ports and lower delegated range", func(t *testing.T) {
 		cfg := config.DefaultNodeConfig()
 		cfg.PublicHost = "203.0.113.10"
 		cfg.UDPPort = 40000
@@ -590,33 +588,52 @@ func TestRenderNFTablesUDPFloodGuardFreePortFallbackAndOpenNAT(t *testing.T) {
 		cfg.ExternalInterface = "eth0"
 
 		rules, err := netops.RenderNFTablesWithOptions(cfg, netops.NFTablesRenderOptions{
-			SystemPortRange: [2]int{32768, 60999},
+			SystemPortRange: [2]uint16{32768, 60999},
 		})
 		require.NoError(t, err)
-		assert.Contains(t, rules, "elements = { udp . 40000, tcp . 40000 }")
 		assert.Contains(t, rules, "masquerade to :40001-60999")
 
-		// Even if host ip_local_port_range starts below 32768, FreePortFallback keeps remapped range above 32767.
-		cfgSpare := config.DefaultNodeConfig()
-		cfgSpare.PublicHost = "203.0.113.10"
-		cfgSpare.UDPPort = 443
-		cfgSpare.TCPPort = 0
-		cfgSpare.TLSMode = config.TLSModeNone
-		cfgSpare.FreePortFallback = true
-		cfgSpare.ExternalInterface = "eth0"
+		// Even if host ip_local_port_range starts below 32768, delegated firewall keeps pool >= 32768.
+		cfgDelegated := config.DefaultNodeConfig()
+		cfgDelegated.PublicHost = "203.0.113.10"
+		cfgDelegated.UDPPort = 443
+		cfgDelegated.TCPPort = 0
+		cfgDelegated.TLSMode = config.TLSModeNone
+		cfgDelegated.FreePortFallback = true
+		cfgDelegated.ExternalInterface = "eth0"
 
-		rulesSpare, err := netops.RenderNFTablesWithOptions(cfgSpare, netops.NFTablesRenderOptions{
-			SystemPortRange: [2]int{15000, 60999},
+		rulesDelegated, err := netops.RenderNFTablesWithOptions(cfgDelegated, netops.NFTablesRenderOptions{
+			SystemPortRange: [2]uint16{15000, 65535},
 		})
 		require.NoError(t, err)
-		assert.Contains(t, rulesSpare, "udp sport 10000-32767 masquerade to :32768-60999")
+		assert.Contains(t, rulesDelegated, "masquerade to :32768-65535")
+
+		// HopRange is also subtracted so port-hopping prerouting redirects never overlap NAT egress ports.
+		cfgHop := config.DefaultNodeConfig()
+		cfgHop.PublicHost = "203.0.113.10"
+		cfgHop.UDPPort = 443
+		cfgHop.HopRange = config.HopRange{Start: 20000, End: 50000}
+		cfgHop.ExternalInterface = "eth0"
+
+		rulesHop, err := netops.RenderNFTablesWithOptions(cfgHop, netops.NFTablesRenderOptions{
+			SystemPortRange: [2]uint16{32768, 60999},
+		})
+		require.NoError(t, err)
+		assert.Contains(t, rulesHop, "masquerade to :50001-60999")
+
+		// An exhausted pool narrower than MinNATPortPoolSize gracefully falls back to plain masquerade.
+		rulesExhausted, err := netops.RenderNFTablesWithOptions(cfgHop, netops.NFTablesRenderOptions{
+			SystemPortRange: [2]uint16{49900, 50100},
+		})
+		require.NoError(t, err)
+		assert.NotContains(t, rulesExhausted, "masquerade to :")
 	})
 }
 
 type degradingNFTRunner struct {
-	rejectLentDynamic bool
-	rejectOpenNAT     bool
-	calls             []string
+	rejectOpenNAT             bool
+	rejectSourcePortIsolation bool
+	calls                     []string
 }
 
 func (r *degradingNFTRunner) Run(_ context.Context, name string, args ...string) (system.CommandResult, error) {
@@ -628,11 +645,11 @@ func (r *degradingNFTRunner) Run(_ context.Context, name string, args ...string)
 			return system.CommandResult{ExitCode: 1}, err
 		}
 		text := string(raw)
-		if r.rejectLentDynamic && strings.Contains(text, "chain lent_asked") {
-			return system.CommandResult{ExitCode: 1, Stderr: "Error: Could not process rule: No such file or directory"}, errors.New("nft_socket unsupported")
-		}
-		if r.rejectOpenNAT && strings.Contains(text, "chain open_nat_comes") {
+		if r.rejectOpenNAT && strings.Contains(text, "chain eim_nat_inbound") {
 			return system.CommandResult{ExitCode: 1, Stderr: "Error: Could not process rule: Operation not supported"}, errors.New("dynamic dnat map unsupported")
+		}
+		if r.rejectSourcePortIsolation && strings.Contains(text, "masquerade to :") {
+			return system.CommandResult{ExitCode: 1, Stderr: "Error: Could not process rule: Operation not supported"}, errors.New("masquerade range unsupported")
 		}
 	}
 	return system.CommandResult{}, nil
@@ -647,7 +664,7 @@ func (r *degradingNFTRunner) LookPath(name string) (string, error) {
 }
 
 func TestApplyNFTablesWithFallbackDegradesGracefully(t *testing.T) {
-	t.Run("delegated free_port_fallback degrades dynamic lent and open_nat to static port protection", func(t *testing.T) {
+	t.Run("delegated free_port_fallback degrades open_nat while keeping source_port_isolation active", func(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 
@@ -662,28 +679,24 @@ func TestApplyNFTablesWithFallbackDegradesGracefully(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(nftFile, []byte(initial), 0o644))
 
-		runner := &degradingNFTRunner{rejectLentDynamic: true, rejectOpenNAT: true}
+		runner := &degradingNFTRunner{rejectOpenNAT: true}
 		res, err := netops.ApplyNFTablesWithFallback(context.Background(), runner, nftFile, cfg, logger)
 		require.NoError(t, err)
 		assert.True(t, res.FirewallDelegated)
 		assert.False(t, res.UDPFloodGuardActive)
 		assert.True(t, res.FreePortFallbackActive)
 		assert.False(t, res.OpenNATActive)
-		assert.False(t, res.LentDynamicActive)
-		assert.True(t, res.LentStaticActive)
-		assert.Equal(t, []string{"lent_port_guard", "open_nat"}, res.DegradedFeatures)
+		assert.True(t, res.SourcePortIsolationActive)
+		assert.Equal(t, []string{"open_nat"}, res.DegradedFeatures)
 		assert.Contains(t, logBuf.String(), `"event":"nftables_feature_degraded"`)
 
 		finalRules, err := os.ReadFile(nftFile)
 		require.NoError(t, err)
-		assert.NotContains(t, string(finalRules), "chain lent_asked")
-		assert.NotContains(t, string(finalRules), "chain open_nat_comes")
-		assert.Contains(t, string(finalRules), "udp sport 10000-32767 masquerade to :")
-		assert.Contains(t, string(finalRules), "udp sport { 443 } masquerade to :")
-		assert.Contains(t, string(finalRules), "tcp sport { 443 } masquerade to :")
+		assert.NotContains(t, string(finalRules), "chain eim_nat_inbound")
+		assert.Contains(t, string(finalRules), "masquerade to :")
 	})
 
-	t.Run("non-delegated mode keeps udp_flood_guard active when lent degrades to static", func(t *testing.T) {
+	t.Run("non-delegated mode keeps udp_flood_guard when source_port_isolation degrades", func(t *testing.T) {
 		cfg := config.DefaultNodeConfig()
 		cfg.PublicHost = "203.0.113.10"
 		cfg.UDPPort = 15300
@@ -695,19 +708,18 @@ func TestApplyNFTablesWithFallbackDegradesGracefully(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(nftFile, []byte(initial), 0o644))
 
-		runner := &degradingNFTRunner{rejectLentDynamic: true}
+		runner := &degradingNFTRunner{rejectSourcePortIsolation: true}
 		res, err := netops.ApplyNFTablesWithFallback(context.Background(), runner, nftFile, cfg, nil)
 		require.NoError(t, err)
 		assert.False(t, res.FirewallDelegated)
 		assert.True(t, res.UDPFloodGuardActive)
-		assert.False(t, res.LentDynamicActive)
-		assert.True(t, res.LentStaticActive)
-		assert.Equal(t, []string{"lent_port_guard"}, res.DegradedFeatures)
+		assert.False(t, res.SourcePortIsolationActive)
+		assert.Equal(t, []string{"source_port_isolation"}, res.DegradedFeatures)
 
 		finalRules, err := os.ReadFile(nftFile)
 		require.NoError(t, err)
-		assert.Contains(t, string(finalRules), "chain udp_flood_in")
-		assert.Contains(t, string(finalRules), "udp sport { 443, 15300-15303 } masquerade to :")
-		assert.Contains(t, string(finalRules), "tcp sport { 443, 15300-15303 } masquerade to :")
+		assert.Contains(t, string(finalRules), "chain udp_ingress_guard")
+		assert.NotContains(t, string(finalRules), "masquerade to :")
+		assert.Contains(t, string(finalRules), "masquerade\n")
 	})
 }

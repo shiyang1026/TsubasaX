@@ -60,6 +60,13 @@ struct NodesView: View {
             }
             .navigationTitle(tabMode == .policies ? "策略" : "节点")
             .toolbar { toolbarContent }
+            .navigationDestination(for: String.self) { groupTag in
+                if let target = effectiveGroups.first(where: { $0.tag == groupTag }) {
+                    PolicyGroupDetailView(group: target)
+                } else {
+                    ContentUnavailableView("策略组不可用", systemImage: "square.stack.3d.up")
+                }
+            }
             .sensoryFeedback(.success, trigger: refreshSuccessCounter)
             .sheet(
                 item: $activeSheet,
@@ -150,9 +157,7 @@ extension NodesView {
                     VStack(spacing: 12) {
                         ForEach(displayGroups) { group in
                             let custom = appState.config.customGroups.first(where: { $0.tag == group.tag })
-                            NavigationLink {
-                                PolicyGroupDetailView(group: group)
-                            } label: {
+                            NavigationLink(value: group.tag) {
                                 PolicyGroupSummaryCard(
                                     tag: group.tag,
                                     groupType: group.type,
@@ -161,8 +166,12 @@ extension NodesView {
                                     delayMS: resolvedDelay(for: group),
                                     isCustom: custom != nil
                                 )
+                                .contentShape(
+                                    .contextMenuPreview,
+                                    RoundedRectangle(cornerRadius: TsubasaXRadius.card, style: .continuous)
+                                )
                             }
-                            .buttonStyle(TsubasaXCardPressButtonStyle())
+                            .buttonStyle(.plain)
                             .contextMenu {
                                 if appState.config.hasActiveNodes, !appState.isTransitioning {
                                     Button("测速该组", systemImage: "speedometer") {
@@ -178,15 +187,19 @@ extension NodesView {
                                     }
                                 }
                             }
+                            .geometryGroup()
                         }
+                    }
+                    .transaction { transaction in
+                        transaction.animation = nil
                     }
                 }
             }
             .padding(.horizontal, TsubasaXSpacing.lg)
             .padding(.top, TsubasaXSpacing.xs)
-            .padding(.bottom, 40)
             .tsubasaxReadableWidth(TsubasaXLayout.compactReadableMaxWidth)
         }
+        .contentMargins(.bottom, 28, for: .scrollContent)
         .background(TsubasaXPalette.canvasBackground(for: colorScheme))
         .refreshable {
             let ok = await appState.refreshAllSubscriptions()
@@ -448,7 +461,22 @@ extension NodesView {
         let validTags = Set(names)
             .union([TsubasaXConstants.groupAuto, TsubasaXConstants.groupFallback, TsubasaXConstants.outboundDirect])
             .union(appState.config.customGroups.map(\.tag))
+        let fallbackLead = names.first ?? ""
         var built: [GroupSnapshotInfo] = [
+            GroupSnapshotInfo(
+                tag: TsubasaXConstants.groupAuto,
+                type: "urltest",
+                displayType: OutboundDisplayName.groupTypeTitle(for: "urltest"),
+                now: fallbackLead,
+                all: names
+            ),
+            GroupSnapshotInfo(
+                tag: TsubasaXConstants.groupFallback,
+                type: "fallback",
+                displayType: OutboundDisplayName.groupTypeTitle(for: "fallback"),
+                now: fallbackLead,
+                all: names
+            ),
             GroupSnapshotInfo(
                 tag: TsubasaXConstants.groupDefault,
                 type: "selector",

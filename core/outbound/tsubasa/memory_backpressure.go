@@ -8,6 +8,8 @@ import (
 	"github.com/shiyang1026/TsubasaX/core/engine"
 )
 
+const lowMemAvailableLeastBytes int64 = 7 << 20
+
 var lowMemSourceRegistered atomic.Bool
 
 func init() {
@@ -21,19 +23,19 @@ func init() {
 func syncLowMemoryBackpressure() bool {
 	if !isLowMemoryMode() || engine.AvailableMemoryBytes() <= 0 {
 		if lowMemSourceRegistered.Swap(false) {
-			tsubasamemory.From(nil)
+			tsubasamemory.From(nil, 0)
 		}
 		return false
 	}
 	if lowMemSourceRegistered.Load() {
 		return true
 	}
-	tsubasamemory.From(engine.AvailableMemoryBytes)
+	tsubasamemory.From(engine.AvailableMemoryBytes, lowMemAvailableLeastBytes)
 	lowMemSourceRegistered.Store(true)
 	return true
 }
 
 func resetLowMemoryBackpressure() {
 	lowMemSourceRegistered.Store(false)
-	tsubasamemory.From(nil)
+	tsubasamemory.From(nil, 0)
 }
