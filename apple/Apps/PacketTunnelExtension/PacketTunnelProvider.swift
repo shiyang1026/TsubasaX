@@ -234,16 +234,11 @@ extension PacketTunnelProvider {
 
             startMemoryPressureMonitor()
             startMemorySampler()
-            let startStats = currentMemoryStats()
-            recordMemorySample(startStats)
-            publishStatusSnapshot(state: .connected, footprintBytes: startStats.processFootprint)
-            recordLog(
-                level: "info",
-                event: "tunnel_started",
-                message: "PacketTunnel 已就绪",
-                context: PacketTunnelWidgetSync.memoryAndStorageContext(from: startStats, paths: containerPaths)
-            )
             completionHandler(nil)
+            // Defer non-critical stats, storage scan, and startup snapshot off the start critical path.
+            controlQueue.async { [weak self] in
+                self?.finalizeTunnelStartDiagnostics()
+            }
         } catch {
             let desc = TsubasaXLogging.redactText(error.localizedDescription)
             recordLog(level: "error", event: "tunnel_start_failed", message: desc)
@@ -276,10 +271,17 @@ extension PacketTunnelProvider {
         }
         platformAdapter = adapter
         setServiceHandle(handle)
-        // Immediately return transient .srs decoding and startup pages to XNU to settle below 30 MiB.
-        runtime.freeOSMemory()
     }
     #endif
+
+    private func finalizeTunnelStartDiagnostics() {
+        guard currentServiceHandle() != nil else { return }
+        let stats = currentMemoryStats()
+        recordMemorySample(stats)
+        publishStatusSnapshot(state: .connected, footprintBytes: stats.processFootprint, requireActiveService: true)
+        let ctx = PacketTunnelWidgetSync.memoryAndStorageContext(from: stats, paths: containerPaths)
+        recordLog(level: "info", event: "tunnel_started", message: "PacketTunnel 已就绪", context: ctx)
+    }
 
     private func stopTunnelOnControlQueue(reason: NEProviderStopReason) {
         stopMemorySampler()

@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 use tsubasax_ipc::{InboundMode, OutboundMode};
 use tsubasax_logging::Secret;
 
@@ -42,11 +43,14 @@ pub struct RenderParams {
     pub control_api_token: Secret<String>,
 }
 
+const CHECK_FINGERPRINT_SECRET_PLACEHOLDER: &str = "__tsubasax_check_fingerprint__";
+
 #[derive(Debug, Clone)]
 pub struct RenderedConfig {
     pub rendered_path: PathBuf,
     pub resolved_mixed_addr: SocketAddr,
     pub control_api_addr: SocketAddr,
+    pub config_sha256: [u8; 32],
 }
 
 #[must_use]
@@ -76,7 +80,15 @@ pub fn render_runtime_config(params: &RenderParams) -> Result<RenderedConfig, He
     })?;
 
     patch_inbounds(root, params);
-    patch_clash_api(root, params);
+    patch_clash_api(root, params, CHECK_FINGERPRINT_SECRET_PLACEHOLDER);
+    let canonical_for_hash = serde_json::to_vec(&*root).map_err(|err| {
+        HelperError::Config(format!(
+            "failed to serialize canonical config for fingerprint: {err}"
+        ))
+    })?;
+    let config_sha256: [u8; 32] = Sha256::digest(&canonical_for_hash).into();
+
+    patch_clash_api(root, params, params.control_api_token.expose());
 
     let encoded = serde_json::to_vec_pretty(&doc)
         .map_err(|err| HelperError::Config(format!("failed to serialize runtime config: {err}")))?;
@@ -91,6 +103,7 @@ pub fn render_runtime_config(params: &RenderParams) -> Result<RenderedConfig, He
         rendered_path: params.output_path.clone(),
         resolved_mixed_addr: params.resolved_mixed_addr,
         control_api_addr: params.control_api_addr,
+        config_sha256,
     })
 }
 
@@ -320,7 +333,7 @@ fn patch_inbounds(root: &mut Map<String, Value>, params: &RenderParams) {
     root.insert("inbounds".to_string(), Value::Array(preserved));
 }
 
-fn patch_clash_api(root: &mut Map<String, Value>, params: &RenderParams) {
+fn patch_clash_api(root: &mut Map<String, Value>, params: &RenderParams, secret: &str) {
     let experimental = root
         .entry("experimental".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
@@ -345,10 +358,7 @@ fn patch_clash_api(root: &mut Map<String, Value>, params: &RenderParams) {
         "external_controller".to_string(),
         Value::String(params.control_api_addr.to_string()),
     );
-    api_obj.insert(
-        "secret".to_string(),
-        Value::String(params.control_api_token.expose().clone()),
-    );
+    api_obj.insert("secret".to_string(), Value::String(secret.to_string()));
     api_obj.insert(
         "default_mode".to_string(),
         Value::String(outbound_mode_to_clash_str(params.outbound_mode).to_string()),

@@ -147,6 +147,10 @@ extension AppState {
             keychain.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: removedID))
             keychain.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: removedID))
         }
+        if !outcome.credentialsToStore.isEmpty || !outcome.removedNodeIDs.isEmpty {
+            bumpNodeSecretsRevision()
+        }
+        scheduleRuntimeProfilePrerender()
 
         if isTunnelActive {
             hasPendingConfigChanges = true

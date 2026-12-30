@@ -111,12 +111,37 @@ struct ActiveCore {
     resolved_mixed_addr: SocketAddr,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedConfigFingerprint {
+    canonical_binary_path: PathBuf,
+    binary_len: u64,
+    binary_mtime: Option<SystemTime>,
+    rendered_config_sha256: [u8; 32],
+    resolved_workdir: PathBuf,
+}
+
+fn build_validated_config_fingerprint(
+    canonical_binary: &Path,
+    rendered_config_sha256: [u8; 32],
+    resolved_workdir: &Path,
+) -> Option<ValidatedConfigFingerprint> {
+    let meta = fs::metadata(canonical_binary).ok()?;
+    Some(ValidatedConfigFingerprint {
+        canonical_binary_path: canonical_binary.to_path_buf(),
+        binary_len: meta.len(),
+        binary_mtime: meta.modified().ok(),
+        rendered_config_sha256,
+        resolved_workdir: resolved_workdir.to_path_buf(),
+    })
+}
+
 struct InnerState {
     core_state: CoreState,
     active_core: Option<ActiveCore>,
     active_config_path: Option<PathBuf>,
     active_working_dir: Option<PathBuf>,
     active_temp_dir: Option<PathBuf>,
+    last_validated_config: Option<ValidatedConfigFingerprint>,
     inbound_mode: InboundMode,
     outbound_mode: OutboundMode,
     snapshot: Option<PersistedNetworkSnapshot>,
@@ -137,6 +162,7 @@ impl Default for InnerState {
             active_config_path: None,
             active_working_dir: None,
             active_temp_dir: None,
+            last_validated_config: None,
             inbound_mode: InboundMode::Off,
             outbound_mode: OutboundMode::Rule,
             snapshot: None,
@@ -1133,6 +1159,7 @@ impl HelperRuntime {
             control_api_addr: SocketAddr::new(loopback, self.config.default_control_port),
             control_api_token: check_token.clone(),
         })?;
+        let rendered_sha256 = rendered.config_sha256;
         let spec = CoreLaunchSpec {
             binary_path: canonical_binary.to_path_buf(),
             config_path: rendered.rendered_path,
@@ -1143,6 +1170,11 @@ impl HelperRuntime {
         };
         let check_res = self.core_backend.check_config(&spec).await;
         let _ = fs::remove_file(&candidate_path);
+        if check_res.is_ok() {
+            let fingerprint =
+                build_validated_config_fingerprint(canonical_binary, rendered_sha256, working_dir);
+            self.state.lock().await.last_validated_config = fingerprint;
+        }
         check_res
     }
 
@@ -1162,16 +1194,33 @@ impl HelperRuntime {
                 .await?;
         }
 
-        let (resolved_mixed_addr, effective_inbound, spec) = self.prepare_core_spec(
-            &canonical_binary,
-            &canonical_config,
-            &working_dir,
-            &temp_dir,
-            &inbound_mode,
-            outbound_mode,
-        )?;
+        let (resolved_mixed_addr, effective_inbound, spec, rendered_sha256) = self
+            .prepare_core_spec(
+                &canonical_binary,
+                &canonical_config,
+                &working_dir,
+                &temp_dir,
+                &inbound_mode,
+                outbound_mode,
+            )?;
 
-        self.core_backend.check_config(&spec).await?;
+        let fingerprint =
+            build_validated_config_fingerprint(&canonical_binary, rendered_sha256, &working_dir);
+        let skip_check = {
+            let state = self.state.lock().await;
+            fingerprint.is_some() && state.last_validated_config == fingerprint
+        };
+        if skip_check {
+            tracing::debug!(
+                event = "core_check_config_skipped_cached",
+                binary = %canonical_binary.display(),
+                workdir = %working_dir.display(),
+                "skipped redundant tsubasax-core check using cached validation fingerprint"
+            );
+        } else {
+            self.core_backend.check_config(&spec).await?;
+            self.state.lock().await.last_validated_config = fingerprint;
+        }
 
         if let InboundMode::Tun {
             interface_name,
@@ -1295,7 +1344,7 @@ impl HelperRuntime {
         temp_dir: &Path,
         inbound_mode: &InboundMode,
         outbound_mode: OutboundMode,
-    ) -> Result<(SocketAddr, InboundMode, CoreLaunchSpec), HelperError> {
+    ) -> Result<(SocketAddr, InboundMode, CoreLaunchSpec, [u8; 32]), HelperError> {
         let preferred_mixed = extract_preferred_mixed_port(canonical_config)
             .or_else(|| match inbound_mode {
                 InboundMode::SystemProxy { listen_addr, .. } => listen_addr
@@ -1369,7 +1418,12 @@ impl HelperRuntime {
             control_api_token: token,
         };
 
-        Ok((rendered.resolved_mixed_addr, effective_inbound, spec))
+        Ok((
+            rendered.resolved_mixed_addr,
+            effective_inbound,
+            spec,
+            rendered.config_sha256,
+        ))
     }
 
     fn spawn_crash_watcher(

@@ -203,6 +203,9 @@ extension MacAppState {
             secretStore.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: nodeID))
             secretStore.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: nodeID))
         }
+        if !removedNodeIDs.isEmpty {
+            bumpNodeSecretsRevision()
+        }
         config.nodes.removeAll { $0.subscriptionID == id }
         config.subscriptions.removeAll { $0.id == id }
         subscriptionLastAttemptAt.removeValue(forKey: id)
@@ -225,6 +228,9 @@ extension MacAppState {
                     account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: node.id)
                 )
             }
+            if !password.isEmpty || !viaPassword.isEmpty {
+                bumpNodeSecretsRevision()
+            }
         } catch {
             presentError(error, context: "保存节点密钥失败")
             return
@@ -246,6 +252,7 @@ extension MacAppState {
     func deleteNode(id: UUID) async {
         secretStore.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: id))
         secretStore.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id))
+        bumpNodeSecretsRevision()
         config.nodes.removeAll { $0.id == id }
         config.disableOrphanedUserRules()
         persistConfig()
@@ -420,6 +427,9 @@ extension MacAppState {
                     secretStore.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: oldID))
                     secretStore.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: oldID))
                 }
+                if !oldIDs.isEmpty {
+                    bumpNodeSecretsRevision()
+                }
                 config.subscriptions[liveIdx].etag = etag
                 config.subscriptions[liveIdx].lastUpdatedAt = Date()
                 config.subscriptions[liveIdx].lastError = nil
@@ -469,6 +479,9 @@ extension MacAppState {
                 )
             }
             nodes.append(node)
+        }
+        if !nodes.isEmpty {
+            bumpNodeSecretsRevision()
         }
         return nodes
     }

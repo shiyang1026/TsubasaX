@@ -18,11 +18,28 @@ use crate::error::HelperError;
 use crate::platform::windows::job_object::WindowsJobObject;
 
 const MAX_LOG_LINE_BYTES: usize = 8192;
-const READY_POLL_INTERVAL: Duration = Duration::from_millis(80);
+const READY_POLL_FAST_ATTEMPTS: u32 = 15;
+const READY_POLL_MEDIUM_ATTEMPTS: u32 = 10;
+const READY_POLL_FAST_INTERVAL: Duration = Duration::from_millis(15);
+const READY_POLL_MEDIUM_INTERVAL: Duration = Duration::from_millis(30);
+const READY_POLL_SLOW_INTERVAL: Duration = Duration::from_millis(80);
 const HTTP_RESPONSE_LIMIT: usize = 64 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Progressive readiness poll interval: 15 ms for the first 15 probes, 30 ms for the next 10,
+/// then 80 ms thereafter so fast core startups are observed without burning CPU on slow starts.
+#[must_use]
+pub const fn ready_poll_delay(attempt: u32) -> Duration {
+    if attempt < READY_POLL_FAST_ATTEMPTS {
+        READY_POLL_FAST_INTERVAL
+    } else if attempt < READY_POLL_FAST_ATTEMPTS + READY_POLL_MEDIUM_ATTEMPTS {
+        READY_POLL_MEDIUM_INTERVAL
+    } else {
+        READY_POLL_SLOW_INTERVAL
+    }
+}
 
 type StopRequest = (Duration, oneshot::Sender<Result<(), HelperError>>);
 
@@ -225,17 +242,22 @@ impl CoreSupervisorBackend for ProcessCoreBackend {
     ) -> BoxFuture<'a, Result<(), HelperError>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + timeout;
+            let mut attempt: u32 = 0;
             loop {
                 if probe_control_api_version(addr, token).await.is_ok() {
                     return Ok(());
                 }
-                if tokio::time::Instant::now() >= deadline {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
                     return Err(HelperError::Timeout(format!(
                         "tsubasax-core control api at {addr} did not become ready within {}ms",
                         timeout.as_millis()
                     )));
                 }
-                tokio::time::sleep(READY_POLL_INTERVAL).await;
+                let remaining = deadline.saturating_duration_since(now);
+                let delay = ready_poll_delay(attempt).min(remaining);
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(delay).await;
             }
         })
     }
@@ -567,5 +589,22 @@ mod tests {
         assert!(truncated.len() <= MAX_LOG_LINE_BYTES);
         assert!(truncated.len() >= MAX_LOG_LINE_BYTES - 3);
         assert!(sample.starts_with(truncated));
+    }
+
+    #[test]
+    fn ready_poll_delay_uses_progressive_fast_backoff() {
+        for attempt in 0..READY_POLL_FAST_ATTEMPTS {
+            assert_eq!(ready_poll_delay(attempt), Duration::from_millis(15));
+        }
+        for attempt in
+            READY_POLL_FAST_ATTEMPTS..(READY_POLL_FAST_ATTEMPTS + READY_POLL_MEDIUM_ATTEMPTS)
+        {
+            assert_eq!(ready_poll_delay(attempt), Duration::from_millis(30));
+        }
+        assert_eq!(
+            ready_poll_delay(READY_POLL_FAST_ATTEMPTS + READY_POLL_MEDIUM_ATTEMPTS),
+            Duration::from_millis(80)
+        );
+        assert_eq!(ready_poll_delay(100), Duration::from_millis(80));
     }
 }

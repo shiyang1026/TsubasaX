@@ -84,6 +84,16 @@ final class TunnelManagerClient {
         networkSettings: MobileNetworkSettings,
         onWillStartTunnel: (@MainActor () -> Void)? = nil
     ) async throws {
+        if let existing = manager,
+           existing.connection.status != .invalid,
+           matchesDesiredConfiguration(existing, networkSettings: networkSettings)
+        {
+            if await tryStartCachedManager(existing, onWillStartTunnel: onWillStartTunnel) {
+                return
+            }
+            manager = nil
+        }
+
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         let existingManager = managers.first(where: { isMatchingManager($0) })
         let activeManager = existingManager ?? NETunnelProviderManager()
@@ -317,6 +327,37 @@ extension TunnelManagerClient {
         } onCancel: {
             gate.resolve(.failure(CancellationError()))
         }
+    }
+
+    private func tryStartCachedManager(
+        _ existing: NETunnelProviderManager,
+        onWillStartTunnel: (@MainActor () -> Void)?
+    ) async -> Bool {
+        do {
+            onWillStartTunnel?()
+            try existing.connection.startVPNTunnel()
+        } catch {
+            return false
+        }
+        let initialStatus = existing.connection.status
+        if initialStatus == .connecting || initialStatus == .connected || initialStatus == .reasserting {
+            return true
+        }
+        if initialStatus == .invalid {
+            return false
+        }
+        // Confirm the cached manager actually leaves .disconnected before skipping preference reload.
+        for _ in 0..<10 {
+            try? await Task.sleep(for: .milliseconds(20))
+            let status = existing.connection.status
+            if status == .connecting || status == .connected || status == .reasserting {
+                return true
+            }
+            if status == .invalid {
+                return false
+            }
+        }
+        return false
     }
 
     private func matchesDesiredConfiguration(

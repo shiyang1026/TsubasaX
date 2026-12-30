@@ -1368,3 +1368,132 @@ async fn helper_runtime_scopes_snapshot_capture_and_rollback_by_inbound_mode() {
 
     harness.finish().await;
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn helper_runtime_caches_config_check_fingerprint_and_rechecks_on_change_or_reload() {
+    let harness = TestHarness::new(
+        "check-cache",
+        Vec::new(),
+        UiCrashPolicy::KeepCoreAlive,
+        BackoffPolicy::default(),
+    );
+    let mut client = harness.connect().await;
+    assert!(client.handshake("test-ui", "0.1.0").await.is_ok());
+
+    let check_count = || {
+        harness
+            .core_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .check_count
+    };
+
+    let cfg_path = harness.config_file.to_string_lossy().to_string();
+    let mode = InboundMode::SystemProxy {
+        listen_addr: "127.0.0.1:7890".to_string(),
+        bypass_list: vec!["localhost".to_string()],
+    };
+
+    // 1. Initial start must run check_config once and cache its fingerprint.
+    assert!(
+        client
+            .start_core(&cfg_path, None, None, mode.clone(), OutboundMode::Rule)
+            .await
+            .is_ok()
+    );
+    assert_eq!(check_count(), 1);
+    assert!(client.stop_core(2000).await.is_ok());
+
+    // 2. Restarting with identical binary, workdir, and rendered config skips duplicate check_config.
+    assert!(
+        client
+            .start_core(&cfg_path, None, None, mode.clone(), OutboundMode::Rule)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        check_count(),
+        1,
+        "identical start_core should reuse cached validation fingerprint"
+    );
+    assert!(client.stop_core(2000).await.is_ok());
+
+    // 3. Changing rendered config content invalidates cache and runs full check_config.
+    assert!(
+        fs::write(
+            &harness.config_file,
+            r#"{"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":7890}],"outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}]}"#,
+        )
+        .is_ok()
+    );
+    assert!(
+        client
+            .start_core(&cfg_path, None, None, mode.clone(), OutboundMode::Rule)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        check_count(),
+        2,
+        "modified config content must trigger check_config"
+    );
+    assert!(client.stop_core(2000).await.is_ok());
+
+    // 4. Changing working_dir invalidates cache and runs full check_config.
+    let alt_workdir = harness.state_dir.join("alt-workdir");
+    assert!(fs::create_dir_all(&alt_workdir).is_ok());
+    let alt_workdir_str = alt_workdir.to_string_lossy().to_string();
+    assert!(
+        client
+            .start_core(
+                &cfg_path,
+                Some(alt_workdir_str.clone()),
+                None,
+                mode.clone(),
+                OutboundMode::Rule,
+            )
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        check_count(),
+        3,
+        "changed working_dir must trigger check_config"
+    );
+    assert!(client.stop_core(2000).await.is_ok());
+
+    // 5. Updating core binary length/mtime invalidates cache and runs full check_config.
+    let Some(root_dir) = harness.state_dir.parent() else {
+        panic!("missing harness root dir");
+    };
+    let core_binary = root_dir.join("tsubasax-core.exe");
+    assert!(fs::write(&core_binary, b"fake-core-binary-v2").is_ok());
+    assert!(
+        client
+            .start_core(
+                &cfg_path,
+                Some(alt_workdir_str),
+                None,
+                mode,
+                OutboundMode::Rule,
+            )
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        check_count(),
+        4,
+        "updated core binary metadata must trigger check_config"
+    );
+
+    // 6. reload_config always runs check_config even when config content did not change.
+    assert!(client.reload_config(&cfg_path).await.is_ok());
+    assert_eq!(
+        check_count(),
+        5,
+        "reload_config must always execute check_config"
+    );
+
+    harness.finish().await;
+}
