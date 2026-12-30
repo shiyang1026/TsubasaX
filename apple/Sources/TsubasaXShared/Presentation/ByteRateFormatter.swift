@@ -3,7 +3,7 @@ import Foundation
 public enum ByteRateFormatter {
     public static func formatRate(_ bytesPerSecond: Double) -> String {
         let clamped = max(0, bytesPerSecond)
-        let units = ["B/s", "KiB/s", "MiB/s", "GiB/s"]
+        let units = ["B/s", "KB/s", "MB/s", "GB/s"]
         var value = clamped
         var idx = 0
         while value >= 1024, idx < units.count - 1 {
@@ -35,8 +35,8 @@ public enum ByteRateFormatter {
         let units = ["B/s", "KB/s", "MB/s", "GB/s"]
         var value = clamped
         var idx = 0
-        while value >= 1000, idx < units.count - 1 {
-            value /= 1000
+        while value >= 1024, idx < units.count - 1 {
+            value /= 1024
             idx += 1
         }
         if idx == 0 {
@@ -49,8 +49,8 @@ public enum ByteRateFormatter {
         let units = ["B", "KB", "MB", "GB", "TB"]
         var value = Double(bytes)
         var idx = 0
-        while value >= 1000, idx < units.count - 1 {
-            value /= 1000
+        while value >= 1024, idx < units.count - 1 {
+            value /= 1024
             idx += 1
         }
         if idx == 0 {

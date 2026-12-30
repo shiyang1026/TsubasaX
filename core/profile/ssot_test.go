@@ -1166,14 +1166,14 @@ func TestBuildAppProfileTUNExcludeTenSlashEightWithMesh(t *testing.T) {
 			platform:          profile.AppPlatformMacOS,
 			meshEnabled:       false,
 			wantExcludesTen8:  true,
-			wantStillExcludes: []string{"127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"},
+			wantStillExcludes: []string{"127.0.0.0/8", "172.16.0.0/15", "192.168.0.0/16", "100.64.0.0/10"},
 		},
 		{
 			name:              "macOS TUN with Mesh omits 10.0.0.0/8 and preserves other private excludes",
 			platform:          profile.AppPlatformMacOS,
 			meshEnabled:       true,
 			wantExcludesTen8:  false,
-			wantStillExcludes: []string{"127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"},
+			wantStillExcludes: []string{"127.0.0.0/8", "172.16.0.0/15", "192.168.0.0/16", "100.64.0.0/10"},
 		},
 		{
 			name:              "Android TUN without Mesh excludes 10.0.0.0/8",
@@ -1223,6 +1223,195 @@ func TestBuildAppProfileTUNExcludeTenSlashEightWithMesh(t *testing.T) {
 			for _, keep := range tc.wantStillExcludes {
 				assert.Contains(t, excludes, keep)
 			}
+		})
+	}
+}
+
+func TestBuildAppProfileMacOSTUNExcludeIPv6CarvesFakeIPv6AndTUN(t *testing.T) {
+	assert.Equal(t, "http://www.gstatic.com/generate_204", profile.DefaultURLTest)
+	assert.Equal(t, uint32(60), profile.DefaultFakeIPTTL)
+
+	dummyNodes := []profile.AppNodeInput{
+		{
+			Name:   "Edge-1",
+			Server: "198.51.100.10:443",
+			PSK:    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		},
+	}
+
+	extractTUNExcludes := func(t *testing.T, configJSON string) []netip.Prefix {
+		t.Helper()
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(configJSON), &doc))
+		inbounds, ok := doc["inbounds"].([]any)
+		require.True(t, ok)
+		for _, item := range inbounds {
+			inb, _ := item.(map[string]any)
+			if inb["type"] == "tun" {
+				rawList, ok := inb["route_exclude_address"].([]any)
+				require.True(t, ok)
+				out := make([]netip.Prefix, 0, len(rawList))
+				for _, v := range rawList {
+					pfx, err := netip.ParsePrefix(v.(string))
+					require.NoError(t, err)
+					out = append(out, pfx)
+				}
+				return out
+			}
+		}
+		t.Fatal("tun inbound not found")
+		return nil
+	}
+
+	validateConfig := func(t *testing.T, configJSON string) {
+		t.Helper()
+		require.NoError(t, engine.CheckConfig(t.Context(), engine.Options{
+			ConfigJSON:           []byte(configJSON),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		}))
+	}
+
+	t.Run("default FakeIPv6 fc00::/18 and TUN IPv6 stay routable into macOS TUN", func(t *testing.T) {
+		resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:    profile.AppPlatformMacOS,
+			InboundMode: "tun",
+			LogDisabled: true,
+			RulesetDir:  t.TempDir(),
+			Nodes:       dummyNodes,
+			DNS: profile.AppDNSInput{
+				EnableIPv6: true,
+			},
+			TUN: profile.AppTUNInput{
+				ExcludeLocalAndContinuity: true,
+			},
+		})
+		require.NoError(t, err)
+		validateConfig(t, resp.ConfigJSON)
+
+		excludes := extractTUNExcludes(t, resp.ConfigJSON)
+		fakeV6 := netip.MustParsePrefix(profile.DefaultFakeIPv6)
+		tunV6 := netip.MustParsePrefix(profile.DefaultTUNIPv6)
+		tunV4 := netip.MustParsePrefix(profile.DefaultTUNIPv4)
+		for _, pfx := range excludes {
+			assert.False(t, pfx.Overlaps(fakeV6), "exclude %s must not swallow FakeIPv6 %s", pfx, fakeV6)
+			assert.False(t, pfx.Overlaps(tunV6), "exclude %s must not swallow TUN IPv6 %s", pfx, tunV6)
+			assert.False(t, pfx.Overlaps(tunV4), "exclude %s must not swallow TUN IPv4 %s", pfx, tunV4)
+		}
+		// Other private IPv6 ranges (e.g. fe80::/10, ff00::/8, unrelated fd00::/8) remain excluded.
+		var hasLinkLocal, hasULA bool
+		for _, pfx := range excludes {
+			if pfx.Contains(netip.MustParseAddr("fe80::1")) {
+				hasLinkLocal = true
+			}
+			if pfx.Contains(netip.MustParseAddr("fd01::1")) {
+				hasULA = true
+			}
+		}
+		assert.True(t, hasLinkLocal, "link-local IPv6 must stay excluded")
+		assert.True(t, hasULA, "unrelated ULA fd00::/8 must stay excluded")
+	})
+
+	t.Run("custom FakeIPv6 inside fd00::/8 is subtracted cleanly on macOS", func(t *testing.T) {
+		customFakeV6 := "fd12:3456::/48"
+		resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+			Platform:    profile.AppPlatformMacOS,
+			InboundMode: "tun",
+			LogDisabled: true,
+			RulesetDir:  t.TempDir(),
+			Nodes:       dummyNodes,
+			DNS: profile.AppDNSInput{
+				EnableIPv6:    true,
+				FakeIPv6Range: customFakeV6,
+			},
+			TUN: profile.AppTUNInput{
+				ExcludeLocalAndContinuity: true,
+			},
+		})
+		require.NoError(t, err)
+		validateConfig(t, resp.ConfigJSON)
+
+		excludes := extractTUNExcludes(t, resp.ConfigJSON)
+		cut := netip.MustParsePrefix(customFakeV6)
+		for _, pfx := range excludes {
+			assert.False(t, pfx.Overlaps(cut), "exclude %s must carve out custom FakeIPv6 %s", pfx, cut)
+		}
+	})
+}
+
+func TestBuildAppProfileDesktopIPv6DisabledRejectsPublicIPv6Only(t *testing.T) {
+	dummyNodes := []profile.AppNodeInput{
+		{
+			Name:   "Edge-1",
+			Server: "198.51.100.10:443",
+			PSK:    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		},
+	}
+
+	hasDesktopPublicIPv6Reject := func(t *testing.T, configJSON string) bool {
+		t.Helper()
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(configJSON), &doc))
+		routeObj, ok := doc["route"].(map[string]any)
+		require.True(t, ok)
+		rules, ok := routeObj["rules"].([]any)
+		require.True(t, ok)
+		for _, raw := range rules {
+			rm, _ := raw.(map[string]any)
+			if rm["type"] != "logical" || rm["mode"] != "and" || rm["action"] != "reject" {
+				continue
+			}
+			sub, _ := rm["rules"].([]any)
+			if len(sub) != 2 {
+				continue
+			}
+			r0, _ := sub[0].(map[string]any)
+			r1, _ := sub[1].(map[string]any)
+			if r0["ip_version"] == float64(6) && r1["ip_is_private"] == true && r1["invert"] == true {
+				return true
+			}
+		}
+		return false
+	}
+
+	validateConfig := func(t *testing.T, configJSON string) {
+		t.Helper()
+		require.NoError(t, engine.CheckConfig(t.Context(), engine.Options{
+			ConfigJSON:           []byte(configJSON),
+			WorkingDir:           t.TempDir(),
+			TempDir:              t.TempDir(),
+			ExtraOutboundPlugins: []engine.OutboundPlugin{tsubasa.Plugin()},
+		}))
+	}
+
+	for _, platform := range []string{profile.AppPlatformMacOS, profile.AppPlatformWindows} {
+		t.Run(platform+"_ipv6_disabled_injects_public_ipv6_reject_and_validates", func(t *testing.T) {
+			resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+				Platform:    platform,
+				InboundMode: "tun",
+				LogDisabled: true,
+				RulesetDir:  t.TempDir(),
+				Nodes:       dummyNodes,
+				DNS:         profile.AppDNSInput{EnableIPv6: false},
+			})
+			require.NoError(t, err)
+			validateConfig(t, resp.ConfigJSON)
+			assert.True(t, hasDesktopPublicIPv6Reject(t, resp.ConfigJSON))
+		})
+
+		t.Run(platform+"_ipv6_enabled_omits_public_ipv6_reject", func(t *testing.T) {
+			resp, err := profile.BuildAppProfile(profile.AppProfileRequest{
+				Platform:    platform,
+				InboundMode: "tun",
+				LogDisabled: true,
+				RulesetDir:  t.TempDir(),
+				Nodes:       dummyNodes,
+				DNS:         profile.AppDNSInput{EnableIPv6: true},
+			})
+			require.NoError(t, err)
+			validateConfig(t, resp.ConfigJSON)
+			assert.False(t, hasDesktopPublicIPv6Reject(t, resp.ConfigJSON))
 		})
 	}
 }

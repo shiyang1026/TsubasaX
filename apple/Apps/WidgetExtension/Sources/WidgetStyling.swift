@@ -36,18 +36,6 @@ enum WidgetPalette {
             : Color.white
     }
 
-    static func brandBadgeBackdrop(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.945, green: 0.706, blue: 0.145).opacity(0.14)
-            : Color(red: 0.945, green: 0.706, blue: 0.145).opacity(0.16)
-    }
-
-    static func brandBadgeStroke(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.12)
-            : Color.black.opacity(0.06)
-    }
-
     static func mutedSurface(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
             ? Color.white.opacity(0.10)
@@ -167,31 +155,20 @@ extension OutboundMode {
 
 struct WidgetBrandMark: View {
     @Environment(\.widgetRenderingMode) private var renderingMode
-    @Environment(\.colorScheme) private var colorScheme
 
     let size: CGFloat
-    let cornerRadius: CGFloat
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        ZStack {
+        Group {
             if renderingMode == .fullColor {
-                shape
-                    .fill(WidgetPalette.brandBadgeBackdrop(for: colorScheme))
-                Image("BrandIcon")
+                Image("BrandMark")
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
-                    .padding(3)
-                shape
-                    .strokeBorder(WidgetPalette.brandBadgeStroke(for: colorScheme), lineWidth: 0.5)
             } else {
-                shape
-                    .fill(.quaternary)
                 Image("TsubasaXMark")
                     .resizable()
                     .scaledToFit()
-                    .padding(size * 0.22)
                     .widgetAccentable(true)
             }
         }

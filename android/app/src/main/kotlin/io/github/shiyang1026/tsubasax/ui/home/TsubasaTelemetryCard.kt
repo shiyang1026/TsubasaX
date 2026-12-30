@@ -322,7 +322,7 @@ private fun PathsBreakdownList(paths: List<PathTelemetry>) {
                         stringResource(
                             R.string.telemetry_path_metrics,
                             rttFormatted,
-                            TrafficFormatter.formatLossPercent(path.lossRate),
+                            formatPathLossSummary(path),
                             path.received,
                             path.sent,
                         ),
@@ -381,14 +381,8 @@ private fun HopsBreakdownList(hops: List<HopTelemetry>) {
 @Composable
 private fun ScorecardSection(outbound: OutboundTelemetry) {
     var scorecardExpanded by rememberSaveable(outbound.tag, "scorecard") { mutableStateOf(false) }
-    val palette = MaterialTheme.tsubasaColors
     val clampedScore = outbound.scorePoints.coerceIn(0, 100)
-    val scoreColor =
-        when {
-            clampedScore >= 80 -> palette.connected
-            clampedScore >= 60 -> palette.warning
-            else -> palette.danger
-        }
+    val scoreTier = classifyLinkScore(clampedScore)
     val hasRawCard = outbound.scorecard.isNotBlank()
 
     Column(verticalArrangement = Arrangement.spacedBy(TsubasaXSpacing.Xs)) {
@@ -417,12 +411,7 @@ private fun ScorecardSection(outbound: OutboundTelemetry) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (outbound.scoreAvailable) {
-                    Text(
-                        text = "$clampedScore/100",
-                        style = MaterialTheme.typography.titleSmall.tabularNumbers(),
-                        fontWeight = FontWeight.SemiBold,
-                        color = scoreColor,
-                    )
+                    ScoreTierSummary(score = clampedScore, tier = scoreTier)
                 }
             }
             if (hasRawCard) {
@@ -439,6 +428,48 @@ private fun ScorecardSection(outbound: OutboundTelemetry) {
             }
         }
     }
+}
+
+@Composable
+private fun ScoreTierSummary(
+    score: Int,
+    tier: LinkScoreTier,
+) {
+    val palette = MaterialTheme.tsubasaColors
+    val scoreColor =
+        when (tier) {
+            LinkScoreTier.EXCELLENT -> palette.connected
+            LinkScoreTier.GOOD -> palette.brand
+            LinkScoreTier.FLUCTUATING -> palette.warning
+            LinkScoreTier.DEGRADED -> palette.danger
+        }
+    val tierLabel =
+        stringResource(
+            when (tier) {
+                LinkScoreTier.EXCELLENT -> R.string.telemetry_score_tier_excellent
+                LinkScoreTier.GOOD -> R.string.telemetry_score_tier_good
+                LinkScoreTier.FLUCTUATING -> R.string.telemetry_score_tier_fluctuating
+                LinkScoreTier.DEGRADED -> R.string.telemetry_score_tier_degraded
+            },
+        )
+    Text(
+        text = "$score/100",
+        style = MaterialTheme.typography.titleSmall.tabularNumbers(),
+        fontWeight = FontWeight.SemiBold,
+        color = scoreColor,
+    )
+    Text(
+        text = tierLabel,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Medium,
+        color = scoreColor,
+        modifier =
+            Modifier
+                .background(
+                    color = scoreColor.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(TsubasaXRadius.Pill),
+                ).padding(horizontal = TsubasaXSpacing.Sm, vertical = 2.dp),
+    )
 }
 
 @Composable
@@ -525,18 +556,69 @@ private fun LookCutSitesNotice(
     }
 }
 
+internal enum class LinkScoreTier {
+    EXCELLENT,
+    GOOD,
+    FLUCTUATING,
+    DEGRADED,
+}
+
+private const val SCORE_EXCELLENT_MIN = 85
+private const val SCORE_GOOD_MIN = 70
+private const val SCORE_FLUCTUATING_MIN = 50
+
+internal fun classifyLinkScore(scorePoints: Int): LinkScoreTier {
+    val clamped = scorePoints.coerceIn(0, 100)
+    return when {
+        clamped >= SCORE_EXCELLENT_MIN -> LinkScoreTier.EXCELLENT
+        clamped >= SCORE_GOOD_MIN -> LinkScoreTier.GOOD
+        clamped >= SCORE_FLUCTUATING_MIN -> LinkScoreTier.FLUCTUATING
+        else -> LinkScoreTier.DEGRADED
+    }
+}
+
+internal fun formatPathLossSummary(path: PathTelemetry): String {
+    val up = if (path.known) TrafficFormatter.formatLossPercent(path.lossRate) else "--"
+    val down = if (path.inKnown) TrafficFormatter.formatLossPercent(path.lossInRate) else "--"
+    return "↑$up / ↓$down"
+}
+
 internal fun normalizeLookCutSites(sites: List<String>): List<String> =
     sites.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
 internal fun computeWeightedActiveLoss(outbound: OutboundTelemetry): Double {
+    val coreOut = outbound.lossRate.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+    val coreIn = outbound.lossInRate?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+    val coreLoss = maxOf(coreOut, coreIn)
+    if (coreLoss > 0.0) {
+        return coreLoss
+    }
+
     val activePaths = outbound.paths.filter { it.active && !it.dead }
-    if (activePaths.isEmpty()) return outbound.lossRate
-    var totalSent = 0L
+    if (activePaths.isEmpty()) {
+        return 0.0
+    }
+    val weightedOut = computeDirectionalWeightedLoss(activePaths, outboundDirection = true)
+    val weightedIn = computeDirectionalWeightedLoss(activePaths, outboundDirection = false)
+    return maxOf(weightedOut, weightedIn)
+}
+
+private fun computeDirectionalWeightedLoss(
+    activePaths: List<PathTelemetry>,
+    outboundDirection: Boolean,
+): Double {
+    var totalWeight = 0L
     var weightedSum = 0.0
     for (path in activePaths) {
-        val weight = path.sent.coerceAtLeast(1L)
-        totalSent += weight
-        weightedSum += path.lossRate * weight
+        val known = if (outboundDirection) path.known else path.inKnown
+        val rate = if (outboundDirection) path.lossRate else path.lossInRate
+        if (!known || !rate.isFinite()) {
+            continue
+        }
+        val packets = if (outboundDirection) path.sent else path.received
+        val weight = packets.coerceAtLeast(1L)
+        totalWeight += weight
+        weightedSum += rate.coerceAtLeast(0.0) * weight
     }
-    return if (totalSent > 0L) weightedSum / totalSent else outbound.lossRate
+    return if (totalWeight > 0L) weightedSum / totalWeight else 0.0
 }

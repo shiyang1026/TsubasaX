@@ -205,6 +205,8 @@ pub struct OutboundTelemetry {
     pub btlbw_mbps: f64,
     #[serde(default)]
     pub loss_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_in_rate: Option<f64>,
     #[serde(default)]
     pub fec_enabled: bool,
     #[serde(default)]
@@ -283,6 +285,25 @@ pub struct SelectorSwitchResponse {
     pub target: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct TrafficHistoryResponse {
+    #[serde(default)]
+    pub interval_seconds: u32,
+    #[serde(default)]
+    pub end_unix: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub up: Vec<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub down: Vec<i64>,
+}
+
+impl TrafficHistoryResponse {
+    #[must_use]
+    pub fn sample_count(&self) -> usize {
+        self.up.len().min(self.down.len())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1275,6 +1296,17 @@ impl ControlApiClient {
             users_count: count_json_items(&users_val, &["users", "items"]),
             flows_count: count_json_items(&flows_val, &["flows", "items"]),
         })
+    }
+
+    pub async fn get_traffic_history(&self) -> Result<TrafficHistoryResponse, ControlApiError> {
+        let url = format!("{}/tsubasax/traffic-history", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header(AUTHORIZATION, self.auth_header())
+            .send()
+            .await?;
+        decode_json_status_redacted(resp).await
     }
 
     pub async fn stream_traffic(

@@ -13,7 +13,10 @@ import io.github.shiyang1026.tsubasax.model.PathTelemetry
 import io.github.shiyang1026.tsubasax.model.PerAppProxyMode
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
 import io.github.shiyang1026.tsubasax.model.TsubasaParsedNode
+import io.github.shiyang1026.tsubasax.ui.home.LinkScoreTier
+import io.github.shiyang1026.tsubasax.ui.home.classifyLinkScore
 import io.github.shiyang1026.tsubasax.ui.home.computeWeightedActiveLoss
+import io.github.shiyang1026.tsubasax.ui.home.formatPathLossSummary
 import io.github.shiyang1026.tsubasax.ui.home.normalizeLookCutSites
 import io.github.shiyang1026.tsubasax.ui.nodes.NodeFormDraft
 import io.github.shiyang1026.tsubasax.ui.nodes.NodeLookDisplay
@@ -179,19 +182,94 @@ class ConfigMutationAndTelemetryTest {
     }
 
     @Test
-    fun weightedActiveLossWeightsByActiveNonDeadPathsOnly() {
-        val outbound =
+    fun weightedActiveLossPrefersCoreAggregateAndChecksKnownFlagsOnFallback() {
+        val coreAggregated =
             OutboundTelemetry(
-                lossRate = 0.5,
+                lossRate = 0.129,
+                lossInRate = 0.129,
                 paths =
                     listOf(
-                        PathTelemetry(id = 0, active = true, dead = false, lossRate = 0.01, sent = 900),
-                        PathTelemetry(id = 1, active = true, dead = false, lossRate = 0.11, sent = 100),
-                        PathTelemetry(id = 2, active = true, dead = true, lossRate = 0.99, sent = 1000),
+                        PathTelemetry(
+                            id = 0,
+                            active = true,
+                            dead = false,
+                            known = true,
+                            lossRate = 0.0,
+                            inKnown = true,
+                            lossInRate = 0.129,
+                            sent = 500,
+                            received = 800,
+                        ),
                     ),
             )
-        val loss = computeWeightedActiveLoss(outbound)
-        assertEquals(0.02, loss, 1e-6)
+        assertEquals(0.129, computeWeightedActiveLoss(coreAggregated), 1e-6)
+
+        val fallbackWeighted =
+            OutboundTelemetry(
+                lossRate = 0.0,
+                paths =
+                    listOf(
+                        PathTelemetry(id = 0, active = true, dead = false, known = true, lossRate = 0.01, sent = 900),
+                        PathTelemetry(id = 1, active = true, dead = false, known = true, lossRate = 0.11, sent = 100),
+                        PathTelemetry(id = 2, active = true, dead = false, known = false, lossRate = 0.85, sent = 999),
+                        PathTelemetry(id = 3, active = true, dead = true, known = true, lossRate = 0.99, sent = 1000),
+                    ),
+            )
+        assertEquals(0.02, computeWeightedActiveLoss(fallbackWeighted), 1e-6)
+
+        val fallbackInboundOnly =
+            OutboundTelemetry(
+                lossRate = 0.0,
+                paths =
+                    listOf(
+                        PathTelemetry(
+                            id = 0,
+                            active = true,
+                            dead = false,
+                            known = true,
+                            lossRate = 0.0,
+                            inKnown = true,
+                            lossInRate = 0.125,
+                            sent = 200,
+                            received = 400,
+                        ),
+                        PathTelemetry(
+                            id = 1,
+                            active = true,
+                            dead = false,
+                            known = false,
+                            inKnown = false,
+                            lossInRate = 0.9,
+                            received = 400,
+                        ),
+                    ),
+            )
+        assertEquals(0.125, computeWeightedActiveLoss(fallbackInboundOnly), 1e-6)
+
+        assertEquals(
+            "↑1.0% / ↓12.5%",
+            formatPathLossSummary(
+                PathTelemetry(known = true, lossRate = 0.01, inKnown = true, lossInRate = 0.125),
+            ),
+        )
+        assertEquals(
+            "↑-- / ↓0.0%",
+            formatPathLossSummary(
+                PathTelemetry(known = false, lossRate = 0.5, inKnown = true, lossInRate = 0.0),
+            ),
+        )
+    }
+
+    @Test
+    fun linkScoreClassificationMatchesCrossPlatformFourTierThresholds() {
+        assertEquals(LinkScoreTier.EXCELLENT, classifyLinkScore(100))
+        assertEquals(LinkScoreTier.EXCELLENT, classifyLinkScore(85))
+        assertEquals(LinkScoreTier.GOOD, classifyLinkScore(84))
+        assertEquals(LinkScoreTier.GOOD, classifyLinkScore(70))
+        assertEquals(LinkScoreTier.FLUCTUATING, classifyLinkScore(69))
+        assertEquals(LinkScoreTier.FLUCTUATING, classifyLinkScore(50))
+        assertEquals(LinkScoreTier.DEGRADED, classifyLinkScore(49))
+        assertEquals(LinkScoreTier.DEGRADED, classifyLinkScore(0))
     }
 
     @Test

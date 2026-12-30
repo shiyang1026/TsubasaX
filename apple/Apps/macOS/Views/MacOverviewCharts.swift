@@ -245,7 +245,22 @@ struct MacRouteTopologyCard: View {
         if linkHealth.isDegraded {
             return "链路波动"
         }
-        return outboundMode == .direct ? "全局直连" : "直连延迟正常"
+        if outboundMode == .direct {
+            return "全局直连"
+        }
+        if let telemetry {
+            if telemetry.quiesced {
+                return "链路空闲"
+            }
+            if telemetry.fallbackActive {
+                return "回退通道运行"
+            }
+            if telemetry.scoreAvailable {
+                return "链路评分 \(telemetry.scorePoints)"
+            }
+            return "隧道运行中"
+        }
+        return outboundMode == .global ? "全局代理" : "规则分流"
     }
 }
 
@@ -315,8 +330,8 @@ struct MacActivityPulseCard: View {
         guard down > 0 || up > 0 else {
             return isActive ? "实时吞吐监测中" : "启动后显示近 60 秒双向脉动"
         }
-        let downText = DesktopByteFormat.rate(down).uppercased()
-        let upText = DesktopByteFormat.rate(up).uppercased()
+        let downText = DesktopByteFormat.rate(down)
+        let upText = DesktopByteFormat.rate(up)
         return "峰值 ↓\(downText)  ↑\(upText)"
     }
 
@@ -356,7 +371,7 @@ struct MacActivityPulseCard: View {
         let formatted = DesktopByteFormat.rate(bytesPerSec)
         let pieces = formatted.split(separator: " ", maxSplits: 1)
         if pieces.count == 2 {
-            return (String(pieces[0]), String(pieces[1]).uppercased())
+            return (String(pieces[0]), String(pieces[1]))
         }
         return (formatted, "")
     }

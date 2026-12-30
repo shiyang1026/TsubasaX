@@ -84,20 +84,21 @@ class PerAppAndUtilitiesTest {
 
     @Test
     fun latencyClassificationAndTrafficFormattersHandleBoundaries() {
+        assertEquals("http://www.gstatic.com/generate_204", TsubasaConstants.DEFAULT_URL_TEST)
         assertEquals(LatencyTier.UNTESTED, LatencyClassifier.classify(null))
         assertEquals(LatencyTier.TIMEOUT, LatencyClassifier.classify(0))
         assertEquals(LatencyTier.TIMEOUT, LatencyClassifier.classify(-10))
         assertEquals(LatencyTier.GOOD, LatencyClassifier.classify(1))
-        assertEquals(LatencyTier.GOOD, LatencyClassifier.classify(150))
-        assertEquals(LatencyTier.MODERATE, LatencyClassifier.classify(151))
-        assertEquals(LatencyTier.MODERATE, LatencyClassifier.classify(350))
-        assertEquals(LatencyTier.HIGH, LatencyClassifier.classify(351))
+        assertEquals(LatencyTier.GOOD, LatencyClassifier.classify(249))
+        assertEquals(LatencyTier.MODERATE, LatencyClassifier.classify(250))
+        assertEquals(LatencyTier.MODERATE, LatencyClassifier.classify(499))
+        assertEquals(LatencyTier.HIGH, LatencyClassifier.classify(500))
 
         assertEquals("0 B", TrafficFormatter.formatBytes(-5))
         assertEquals("512 B", TrafficFormatter.formatBytes(512))
-        assertEquals("1.50 KiB", TrafficFormatter.formatBytes(1536))
-        assertEquals("12.5 MiB", TrafficFormatter.formatBytes(13_107_200L))
-        assertEquals("1.00 GiB/s", TrafficFormatter.formatSpeed(1024L * 1024 * 1024))
+        assertEquals("1.50 KB", TrafficFormatter.formatBytes(1536))
+        assertEquals("12.5 MB", TrafficFormatter.formatBytes(13_107_200L))
+        assertEquals("1.00 GB/s", TrafficFormatter.formatSpeed(1024L * 1024 * 1024))
         assertEquals("00:05:09", TrafficFormatter.formatDuration(309))
         assertEquals("1d 02:03:04", TrafficFormatter.formatDuration(86400 + 7200 + 180 + 4))
         assertEquals("0.0%", TrafficFormatter.formatLossPercent(Double.NaN))

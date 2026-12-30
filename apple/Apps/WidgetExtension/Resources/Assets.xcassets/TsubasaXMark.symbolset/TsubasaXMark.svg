@@ -1,33 +1,40 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 3300 2200" width="3300px" height="2200px">
-  <style type="text/css">
-    .monochrome-0 { fill: #000000; }
-    .guide-line { fill: none; stroke: #27AAE1; stroke-width: 0.577; }
-    .margin-line { fill: none; stroke: #00AEEF; stroke-width: 0.577; }
-    .note-text { font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px; fill: #000000; }
-  </style>
   <g id="Notes">
-    <rect id="artboard" x="0" y="0" width="3300" height="2200" fill="#FFFFFF" opacity="0"/>
-    <text id="template-version" class="note-text" transform="matrix(1 0 0 1 263.6 1933)">Template v.5.0</text>
+    <text id="template-version" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#000000" transform="matrix(1 0 0 1 263.6 1933)">Template v.5.0</text>
   </g>
   <g id="Guides">
     <g id="H-reference" transform="matrix(1 0 0 1 339.572 696)">
       <path d="M0 0 L0 -70.46 L7.5 -70.46 L7.5 -39 L42.5 -39 L42.5 -70.46 L50 -70.46 L50 0 L42.5 0 L42.5 -32 L7.5 -32 L7.5 0 Z" fill="#27AAE1"/>
     </g>
-    <line id="Baseline-S" class="guide-line" x1="263" y1="696" x2="3036" y2="696"/>
-    <line id="Capline-S" class="guide-line" x1="263" y1="625.54" x2="3036" y2="625.54"/>
-    <line id="Baseline-M" class="guide-line" x1="263" y1="1126" x2="3036" y2="1126"/>
-    <line id="Capline-M" class="guide-line" x1="263" y1="1055.54" x2="3036" y2="1055.54"/>
-    <line id="Baseline-L" class="guide-line" x1="263" y1="1556" x2="3036" y2="1556"/>
-    <line id="Capline-L" class="guide-line" x1="263" y1="1485.54" x2="3036" y2="1485.54"/>
-    <line id="left-margin-Regular-M" class="margin-line" x1="1391.3" y1="1030.79" x2="1391.3" y2="1150.12"/>
-    <line id="right-margin-Regular-M" class="margin-line" x1="1508.7" y1="1030.79" x2="1508.7" y2="1150.12"/>
+    <line id="Baseline-S" fill="none" stroke="#27AAE1" stroke-width="0.577" x1="263" y1="696" x2="3036" y2="696"/>
+    <line id="Capline-S" fill="none" stroke="#27AAE1" stroke-width="0.577" x1="263" y1="625.54" x2="3036" y2="625.54"/>
+    <line id="Baseline-M" fill="none" stroke="#27AAE1" stroke-width="0.577" x1="263" y1="1126" x2="3036" y2="1126"/>
+    <line id="Capline-M" fill="none" stroke="#27AAE1" stroke-width="0.577" x1="263" y1="1055.54" x2="3036" y2="1055.54"/>
+    <line id="Baseline-L" fill="none" stroke="#27AAE1" stroke-width="0.577" x1="263" y1="1556" x2="3036" y2="1556"/>
+    <line id="Capline-L" fill="none" stroke="#27AAE1" stroke-width="0.577" x1="263" y1="1485.54" x2="3036" y2="1485.54"/>
+    <line id="left-margin-Ultralight-S" fill="none" stroke="#00AEEF" stroke-width="0.577" x1="513.0" y1="600.79" x2="513.0" y2="720.12"/>
+    <line id="right-margin-Ultralight-S" fill="none" stroke="#00AEEF" stroke-width="0.577" x1="605.0" y1="600.79" x2="605.0" y2="720.12"/>
+    <line id="left-margin-Regular-M" fill="none" stroke="#00AEEF" stroke-width="0.577" x1="1391.3" y1="1030.79" x2="1391.3" y2="1150.12"/>
+    <line id="right-margin-Regular-M" fill="none" stroke="#00AEEF" stroke-width="0.577" x1="1508.7" y1="1030.79" x2="1508.7" y2="1150.12"/>
+    <line id="left-margin-Black-L" fill="none" stroke="#00AEEF" stroke-width="0.577" x1="2855.0" y1="1460.79" x2="2855.0" y2="1580.12"/>
+    <line id="right-margin-Black-L" fill="none" stroke="#00AEEF" stroke-width="0.577" x1="3005.0" y1="1460.79" x2="3005.0" y2="1580.12"/>
   </g>
   <g id="Symbols">
+    <g id="Ultralight-S">
+      <path d="M523.24 696.77 C530.54 667.58 550.97 645.20 594.76 624.77 C584.54 644.72 566.05 659.31 542.22 669.53 C533.95 672.93 527.62 683.63 523.24 696.77 Z" fill="#000000"/>
+      <path d="M532.49 695.80 C542.22 677.31 561.19 664.66 591.35 651.53 C581.14 667.58 564.59 679.26 544.65 685.58 C539.78 687.04 535.89 690.93 532.49 695.80 Z" fill="#000000"/>
+      <path d="M544.16 695.31 C554.38 685.09 568.00 678.28 583.57 672.45 C575.30 683.63 563.14 691.42 544.16 695.31 Z" fill="#000000"/>
+    </g>
     <g id="Regular-M">
-      <path class="monochrome-0" d="M1404.31 1136.77 C1413.64 1099.47 1439.74 1070.88 1495.69 1044.77 C1482.64 1070.26 1459.01 1088.91 1428.55 1101.96 C1417.99 1106.31 1409.91 1119.99 1404.31 1136.77 Z" fill="#000000"/>
-      <path class="monochrome-0" d="M1416.12 1135.53 C1428.55 1111.91 1452.80 1095.74 1491.34 1078.96 C1478.28 1099.47 1457.15 1114.39 1431.66 1122.47 C1425.45 1124.34 1420.47 1129.31 1416.12 1135.53 Z" fill="#000000"/>
-      <path class="monochrome-0" d="M1431.04 1134.91 C1444.09 1121.85 1461.50 1113.15 1481.39 1105.69 C1470.82 1119.99 1455.28 1129.93 1431.04 1134.91 Z" fill="#000000"/>
+      <path d="M1404.31 1136.77 C1413.64 1099.47 1439.74 1070.88 1495.69 1044.77 C1482.64 1070.26 1459.01 1088.91 1428.55 1101.96 C1417.99 1106.31 1409.91 1119.99 1404.31 1136.77 Z" fill="#000000"/>
+      <path d="M1416.12 1135.53 C1428.55 1111.91 1452.80 1095.74 1491.34 1078.96 C1478.28 1099.47 1457.15 1114.39 1431.66 1122.47 C1425.45 1124.34 1420.47 1129.31 1416.12 1135.53 Z" fill="#000000"/>
+      <path d="M1431.04 1134.91 C1444.09 1121.85 1461.50 1113.15 1481.39 1105.69 C1470.82 1119.99 1455.28 1129.93 1431.04 1134.91 Z" fill="#000000"/>
+    </g>
+    <g id="Black-L">
+      <path d="M2871.40 1579.77 C2883.36 1531.93 2916.84 1495.26 2988.60 1461.77 C2971.86 1494.46 2941.56 1518.38 2902.49 1535.12 C2888.94 1540.70 2878.57 1558.24 2871.40 1579.77 Z" fill="#000000"/>
+      <path d="M2886.55 1578.18 C2902.49 1547.88 2933.59 1527.15 2983.02 1505.62 C2966.28 1531.93 2939.17 1551.07 2906.48 1561.43 C2898.51 1563.82 2892.13 1570.20 2886.55 1578.18 Z" fill="#000000"/>
+      <path d="M2905.68 1577.38 C2922.43 1560.63 2944.75 1549.47 2970.26 1539.91 C2956.71 1558.24 2936.78 1571.00 2905.68 1577.38 Z" fill="#000000"/>
     </g>
   </g>
 </svg>

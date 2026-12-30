@@ -32,7 +32,7 @@ import (
 
 const (
 	defaultSelectorPrewarmTimeout = 5 * time.Second
-	defaultSelectorPrewarmURL     = "https://www.gstatic.com/generate_204"
+	defaultSelectorPrewarmURL     = DefaultUnifiedURLTest
 	desktopStartupRaceConcurrency = 4
 	lowMemStartupRaceConcurrency  = 2
 	lowMemMBBDrainTimeout         = 5 * time.Second
@@ -543,6 +543,6 @@ func prewarmOutbound(ctx context.Context, target adapter.Outbound, depth int) er
 			}
 		}
 	}
-	_, err := urltest.URLTest(ctx, defaultSelectorPrewarmURL, target)
+	_, err := UnifiedURLTest(ctx, defaultSelectorPrewarmURL, target)
 	return err
 }

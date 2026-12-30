@@ -27,7 +27,7 @@ const DEFAULT_MACOS_TUN_EXCLUDE_IPV4: &[&str] = &[
 ];
 
 #[cfg(any(target_os = "macos", test))]
-const DEFAULT_MACOS_TUN_EXCLUDE_IPV6: &[&str] = &["fc00::/7", "fe80::/10", "ff00::/8"];
+const DEFAULT_MACOS_TUN_EXCLUDE_IPV6: &[&str] = &["fd00::/8", "fe80::/10", "ff00::/8"];
 
 #[derive(Debug, Clone)]
 pub struct RenderParams {
@@ -481,6 +481,10 @@ mod tests {
         assert!(
             default_macos_tun_exclude_addresses(false, false)
                 .contains(&"100.64.0.0/10".to_string())
+        );
+        assert!(default_macos_tun_exclude_addresses(true, false).contains(&"fd00::/8".to_string()));
+        assert!(
+            !default_macos_tun_exclude_addresses(true, false).contains(&"fc00::/7".to_string())
         );
         assert!(
             default_macos_tun_exclude_addresses(true, false).contains(&"fe80::/10".to_string())

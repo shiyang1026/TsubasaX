@@ -882,17 +882,17 @@ pub const fn t(lang: Language, key: TextKey) -> &'static str {
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
     let value = bytes as f64;
-    if value >= GIB {
-        format!("{:.2} GiB", value / GIB)
-    } else if value >= MIB {
-        format!("{:.2} MiB", value / MIB)
-    } else if value >= KIB {
-        format!("{:.1} KiB", value / KIB)
+    if value >= GB {
+        format!("{:.2} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.2} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.1} KB", value / KB)
     } else {
         format!("{bytes} B")
     }
@@ -906,17 +906,17 @@ pub fn format_speed(bytes_per_sec: u64) -> String {
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 pub fn split_speed(bytes_per_sec: u64) -> (String, &'static str) {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
     let value = bytes_per_sec as f64;
-    if value >= GIB {
-        (format!("{:.2}", value / GIB), "GiB/s")
-    } else if value >= MIB {
-        (format!("{:.1}", value / MIB), "MiB/s")
-    } else if value >= KIB {
-        (format!("{:.1}", value / KIB), "KiB/s")
+    if value >= GB {
+        (format!("{:.2}", value / GB), "GB/s")
+    } else if value >= MB {
+        (format!("{:.1}", value / MB), "MB/s")
+    } else if value >= KB {
+        (format!("{:.1}", value / KB), "KB/s")
     } else {
         (bytes_per_sec.to_string(), "B/s")
     }

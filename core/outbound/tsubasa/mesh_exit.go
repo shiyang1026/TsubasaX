@@ -460,12 +460,7 @@ func (o *MeshExitOutbound) Telemetry() OutboundTelemetry {
 	snap.RTTms = durationMs(st.LastRTT)
 	snap.MinRTTms = durationMs(st.MinRTT)
 	snap.BtlBwMbps = st.BtlBw * 8 / 1e6
-	snap.LossRate = st.Loss
-	if snap.LossRate == 0 {
-		if loss, ok := aggregateActivePathLoss(rawPaths); ok {
-			snap.LossRate = loss
-		}
-	}
+	snap.LossRate, snap.LossInRate = resolveEffectiveLoss(st.Loss, rawPaths)
 	snap.MaxWire = st.MaxWire
 	snap.WindowLo = st.Window.Lo
 	snap.WindowHi = st.Window.Hi

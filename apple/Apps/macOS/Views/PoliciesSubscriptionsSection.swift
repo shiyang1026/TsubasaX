@@ -209,12 +209,12 @@ private struct SubscriptionSourceRow: View {
 
             HStack(spacing: 10) {
                 if info.hasQuota {
-                    let used = ByteRateFormatter.formatBytes(info.usedBytes)
-                    let total = ByteRateFormatter.formatBytes(info.total)
+                    let used = ByteRateFormatter.formatDecimalBytes(info.usedBytes)
+                    let total = ByteRateFormatter.formatDecimalBytes(info.total)
                     Text(verbatim: "已用 \(used) / \(total)")
                         .foregroundStyle(MacPalette.secondaryText(scheme))
                 } else if info.usedBytes > 0 {
-                    Text(verbatim: "已用 \(ByteRateFormatter.formatBytes(info.usedBytes))")
+                    Text(verbatim: "已用 \(ByteRateFormatter.formatDecimalBytes(info.usedBytes))")
                         .foregroundStyle(MacPalette.secondaryText(scheme))
                 }
                 Spacer()

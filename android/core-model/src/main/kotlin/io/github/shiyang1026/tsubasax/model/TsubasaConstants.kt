@@ -54,7 +54,7 @@ object TsubasaConstants {
             RULESET_GEOSITE_AI,
         )
 
-    const val DEFAULT_URL_TEST = "https://www.gstatic.com/generate_204"
+    const val DEFAULT_URL_TEST = "http://www.gstatic.com/generate_204"
     const val DEFAULT_FAKEIP_V4 = "198.18.0.0/15"
     const val DEFAULT_FAKEIP_V6 = "fc00::/18"
     const val DEFAULT_TUN_IPV4 = "172.19.0.1/30"

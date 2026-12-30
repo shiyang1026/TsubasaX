@@ -109,6 +109,7 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
     public let minRTTMS: Double
     public let btlBwMbps: Double
     public let lossRate: Double
+    public let lossInRate: Double?
     public let fecEnabled: Bool
     public let harqEnabled: Bool
     public let fecDelivered: UInt64
@@ -147,6 +148,7 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
         case minRTTMS = "min_rtt_ms"
         case btlBwMbps = "btlbw_mbps"
         case lossRate = "loss_rate"
+        case lossInRate = "loss_in_rate"
         case fecEnabled = "fec_enabled"
         case harqEnabled = "harq_enabled"
         case fecDelivered = "fec_delivered"
@@ -187,6 +189,7 @@ public struct TsubasaOutboundTelemetry: Codable, Sendable, Equatable {
         minRTTMS = try container.decode(Double.self, forKey: .minRTTMS)
         btlBwMbps = try container.decode(Double.self, forKey: .btlBwMbps)
         lossRate = try container.decode(Double.self, forKey: .lossRate)
+        lossInRate = try container.decodeIfPresent(Double.self, forKey: .lossInRate)
         fecEnabled = try container.decode(Bool.self, forKey: .fecEnabled)
         harqEnabled = try container.decode(Bool.self, forKey: .harqEnabled)
         fecDelivered = try container.decode(UInt64.self, forKey: .fecDelivered)

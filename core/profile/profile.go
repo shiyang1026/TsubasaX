@@ -49,10 +49,10 @@ const (
 	DirectDNSDoT                   DirectDNSProtocol = "dot"
 	DirectDNSUDP                   DirectDNSProtocol = "udp"
 	DirectDNSLocal                 DirectDNSProtocol = "local"
-	DefaultURLTest                 string            = "https://www.gstatic.com/generate_204"
+	DefaultURLTest                 string            = "http://www.gstatic.com/generate_204"
 	DefaultFakeIPv4                string            = "198.18.0.0/15"
 	DefaultFakeIPv6                string            = "fc00::/18"
-	DefaultFakeIPTTL               uint32            = 1
+	DefaultFakeIPTTL               uint32            = 60
 	DefaultTUNIPv4                 string            = "172.19.0.1/30"
 	DefaultTUNIPv6                 string            = "fdfe:dcba:9876::1/126"
 	DefaultMixedHost               string            = "127.0.0.1"

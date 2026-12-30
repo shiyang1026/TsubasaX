@@ -29,10 +29,10 @@ public enum TsubasaXConstants {
     public static let rulesetGeoIPCN = "geoip-cn"
     public static let rulesetGeositeAI = "geosite-ai"
 
-    public static let defaultURLTest = "https://www.gstatic.com/generate_204"
+    public static let defaultURLTest = "http://www.gstatic.com/generate_204"
     public static let defaultFakeIPv4 = "198.18.0.0/15"
     public static let defaultFakeIPv6 = "fc00::/18"
-    public static let defaultFakeIPTTL = 1
+    public static let defaultFakeIPTTL = 60
     public static let localDomainSuffixes: [String] = [
         "localhost",
         "local",

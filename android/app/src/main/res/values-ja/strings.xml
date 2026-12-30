@@ -466,6 +466,10 @@
     <string name="telemetry_hop_label">ホップ %1$d</string>
     <string name="telemetry_hop_metrics">minRTT %1$s ms · 損失 %2$s · %3$s · 窓 %4$d..%5$d</string>
     <string name="telemetry_score_title">リンク評価</string>
+    <string name="telemetry_score_tier_excellent">優秀</string>
+    <string name="telemetry_score_tier_good">良好</string>
+    <string name="telemetry_score_tier_fluctuating">不安定</string>
+    <string name="telemetry_score_tier_degraded">制限中</string>
     <string name="telemetry_score_collapse">スコアカードを閉じる</string>
     <string name="telemetry_score_expand">スコアカードを見る</string>
     <string name="telemetry_score_cd_collapse">リンクスコアカードを折りたたむ</string>
