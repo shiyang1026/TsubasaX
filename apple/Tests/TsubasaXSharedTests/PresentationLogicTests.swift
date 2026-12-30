@@ -224,12 +224,36 @@ final class PresentationLogicTests: XCTestCase {
         XCTAssertEqual(OutboundDisplayName.rulesetOriginTitle(for: "remote"), "在线更新")
 
         XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(0), "0 B")
-        XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(999), "999 B")
-        XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(1000), "1.0 KB")
-        XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(1_500_000), "1.5 MB")
-        XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(186_000_000), "186 MB")
-        XCTAssertEqual(ByteRateFormatter.formatDecimalRate(2_500_000), "2.5 MB/s")
-        XCTAssertEqual(ByteRateFormatter.formatDecimalRate(65000), "65 KB/s")
+        XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(1023), "1023 B")
+        XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(1024), "1.0 KB")
+        XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(1536 * 1024), "1.5 MB")
+        XCTAssertEqual(ByteRateFormatter.formatDecimalBytes(186 * 1024 * 1024), "186 MB")
+        XCTAssertEqual(ByteRateFormatter.formatDecimalRate(2560 * 1024), "2.5 MB/s")
+        XCTAssertEqual(ByteRateFormatter.formatDecimalRate(65 * 1024), "65 KB/s")
+        XCTAssertEqual(ByteRateFormatter.formatRate(1536 * 1024), "1.5 MB/s")
+        XCTAssertEqual(ByteRateFormatter.formatBytes(16 * 1024 * 1024), "16.0 MiB")
+    }
+
+    func testLatencyTierAndDefaultsAlignment() {
+        XCTAssertEqual(LatencyTier.classify(nil), .timeout)
+        XCTAssertEqual(LatencyTier.classify(0), .timeout)
+        XCTAssertEqual(LatencyTier.classify(-5), .timeout)
+        XCTAssertEqual(LatencyTier.classify(1), .good)
+        XCTAssertEqual(LatencyTier.classify(249), .good)
+        XCTAssertEqual(LatencyTier.classify(250), .fair)
+        XCTAssertEqual(LatencyTier.classify(499), .fair)
+        XCTAssertEqual(LatencyTier.classify(500), .poor)
+
+        XCTAssertEqual(TsubasaXConstants.defaultURLTest, "http://www.gstatic.com/generate_204")
+        XCTAssertEqual(TsubasaXConstants.defaultFakeIPTTL, 60)
+        XCTAssertTrue(DesktopNetworkSettings.defaultMacOSTUNExcludeIPv6.contains("fd00::/8"))
+        XCTAssertFalse(DesktopNetworkSettings.defaultMacOSTUNExcludeIPv6.contains("fc00::/7"))
+
+        let bypass = DesktopNetworkSettings.defaultBypassDomains
+        XCTAssertFalse(bypass.contains("<local>"))
+        for required in ["::1", "*.localhost", "*.home.arpa", "*.lan", "captive.apple.com", "timestamp.apple.com"] {
+            XCTAssertTrue(bypass.contains(required), "missing bypass entry: \(required)")
+        }
     }
 
     func testRulesetStoreRemoveBackupsKeepsActiveFiles() throws {

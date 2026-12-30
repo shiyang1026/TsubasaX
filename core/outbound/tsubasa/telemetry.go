@@ -52,6 +52,7 @@ type OutboundTelemetry struct {
 	MinRTTms            float64         `json:"min_rtt_ms"`
 	BtlBwMbps           float64         `json:"btlbw_mbps"`
 	LossRate            float64         `json:"loss_rate"`
+	LossInRate          float64         `json:"loss_in_rate,omitempty"`
 	FECEnabled          bool            `json:"fec_enabled"`
 	HARQEnabled         bool            `json:"harq_enabled"`
 	FECDelivered        uint64          `json:"fec_delivered"`
@@ -169,12 +170,7 @@ func (o *Outbound) Telemetry() OutboundTelemetry {
 		snap.RTTms = durationMs(st.LastRTT)
 		snap.MinRTTms = durationMs(st.MinRTT)
 		snap.BtlBwMbps = st.BtlBw * 8 / 1e6
-		snap.LossRate = st.Loss
-		if snap.LossRate == 0 {
-			if loss, ok := aggregateActivePathLoss(rawPaths); ok {
-				snap.LossRate = loss
-			}
-		}
+		snap.LossRate, snap.LossInRate = resolveEffectiveLoss(st.Loss, rawPaths)
 		snap.FECDelivered = st.Delivered
 		snap.FECRecovered = st.Recovered
 		if st.Delivered > 0 {
@@ -304,31 +300,73 @@ func writeJSONError(w http.ResponseWriter, code int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"message": message})
 }
 
-// aggregateActivePathLoss computes a sent-packet weighted average loss across live active paths
-// so a single low-traffic probe path does not trigger false global instability alerts.
-func aggregateActivePathLoss(paths []link.PathStat) (float64, bool) {
-	var weightedSum float64
-	var totalSent uint64
-	var unweightedSum float64
-	var count int
+func resolveEffectiveLoss(statsLoss float64, paths []link.PathStat) (lossRate, lossInRate float64) {
+	lossOut, outOK, lossIn, inOK := aggregateActivePathLoss(paths)
+	lossRate = statsLoss
+	if lossRate == 0 && outOK {
+		lossRate = lossOut
+	}
+	if inOK {
+		lossInRate = lossIn
+		if lossIn > lossRate {
+			lossRate = lossIn
+		}
+	}
+	return lossRate, lossInRate
+}
+
+// aggregateActivePathLoss computes sent-weighted outbound loss and recv-weighted inbound loss
+// across live active paths so both uplink and downlink degradation are surfaced accurately.
+func aggregateActivePathLoss(paths []link.PathStat) (lossOut float64, outOK bool, lossIn float64, inOK bool) {
+	var (
+		outWeightedSum   float64
+		outTotalSent     uint64
+		outUnweightedSum float64
+		outCount         int
+
+		inWeightedSum   float64
+		inTotalRecv     uint64
+		inUnweightedSum float64
+		inCount         int
+	)
 	for _, p := range paths {
-		if !p.Active || p.Dead || !p.Known {
+		if !p.Active || p.Dead {
 			continue
 		}
-		unweightedSum += p.Loss
-		count++
-		if p.Sent > 0 {
-			weightedSum += p.Loss * float64(p.Sent)
-			totalSent += p.Sent
+		if p.Known {
+			outUnweightedSum += p.Loss
+			outCount++
+			if p.Sent > 0 {
+				outWeightedSum += p.Loss * float64(p.Sent)
+				outTotalSent += p.Sent
+			}
+		}
+		if p.InKnown {
+			inUnweightedSum += p.LossIn
+			inCount++
+			if p.Recv > 0 {
+				inWeightedSum += p.LossIn * float64(p.Recv)
+				inTotalRecv += p.Recv
+			}
 		}
 	}
-	if count == 0 {
-		return 0, false
+	if outCount > 0 {
+		outOK = true
+		if outTotalSent > 0 {
+			lossOut = outWeightedSum / float64(outTotalSent)
+		} else {
+			lossOut = outUnweightedSum / float64(outCount)
+		}
 	}
-	if totalSent > 0 {
-		return weightedSum / float64(totalSent), true
+	if inCount > 0 {
+		inOK = true
+		if inTotalRecv > 0 {
+			lossIn = inWeightedSum / float64(inTotalRecv)
+		} else {
+			lossIn = inUnweightedSum / float64(inCount)
+		}
 	}
-	return unweightedSum / float64(count), true
+	return lossOut, outOK, lossIn, inOK
 }
 
 func primaryActivePath(paths []link.PathStat) (link.PathStat, bool) {

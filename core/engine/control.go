@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	defaultControlURLTest        = "https://www.gstatic.com/generate_204"
+	defaultControlURLTest        = tsubasaxgroup.DefaultUnifiedURLTest
 	defaultControlURLTestTimeout = 5 * time.Second
 	maxGroupURLTestBudget        = 45 * time.Second
 	minDelegatedGroupBudget      = 30 * time.Second
@@ -240,7 +240,7 @@ func (i *Instance) StatusSnapshot() (StatusSnapshot, error) {
 	}
 	if tm := service.PtrFromContext[trafficcontrol.Manager](runCtx); tm != nil {
 		snap.UploadTotal, snap.DownloadTotal = tm.Total()
-		snap.ActiveConnections = tm.ConnectionsLen()
+		snap.ActiveConnections = controlapi.CountActiveConnections(tm)
 	}
 	if defTag := defaultOutboundRealTag(b.Outbound()); defTag != "" {
 		snap.SelectedDefault = defTag
@@ -597,7 +597,7 @@ func (i *Instance) URLTestOutbound(tag, testURL string, timeout time.Duration) (
 	probeCtx, cancel := context.WithTimeout(runCtx, timeout)
 	defer cancel()
 
-	delay, err := urltest.URLTest(probeCtx, testURL, ob)
+	delay, err := tsubasaxgroup.UnifiedURLTest(probeCtx, testURL, ob)
 	history := service.PtrFromContext[urltest.HistoryStorage](runCtx)
 	realTag := sgroup.RealTag(ob, N.NetworkTCP)
 	if err != nil {
@@ -699,7 +699,7 @@ func (i *Instance) URLTestGroup(groupTag, testURL string, timeout time.Duration)
 			oneCtx, oneCancel := context.WithTimeout(groupCtx, perProbeTimeout)
 			defer oneCancel()
 			defer reclaimOutboundAfterProbe(b.Outbound(), target)
-			d, probeErr := urltest.URLTest(oneCtx, testURL, target)
+			d, probeErr := tsubasaxgroup.UnifiedURLTest(oneCtx, testURL, target)
 			realTag := sgroup.RealTag(target, N.NetworkTCP)
 			mu.Lock()
 			defer mu.Unlock()

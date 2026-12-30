@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -346,4 +347,45 @@ func TestTelemetryLookCutSites(t *testing.T) {
 	require.Len(t, resp.Outbounds, 1)
 	assert.True(t, resp.Outbounds[0].FallbackActive)
 	assert.Equal(t, []string{"www.alpha.example", "www.zeta.example"}, resp.Outbounds[0].LookCutSites)
+}
+
+func TestAggregateActivePathLossIncludesDownlinkLossIn(t *testing.T) {
+	t.Run("weights uplink Loss by Sent and downlink LossIn by Recv while skipping inactive/dead/unknown paths", func(t *testing.T) {
+		paths := []link.PathStat{
+			{ID: 0, Active: true, Dead: false, Known: true, Loss: 0.0, Sent: 100, InKnown: true, LossIn: 0.10, Recv: 300},
+			{ID: 1, Active: true, Dead: false, Known: true, Loss: 0.04, Sent: 300, InKnown: true, LossIn: 0.20, Recv: 100},
+			// Must be ignored: dead, inactive, or unknown.
+			{ID: 2, Active: true, Dead: true, Known: true, Loss: 0.90, Sent: 500, InKnown: true, LossIn: 0.90, Recv: 500},
+			{ID: 3, Active: false, Dead: false, Known: true, Loss: 0.80, Sent: 500, InKnown: true, LossIn: 0.80, Recv: 500},
+			{ID: 4, Active: true, Dead: false, Known: false, Loss: 0.70, Sent: 500, InKnown: false, LossIn: 0.70, Recv: 500},
+		}
+
+		lossOut, outOK, lossIn, inOK := aggregateActivePathLoss(paths)
+		assert.True(t, outOK)
+		assert.True(t, inOK)
+		assert.InDelta(t, 0.03, lossOut, 1e-9)
+		assert.InDelta(t, 0.125, lossIn, 1e-9)
+	})
+
+	t.Run("downlink-only loss surfaces when uplink loss is zero and omits loss_in_rate when zero", func(t *testing.T) {
+		paths := []link.PathStat{
+			{ID: 0, Active: true, Dead: false, Known: true, Loss: 0.0, Sent: 100, InKnown: true, LossIn: 0.129, Recv: 200},
+		}
+		lossOut, outOK, lossIn, inOK := aggregateActivePathLoss(paths)
+		assert.True(t, outOK)
+		assert.True(t, inOK)
+		assert.InDelta(t, 0.0, lossOut, 1e-9)
+		assert.InDelta(t, 0.129, lossIn, 1e-9)
+
+		tel := OutboundTelemetry{Tag: "edge-1", LossRate: max(lossOut, lossIn), LossInRate: lossIn}
+		raw, err := json.Marshal(tel)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"loss_rate":0.129`)
+		assert.Contains(t, string(raw), `"loss_in_rate":0.129`)
+
+		telZero := OutboundTelemetry{Tag: "edge-2", LossRate: 0, LossInRate: 0}
+		rawZero, err := json.Marshal(telZero)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawZero), `"loss_in_rate"`)
+	})
 }

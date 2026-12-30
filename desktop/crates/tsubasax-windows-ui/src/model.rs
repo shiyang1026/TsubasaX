@@ -18,7 +18,7 @@ pub const MIN_UI_FONT_SIZE: u8 = 12;
 pub const MAX_UI_FONT_SIZE: u8 = 20;
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 const LEGACY_DEFAULT_UI_FONT_SIZE: u8 = 16;
-pub const DEFAULT_URL_TEST: &str = "https://www.gstatic.com/generate_204";
+pub const DEFAULT_URL_TEST: &str = "http://www.gstatic.com/generate_204";
 pub const DEFAULT_FAKEIP_V4: &str = "198.18.0.0/15";
 pub const DEFAULT_FAKEIP_V6: &str = "fc00::/18";
 pub const DEFAULT_TUN_IPV4: &str = "172.19.0.1/30";
@@ -939,9 +939,27 @@ fn default_bypass_list() -> Vec<String> {
     vec![
         "localhost".to_string(),
         "127.*".to_string(),
+        "[::1]".to_string(),
         "10.*".to_string(),
+        "169.254.*".to_string(),
         "172.16.*".to_string(),
+        "172.17.*".to_string(),
+        "172.18.*".to_string(),
+        "172.19.*".to_string(),
+        "172.20.*".to_string(),
+        "172.21.*".to_string(),
+        "172.22.*".to_string(),
+        "172.23.*".to_string(),
+        "172.24.*".to_string(),
+        "172.25.*".to_string(),
+        "172.26.*".to_string(),
+        "172.27.*".to_string(),
+        "172.28.*".to_string(),
+        "172.29.*".to_string(),
+        "172.30.*".to_string(),
+        "172.31.*".to_string(),
         "192.168.*".to_string(),
+        "*.local".to_string(),
         "<local>".to_string(),
     ]
 }
@@ -1231,13 +1249,13 @@ pub enum LatencyTier {
     Timeout,
 }
 
-/// Classifies HTTPS URL-Test round-trip latency into user-facing health tiers.
+/// Classifies URL-Test round-trip latency into user-facing health tiers.
 #[must_use]
 pub const fn classify_latency(delay_ms: Option<u16>) -> LatencyTier {
     match delay_ms {
         None | Some(0) => LatencyTier::Timeout,
-        Some(ms) if ms < 500 => LatencyTier::Good,
-        Some(ms) if ms < 1000 => LatencyTier::Fair,
+        Some(ms) if ms < 250 => LatencyTier::Good,
+        Some(ms) if ms < 500 => LatencyTier::Fair,
         Some(_) => LatencyTier::Poor,
     }
 }

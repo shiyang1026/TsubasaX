@@ -466,6 +466,10 @@
     <string name="telemetry_hop_label">第 %1$d 跳</string>
     <string name="telemetry_hop_metrics">minRTT %1$s ms · 丢包 %2$s · %3$s · 窗口 %4$d..%5$d</string>
     <string name="telemetry_score_title">链路评分</string>
+    <string name="telemetry_score_tier_excellent">优秀</string>
+    <string name="telemetry_score_tier_good">良好</string>
+    <string name="telemetry_score_tier_fluctuating">波动</string>
+    <string name="telemetry_score_tier_degraded">受限</string>
     <string name="telemetry_score_collapse">收起评分卡</string>
     <string name="telemetry_score_expand">查看评分卡</string>
     <string name="telemetry_score_cd_collapse">收起链路评分卡</string>

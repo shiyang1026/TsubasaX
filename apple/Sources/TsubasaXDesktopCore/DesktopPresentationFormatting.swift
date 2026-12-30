@@ -1,6 +1,6 @@
 import Foundation
 
-// Decimal (SI) units matching the desktop design typography: byte totals keep three significant
+// Binary (1024-base) traffic units with standard short labels: byte totals keep three significant
 // digits (2.48 GB, 318 MB, 942 KB) while rates keep one decimal below 100 (12.8 MB/s, 3.2 MB/s).
 public enum DesktopByteFormat {
     private static let units = ["B", "KB", "MB", "GB", "TB", "PB"]
@@ -16,23 +16,23 @@ public enum DesktopByteFormat {
     private static func format(_ raw: Double, suffix: String, maxDecimals: Int) -> String {
         var value = raw.isFinite ? max(0, raw) : 0
         var index = 0
-        while value >= 1000, index < units.count - 1 {
-            value /= 1000
+        while value >= 1024, index < units.count - 1 {
+            value /= 1024
             index += 1
         }
         if index == 0 {
             let roundedBytes = value.rounded()
-            if roundedBytes < 1000 {
+            if roundedBytes < 1024 {
                 return "\(Int(roundedBytes)) \(units[0])\(suffix)"
             }
-            value = roundedBytes / 1000
+            value = roundedBytes / 1024
             index = 1
         }
         var decimals = decimalsFor(value, maxDecimals: maxDecimals)
         let scale = pow(10.0, Double(decimals))
         let rounded = (value * scale).rounded() / scale
-        if rounded >= 1000, index < units.count - 1 {
-            value = rounded / 1000
+        if rounded >= 1024, index < units.count - 1 {
+            value = rounded / 1024
             index += 1
             decimals = maxDecimals
         } else {

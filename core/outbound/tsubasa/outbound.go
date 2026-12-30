@@ -501,11 +501,7 @@ func (o *Outbound) teardownSession(sess *activeSession, reason string) {
 		var pathAttrs []any
 		if sess.udpClient != nil {
 			paths := sess.udpClient.Paths()
-			if lossRate == 0 {
-				if aggLoss, ok := aggregateActivePathLoss(paths); ok {
-					lossRate = aggLoss
-				}
-			}
+			lossRate, _ = resolveEffectiveLoss(st.Loss, paths)
 			if activePath, ok := primaryActivePath(paths); ok {
 				pathAttrs = append(pathAttrs,
 					"path_sent", activePath.Sent,

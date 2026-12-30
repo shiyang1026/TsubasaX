@@ -104,11 +104,11 @@ pub enum UpdateUiState {
 pub const TRAFFIC_HISTORY_LEN: usize = 60;
 const DEFAULT_STOP_GRACE_MS: u64 = 5_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrafficSample {
     pub label: String,
-    pub up_kbps: f64,
-    pub down_kbps: f64,
+    pub up_bps: u64,
+    pub down_bps: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -937,9 +937,36 @@ impl ControllerState {
         let client_traffic = client.clone();
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
+            let mut hydrated_history = false;
             loop {
                 if *cancel_rx_traffic.borrow() {
                     break;
+                }
+                if !hydrated_history {
+                    hydrated_history = true;
+                    let history_res = tokio::select! {
+                        _ = cancel_rx_traffic.changed() => return,
+                        res = client_traffic.get_traffic_history() => res,
+                    };
+                    match history_res {
+                        Ok(history) if history.sample_count() > 0 => {
+                            if let Ok(mut guard) = snap_traffic.write() {
+                                let (peak_up, peak_down) =
+                                    backfill_traffic_history(&mut guard.traffic_history, &history);
+                                guard.peak_up_bps = guard.peak_up_bps.max(peak_up);
+                                guard.peak_down_bps = guard.peak_down_bps.max(peak_down);
+                                guard.revision = guard.revision.wrapping_add(1);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::debug!(
+                                event = "traffic_history_backfill_skipped",
+                                error = %err,
+                                "traffic history backfill unavailable; falling back to incremental stream"
+                            );
+                        }
+                    }
                 }
                 let (tx, mut rx) = mpsc::channel::<TrafficTick>(32);
                 let c = client_traffic.clone();
@@ -963,21 +990,12 @@ impl ControllerState {
                                 if guard.traffic_history.len() >= TRAFFIC_HISTORY_LEN {
                                     let _ = guard.traffic_history.pop_front();
                                 }
-                                #[allow(clippy::cast_precision_loss)]
                                 guard.traffic_history.push_back(TrafficSample {
                                     label: String::new(),
-                                    up_kbps: tick.up as f64 / 1024.0,
-                                    down_kbps: tick.down as f64 / 1024.0,
+                                    up_bps: tick.up,
+                                    down_bps: tick.down,
                                 });
-                                let len = guard.traffic_history.len();
-                                for (idx, sample) in guard.traffic_history.iter_mut().enumerate() {
-                                    let ago = len.saturating_sub(idx + 1);
-                                    sample.label = if ago == 0 {
-                                        "现在".to_string()
-                                    } else {
-                                        format!("-{ago}s")
-                                    };
-                                }
+                                relabel_traffic_history(&mut guard.traffic_history);
                                 guard.revision = guard.revision.wrapping_add(1);
                             }
                         }
@@ -4767,20 +4785,69 @@ async fn run_ephemeral_delay_probe(
     outcome
 }
 
-fn empty_traffic_history() -> VecDeque<TrafficSample> {
-    let mut history = VecDeque::with_capacity(TRAFFIC_HISTORY_LEN);
-    for i in 0..TRAFFIC_HISTORY_LEN {
-        let ago = TRAFFIC_HISTORY_LEN.saturating_sub(i + 1);
+fn relabel_traffic_history(history: &mut VecDeque<TrafficSample>) {
+    let len = history.len();
+    for (idx, sample) in history.iter_mut().enumerate() {
+        let ago = len.saturating_sub(idx + 1);
+        sample.label = if ago == 0 {
+            "现在".to_string()
+        } else {
+            format!("-{ago}s")
+        };
+    }
+}
+
+/// Hydrates the 60-second traffic ring from Core's `/tsubasax/traffic-history` response,
+/// left-padding with zero samples when fewer than 60 completed buckets exist, and returns
+/// `(peak_up_bps, peak_down_bps)` observed across the hydrated samples.
+pub fn backfill_traffic_history(
+    history: &mut VecDeque<TrafficSample>,
+    snapshot: &crate::control_api::TrafficHistoryResponse,
+) -> (u64, u64) {
+    let total = snapshot.sample_count();
+    if total == 0 {
+        return (0, 0);
+    }
+    let take = total.min(TRAFFIC_HISTORY_LEN);
+    let start = total - take;
+    let pad = TRAFFIC_HISTORY_LEN - take;
+
+    history.clear();
+    history.reserve(TRAFFIC_HISTORY_LEN);
+    for _ in 0..pad {
         history.push_back(TrafficSample {
-            label: if ago == 0 {
-                "现在".to_string()
-            } else {
-                format!("-{ago}s")
-            },
-            up_kbps: 0.0,
-            down_kbps: 0.0,
+            label: String::new(),
+            up_bps: 0,
+            down_bps: 0,
         });
     }
+    let mut peak_up = 0_u64;
+    let mut peak_down = 0_u64;
+    for i in start..total {
+        let up = u64::try_from(snapshot.up[i]).unwrap_or(0);
+        let down = u64::try_from(snapshot.down[i]).unwrap_or(0);
+        peak_up = peak_up.max(up);
+        peak_down = peak_down.max(down);
+        history.push_back(TrafficSample {
+            label: String::new(),
+            up_bps: up,
+            down_bps: down,
+        });
+    }
+    relabel_traffic_history(history);
+    (peak_up, peak_down)
+}
+
+fn empty_traffic_history() -> VecDeque<TrafficSample> {
+    let mut history = VecDeque::with_capacity(TRAFFIC_HISTORY_LEN);
+    for _ in 0..TRAFFIC_HISTORY_LEN {
+        history.push_back(TrafficSample {
+            label: String::new(),
+            up_bps: 0,
+            down_bps: 0,
+        });
+    }
+    relabel_traffic_history(&mut history);
     history
 }
 

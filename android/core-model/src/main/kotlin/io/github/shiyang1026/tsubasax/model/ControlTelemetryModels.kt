@@ -325,6 +325,8 @@ data class OutboundTelemetry(
     val btlBwMbps: Double = 0.0,
     @SerialName("loss_rate")
     val lossRate: Double = 0.0,
+    @SerialName("loss_in_rate")
+    val lossInRate: Double? = null,
     @SerialName("fec_enabled")
     val fecEnabled: Boolean = false,
     @SerialName("harq_enabled")

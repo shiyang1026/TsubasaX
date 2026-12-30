@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-box/common/trafficcontrol"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/service"
 
 	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
@@ -59,6 +60,22 @@ func readHeapAllocBytes() uint64 {
 	return 0
 }
 
+// CountActiveConnections counts tracked connections while excluding internal DNS flows,
+// matching ConnectionsSnapshot and Clash API /connections semantics.
+func CountActiveConnections(tm *trafficcontrol.Manager) int {
+	if tm == nil {
+		return 0
+	}
+	count := 0
+	for _, meta := range tm.Connections() {
+		if meta == nil || meta.OutboundType == C.TypeDNS {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
 func MetricsHandler(ctx context.Context, deps RouteDeps, providers []MetricsProvider) http.Handler {
 	logger := slog.Default().With(logging.KeyComponent, "controlapi/metrics")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -78,7 +95,7 @@ func MetricsHandler(ctx context.Context, deps RouteDeps, providers []MetricsProv
 		)
 		if ctx != nil {
 			if tm := service.PtrFromContext[trafficcontrol.Manager](ctx); tm != nil {
-				activeConns = tm.ConnectionsLen()
+				activeConns = CountActiveConnections(tm)
 				upTotal, downTotal = tm.Total()
 			}
 		}

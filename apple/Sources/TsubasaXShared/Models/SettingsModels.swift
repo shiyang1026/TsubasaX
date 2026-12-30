@@ -282,14 +282,19 @@ public enum ShellExportFormat: String, Codable, Sendable, CaseIterable, Identifi
 public struct DesktopNetworkSettings: Codable, Sendable, Equatable {
     public static let defaultBypassDomains: [String] = [
         "127.0.0.1",
+        "::1",
         "localhost",
+        "*.localhost",
         "*.local",
+        "*.home.arpa",
+        "*.lan",
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
         "169.254.0.0/16",
         "100.64.0.0/10",
-        "<local>",
+        "captive.apple.com",
+        "timestamp.apple.com",
     ]
 
     public static let defaultMacOSTUNExcludeIPv4: [String] = [
@@ -304,7 +309,7 @@ public struct DesktopNetworkSettings: Codable, Sendable, Equatable {
     ]
 
     public static let defaultMacOSTUNExcludeIPv6: [String] = [
-        "fc00::/7",
+        "fd00::/8",
         "fe80::/10",
         "ff00::/8",
     ]

@@ -466,6 +466,10 @@
     <string name="telemetry_hop_label">Hop %1$d</string>
     <string name="telemetry_hop_metrics">minRTT %1$s ms · Loss %2$s · %3$s · Win %4$d..%5$d</string>
     <string name="telemetry_score_title">Link Score</string>
+    <string name="telemetry_score_tier_excellent">Excellent</string>
+    <string name="telemetry_score_tier_good">Good</string>
+    <string name="telemetry_score_tier_fluctuating">Fluctuating</string>
+    <string name="telemetry_score_tier_degraded">Degraded</string>
     <string name="telemetry_score_collapse">Hide Scorecard</string>
     <string name="telemetry_score_expand">View Scorecard</string>
     <string name="telemetry_score_cd_collapse">Collapse link scorecard</string>

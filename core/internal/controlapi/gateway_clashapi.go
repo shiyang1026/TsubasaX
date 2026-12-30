@@ -16,22 +16,30 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/cors"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/clashapi"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	sgroup "github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing/common/batch"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 
 	tsubasaxgroup "github.com/shiyang1026/TsubasaX/core/internal/group"
 )
 
 const (
-	innerStartAttempts = 3
-	headerReadTimeout  = 5 * time.Second
+	innerStartAttempts       = 3
+	headerReadTimeout        = 5 * time.Second
+	defaultGroupDelayWorkers = 6
+	lowMemGroupDelayWorkers  = 2
+	maxGatewayGroupBudget    = 45 * time.Second
 )
 
 var _ adapter.LifecycleService = (*GatewayServer)(nil)
@@ -218,6 +226,9 @@ func (s *GatewayServer) buildHandler(apiProxy, uiProxy http.Handler) http.Handle
 		if s.handleCustomGroupRequest(w, r) {
 			return
 		}
+		if s.handleProxyDelayRequest(w, r) {
+			return
+		}
 		if apiProxy == nil {
 			http.NotFound(w, r)
 			return
@@ -237,16 +248,33 @@ func (s *GatewayServer) buildHandler(apiProxy, uiProxy http.Handler) http.Handle
 	}))
 }
 
+func extractSingleEncodedSegment(escapedPath, prefix, suffix string) (string, bool) {
+	if !strings.HasPrefix(escapedPath, prefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(escapedPath, prefix)
+	if suffix != "" {
+		if !strings.HasSuffix(rest, suffix) {
+			return "", false
+		}
+		rest = strings.TrimSuffix(rest, suffix)
+	}
+	if rest == "" || strings.Contains(rest, "/") {
+		return "", false
+	}
+	decoded, err := url.PathUnescape(rest)
+	if err != nil || decoded == "" {
+		return "", false
+	}
+	return decoded, true
+}
+
 func (s *GatewayServer) handleCustomSelectorUpdate(w http.ResponseWriter, r *http.Request) bool {
-	if s.outbounds == nil || r.Method != http.MethodPut || !strings.HasPrefix(r.URL.Path, "/proxies/") {
+	if s.outbounds == nil || r.Method != http.MethodPut {
 		return false
 	}
-	rawName := strings.TrimPrefix(r.URL.Path, "/proxies/")
-	if rawName == "" || strings.Contains(rawName, "/") {
-		return false
-	}
-	name, err := url.PathUnescape(rawName)
-	if err != nil {
+	name, ok := extractSingleEncodedSegment(r.URL.EscapedPath(), "/proxies/", "")
+	if !ok {
 		return false
 	}
 	ob, loaded := s.outbounds.Outbound(name)
@@ -279,45 +307,54 @@ func (s *GatewayServer) handleCustomSelectorUpdate(w http.ResponseWriter, r *htt
 }
 
 func (s *GatewayServer) handleCustomGroupRequest(w http.ResponseWriter, r *http.Request) bool {
-	if s.outbounds == nil || r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/group/") {
+	if s.outbounds == nil || r.Method != http.MethodGet {
 		return false
 	}
-	rest := strings.TrimPrefix(r.URL.Path, "/group/")
-	if rest == "" {
-		return false
+	escapedPath := r.URL.EscapedPath()
+	if name, isDelay := extractSingleEncodedSegment(escapedPath, "/group/", "/delay"); isDelay {
+		return s.handleGroupDelayRequest(w, r, name)
 	}
-	rawName, suffix, hasSuffix := strings.Cut(rest, "/")
-	if hasSuffix && suffix != "delay" && suffix != "" {
-		return false
-	}
-	name, err := url.PathUnescape(rawName)
-	if err != nil {
-		return false
+	name, ok := extractSingleEncodedSegment(escapedPath, "/group/", "")
+	if !ok {
+		name, ok = extractSingleEncodedSegment(escapedPath, "/group/", "/")
+		if !ok {
+			return false
+		}
 	}
 	ob, loaded := s.outbounds.Outbound(name)
 	if !loaded {
 		return false
 	}
-	customGroup, ok := ob.(tsubasaxgroup.DelayTestable)
-	if !ok {
+	if _, isCustom := ob.(tsubasaxgroup.DelayTestable); !isCustom {
 		return false
 	}
+	if info, ok := BuildGroupInfo(ob, s.outbounds, s.history); ok {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(info)
+		return true
+	}
+	return false
+}
 
-	if hasSuffix && suffix == "delay" {
-		timeoutMS, parseErr := strconv.ParseInt(r.URL.Query().Get("timeout"), 10, 32)
-		if parseErr != nil || timeoutMS <= 0 {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"message": "Bad Request"})
-			return true
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMS)*time.Millisecond)
+func (s *GatewayServer) handleGroupDelayRequest(w http.ResponseWriter, r *http.Request, name string) bool {
+	ob, loaded := s.outbounds.Outbound(name)
+	if !loaded || ob == nil {
+		writeControlJSONError(w, http.StatusNotFound, "Resource not found")
+		return true
+	}
+	timeoutMS, parseErr := strconv.ParseInt(r.URL.Query().Get("timeout"), 10, 32)
+	if parseErr != nil || timeoutMS <= 0 {
+		writeControlJSONError(w, http.StatusBadRequest, "Bad Request")
+		return true
+	}
+	perProbeTimeout := time.Duration(timeoutMS) * time.Millisecond
+
+	if customGroup, ok := ob.(tsubasaxgroup.DelayTestable); ok {
+		ctx, cancel := context.WithTimeout(r.Context(), perProbeTimeout)
 		defer cancel()
 		delays, testErr := customGroup.URLTest(ctx)
 		if testErr != nil {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusGatewayTimeout)
-			_ = json.NewEncoder(w).Encode(map[string]string{"message": testErr.Error()})
+			writeControlJSONError(w, http.StatusGatewayTimeout, testErr.Error())
 			return true
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -325,12 +362,175 @@ func (s *GatewayServer) handleCustomGroupRequest(w http.ResponseWriter, r *http.
 		return true
 	}
 
-	if info, ok := BuildGroupInfo(ob, s.outbounds, s.history); ok {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(info)
+	grp, ok := ob.(adapter.OutboundGroup)
+	if !ok {
+		writeControlJSONError(w, http.StatusNotFound, "Resource not found")
 		return true
 	}
-	return false
+
+	testURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if testURL == "" {
+		testURL = tsubasaxgroup.DefaultUnifiedURLTest
+	}
+	delays := s.urlTestOutboundGroup(r.Context(), grp, testURL, perProbeTimeout)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(delays)
+	return true
+}
+
+func (s *GatewayServer) urlTestOutboundGroup(
+	parentCtx context.Context,
+	grp adapter.OutboundGroup,
+	testURL string,
+	perProbeTimeout time.Duration,
+) map[string]uint16 {
+	type probeTarget struct {
+		tag string
+		ob  adapter.Outbound
+	}
+	var targets []probeTarget
+	for _, memberTag := range grp.All() {
+		member, exists := s.outbounds.Outbound(memberTag)
+		if !exists || member == nil {
+			continue
+		}
+		if _, isNested := member.(adapter.OutboundGroup); isNested && !IsInternalNodeFallbackGroup(member) {
+			continue
+		}
+		if member.Type() == C.TypeDirect || member.Type() == C.TypeBlock {
+			continue
+		}
+		targets = append(targets, probeTarget{tag: memberTag, ob: member})
+	}
+	if len(targets) == 0 {
+		return map[string]uint16{}
+	}
+
+	concurrency := defaultGroupDelayWorkers
+	if tsubasaxgroup.IsLowMemory() {
+		concurrency = lowMemGroupDelayWorkers
+	}
+	batches := (len(targets) + concurrency - 1) / concurrency
+	groupBudget := min(max(time.Duration(batches)*perProbeTimeout, perProbeTimeout), maxGatewayGroupBudget)
+	groupCtx, cancel := context.WithTimeout(parentCtx, groupBudget)
+	defer cancel()
+
+	workers, _ := batch.New(groupCtx, batch.WithConcurrencyNum[any](concurrency))
+	var (
+		mu      sync.Mutex
+		delays  = make(map[string]uint16)
+		stored  = make(map[string]*adapter.URLTestHistory)
+		deleted []string
+	)
+	for _, entry := range targets {
+		target := entry.ob
+		tTag := entry.tag
+		workers.Go(tTag, func() (any, error) {
+			oneCtx, oneCancel := context.WithTimeout(groupCtx, perProbeTimeout)
+			defer oneCancel()
+			defer reclaimGatewayOutboundAfterProbe(s.outbounds, target)
+
+			d, probeErr := tsubasaxgroup.UnifiedURLTest(oneCtx, testURL, target)
+			realTag := sgroup.RealTag(target, N.NetworkTCP)
+			mu.Lock()
+			defer mu.Unlock()
+			if probeErr != nil {
+				deleted = append(deleted, realTag)
+				return nil, nil
+			}
+			delays[tTag] = d
+			stored[realTag] = &adapter.URLTestHistory{Time: time.Now(), Delay: d}
+			return nil, nil
+		})
+	}
+	_ = workers.Wait()
+	if s.history != nil {
+		s.history.UpdateURLTestHistory(stored, deleted)
+		s.history.NotifyUpdated()
+	}
+	s.refreshCustomGroups()
+	return delays
+}
+
+func (s *GatewayServer) handleProxyDelayRequest(w http.ResponseWriter, r *http.Request) bool {
+	if s.outbounds == nil || r.Method != http.MethodGet {
+		return false
+	}
+	name, ok := extractSingleEncodedSegment(r.URL.EscapedPath(), "/proxies/", "/delay")
+	if !ok {
+		return false
+	}
+	ob, loaded := s.outbounds.Outbound(name)
+	if !loaded || ob == nil {
+		writeControlJSONError(w, http.StatusNotFound, "Resource not found")
+		return true
+	}
+	timeoutMS, parseErr := strconv.ParseInt(r.URL.Query().Get("timeout"), 10, 32)
+	if parseErr != nil || timeoutMS <= 0 {
+		writeControlJSONError(w, http.StatusBadRequest, "Bad Request")
+		return true
+	}
+	testURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if testURL == "" {
+		testURL = tsubasaxgroup.DefaultUnifiedURLTest
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMS)*time.Millisecond)
+	defer cancel()
+	defer reclaimGatewayOutboundAfterProbe(s.outbounds, ob)
+
+	delay, testErr := tsubasaxgroup.UnifiedURLTest(ctx, testURL, ob)
+	realTag := sgroup.RealTag(ob, N.NetworkTCP)
+	if testErr != nil {
+		if s.history != nil {
+			s.history.DeleteURLTestHistory(realTag)
+		}
+		s.refreshCustomGroups()
+		status := http.StatusServiceUnavailable
+		if errors.Is(testErr, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		writeControlJSONError(w, status, testErr.Error())
+		return true
+	}
+	if s.history != nil {
+		s.history.StoreURLTestHistory(realTag, &adapter.URLTestHistory{
+			Time:  time.Now(),
+			Delay: delay,
+		})
+	}
+	s.refreshCustomGroups()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]uint16{"delay": delay})
+	return true
+}
+
+func reclaimGatewayOutboundAfterProbe(mgr adapter.OutboundManager, target adapter.Outbound) {
+	if !tsubasaxgroup.IsLowMemory() || target == nil {
+		return
+	}
+	if mgr != nil {
+		if defOb := mgr.Default(); defOb != nil {
+			defReal := sgroup.RealTag(defOb, N.NetworkTCP)
+			if defReal != "" && defReal == sgroup.RealTag(target, N.NetworkTCP) {
+				return
+			}
+		}
+	}
+	if IsInternalNodeFallbackGroup(target) {
+		if grp, ok := target.(adapter.OutboundGroup); ok && mgr != nil {
+			for _, memberTag := range grp.All() {
+				if member, loaded := mgr.Outbound(memberTag); loaded && member != nil {
+					if keeper, ok := member.(adapter.IdleConnectionKeeper); ok {
+						keeper.CloseIdleConnections()
+					}
+				}
+			}
+		}
+		return
+	}
+	if keeper, ok := target.(adapter.IdleConnectionKeeper); ok {
+		keeper.CloseIdleConnections()
+	}
 }
 
 func (s *GatewayServer) refreshCustomGroups() {

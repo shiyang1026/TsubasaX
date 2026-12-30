@@ -29,10 +29,12 @@ use crate::model::{
     UiInboundMode, UiOutboundMode, classify_latency,
 };
 use crate::presentation::{
-    ChannelIndicator, LastSessionSummary, count_look_cut_sites, display_outbound_tag, format_clock,
-    format_look_cut_sites_list, format_look_cut_sites_pill, format_si_bytes, format_si_rate,
-    is_valid_http_url, resolve_delay_refresh_target, resolve_group_members,
-    resolve_group_selection, resolve_member_chain, resolve_member_delay, split_si_rate,
+    ChannelIndicator, LastSessionSummary, ScorecardGrade, classify_scorecard_points,
+    count_look_cut_sites, display_outbound_tag, format_clock, format_look_cut_sites_list,
+    format_look_cut_sites_pill, format_scorecard_grade_label, format_scorecard_timestamp,
+    format_si_bytes, format_si_rate, is_valid_http_url, resolve_delay_refresh_target,
+    resolve_group_members, resolve_group_selection, resolve_member_chain, resolve_member_delay,
+    split_si_rate,
 };
 use crate::runtime::{RuntimeSnapshot, UiCommand};
 use crate::service_probe::{ServiceProbeResult, ServiceProbeStatus};
@@ -1251,8 +1253,8 @@ fn activity_peak_caption(running: bool, peak_down_bps: u64, peak_up_bps: u64) ->
     } else {
         format!(
             "峰值 ↓{}  ↑{}",
-            format_si_rate(peak_down_bps).to_ascii_uppercase(),
-            format_si_rate(peak_up_bps).to_ascii_uppercase(),
+            format_si_rate(peak_down_bps),
+            format_si_rate(peak_up_bps),
         )
     }
 }
@@ -1343,10 +1345,11 @@ fn render_inline_rate(
                 .text_size(text_size(TextRole::Micro))
                 .font_weight(FontWeight::BOLD)
                 .text_color(pal.text_secondary)
-                .child(unit.to_ascii_uppercase()),
+                .child(unit),
         )
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn collect_oscilloscope_series(
     snap: &RuntimeSnapshot,
 ) -> ([f64; OSCILLOSCOPE_SLOTS], [f64; OSCILLOSCOPE_SLOTS]) {
@@ -1360,8 +1363,8 @@ fn collect_oscilloscope_series(
 
     for (offset, sample) in snap.traffic_history.iter().skip(skip).enumerate() {
         if let (Some(d), Some(u)) = (down.get_mut(start + offset), up.get_mut(start + offset)) {
-            *d = (sample.down_kbps * 1024.0).max(0.0);
-            *u = (sample.up_kbps * 1024.0).max(0.0);
+            *d = sample.down_bps as f64;
+            *u = sample.up_bps as f64;
         }
     }
     (down, up)
@@ -2216,7 +2219,7 @@ fn render_telemetry_sheet_body(
         );
     }
 
-    let scorecard_section = render_scorecard_section(tele, scorecard_open, pal, cx);
+    let scorecard_section = render_scorecard_section(tele, scorecard_open, lang, pal, cx);
     let mut body = v_flex()
         .w_full()
         .gap(px(14.0))
@@ -2270,33 +2273,93 @@ fn render_telemetry_sheet_body(
     body
 }
 
-fn render_scorecard_section(
+fn scorecard_grade_color(grade: ScorecardGrade, pal: &Palette) -> Hsla {
+    match grade {
+        ScorecardGrade::Excellent => pal.connected,
+        ScorecardGrade::Good => pal.brand,
+        ScorecardGrade::Fair => pal.warning,
+        ScorecardGrade::Poor => pal.danger,
+    }
+}
+
+fn render_scorecard_score_row(
     tele: &OutboundTelemetry,
-    scorecard_open: &Entity<bool>,
+    lang: Language,
+    divider: bool,
     pal: &Palette,
     cx: &gpui_kit::App,
 ) -> Div {
-    let score_text = if tele.score_available {
-        format!("{}/100", tele.score_points)
+    let score_value = if tele.score_available {
+        let grade = classify_scorecard_points(tele.score_points);
+        let tint = scorecard_grade_color(grade, pal);
+        let grade_label = format_scorecard_grade_label(grade, lang);
+        h_flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(capability_tag(grade_label, tint, cx))
+            .child(
+                div()
+                    .font(theme::mono_font(cx))
+                    .text_size(text_size(TextRole::Label))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tint)
+                    .child(format!("{}/100", tele.score_points)),
+            )
+            .into_any_element()
     } else {
-        "暂未生成".to_string()
+        div()
+            .font(theme::mono_font(cx))
+            .text_size(text_size(TextRole::Label))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(pal.text_tertiary)
+            .child("暂未生成")
+            .into_any_element()
     };
+
+    let mut score_row = h_flex()
+        .w_full()
+        .px(px(14.0))
+        .py(px(8.0))
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .text_size(text_size(TextRole::Body))
+                .text_color(pal.text_secondary)
+                .child("链路评分"),
+        )
+        .child(score_value);
+    if divider {
+        score_row = score_row.border_b_1().border_color(pal.separator);
+    }
+    score_row
+}
+
+fn render_scorecard_section(
+    tele: &OutboundTelemetry,
+    scorecard_open: &Entity<bool>,
+    lang: Language,
+    pal: &Palette,
+    cx: &gpui_kit::App,
+) -> Div {
     let has_raw = !tele.scorecard.trim().is_empty();
+    let has_updated_at = !tele.scorecard_updated_at.trim().is_empty();
     let expanded = *scorecard_open.read(cx);
     let toggle_state = scorecard_open.clone();
 
-    let mut card = grouped_card(cx).child(telemetry_kv_row(
-        "链路评分",
-        score_text,
+    let mut card = grouped_card(cx).child(render_scorecard_score_row(
+        tele,
+        lang,
+        has_raw || has_updated_at,
         pal,
-        has_raw || !tele.scorecard_updated_at.is_empty(),
         cx,
     ));
 
-    if !tele.scorecard_updated_at.is_empty() {
+    if has_updated_at {
         card = card.child(telemetry_kv_row(
             "评分更新时间",
-            tele.scorecard_updated_at.clone(),
+            format_scorecard_timestamp(&tele.scorecard_updated_at),
             pal,
             has_raw,
             cx,

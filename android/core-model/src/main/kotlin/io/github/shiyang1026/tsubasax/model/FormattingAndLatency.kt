@@ -11,8 +11,8 @@ enum class LatencyTier {
 }
 
 object LatencyClassifier {
-    const val GOOD_MAX_MS = 150
-    const val MODERATE_MAX_MS = 350
+    const val GOOD_MAX_MS = 249
+    const val MODERATE_MAX_MS = 499
 
     fun classify(delayMs: Int?): LatencyTier =
         when {
@@ -25,7 +25,7 @@ object LatencyClassifier {
 }
 
 object TrafficFormatter {
-    private val byteUnits = arrayOf("B", "KiB", "MiB", "GiB", "TiB")
+    private val byteUnits = arrayOf("B", "KB", "MB", "GB", "TB")
     private const val KIB = 1024.0
     private const val SECONDS_PER_MINUTE = 60L
     private const val SECONDS_PER_HOUR = 3600L

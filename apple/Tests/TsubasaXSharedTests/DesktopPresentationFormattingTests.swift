@@ -4,20 +4,24 @@ import XCTest
 
 final class DesktopPresentationFormattingTests: XCTestCase {
     func testByteFormatUsesThreeSignificantDigitsAcrossUnits() {
+        let kib: UInt64 = 1024
+        let mib = kib * 1024
+        let gib = mib * 1024
+        let tib = gib * 1024
         let cases: [(UInt64, String)] = [
             (0, "0 B"),
-            (999, "999 B"),
-            (1000, "1.00 KB"),
-            (9999, "10.0 KB"),
-            (99990, "100 KB"),
-            (942_000, "942 KB"),
-            (999_950, "1.00 MB"),
-            (4_620_000, "4.62 MB"),
-            (38_400_000, "38.4 MB"),
-            (318_000_000, "318 MB"),
-            (2_480_000_000, "2.48 GB"),
-            (5_000_000_000_000, "5.00 TB"),
-            (UInt64.max, "18447 PB"),
+            (1023, "1023 B"),
+            (1024, "1.00 KB"),
+            (10 * kib, "10.0 KB"),
+            (100 * kib, "100 KB"),
+            (942 * kib, "942 KB"),
+            (1024 * kib - 1, "1.00 MB"),
+            (4 * mib + 634 * kib, "4.62 MB"),
+            (38 * mib + 410 * kib, "38.4 MB"),
+            (318 * mib, "318 MB"),
+            (2 * gib + 492 * mib, "2.48 GB"),
+            (5 * tib, "5.00 TB"),
+            (UInt64.max, "16384 PB"),
         ]
         for (input, expected) in cases {
             XCTAssertEqual(DesktopByteFormat.bytes(input), expected, "input \(input)")
@@ -25,11 +29,13 @@ final class DesktopPresentationFormattingTests: XCTestCase {
     }
 
     func testRateFormatHandlesCarryAndInvalidValues() {
-        XCTAssertEqual(DesktopByteFormat.rate(12_800_000), "12.8 MB/s")
-        XCTAssertEqual(DesktopByteFormat.rate(3_200_000), "3.2 MB/s")
-        XCTAssertEqual(DesktopByteFormat.rate(99990), "100 KB/s")
-        XCTAssertEqual(DesktopByteFormat.rate(999.6), "1.0 KB/s")
-        XCTAssertEqual(DesktopByteFormat.rate(999_960), "1.0 MB/s")
+        let kib = 1024.0
+        let mib = kib * 1024.0
+        XCTAssertEqual(DesktopByteFormat.rate(12.8 * mib), "12.8 MB/s")
+        XCTAssertEqual(DesktopByteFormat.rate(3.2 * mib), "3.2 MB/s")
+        XCTAssertEqual(DesktopByteFormat.rate(100 * kib), "100 KB/s")
+        XCTAssertEqual(DesktopByteFormat.rate(1023.6), "1.0 KB/s")
+        XCTAssertEqual(DesktopByteFormat.rate(1024 * kib - 1), "1.0 MB/s")
         XCTAssertEqual(DesktopByteFormat.rate(512), "512 B/s")
         XCTAssertEqual(DesktopByteFormat.rate(-5), "0 B/s")
         XCTAssertEqual(DesktopByteFormat.rate(.nan), "0 B/s")

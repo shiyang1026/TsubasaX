@@ -127,8 +127,8 @@ public struct TsubasaXActivityPulseCard: View {
             Spacer(minLength: 4)
             if peakDown > 0 || peakUp > 0 {
                 Text(
-                    "峰值 ↓\(ByteRateFormatter.formatDecimalRate(peakDown).uppercased()) "
-                        + "↑\(ByteRateFormatter.formatDecimalRate(peakUp).uppercased())"
+                    "峰值 ↓\(ByteRateFormatter.formatDecimalRate(peakDown)) "
+                        + "↑\(ByteRateFormatter.formatDecimalRate(peakUp))"
                 )
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
@@ -171,7 +171,7 @@ public struct TsubasaXActivityPulseCard: View {
         let formatted = ByteRateFormatter.formatDecimalRate(bytesPerSec)
         let pieces = formatted.split(separator: " ", maxSplits: 1)
         if pieces.count == 2 {
-            return (String(pieces[0]), String(pieces[1]).uppercased())
+            return (String(pieces[0]), String(pieces[1]))
         }
         return (formatted, "")
     }

@@ -22,6 +22,10 @@ import (
 	"github.com/sagernet/sing/service/pause"
 )
 
+func IsLowMemory() bool {
+	return isLowMemory()
+}
+
 func isLowMemory() bool {
 	switch lowMemTestOverride.Load() {
 	case 1:
@@ -394,12 +398,12 @@ func (p *probeScheduler) urlTest(ctx context.Context, force bool) (map[string]ui
 	if isLowMemory() {
 		result, probed = p.urlTestBounded(ctx, lowMemProbeConcurrency, force, true)
 	} else {
-		result = sgroup.URLTestOutbounds(ctx, p.outbound, p.history, p.logger, p.outbounds, p.link, p.interval, force)
+		result, probed = p.urlTestBounded(ctx, defaultProbeConcurrency, force, false)
 	}
 	if p.onChecked != nil && p.onChecked() {
 		p.history.NotifyUpdated()
 	}
-	if len(probed) > 0 {
+	if isLowMemory() && len(probed) > 0 {
 		// Reclaim newly deselected members (e.g. nodes removed from a pool or superseded after selection update).
 		p.reclaimUnselectedIdle(probed)
 	}
@@ -500,7 +504,7 @@ func (p *probeScheduler) urlTestBounded(ctx context.Context, concurrency int, fo
 							}
 						}
 					}()
-					delay, testErr := urltest.URLTest(testCtx, p.link, target)
+					delay, testErr := UnifiedURLTest(testCtx, p.link, target)
 					resCh <- probeOutcome{delay: delay, err: testErr}
 				}()
 				var outcome probeOutcome

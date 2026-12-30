@@ -19,7 +19,7 @@ pub const DNS_SERVER_LOCAL: &str = "dns-local";
 pub const DNS_SERVER_DIRECT: &str = "dns-direct";
 pub const DNS_SERVER_REMOTE: &str = "dns-remote";
 pub const DNS_SERVER_FAKEIP: &str = "dns-fakeip";
-pub const DEFAULT_FAKEIP_TTL: u32 = 1;
+pub const DEFAULT_FAKEIP_TTL: u32 = 60;
 pub const LOCAL_DOMAIN_SUFFIXES: &[&str] = &[
     "localhost",
     "local",
@@ -83,10 +83,10 @@ pub fn generate_core_profile_json(
 /// node URL-Test latency probing without modifying system proxy or TUN interfaces.
 ///
 /// Only includes the requested target nodes (or all active nodes when `target_nodes` is empty)
-/// and omits `urltest`/`fallback`/custom groups so `tsubasax-core` does not trigger `PostStart`
-/// background probe storms across the entire subscription. `auto` nodes are probed directly via
-/// their `udp` `tsubasa` outbound without emitting a `fallback` group, while `tcp` nodes emit
-/// their `anytls` outbound directly.
+/// and omits top-level `urltest`/`fallback`/custom groups so `tsubasax-core` does not trigger
+/// `PostStart` background probe storms across the entire subscription. `auto` nodes expand into
+/// `::tsubasa` / `::anytls` with a per-node `fallback` group matching Go Core SSOT so UDP-blocked
+/// nodes probe consistently with the SSOT path, while `tcp` nodes emit `anytls` directly.
 pub fn generate_delay_probe_profile_json(
     cfg: &AppConfig,
     target_nodes: &[String],
@@ -117,7 +117,7 @@ pub fn generate_delay_probe_profile_json(
         }
         node_tags.push(tag.to_string());
         let (expanded, extra_tags) =
-            expand_node_outbounds(node, tag, test_url, &cfg.settings.protocol_defaults, false)?;
+            expand_node_outbounds(node, tag, test_url, &cfg.settings.protocol_defaults, true)?;
         for extra in extra_tags {
             if !declared.insert(extra.clone()) {
                 return Err(ProfileGenError::InvalidNodeTag(format!(

@@ -40,7 +40,6 @@ pub const DEGRADED_ENTER_THRESHOLD: f64 = 0.15;
 pub const DEGRADED_EXIT_THRESHOLD: f64 = 0.08;
 pub const REQUIRED_CONSECUTIVE_DEGRADED_SAMPLES: u32 = 3;
 pub const MAX_IDLE_DEGRADED_POLLS: u32 = 6;
-pub const IDLE_LOSS_DISPLAY_STALE_POLLS: u32 = 3;
 
 /// Hysteresis evaluator that ignores BBR probing loss under bandwidth pressure, uses only the
 /// current window's FEC repair share, and expires a frozen loss peak once traffic stops.
@@ -49,7 +48,6 @@ pub struct LinkHealthEvaluator {
     last_tag: Option<String>,
     consecutive_high_loss_samples: u32,
     sustained_loss_degraded: bool,
-    consecutive_idle_polls: u32,
     consecutive_idle_polls_while_degraded: u32,
     last_fec: Option<(u64, u64)>,
     last_progress_bytes: u64,
@@ -60,19 +58,14 @@ impl LinkHealthEvaluator {
         *self = Self::default();
     }
 
-    /// Returns a display-safe loss rate that clears upstream `cc.Estimator`'s frozen post-burst
-    /// loss value after consecutive idle polls without fresh byte progress, while remaining
-    /// aligned with active `DegradedLoss` state so warning banner and percentage never contradict.
+    /// Returns the active outbound's real loss rate directly so the top-level summary stays
+    /// consistent with the detail sheet and per-path telemetry, returning `0.0` only when no
+    /// telemetry is present or the outbound is quiesced.
     #[must_use]
     pub fn display_loss_rate(&self, telemetry: Option<&OutboundTelemetry>) -> f64 {
         let Some(telemetry) = telemetry.filter(|t| !t.quiesced) else {
             return 0.0;
         };
-        if !self.sustained_loss_degraded
-            && self.consecutive_idle_polls >= IDLE_LOSS_DISPLAY_STALE_POLLS
-        {
-            return 0.0;
-        }
         telemetry.loss_rate.max(0.0)
     }
 
@@ -90,11 +83,6 @@ impl LinkHealthEvaluator {
         let progress_bytes = telemetry.bytes_down.wrapping_add(telemetry.bytes_up);
         let has_traffic_progress = progress_bytes > self.last_progress_bytes;
         self.last_progress_bytes = progress_bytes;
-        if has_traffic_progress {
-            self.consecutive_idle_polls = 0;
-        } else {
-            self.consecutive_idle_polls = self.consecutive_idle_polls.saturating_add(1);
-        }
 
         if telemetry.fallback_active
             || matches!(
@@ -299,61 +287,138 @@ impl LastSessionSummary {
     }
 }
 
-/// SI (1000-based) byte formatting ported from `DesktopByteFormat`: totals keep three
-/// significant digits (2.48 GB, 318 MB) while rates keep one decimal below 100 (12.8 MB/s).
+/// Binary (1024-based) byte formatting with cross-platform unit labels (`B`, `KB`, `MB`, `GB`):
+/// totals keep up to three significant digits while rates keep one decimal below 100 (`12.8 MB/s`).
 #[must_use]
 pub fn format_si_bytes(bytes: u64) -> String {
-    let (value, unit) = scale_si(bytes, 2);
+    let (value, unit) = scale_binary(bytes, 2);
     format!("{value} {unit}")
 }
 
 #[must_use]
 pub fn format_si_rate(bytes_per_sec: u64) -> String {
-    let (value, unit) = scale_si(bytes_per_sec, 1);
+    let (value, unit) = scale_binary(bytes_per_sec, 1);
     format!("{value} {unit}/s")
 }
 
-/// Splits a rate into its numeric part and unit, for large metric typography.
+/// Splits a rate into its numeric part and lowercase `/s` unit, for large metric typography.
 #[must_use]
 pub fn split_si_rate(bytes_per_sec: u64) -> (String, String) {
-    let (value, unit) = scale_si(bytes_per_sec, 1);
+    let (value, unit) = scale_binary(bytes_per_sec, 1);
     (value, format!("{unit}/s"))
 }
 
-const SI_UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+const BYTE_UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+const BYTE_UNIT_BASE: f64 = 1024.0;
 
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn scale_si(raw: u64, max_decimals: usize) -> (String, &'static str) {
+fn scale_binary(raw: u64, max_decimals: usize) -> (String, &'static str) {
     let mut value = raw as f64;
     let mut index = 0;
-    while value >= 1000.0 && index < SI_UNITS.len() - 1 {
-        value /= 1000.0;
+    while value >= BYTE_UNIT_BASE && index < BYTE_UNITS.len() - 1 {
+        value /= BYTE_UNIT_BASE;
         index += 1;
     }
     if index == 0 {
-        return (format!("{}", value.round() as u64), SI_UNITS[0]);
+        return (format!("{}", value.round() as u64), BYTE_UNITS[0]);
     }
-    let mut decimals = si_decimals(value, max_decimals);
+    let mut decimals = scaled_decimals(value, max_decimals);
     let scale = 10f64.powi(i32::try_from(decimals).unwrap_or(0));
     let rounded = (value * scale).round() / scale;
-    if rounded >= 1000.0 && index < SI_UNITS.len() - 1 {
-        value = rounded / 1000.0;
+    if rounded >= BYTE_UNIT_BASE && index < BYTE_UNITS.len() - 1 {
+        value = rounded / BYTE_UNIT_BASE;
         index += 1;
         decimals = max_decimals;
     } else {
         value = rounded;
-        decimals = si_decimals(value, max_decimals);
+        decimals = scaled_decimals(value, max_decimals);
     }
-    (format!("{value:.decimals$}"), SI_UNITS[index])
+    (format!("{value:.decimals$}"), BYTE_UNITS[index])
 }
 
-fn si_decimals(value: f64, max_decimals: usize) -> usize {
+fn scaled_decimals(value: f64, max_decimals: usize) -> usize {
     let natural = usize::from(value < 10.0) + usize::from(value < 100.0);
     natural.min(max_decimals)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScorecardGrade {
+    Excellent,
+    Good,
+    Fair,
+    Poor,
+}
+
+#[must_use]
+pub const fn classify_scorecard_points(points: i32) -> ScorecardGrade {
+    if points >= 85 {
+        ScorecardGrade::Excellent
+    } else if points >= 70 {
+        ScorecardGrade::Good
+    } else if points >= 50 {
+        ScorecardGrade::Fair
+    } else {
+        ScorecardGrade::Poor
+    }
+}
+
+#[must_use]
+pub const fn format_scorecard_grade_label(grade: ScorecardGrade, lang: Language) -> &'static str {
+    match (lang, grade) {
+        (Language::ZhCn, ScorecardGrade::Excellent) => "优秀",
+        (Language::ZhCn | Language::Ja, ScorecardGrade::Good) => "良好",
+        (Language::ZhCn, ScorecardGrade::Fair) => "波动",
+        (Language::ZhCn, ScorecardGrade::Poor) => "受限",
+        (Language::En, ScorecardGrade::Excellent) => "Excellent",
+        (Language::En, ScorecardGrade::Good) => "Good",
+        (Language::En, ScorecardGrade::Fair) => "Fluctuating",
+        (Language::En, ScorecardGrade::Poor) => "Degraded",
+        (Language::Ja, ScorecardGrade::Excellent) => "優秀",
+        (Language::Ja, ScorecardGrade::Fair) => "不安定",
+        (Language::Ja, ScorecardGrade::Poor) => "制限あり",
+    }
+}
+
+/// Formats an RFC3339 scorecard timestamp into a short readable local time (`HH:MM` when on the
+/// same local date, or `MM-DD HH:MM` across dates), falling back to the raw string on parse error.
+#[must_use]
+pub fn format_scorecard_timestamp(raw: &str) -> String {
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    let today = time::OffsetDateTime::now_utc().to_offset(offset).date();
+    format_scorecard_timestamp_with_context(raw, offset, today)
+}
+
+#[must_use]
+pub fn format_scorecard_timestamp_with_context(
+    raw: &str,
+    target_offset: time::UtcOffset,
+    today: time::Date,
+) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(parsed) =
+        time::OffsetDateTime::parse(trimmed, &time::format_description::well_known::Rfc3339)
+    else {
+        return trimmed.to_string();
+    };
+    let local = parsed.to_offset(target_offset);
+    if local.date() == today {
+        format!("{:02}:{:02}", local.hour(), local.minute())
+    } else {
+        format!(
+            "{:02}-{:02} {:02}:{:02}",
+            u8::from(local.month()),
+            local.day(),
+            local.hour(),
+            local.minute()
+        )
+    }
 }
 /// Session clock used by the overview headline (`HH:MM:SS`).
 #[must_use]
@@ -1236,29 +1301,18 @@ mod tests {
         }
         let frozen = telemetry(0.30, 30);
         assert_eq!(eval.evaluate(Some(&frozen)), LinkHealthStatus::Healthy);
-        assert!(eval.display_loss_rate(Some(&frozen)).abs() < f64::EPSILON);
-
-        // Non-degraded post-burst loss stays visible for 2 idle polls, clears on the 3rd,
-        // and resumes showing fresh loss once traffic progresses again.
-        let mut non_degraded = LinkHealthEvaluator::default();
-        let active = telemetry(0.16, 100);
-        let _ = non_degraded.evaluate(Some(&active));
-        for _ in 0..IDLE_LOSS_DISPLAY_STALE_POLLS - 1 {
-            let _ = non_degraded.evaluate(Some(&active));
-            assert!((non_degraded.display_loss_rate(Some(&active)) - 0.16).abs() < f64::EPSILON);
-        }
-        let _ = non_degraded.evaluate(Some(&active));
-        assert!(non_degraded.display_loss_rate(Some(&active)).abs() < f64::EPSILON);
-        let resumed = telemetry(0.04, 200);
-        let _ = non_degraded.evaluate(Some(&resumed));
-        assert!((non_degraded.display_loss_rate(Some(&resumed)) - 0.04).abs() < f64::EPSILON);
+        // Display loss stays aligned with real telemetry loss_rate so top summary and detail
+        // rows never contradict each other; only quiesced / missing telemetry reports 0.0.
+        assert!((eval.display_loss_rate(Some(&frozen)) - 0.30).abs() < f64::EPSILON);
 
         let quiesced = OutboundTelemetry {
             quiesced: true,
             ..telemetry(0.5, 99)
         };
         assert_eq!(eval.evaluate(Some(&quiesced)), LinkHealthStatus::Healthy);
+        assert!(eval.display_loss_rate(Some(&quiesced)).abs() < f64::EPSILON);
         assert_eq!(eval.evaluate(None), LinkHealthStatus::Healthy);
+        assert!(eval.display_loss_rate(None).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1341,18 +1395,19 @@ mod tests {
     }
 
     #[test]
-    fn si_formatting_matches_desktop_typography() {
+    fn binary_formatting_matches_desktop_typography() {
         assert_eq!(format_si_bytes(0), "0 B");
-        assert_eq!(format_si_bytes(999), "999 B");
-        assert_eq!(format_si_bytes(2_480_000_000), "2.48 GB");
-        assert_eq!(format_si_bytes(318_000_000), "318 MB");
-        assert_eq!(format_si_bytes(999_999), "1.00 MB");
-        assert_eq!(format_si_rate(12_800_000), "12.8 MB/s");
-        assert_eq!(format_si_rate(3_200_000), "3.2 MB/s");
+        assert_eq!(format_si_bytes(1023), "1023 B");
+        assert_eq!(format_si_bytes(1024), "1.00 KB");
+        assert_eq!(format_si_bytes(1024 * 1024 - 1), "1.00 MB");
+        assert_eq!(format_si_bytes(318 * 1024 * 1024), "318 MB");
+        assert_eq!(format_si_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
         assert_eq!(format_si_rate(512), "512 B/s");
+        assert_eq!(format_si_rate(1536), "1.5 KB/s");
+        assert_eq!(format_si_rate(12_800 * 1024), "12.5 MB/s");
         assert_eq!(
-            split_si_rate(12_800_000),
-            ("12.8".to_string(), "MB/s".to_string())
+            split_si_rate(3 * 1024 * 1024),
+            ("3.0".to_string(), "MB/s".to_string())
         );
     }
 

@@ -18,8 +18,8 @@ public enum LatencyTier: Sendable, Equatable {
 
     public static func classify(_ delayMS: Int?) -> LatencyTier {
         guard let ms = delayMS, ms > 0 else { return .timeout }
-        if ms < 120 { return .good }
-        if ms < 300 { return .fair }
+        if ms < 250 { return .good }
+        if ms < 500 { return .fair }
         return .poor
     }
 }

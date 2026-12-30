@@ -40,6 +40,7 @@ struct TsubasaTelemetryDecodingTests {
         let telemetry = try decode(Self.legacyOutboundJSON)
         #expect(telemetry.windowLo == 0)
         #expect(telemetry.windowHi == 0)
+        #expect(telemetry.lossInRate == nil)
         #expect(telemetry.fallbackActive == false)
         #expect(telemetry.http3DowngradeCount == 0)
         #expect(telemetry.lookCutSites == nil)
@@ -78,6 +79,19 @@ struct TsubasaTelemetryDecodingTests {
         let encoded = try JSONEncoder().encode(original)
         let decoded = try JSONDecoder().decode(TsubasaOutboundTelemetry.self, from: encoded)
         #expect(decoded == original)
+    }
+
+    @Test func lossInRateDecodesAndRoundTrips() throws {
+        let withLossInJSON = Self.legacyOutboundJSON.replacingOccurrences(
+            of: "\"loss_rate\":0.02,",
+            with: "\"loss_rate\":0.129,\"loss_in_rate\":0.129,"
+        )
+        let telemetry = try decode(withLossInJSON)
+        #expect(telemetry.lossRate == 0.129)
+        #expect(telemetry.lossInRate == 0.129)
+        let encoded = try JSONEncoder().encode(telemetry)
+        let roundTripped = try JSONDecoder().decode(TsubasaOutboundTelemetry.self, from: encoded)
+        #expect(roundTripped == telemetry)
     }
 
     @Test func lookCutSitesDecodesNormalizesAndOmitsWhenNil() throws {

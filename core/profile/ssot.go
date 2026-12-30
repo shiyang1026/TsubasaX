@@ -53,8 +53,9 @@ var (
 		"224.0.0.0/4",
 		"255.255.255.255/32",
 	}
+	// Exclude fd00::/8 (LAN ULA) instead of fc00::/7 so DefaultFakeIPv6 (fc00::/18) stays routable into TUN.
 	defaultMacOSTUNExcludeIPv6 = []string{
-		"fc00::/7",
+		"fd00::/8",
 		"fe80::/10",
 		"ff00::/8",
 	}
@@ -397,6 +398,11 @@ func BuildAppProfile(req AppProfileRequest) (AppProfileResponse, error) {
 	}
 	if len(endpoints) > 0 {
 		injectMeshRouteRule(routeSection)
+	}
+	if corePlatform == PlatformDesktop && !req.DNS.EnableIPv6 {
+		// On desktop when IPv6 is disabled, reject public IPv6 while preserving LAN (fe80::/10, fc00::/7)
+		// and Mesh routes via a logical AND rule (ip_version=6 && !ip_is_private).
+		injectDesktopPublicIPv6RejectRule(routeSection)
 	}
 	if req.AllowLAN && hasControlledLAN && (inboundMode == InboundSystemProxy || inboundMode == InboundBoth) {
 		injectLANSourceProtectionRule(routeSection, lanAllowedCIDRs)
@@ -892,7 +898,7 @@ func buildAppTUNInbound(appPlatform string, req AppProfileRequest) (map[string]a
 		if len(tun.RouteExcludeAddress) > 0 {
 			tunInbound["route_exclude_address"] = slices.Clone(tun.RouteExcludeAddress)
 		} else if tun.ExcludeLocalAndContinuity {
-			tunInbound["route_exclude_address"] = buildMacOSDefaultTUNExcludes(req.DNS.EnableIPv6, req.Mesh != nil && req.Mesh.Enabled)
+			tunInbound["route_exclude_address"] = buildMacOSDefaultTUNExcludes(tunPrefixes, req.DNS, req.Mesh != nil && req.Mesh.Enabled)
 		} else {
 			tunInbound["route_exclude_address"] = []string{}
 		}
@@ -937,21 +943,21 @@ func subtractPrefix(base, cut netip.Prefix) []netip.Prefix {
 	return out
 }
 
-// buildMacOSDefaultTUNExcludes builds macOS LAN/continuity route exclusions.
-// When Mesh is enabled, 10.0.0.0/8 is kept routable into TUN so Mesh 10.x.x.x node addresses
-// hit preferred_by:["mesh"] while non-Mesh 10.x traffic still falls back to direct via ip_is_private.
-func buildMacOSDefaultTUNExcludes(enableIPv6, meshEnabled bool) []string {
-	excludes := make([]string, 0, len(defaultMacOSTUNExcludeIPv4)+len(defaultMacOSTUNExcludeIPv6))
+// buildMacOSDefaultTUNExcludes builds macOS LAN/continuity route exclusions while carving out
+// active TUN subnets and FakeIP ranges (including FakeIPv6 fc00::/18). When Mesh is enabled,
+// 10.0.0.0/8 is kept routable into TUN so Mesh 10.x.x.x node addresses hit preferred_by:["mesh"].
+func buildMacOSDefaultTUNExcludes(tunPrefixes []netip.Prefix, dnsCfg AppDNSInput, meshEnabled bool) []string {
+	rawExcludes := make([]string, 0, len(defaultMacOSTUNExcludeIPv4)+len(defaultMacOSTUNExcludeIPv6))
 	for _, cidr := range defaultMacOSTUNExcludeIPv4 {
 		if meshEnabled && cidr == "10.0.0.0/8" {
 			continue
 		}
-		excludes = append(excludes, cidr)
+		rawExcludes = append(rawExcludes, cidr)
 	}
-	if enableIPv6 {
-		excludes = append(excludes, defaultMacOSTUNExcludeIPv6...)
+	if dnsCfg.EnableIPv6 {
+		rawExcludes = append(rawExcludes, defaultMacOSTUNExcludeIPv6...)
 	}
-	return excludes
+	return subtractTUNExcludedPrefixes(rawExcludes, tunPrefixes, dnsCfg)
 }
 
 // buildAndroidDefaultTUNExcludes builds Android private/LAN route exclusions while carving out
@@ -969,7 +975,10 @@ func buildAndroidDefaultTUNExcludes(tunPrefixes []netip.Prefix, dnsCfg AppDNSInp
 	if dnsCfg.EnableIPv6 {
 		rawExcludes = append(rawExcludes, defaultAndroidTUNExcludeIPv6...)
 	}
+	return subtractTUNExcludedPrefixes(rawExcludes, tunPrefixes, dnsCfg)
+}
 
+func subtractTUNExcludedPrefixes(rawExcludes []string, tunPrefixes []netip.Prefix, dnsCfg AppDNSInput) []string {
 	prefixes := make([]netip.Prefix, 0, len(rawExcludes))
 	for _, raw := range rawExcludes {
 		prefixes = append(prefixes, netip.MustParsePrefix(raw))
@@ -1008,6 +1017,37 @@ func buildAndroidDefaultTUNExcludes(tunPrefixes []netip.Prefix, dnsCfg AppDNSInp
 		out = append(out, pfx.String())
 	}
 	return out
+}
+
+func injectDesktopPublicIPv6RejectRule(routeSection map[string]any) {
+	existing, _ := routeSection["rules"].([]map[string]any)
+	insertIdx := 0
+	for i, ruleMap := range existing {
+		action, _ := ruleMap["action"].(string)
+		if action == C.RuleActionTypeSniff || action == C.RuleActionTypeHijackDNS {
+			insertIdx = i + 1
+			continue
+		}
+		if _, hasPreferred := ruleMap["preferred_by"]; hasPreferred {
+			insertIdx = i + 1
+			continue
+		}
+		break
+	}
+	rejectRule := map[string]any{
+		"type": C.RuleTypeLogical,
+		"mode": C.LogicalTypeAnd,
+		"rules": []map[string]any{
+			{"ip_version": 6},
+			{"ip_is_private": true, "invert": true},
+		},
+		"action": C.RuleActionTypeReject,
+	}
+	merged := make([]map[string]any, 0, len(existing)+1)
+	merged = append(merged, existing[:insertIdx]...)
+	merged = append(merged, rejectRule)
+	merged = append(merged, existing[insertIdx:]...)
+	routeSection["rules"] = merged
 }
 
 func buildAppOutbounds(platform Platform, req AppProfileRequest) ([]any, map[string]struct{}, []string, error) {

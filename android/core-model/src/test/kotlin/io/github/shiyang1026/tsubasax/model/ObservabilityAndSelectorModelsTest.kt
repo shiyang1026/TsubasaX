@@ -166,6 +166,8 @@ class ObservabilityAndSelectorModelsTest {
                 {
                   "tag": "Tokyo-1",
                   "active_transport": "udp",
+                  "loss_rate": 0.129,
+                  "loss_in_rate": 0.129,
                   "score_points": 85,
                   "score_available": true,
                   "scorecard": "RTT 38ms | Loss 0.2% | Score 85/100",
@@ -183,12 +185,16 @@ class ObservabilityAndSelectorModelsTest {
         assertEquals(2, decoded.outbounds.size)
 
         val withScore = decoded.outbounds[0]
+        assertEquals(0.129, withScore.lossRate, 1e-6)
+        assertEquals(0.129, withScore.lossInRate!!, 1e-6)
         assertEquals(85, withScore.scorePoints)
         assertTrue(withScore.scoreAvailable)
         assertEquals("RTT 38ms | Loss 0.2% | Score 85/100", withScore.scorecard)
         assertEquals("2026-12-27T15:00:00Z", withScore.scorecardUpdatedAt)
 
         val legacy = decoded.outbounds[1]
+        assertEquals(0.0, legacy.lossRate, 1e-6)
+        assertNull(legacy.lossInRate)
         assertEquals(0, legacy.scorePoints)
         assertFalse(legacy.scoreAvailable)
         assertEquals("", legacy.scorecard)

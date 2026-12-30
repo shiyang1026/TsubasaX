@@ -13,7 +13,10 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
+	C "github.com/sagernet/sing-box/constant"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -456,4 +459,39 @@ func TestPrometheusMetricsHandlerFormatAuthAndPluginInjection(t *testing.T) {
 	assert.Contains(t, body, "tsubasax_plugin_custom 42")
 
 	assert.Equal(t, `a\"b\\c\nd`, controlapi.EscapePrometheusLabel("a\"b\\c\nd"))
+}
+
+func TestCountActiveConnectionsExcludesInternalDNS(t *testing.T) {
+	tm := trafficcontrol.NewManager()
+	ctx := service.ContextWithPtr(service.ContextWithDefaultRegistry(t.Context()), tm)
+
+	newTracked := func(obType, tag string) net.Conn {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() {
+			_ = c1.Close()
+			_ = c2.Close()
+		})
+		ob := &stubOutbound{obType: obType, tag: tag}
+		return tm.RoutedConnection(ctx, c1, adapter.InboundContext{
+			OutboundChain: []adapter.Outbound{ob},
+		}, nil, ob)
+	}
+
+	dnsConn := newTracked(C.TypeDNS, "dns-out")
+	directConn := newTracked(C.TypeDirect, "direct")
+	proxyConn := newTracked("tsubasa", "edge-1")
+	defer func() {
+		_ = dnsConn.Close()
+		_ = directConn.Close()
+		_ = proxyConn.Close()
+	}()
+
+	assert.Equal(t, 3, tm.ConnectionsLen())
+	assert.Equal(t, 2, controlapi.CountActiveConnections(tm))
+	assert.Equal(t, 0, controlapi.CountActiveConnections(nil))
+
+	rec := httptest.NewRecorder()
+	controlapi.MetricsHandler(ctx, controlapi.RouteDeps{}, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, controlapi.MetricsRoutePath, nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "tsubasax_active_connections 2\n")
 }

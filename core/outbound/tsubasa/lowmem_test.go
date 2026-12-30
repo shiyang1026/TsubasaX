@@ -277,30 +277,34 @@ func TestLowMemoryDefaultsAndClampingBounds(t *testing.T) {
 }
 
 func TestAggregateActivePathLoss(t *testing.T) {
-	_, ok := aggregateActivePathLoss(nil)
+	_, ok, _, inOK := aggregateActivePathLoss(nil)
 	assert.False(t, ok)
+	assert.False(t, inOK)
 
-	_, ok = aggregateActivePathLoss([]link.PathStat{
+	_, ok, _, inOK = aggregateActivePathLoss([]link.PathStat{
 		{ID: 0, Active: false, Known: true, Loss: 0.2, Sent: 100},
 		{ID: 1, Active: true, Dead: true, Known: true, Loss: 0.9, Sent: 100},
 	})
 	assert.False(t, ok)
+	assert.False(t, inOK)
 
 	// High-volume clean path dominates over low-volume pressed probe path.
-	loss, ok := aggregateActivePathLoss([]link.PathStat{
+	loss, ok, _, inOK := aggregateActivePathLoss([]link.PathStat{
 		{ID: 0, Active: true, Known: false, Loss: 0.5, Sent: 1000},
 		{ID: 1, Active: true, Known: true, Loss: 0.01, Sent: 9000},
 		{ID: 2, Active: true, Known: true, Loss: 0.41, Pressed: true, Sent: 1000},
 	})
 	require.True(t, ok)
+	assert.False(t, inOK)
 	assert.InDelta(t, 0.05, loss, 1e-9)
 
 	// Zero-sent active paths fall back to arithmetic mean.
-	loss, ok = aggregateActivePathLoss([]link.PathStat{
+	loss, ok, _, inOK = aggregateActivePathLoss([]link.PathStat{
 		{ID: 0, Active: true, Known: true, Loss: 0.04, Sent: 0},
 		{ID: 1, Active: true, Known: true, Loss: 0.12, Sent: 0},
 	})
 	require.True(t, ok)
+	assert.False(t, inOK)
 	assert.InDelta(t, 0.08, loss, 1e-9)
 }
 

@@ -12,7 +12,7 @@ struct SmallStatusWidgetView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
-                WidgetBrandMark(size: 36, cornerRadius: 10)
+                WidgetBrandMark(size: 38)
                 Spacer(minLength: 4)
                 WidgetPowerButton(snapshot: snapshot)
             }
@@ -129,7 +129,7 @@ struct MediumStatusWidgetView: View {
     private var primaryControlColumn: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
-                WidgetBrandMark(size: 32, cornerRadius: 9)
+                WidgetBrandMark(size: 34)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("TsubasaX")

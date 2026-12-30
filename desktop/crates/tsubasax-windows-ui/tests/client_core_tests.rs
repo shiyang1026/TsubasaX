@@ -465,7 +465,8 @@ fn profile_generator_rejects_auto_sub_outbound_tag_collisions() {
 }
 
 #[test]
-fn delay_probe_profile_omits_fallback_for_auto_and_keeps_anytls_for_tcp() {
+fn delay_probe_profile_expands_auto_fallback_and_keeps_anytls_for_tcp() {
+    use tsubasax_windows_ui::model::{GROUP_AUTO, GROUP_FALLBACK};
     use tsubasax_windows_ui::profile_gen::generate_delay_probe_profile_json;
 
     let mut cfg = AppConfig::default();
@@ -500,20 +501,35 @@ fn delay_probe_profile_omits_fallback_for_auto_and_keeps_anytls_for_tcp() {
         panic!("outbounds array missing");
     };
     assert!(
-        !outbounds
+        outbounds
             .iter()
-            .any(|o| matches!(o["type"].as_str(), Some("urltest" | "fallback"))),
-        "delay probe must not emit urltest/fallback groups for auto nodes"
+            .all(|o| !matches!(o["tag"].as_str(), Some(GROUP_AUTO | GROUP_FALLBACK))),
+        "delay probe must not emit top-level urltest/fallback subscription groups"
     );
-    let auto_ob = outbounds
+    let auto_fb = outbounds
         .iter()
         .find(|o| o["tag"] == "Edge-Auto")
-        .unwrap_or_else(|| panic!("Edge-Auto outbound missing"));
-    assert_eq!(auto_ob["type"], "tsubasa");
-    assert_eq!(auto_ob["transport"], "udp");
-    assert!(auto_ob.get("tls_pin").is_none());
-    assert!(outbounds.iter().all(|o| o["tag"] != "Edge-Auto::tsubasa"));
-    assert!(outbounds.iter().all(|o| o["tag"] != "Edge-Auto::anytls"));
+        .unwrap_or_else(|| panic!("Edge-Auto fallback group missing"));
+    assert_eq!(auto_fb["type"], "fallback");
+    assert_eq!(
+        auto_fb["outbounds"],
+        serde_json::json!(["Edge-Auto::tsubasa", "Edge-Auto::anytls"])
+    );
+    assert_eq!(auto_fb["url"], "http://www.gstatic.com/generate_204");
+
+    let primary_ob = outbounds
+        .iter()
+        .find(|o| o["tag"] == "Edge-Auto::tsubasa")
+        .unwrap_or_else(|| panic!("Edge-Auto::tsubasa outbound missing"));
+    assert_eq!(primary_ob["type"], "tsubasa");
+    assert_eq!(primary_ob["transport"], "udp");
+    assert!(primary_ob.get("tls_pin").is_none());
+
+    let fallback_ob = outbounds
+        .iter()
+        .find(|o| o["tag"] == "Edge-Auto::anytls")
+        .unwrap_or_else(|| panic!("Edge-Auto::anytls outbound missing"));
+    assert_eq!(fallback_ob["type"], "anytls");
 
     let tcp_ob = outbounds
         .iter()
@@ -967,10 +983,10 @@ fn diagnostics_redacts_all_secrets_and_caps_zip_bundle() {
 #[test]
 fn latency_tier_classification_matches_spec() {
     assert_eq!(classify_latency(Some(45)), LatencyTier::Good);
-    assert_eq!(classify_latency(Some(308)), LatencyTier::Good);
-    assert_eq!(classify_latency(Some(499)), LatencyTier::Good);
-    assert_eq!(classify_latency(Some(500)), LatencyTier::Fair);
-    assert_eq!(classify_latency(Some(999)), LatencyTier::Fair);
+    assert_eq!(classify_latency(Some(249)), LatencyTier::Good);
+    assert_eq!(classify_latency(Some(250)), LatencyTier::Fair);
+    assert_eq!(classify_latency(Some(499)), LatencyTier::Fair);
+    assert_eq!(classify_latency(Some(500)), LatencyTier::Poor);
     assert_eq!(classify_latency(Some(1000)), LatencyTier::Poor);
     assert_eq!(classify_latency(Some(0)), LatencyTier::Timeout);
     assert_eq!(classify_latency(None), LatencyTier::Timeout);
@@ -1232,11 +1248,11 @@ fn font_size_clamping_speed_split_and_uptime_boundaries() {
 
     assert_eq!(split_speed(0), ("0".to_string(), "B/s"));
     assert_eq!(split_speed(512), ("512".to_string(), "B/s"));
-    assert_eq!(split_speed(1536), ("1.5".to_string(), "KiB/s"));
-    assert_eq!(split_speed(2 * 1024 * 1024), ("2.0".to_string(), "MiB/s"));
+    assert_eq!(split_speed(1536), ("1.5".to_string(), "KB/s"));
+    assert_eq!(split_speed(2 * 1024 * 1024), ("2.0".to_string(), "MB/s"));
     assert_eq!(
         split_speed(3 * 1024 * 1024 * 1024),
-        ("3.00".to_string(), "GiB/s")
+        ("3.00".to_string(), "GB/s")
     );
 
     assert_eq!(format_uptime(Duration::from_secs(0)), "00:00:00");
@@ -3356,4 +3372,169 @@ fn mesh_redesign_trilingual_i18n_keys_non_empty() {
             assert_ne!(t(lang, key).trim(), "");
         }
     }
+}
+
+#[test]
+fn desktop_defaults_bypass_loss_in_and_scorecard_formatting_match_contract() {
+    use tsubasax_windows_ui::control_api::OutboundTelemetry;
+    use tsubasax_windows_ui::model::{AppSettings, DEFAULT_URL_TEST, Language};
+    use tsubasax_windows_ui::presentation::{
+        ScorecardGrade, classify_scorecard_points, format_scorecard_grade_label,
+        format_scorecard_timestamp_with_context,
+    };
+
+    assert_eq!(DEFAULT_URL_TEST, "http://www.gstatic.com/generate_204");
+    assert_eq!(DEFAULT_FAKEIP_TTL, 60);
+
+    let bypass = AppSettings::default().system_proxy_bypass;
+    for expected in [
+        "localhost",
+        "127.*",
+        "[::1]",
+        "10.*",
+        "169.254.*",
+        "192.168.*",
+        "*.local",
+        "<local>",
+    ] {
+        assert!(
+            bypass.iter().any(|entry| entry == expected),
+            "missing Windows bypass entry {expected}"
+        );
+    }
+    for octet in 16..=31 {
+        let pattern = format!("172.{octet}.*");
+        assert!(
+            bypass.iter().any(|entry| entry == &pattern),
+            "missing RFC1918 Windows bypass entry {pattern}"
+        );
+    }
+    assert!(
+        bypass.iter().all(|entry| !entry.contains('/')),
+        "WinINET ProxyOverride must not contain CIDR entries"
+    );
+
+    let with_loss_in = r#"{"tag":"edge","loss_rate":0.12,"loss_in_rate":0.09}"#;
+    let Ok(tele_new): Result<OutboundTelemetry, _> = serde_json::from_str(with_loss_in) else {
+        panic!("OutboundTelemetry with loss_in_rate failed to decode");
+    };
+    assert_eq!(tele_new.loss_in_rate, Some(0.09));
+
+    let without_loss_in = r#"{"tag":"edge","loss_rate":0.05}"#;
+    let Ok(tele_old): Result<OutboundTelemetry, _> = serde_json::from_str(without_loss_in) else {
+        panic!("Legacy OutboundTelemetry without loss_in_rate failed to decode");
+    };
+    assert_eq!(tele_old.loss_in_rate, None);
+
+    assert_eq!(classify_scorecard_points(100), ScorecardGrade::Excellent);
+    assert_eq!(classify_scorecard_points(85), ScorecardGrade::Excellent);
+    assert_eq!(classify_scorecard_points(84), ScorecardGrade::Good);
+    assert_eq!(classify_scorecard_points(70), ScorecardGrade::Good);
+    assert_eq!(classify_scorecard_points(69), ScorecardGrade::Fair);
+    assert_eq!(classify_scorecard_points(50), ScorecardGrade::Fair);
+    assert_eq!(classify_scorecard_points(49), ScorecardGrade::Poor);
+    assert_eq!(classify_scorecard_points(0), ScorecardGrade::Poor);
+    for lang in [Language::ZhCn, Language::En, Language::Ja] {
+        for grade in [
+            ScorecardGrade::Excellent,
+            ScorecardGrade::Good,
+            ScorecardGrade::Fair,
+            ScorecardGrade::Poor,
+        ] {
+            assert_ne!(format_scorecard_grade_label(grade, lang).trim(), "");
+        }
+    }
+
+    let Ok(plus8) = time::UtcOffset::from_hms(8, 0, 0) else {
+        panic!("invalid utc offset");
+    };
+    let Ok(today) = time::Date::from_calendar_date(2026, time::Month::December, 30) else {
+        panic!("invalid date");
+    };
+    assert_eq!(
+        format_scorecard_timestamp_with_context("2026-12-30T04:15:22Z", plus8, today),
+        "12:15"
+    );
+    assert_eq!(
+        format_scorecard_timestamp_with_context("2026-12-29T18:05:00Z", plus8, today),
+        "02:05"
+    );
+    assert_eq!(
+        format_scorecard_timestamp_with_context("2026-12-29T10:05:00Z", plus8, today),
+        "12-29 18:05"
+    );
+    assert_eq!(
+        format_scorecard_timestamp_with_context("not-a-timestamp", plus8, today),
+        "not-a-timestamp"
+    );
+}
+
+#[tokio::test]
+async fn traffic_history_endpoint_and_backfill_hydrate_oscilloscope_ring() {
+    use std::collections::VecDeque;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tsubasax_windows_ui::control_api::TrafficHistoryResponse;
+    use tsubasax_windows_ui::runtime::{
+        TRAFFIC_HISTORY_LEN, TrafficSample, backfill_traffic_history,
+    };
+
+    let mut ring: VecDeque<TrafficSample> = VecDeque::new();
+    let short = TrafficHistoryResponse {
+        interval_seconds: 1,
+        end_unix: 1_700_000_000,
+        up: vec![1024, -5, 4096],
+        down: vec![2048, 8192, 16384],
+    };
+    let (peak_up, peak_down) = backfill_traffic_history(&mut ring, &short);
+    assert_eq!(ring.len(), TRAFFIC_HISTORY_LEN);
+    assert_eq!(peak_up, 4096);
+    assert_eq!(peak_down, 16384);
+    assert_eq!(ring[0].up_bps, 0);
+    assert_eq!(ring[0].label, "-59s");
+    assert_eq!(ring[TRAFFIC_HISTORY_LEN - 3].up_bps, 1024);
+    assert_eq!(ring[TRAFFIC_HISTORY_LEN - 2].up_bps, 0);
+    assert_eq!(ring[TRAFFIC_HISTORY_LEN - 1].up_bps, 4096);
+    assert_eq!(ring[TRAFFIC_HISTORY_LEN - 1].down_bps, 16384);
+    assert_eq!(ring[TRAFFIC_HISTORY_LEN - 1].label, "现在");
+
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+        panic!("bind mock server failed");
+    };
+    let Ok(addr) = listener.local_addr() else {
+        panic!("local_addr failed");
+    };
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0_u8; 2048];
+            let Ok(n) = stream.read(&mut buf).await else {
+                return;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /tsubasax/traffic-history "));
+            assert!(
+                req.contains("authorization: Bearer secret-tok")
+                    || req.contains("Authorization: Bearer secret-tok")
+            );
+            let body =
+                r#"{"interval_seconds":1,"end_unix":1700000060,"up":[100,200],"down":[300,400]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let Ok(client) = ControlApiClient::from_addr_and_token(&addr.to_string(), "secret-tok") else {
+        panic!("ControlApiClient init failed");
+    };
+    let Ok(resp) = client.get_traffic_history().await else {
+        panic!("get_traffic_history failed");
+    };
+    assert_eq!(resp.interval_seconds, 1);
+    assert_eq!(resp.up, vec![100, 200]);
+    assert_eq!(resp.down, vec![300, 400]);
+    assert!(server.await.is_ok());
 }

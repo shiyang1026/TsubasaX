@@ -46,12 +46,12 @@ public struct TsubasaXSubscriptionUserInfoBar: View {
 
     private var usageLabel: String? {
         if userInfo.hasQuota {
-            let used = ByteRateFormatter.formatBytes(userInfo.usedBytes)
-            let total = ByteRateFormatter.formatBytes(userInfo.total)
+            let used = ByteRateFormatter.formatDecimalBytes(userInfo.usedBytes)
+            let total = ByteRateFormatter.formatDecimalBytes(userInfo.total)
             return "已用 \(used) / \(total)"
         }
         if userInfo.usedBytes > 0 {
-            return "已用 \(ByteRateFormatter.formatBytes(userInfo.usedBytes))"
+            return "已用 \(ByteRateFormatter.formatDecimalBytes(userInfo.usedBytes))"
         }
         return nil
     }
