@@ -223,6 +223,19 @@ extension MacAppState {
         channelIndicator == .tcpFallback
     }
 
+    var fakeTCPActiveNodeNames: [String] {
+        MacFakeTCPRequirement.fakeTCPNodes(in: config.activeNodes).map(\.name)
+    }
+
+    var shouldShowFakeTCPPrivilegeBanner: Bool {
+        MacFakeTCPRequirement.shouldShowPrivilegedServiceBanner(
+            activeNodes: config.activeNodes,
+            helperMode: helperMode,
+            daemonState: daemonState,
+            isActive: isActive
+        )
+    }
+
     var appVersionString: String {
         let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
         let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"

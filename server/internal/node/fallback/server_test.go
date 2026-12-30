@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -631,4 +632,42 @@ func TestFallbackServerNonConnectedUoTAndPerPacketResilience(t *testing.T) {
 
 	// 4. Subsequent valid IPv4 packet confirms session survived blocked packet.
 	sendAndRecv(M.ParseSocksaddr(udpEchoAddr), "uot-nonconnect-2")
+}
+
+func TestFallbackServerSkipsMeshRelayPeers(t *testing.T) {
+	tcpEchoAddr := startTCPEcho(t)
+	env := startTestFallbackServer(t, true,
+		peers.AddOptions{Name: "alice", Password: "alice-password"},
+		peers.AddOptions{Name: "to-rome", Password: "relay-password", To: "rome"},
+	)
+
+	active, err := env.srv.ReloadPeers()
+	require.NoError(t, err)
+	assert.Equal(t, 1, active, "mesh relay peer with to= must not be accepted as local AnyTLS user")
+
+	// Normal local peer succeeds.
+	aliceCli := newAnyTLSClient(t, env.addr, "alice-password", env.spkiPin)
+	aliceStream, err := aliceCli.CreateProxy(context.Background(), M.ParseSocksaddr(tcpEchoAddr))
+	require.NoError(t, err)
+	defer aliceStream.Close()
+	assertTCPEcho(t, aliceStream, "alice-local-ok")
+
+	// Mesh relay peer password must be rejected by AnyTLS fallback.
+	assertAnyTLSAuthRejected(t, env.addr, "relay-password", env.spkiPin)
+
+	// Converting alice into a mesh relay peer and reloading terminates alice's active session.
+	raw, err := peers.Render([]peers.Peer{
+		{Name: "alice", Password: "alice-password", To: "rome"},
+		{Name: "to-rome", Password: "relay-password", To: "rome"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(env.store.Path, raw, 0o600))
+
+	active, err = env.srv.ReloadPeers()
+	require.NoError(t, err)
+	assert.Equal(t, 0, active)
+
+	_ = aliceStream.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, rerr := aliceStream.Read(make([]byte, 16))
+	require.Error(t, rerr, "peer converted to mesh relay must lose established AnyTLS session")
 }

@@ -1993,6 +1993,28 @@ func (a *App) appendOrchestrationDoctorChecks(
 		}
 	}
 	a.appendMeshDoctorCheck(cfg, add)
+	a.appendMeshRelayPeersDoctorCheck(cfg, peerList, add)
+}
+
+func (a *App) appendMeshRelayPeersDoctorCheck(
+	cfg config.NodeConfig,
+	peerList []peers.Peer,
+	add func(name string, ok bool, detail string),
+) {
+	var relayPeers []string
+	for _, peer := range peerList {
+		if to := strings.TrimSpace(peer.To); to != "" {
+			relayPeers = append(relayPeers, fmt.Sprintf("%s->%s", peer.Name, to))
+		}
+	}
+	if len(relayPeers) == 0 {
+		return
+	}
+	if strings.TrimSpace(cfg.MeshDir) == "" {
+		add("mesh_relay_peers", false, fmt.Sprintf("%d peer(s) [%s] forward via mesh 'to', but mesh_dir is not enabled on this node (re-run install with --mesh-dir)", len(relayPeers), strings.Join(relayPeers, ", ")))
+		return
+	}
+	add("mesh_relay_peers", true, fmt.Sprintf("%d mesh relay peer(s) configured (%s)", len(relayPeers), strings.Join(relayPeers, ", ")))
 }
 
 func (a *App) appendControlSocketDoctorCheck(
@@ -2244,12 +2266,21 @@ func (a *App) PeersAdd(ctx context.Context, opts peers.AddOptions, noReload bool
 	if err != nil {
 		return peers.Peer{}, link.ShareLink{}, err
 	}
+	if to := strings.TrimSpace(opts.To); to != "" && strings.TrimSpace(cfg.MeshDir) == "" {
+		return peers.Peer{}, link.ShareLink{}, fmt.Errorf("cannot add mesh relay peer (--to %s): mesh_dir is not configured on this node (enable --mesh-dir via install first)", to)
+	}
 	created, err := a.peerStore(cfg).Add(opts)
 	if err != nil {
 		return peers.Peer{}, link.ShareLink{}, err
 	}
 	if rerr := a.maybeReloadService(ctx, cfg, noReload); rerr != nil {
 		return created, link.ShareLink{}, rerr
+	}
+	if strings.TrimSpace(created.To) != "" {
+		return created, link.ShareLink{
+			PeerName: created.Name,
+			NodeName: cfg.NodeName,
+		}, nil
 	}
 	sh, err := link.BuildWithOptions(cfg, created, link.BuildOptions{Logger: a.logger()})
 	return created, sh, err
@@ -2325,6 +2356,15 @@ func (a *App) LinkWithOptions(peerName string, all bool, opts link.BuildOptions)
 		out := make([]link.ShareLink, 0, len(list))
 		for _, peer := range list {
 			if peer.Revoked() {
+				continue
+			}
+			if to := strings.TrimSpace(peer.To); to != "" {
+				opts.Logger.Info("skipped mesh relay peer while building share links",
+					logging.KeyEvent, "share_link_skipped_mesh_relay",
+					"node", cfg.NodeName,
+					"peer", peer.Name,
+					"to", to,
+				)
 				continue
 			}
 			sh, berr := link.BuildWithOptions(cfg, peer, opts)

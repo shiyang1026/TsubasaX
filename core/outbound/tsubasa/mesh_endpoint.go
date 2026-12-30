@@ -339,6 +339,7 @@ func NewMeshEndpoint(ctx context.Context, router adapter.Router, logger boxlog.C
 		enableDHT = !lowMem
 	}
 	exposeLocalPorts := opts.ExposeLocalPorts && !lowMem
+	syncLowMemoryBackpressure()
 
 	ep := &MeshEndpoint{
 		Adapter:           endpoint.NewAdapter(MeshEndpointType, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
@@ -1383,12 +1384,12 @@ func (c *localListenerCache) listLocalUDPListeners(ctx context.Context) ([]procm
 		if c.udpMatcher == nil {
 			c.udpMatcher = procmatch.New()
 		}
-		err := c.udpMatcher.Refresh()
+		tbl, err := c.udpMatcher.Read()
 		if err != nil {
 			c.udpMatcherMu.Unlock()
 			return nil, err
 		}
-		all := c.udpMatcher.All()
+		all := tbl.All()
 		c.udpMatcherMu.Unlock()
 		out := make([]procmatch.Flow, 0, len(all))
 		for _, f := range all {

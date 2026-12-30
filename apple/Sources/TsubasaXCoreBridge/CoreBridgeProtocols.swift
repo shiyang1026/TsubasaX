@@ -47,9 +47,12 @@ public protocol CoreRuntimeProvider: Sendable {
     func readProcessFootprint() -> UInt64
     func readMemoryStats() -> MemoryStatsSnapshot
     func freeOSMemory()
+    func clearCrashOutput()
 }
 
 public extension CoreRuntimeProvider {
+    func clearCrashOutput() {}
+
     func readProcessFootprint() -> UInt64 {
         readMemoryStats().processFootprint
     }

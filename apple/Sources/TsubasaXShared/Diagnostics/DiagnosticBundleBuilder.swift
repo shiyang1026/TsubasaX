@@ -121,7 +121,7 @@ public enum DiagnosticBundleBuilder {
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             .lowercased()
         let components = normalized.split(separator: "/")
-        return components.contains("mesh")
+        return components.contains("mesh") || components.last == "tsubasax-go-crash.log"
     }
 
     public static func sanitizePathAndSecrets(_ text: String) -> String {

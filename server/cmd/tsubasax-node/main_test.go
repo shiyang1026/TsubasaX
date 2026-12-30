@@ -408,3 +408,120 @@ func TestCLINFTablesFlagsAndObservabilityCommands(t *testing.T) {
 	assert.True(t, opts.FreePortFallback)
 	assert.True(t, opts.OpenNAT)
 }
+
+func TestCLIMeshRelayPeerAndViaServerLink(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "etc")
+	stateDir := filepath.Join(dir, "var")
+	meshDir := filepath.Join(stateDir, "mesh")
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"install",
+		"--mode", "docker",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--host", "203.0.113.10",
+		"--tcp-port", "0",
+		"--mesh-dir", meshDir,
+	}, &stdout, &stderr)
+	require.Equal(t, 0, code, "stderr: %s", stderr.String())
+
+	// Add mesh relay peer (--to) and streams-only peer (--streams-only).
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"peers", "add",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--to", "rome",
+		"--password", "relay-hop-pw-123",
+		"--no-reload",
+		"relay-rome",
+	}, &stdout, &stderr)
+	require.Equal(t, 0, code, "stderr: %s", stderr.String())
+	assert.Contains(t, stdout.String(), "Added mesh relay peer relay-rome -> rome")
+	assert.Contains(t, stdout.String(), "Relay password: relay-hop-pw-123")
+	assert.Contains(t, stdout.String(), "tsubasax-node link --via-server")
+	assert.Contains(t, stdout.String(), "--via-password")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"peers", "add",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--streams-only",
+		"--no-reload",
+		"stream-user",
+	}, &stdout, &stderr)
+	require.Equal(t, 0, code, "stderr: %s", stderr.String())
+	assert.Contains(t, stdout.String(), "Added peer stream-user")
+
+	// Reject mutually exclusive --to and --ips.
+	stdout.Reset()
+	stderr.Reset()
+	assert.Equal(t, 2, runCLI([]string{
+		"peers", "add",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--to", "rome",
+		"--ips", "10.9.0.5",
+		"bad-relay",
+	}, &stdout, &stderr))
+
+	// peers list shows to:rome and none in text and structured fields in JSON.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"peers", "list", "--config-dir", cfgDir, "--state-dir", stateDir}, &stdout, &stderr)
+	require.Equal(t, 0, code, "stderr: %s", stderr.String())
+	assert.Contains(t, stdout.String(), "to:rome")
+	assert.Contains(t, stdout.String(), "none")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"peers", "list", "--config-dir", cfgDir, "--state-dir", stateDir, "--json"}, &stdout, &stderr)
+	require.Equal(t, 0, code, "stderr: %s", stderr.String())
+	assert.Contains(t, stdout.String(), `"to": "rome"`)
+	assert.Contains(t, stdout.String(), `"streams_only": true`)
+
+	// link --via-server + --via-password emits entry host with via query.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"link",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--via-server", "198.51.100.8:8443",
+		"--via-password", "relay-hop-pw-123",
+		"default",
+	}, &stdout, &stderr)
+	require.Equal(t, 0, code, "stderr: %s", stderr.String())
+	outURI := strings.TrimSpace(stdout.String())
+	assert.Contains(t, outURI, "@198.51.100.8:8443?")
+	assert.Contains(t, outURI, "via=relay-hop-pw-123")
+
+	// --via-server without --via-password fails with exit 2.
+	stdout.Reset()
+	stderr.Reset()
+	assert.Equal(t, 2, runCLI([]string{
+		"link",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--via-server", "198.51.100.8:8443",
+		"default",
+	}, &stdout, &stderr))
+
+	// Conflicting --via and --via-password fails with exit 2.
+	stdout.Reset()
+	stderr.Reset()
+	assert.Equal(t, 2, runCLI([]string{
+		"link",
+		"--config-dir", cfgDir,
+		"--state-dir", stateDir,
+		"--via", "pw-a",
+		"--via-password", "pw-b",
+		"default",
+	}, &stdout, &stderr))
+}

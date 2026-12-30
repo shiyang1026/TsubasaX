@@ -73,6 +73,8 @@ type UserSpec struct {
 	Password          string    `yaml:"password,omitempty"`
 	PasswordEnv       string    `yaml:"password_env,omitempty"`
 	IPs               []string  `yaml:"ips,omitempty"`
+	StreamsOnly       bool      `yaml:"streams_only,omitempty"`
+	To                string    `yaml:"to,omitempty"`
 	Enabled           *bool     `yaml:"enabled,omitempty"`
 	RefuseReason      string    `yaml:"refuse_reason,omitempty"`
 	NodeTags          []string  `yaml:"node_tags,omitempty"`
@@ -239,6 +241,8 @@ func Load(inventoryPath, statePath string) (*Loaded, error) {
 			Name:              spec.Name,
 			Password:          pw,
 			IPs:               spec.IPs,
+			StreamsOnly:       spec.StreamsOnly,
+			To:                spec.To,
 			Enabled:           enabled,
 			RefuseReason:      spec.RefuseReason,
 			NodeTags:          spec.NodeTags,

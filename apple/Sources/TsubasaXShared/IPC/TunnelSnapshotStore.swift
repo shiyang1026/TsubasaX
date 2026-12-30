@@ -33,6 +33,8 @@ public struct ExtensionSentinel: Codable, Sendable, Equatable {
     public let stopReason: Int?
     public let lastCleanStopReason: Int?
     public let lastCleanStopAt: Date?
+    public let minAvailableMemoryBytes: UInt64?
+    public let heldAtMinAvailableBytes: UInt64?
 
     public init(
         pid: Int32,
@@ -41,7 +43,9 @@ public struct ExtensionSentinel: Codable, Sendable, Equatable {
         cleanShutdown: Bool = false,
         stopReason: Int? = nil,
         lastCleanStopReason: Int? = nil,
-        lastCleanStopAt: Date? = nil
+        lastCleanStopAt: Date? = nil,
+        minAvailableMemoryBytes: UInt64? = nil,
+        heldAtMinAvailableBytes: UInt64? = nil
     ) {
         self.pid = pid
         self.startedAt = startedAt
@@ -50,6 +54,8 @@ public struct ExtensionSentinel: Codable, Sendable, Equatable {
         self.stopReason = stopReason
         self.lastCleanStopReason = lastCleanStopReason
         self.lastCleanStopAt = lastCleanStopAt
+        self.minAvailableMemoryBytes = minAvailableMemoryBytes
+        self.heldAtMinAvailableBytes = heldAtMinAvailableBytes
     }
 
     public init(from decoder: any Decoder) throws {
@@ -61,6 +67,8 @@ public struct ExtensionSentinel: Codable, Sendable, Equatable {
         stopReason = try c.decodeIfPresent(Int.self, forKey: .stopReason)
         lastCleanStopReason = try c.decodeIfPresent(Int.self, forKey: .lastCleanStopReason)
         lastCleanStopAt = try c.decodeIfPresent(Date.self, forKey: .lastCleanStopAt)
+        minAvailableMemoryBytes = try c.decodeIfPresent(UInt64.self, forKey: .minAvailableMemoryBytes)
+        heldAtMinAvailableBytes = try c.decodeIfPresent(UInt64.self, forKey: .heldAtMinAvailableBytes)
     }
 
     public var effectiveCleanStopReason: Int? {
@@ -108,6 +116,9 @@ public struct CrashLoopDecision: Sendable, Equatable {
 
 // Lock-free atomic snapshot & crash-loop breaker backed by App Group files (zero SQLite/flock usage).
 public final class TunnelStateCoordinator: @unchecked Sendable {
+    private static let memorySampleStepBytes: UInt64 = 1 * 1024 * 1024
+    private static let maxGoCrashSummaryCharacters = 1000
+
     private let paths: TsubasaXContainerPaths
     private let windowSeconds: TimeInterval
     private let maxAbnormalExitsInWindow: Int
@@ -170,7 +181,9 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
             cleanShutdown: false,
             stopReason: existing.stopReason,
             lastCleanStopReason: nil,
-            lastCleanStopAt: nil
+            lastCleanStopAt: nil,
+            minAvailableMemoryBytes: existing.minAvailableMemoryBytes,
+            heldAtMinAvailableBytes: existing.heldAtMinAvailableBytes
         )
         try? AtomicFileStore.encodeAndWriteAtomic(
             updated,
@@ -182,6 +195,7 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
     public func resetCrashHistory() {
         try? fileManager.removeItem(at: paths.sharedCrashHistoryURL)
         try? fileManager.removeItem(at: paths.sharedSentinelURL)
+        try? fileManager.removeItem(at: paths.sharedGoCrashLogURL)
     }
 
     // Checks whether the previous extension run vanished without stopTunnel (e.g. Jetsam OOM kill)
@@ -201,8 +215,8 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
         if let prev = previousSentinel, !prev.cleanShutdown, prev.pid != pid {
             detectedCrash = true
             history.abnormalExitTimestamps.append(now)
-            let footprintText = ByteRateFormatter.formatBytes(prev.lastFootprintBytes)
-            summary = "检测到代理服务上一次异常退出（疑似内存占用过高或意外中断，末次采样内存 \(footprintText)）"
+            let goCrashSummary = consumeRedactedGoCrashSummary()
+            summary = buildAbnormalExitSummary(previous: prev, goCrashSummary: goCrashSummary)
             history.lastSummary = summary
             // Mark the previous crash sentinel consumed so cooldown retries never double-count the same exit.
             let consumed = ExtensionSentinel(
@@ -212,7 +226,9 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
                 cleanShutdown: true,
                 stopReason: -2,
                 lastCleanStopReason: carriedCleanStopReason,
-                lastCleanStopAt: carriedCleanStopAt
+                lastCleanStopAt: carriedCleanStopAt,
+                minAvailableMemoryBytes: prev.minAvailableMemoryBytes,
+                heldAtMinAvailableBytes: prev.heldAtMinAvailableBytes
             )
             try? AtomicFileStore.encodeAndWriteAtomic(
                 consumed,
@@ -269,14 +285,70 @@ public final class TunnelStateCoordinator: @unchecked Sendable {
 
 public extension TunnelStateCoordinator {
     func updateRunningFootprint(_ bytes: UInt64, pid: Int32 = ProcessInfo.processInfo.processIdentifier) {
-        let existing = try? AtomicFileStore.readAndDecode(ExtensionSentinel.self, from: paths.sharedSentinelURL)
+        let existing = readExtensionSentinel()
         let sentinel = ExtensionSentinel(
             pid: pid,
             startedAt: existing?.startedAt ?? Date(),
             lastFootprintBytes: bytes,
             cleanShutdown: false,
             lastCleanStopReason: existing?.lastCleanStopReason,
-            lastCleanStopAt: existing?.lastCleanStopAt
+            lastCleanStopAt: existing?.lastCleanStopAt,
+            minAvailableMemoryBytes: existing?.minAvailableMemoryBytes,
+            heldAtMinAvailableBytes: existing?.heldAtMinAvailableBytes
+        )
+        try? AtomicFileStore.encodeAndWriteAtomic(
+            sentinel,
+            to: paths.sharedSentinelURL,
+            fileManager: fileManager
+        )
+    }
+
+    func updateRunningMemorySample(
+        footprintBytes: UInt64,
+        availableMemoryBytes: UInt64,
+        pid: Int32 = ProcessInfo.processInfo.processIdentifier
+    ) {
+        let existing = readExtensionSentinel()
+        let sameRun = existing.map { $0.pid == pid && !$0.cleanShutdown } ?? false
+
+        var nextMinAvailable = sameRun ? existing?.minAvailableMemoryBytes : nil
+        var nextHeldAtMin = sameRun ? existing?.heldAtMinAvailableBytes : nil
+        var shouldPersist = !sameRun
+
+        if availableMemoryBytes > 0 {
+            if let prevMin = nextMinAvailable {
+                if availableMemoryBytes < prevMin,
+                   prevMin - availableMemoryBytes >= Self.memorySampleStepBytes
+                {
+                    nextMinAvailable = availableMemoryBytes
+                    nextHeldAtMin = footprintBytes
+                    shouldPersist = true
+                }
+            } else {
+                nextMinAvailable = availableMemoryBytes
+                nextHeldAtMin = footprintBytes
+                shouldPersist = true
+            }
+        }
+
+        if !shouldPersist, let prevFootprint = existing?.lastFootprintBytes {
+            let delta = max(footprintBytes, prevFootprint) - min(footprintBytes, prevFootprint)
+            if (prevFootprint == 0 && footprintBytes > 0) || delta >= Self.memorySampleStepBytes {
+                shouldPersist = true
+            }
+        }
+
+        guard shouldPersist else { return }
+
+        let sentinel = ExtensionSentinel(
+            pid: pid,
+            startedAt: sameRun ? (existing?.startedAt ?? Date()) : Date(),
+            lastFootprintBytes: footprintBytes,
+            cleanShutdown: false,
+            lastCleanStopReason: existing?.lastCleanStopReason,
+            lastCleanStopAt: existing?.lastCleanStopAt,
+            minAvailableMemoryBytes: nextMinAvailable,
+            heldAtMinAvailableBytes: nextHeldAtMin
         )
         try? AtomicFileStore.encodeAndWriteAtomic(
             sentinel,
@@ -325,13 +397,16 @@ public extension TunnelStateCoordinator {
             cleanShutdown: true,
             stopReason: stopReason,
             lastCleanStopReason: nextCleanReason,
-            lastCleanStopAt: nextCleanAt
+            lastCleanStopAt: nextCleanAt,
+            minAvailableMemoryBytes: existing?.minAvailableMemoryBytes,
+            heldAtMinAvailableBytes: existing?.heldAtMinAvailableBytes
         )
         try? AtomicFileStore.encodeAndWriteAtomic(
             sentinel,
             to: paths.sharedSentinelURL,
             fileManager: fileManager
         )
+        try? fileManager.removeItem(at: paths.sharedGoCrashLogURL)
     }
 
     func writeExtensionLogTail(_ entries: [TsubasaXLogEntry]) {
@@ -358,5 +433,59 @@ public extension TunnelStateCoordinator {
             return ""
         }
         return text
+    }
+}
+
+private extension TunnelStateCoordinator {
+    func buildAbnormalExitSummary(previous: ExtensionSentinel, goCrashSummary: String?) -> String {
+        var details: [String] = [
+            "末次采样内存 \(ByteRateFormatter.formatBytes(previous.lastFootprintBytes))",
+        ]
+        if let minAvailable = previous.minAvailableMemoryBytes {
+            let minText = ByteRateFormatter.formatBytes(minAvailable)
+            if let held = previous.heldAtMinAvailableBytes {
+                details.append("最低剩余内存 \(minText)（当时占用 \(ByteRateFormatter.formatBytes(held))）")
+            } else {
+                details.append("最低剩余内存 \(minText)")
+            }
+        }
+        var summary = "检测到代理服务上一次异常退出（疑似内存占用过高或意外中断，\(details.joined(separator: "，"))）"
+        if let goCrashSummary, !goCrashSummary.isEmpty {
+            summary += "；Go Crash 摘要：\(goCrashSummary)"
+        }
+        return summary
+    }
+
+    func consumeRedactedGoCrashSummary() -> String? {
+        let crashURL = paths.sharedGoCrashLogURL
+        guard fileManager.fileExists(atPath: crashURL.path) else {
+            return nil
+        }
+        defer { try? fileManager.removeItem(at: crashURL) }
+        guard let data = try? Data(contentsOf: crashURL), !data.isEmpty else {
+            return nil
+        }
+        var end = min(data.count, 64 * 1024)
+        while end > 0, end < data.count, (data[data.startIndex + end] & 0xC0) == 0x80 {
+            end -= 1
+        }
+        guard let decoded = String(bytes: data.prefix(end), encoding: .utf8) else {
+            return nil
+        }
+        let rawText = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawText.isEmpty else {
+            return nil
+        }
+        let sanitized = DiagnosticBundleBuilder.sanitizePathAndSecrets(
+            TsubasaXLogging.redactText(rawText)
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sanitized.isEmpty else {
+            return nil
+        }
+        if sanitized.count <= Self.maxGoCrashSummaryCharacters {
+            return sanitized
+        }
+        let keepCount = max(0, Self.maxGoCrashSummaryCharacters - 3)
+        return String(sanitized.prefix(keepCount)) + "..."
     }
 }

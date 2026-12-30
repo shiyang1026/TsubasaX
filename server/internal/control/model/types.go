@@ -414,6 +414,8 @@ type User struct {
 	Name              string    `json:"name" yaml:"name"`
 	Password          string    `json:"password" yaml:"password,omitempty"`
 	IPs               []string  `json:"ips,omitempty" yaml:"ips,omitempty"`
+	StreamsOnly       bool      `json:"streams_only,omitempty" yaml:"streams_only,omitempty"`
+	To                string    `json:"to,omitempty" yaml:"to,omitempty"`
 	Enabled           bool      `json:"enabled" yaml:"enabled"`
 	RefuseReason      string    `json:"refuse_reason,omitempty" yaml:"refuse_reason,omitempty"`
 	NodeTags          []string  `json:"node_tags,omitempty" yaml:"node_tags,omitempty"`
@@ -463,6 +465,8 @@ func (u User) MatchesNode(n Node) bool {
 type UserView struct {
 	Name              string    `json:"name"`
 	IPs               []string  `json:"ips,omitempty"`
+	StreamsOnly       bool      `json:"streams_only,omitempty"`
+	To                string    `json:"to,omitempty"`
 	Enabled           bool      `json:"enabled"`
 	RefuseReason      string    `json:"refuse_reason,omitempty"`
 	NodeTags          []string  `json:"node_tags,omitempty"`
@@ -479,6 +483,8 @@ func (u User) View() UserView {
 	return UserView{
 		Name:              u.Name,
 		IPs:               slices.Clone(u.IPs),
+		StreamsOnly:       u.StreamsOnly,
+		To:                u.To,
 		Enabled:           u.Enabled,
 		RefuseReason:      u.RefuseReason,
 		NodeTags:          slices.Clone(u.NodeTags),

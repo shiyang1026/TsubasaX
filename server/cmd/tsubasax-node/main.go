@@ -652,13 +652,17 @@ func cmdPeers(args []string, stdout, stderr io.Writer) int {
 	registerCommonFlags(fs, &cf)
 
 	var (
-		noReload bool
-		ipsFlag  string
-		password string
-		reason   string
+		noReload    bool
+		ipsFlag     string
+		streamsOnly bool
+		toNode      string
+		password    string
+		reason      string
 	)
 	fs.BoolVar(&noReload, "no-reload", false, "do not restart systemd service after modifying peers.toml")
-	fs.StringVar(&ipsFlag, "ips", "", "comma-separated peer IPs or CIDRs (auto-allocated if empty)")
+	fs.StringVar(&ipsFlag, "ips", "", "comma-separated peer IPs or CIDRs (auto-allocated if empty; mutually exclusive with --to)")
+	fs.BoolVar(&streamsOnly, "streams-only", false, "configure ips = \"none\" for streams-only peer without TUN address (mutually exclusive with --ips and --to)")
+	fs.StringVar(&toNode, "to", "", "mesh exit node name for zero-trust cascading forwarding (requires --mesh-dir; mutually exclusive with --ips)")
 	fs.StringVar(&password, "password", "", "explicit peer password (random if empty)")
 	fs.StringVar(&reason, "reason", "revoked", "revocation reason for peers revoke")
 
@@ -685,13 +689,21 @@ func cmdPeers(args []string, stdout, stderr io.Writer) int {
 		}
 		if cf.asJSON {
 			type safePeer struct {
-				Name   string   `json:"name"`
-				IPs    []string `json:"ips"`
-				Refuse string   `json:"refuse,omitempty"`
+				Name        string   `json:"name"`
+				IPs         []string `json:"ips,omitempty"`
+				StreamsOnly bool     `json:"streams_only,omitempty"`
+				To          string   `json:"to,omitempty"`
+				Refuse      string   `json:"refuse,omitempty"`
 			}
 			out := make([]safePeer, 0, len(list))
 			for _, p := range list {
-				out = append(out, safePeer{Name: p.Name, IPs: p.IPs, Refuse: p.Refuse})
+				out = append(out, safePeer{
+					Name:        p.Name,
+					IPs:         p.IPs,
+					StreamsOnly: p.StreamsOnly,
+					To:          p.To,
+					Refuse:      p.Refuse,
+				})
 			}
 			return writeJSON(stdout, out)
 		}
@@ -700,7 +712,14 @@ func cmdPeers(args []string, stdout, stderr io.Writer) int {
 			if p.Revoked() {
 				state = "revoked:" + p.Refuse
 			}
-			fmt.Fprintf(stdout, "%-16s %-24s %s\n", p.Name, strings.Join(p.IPs, ","), state)
+			target := strings.Join(p.IPs, ",")
+			switch {
+			case p.To != "":
+				target = "to:" + p.To
+			case p.StreamsOnly:
+				target = "none"
+			}
+			fmt.Fprintf(stdout, "%-16s %-24s %s\n", p.Name, target, state)
 		}
 		return 0
 
@@ -715,19 +734,49 @@ func cmdPeers(args []string, stdout, stderr io.Writer) int {
 				ips = append(ips, trimmed)
 			}
 		}
+		if strings.TrimSpace(toNode) != "" && (len(ips) > 0 || streamsOnly) {
+			fmt.Fprintln(stderr, "--to cannot be combined with --ips or --streams-only")
+			return 2
+		}
 		created, sh, aerr := a.PeersAdd(ctx, peers.AddOptions{
-			Name:     fs.Arg(0),
-			Password: password,
-			IPs:      ips,
+			Name:        fs.Arg(0),
+			Password:    password,
+			IPs:         ips,
+			StreamsOnly: streamsOnly,
+			To:          strings.TrimSpace(toNode),
 		}, noReload)
 		if aerr != nil {
 			logger.Error("add peer failed", logging.KeyEvent, "peers_add_failed", logging.KeyErr, aerr)
 			return 1
 		}
 		if cf.asJSON {
-			return writeJSON(stdout, map[string]any{"peer": created.Name, "ips": created.IPs, "share_link": sh})
+			payload := map[string]any{
+				"peer": created.Name,
+			}
+			if len(created.IPs) > 0 {
+				payload["ips"] = created.IPs
+			}
+			if created.StreamsOnly {
+				payload["streams_only"] = true
+			}
+			if created.To != "" {
+				payload["to"] = created.To
+				payload["relay_password"] = created.Password
+			} else {
+				payload["share_link"] = sh
+			}
+			return writeJSON(stdout, payload)
 		}
-		fmt.Fprintf(stdout, "Added peer %s (%s)\n%s\n", created.Name, strings.Join(created.IPs, ","), sh.URI)
+		if created.To != "" {
+			fmt.Fprintf(stdout, "Added mesh relay peer %s -> %s\nRelay password: %s\nGenerate client link on %s with: tsubasax-node link --via-server <this-host>:<port> --via-password <relay-password>\n",
+				created.Name, created.To, created.Password, created.To)
+			return 0
+		}
+		target := strings.Join(created.IPs, ",")
+		if created.StreamsOnly {
+			target = "none"
+		}
+		fmt.Fprintf(stdout, "Added peer %s (%s)\n%s\n", created.Name, target, sh.URI)
 		return 0
 
 	case "remove":
@@ -804,14 +853,18 @@ func cmdLink(args []string, stdout, stderr io.Writer) int {
 	registerCommonFlags(fs, &cf)
 
 	var (
-		all       bool
-		transport string
-		via       string
-		alsoFlag  string
+		all         bool
+		transport   string
+		via         string
+		viaServer   string
+		viaPassword string
+		alsoFlag    string
 	)
 	fs.BoolVar(&all, "all", false, "output share links for all active peers")
 	fs.StringVar(&transport, "transport", "", "transport override (auto|udp|tcp|faketcp|faketcp-auto)")
 	fs.StringVar(&via, "via", "", "relay chain first-hop password")
+	fs.StringVar(&viaServer, "via-server", "", "entry relay server host:port for cascading Mesh link generation (requires --via-password)")
+	fs.StringVar(&viaPassword, "via-password", "", "entry relay peer password (alias of --via; required with --via-server)")
 	fs.StringVar(&alsoFlag, "also", "", "comma-separated additional entry IP or IP:PORT overrides")
 
 	if err := fs.Parse(args); err != nil {
@@ -822,6 +875,18 @@ func cmdLink(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	} else if rejectExtraArgs(fs, stderr, 1) {
+		return 2
+	}
+	if via != "" && viaPassword != "" && via != viaPassword {
+		fmt.Fprintln(stderr, "cannot specify conflicting values for --via and --via-password")
+		return 2
+	}
+	effectiveVia := via
+	if effectiveVia == "" {
+		effectiveVia = viaPassword
+	}
+	if strings.TrimSpace(viaServer) != "" && effectiveVia == "" {
+		fmt.Fprintln(stderr, "--via-server requires --via-password (or --via)")
 		return 2
 	}
 
@@ -837,11 +902,12 @@ func cmdLink(args []string, stdout, stderr io.Writer) int {
 	}
 	links, err := a.LinkWithOptions(peerName, all, link.BuildOptions{
 		Transport: transport,
-		Via:       via,
+		Via:       effectiveVia,
+		ViaServer: strings.TrimSpace(viaServer),
 		Also:      splitCSV(alsoFlag),
 	})
 	if err != nil {
-		logger.Error("generate share link failed", logging.KeyEvent, "link_failed", logging.KeyErr, err)
+		logger.Error("generate share link failed", logging.KeyEvent, "link_failed", logging.KeyErr, app.RedactMeshSecrets(err.Error()))
 		return 1
 	}
 	if cf.asJSON {

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/system"
 )
 
@@ -29,10 +30,12 @@ var (
 )
 
 type Peer struct {
-	Name     string   `json:"name"`
-	Password string   `json:"password"`
-	IPs      []string `json:"ips"`
-	Refuse   string   `json:"refuse,omitempty"`
+	Name        string   `json:"name"`
+	Password    string   `json:"password"`
+	IPs         []string `json:"ips,omitempty"`
+	StreamsOnly bool     `json:"streams_only,omitempty"`
+	To          string   `json:"to,omitempty"`
+	Refuse      string   `json:"refuse,omitempty"`
 }
 
 func (p Peer) Revoked() bool {
@@ -83,16 +86,19 @@ func ParseIPOrPrefix(raw string) (netip.Prefix, string, error) {
 	return netip.PrefixFrom(addr, addr.BitLen()), addr.String(), nil
 }
 
-// Parse parses upstream tsubasa peers.toml syntax strictly.
+// Parse parses upstream tsubasa peers.toml syntax strictly (including `to` and `ips = "none"`).
 func Parse(data []byte) ([]Peer, error) {
 	type rawSection struct {
-		name      string
-		password  string
-		ips       []string
-		refuse    string
-		hasPass   bool
-		hasIPs    bool
-		hasRefuse bool
+		name        string
+		password    string
+		ips         []string
+		streamsOnly bool
+		to          string
+		refuse      string
+		hasPass     bool
+		hasIPs      bool
+		hasTo       bool
+		hasRefuse   bool
 	}
 
 	var sections []*rawSection
@@ -146,12 +152,32 @@ func Parse(data []byte) ([]Peer, error) {
 			if cur.hasIPs {
 				return nil, fmt.Errorf("line %d: duplicate ips in [%s]", lineNum, cur.name)
 			}
-			vals, err := parseStringList(rhs)
+			vals, err := parseIPsValue(rhs)
 			if err != nil {
 				return nil, fmt.Errorf("line %d: ips: %w", lineNum, err)
 			}
-			cur.ips = vals
+			if len(vals) == 1 && strings.TrimSpace(vals[0]) == "none" {
+				cur.streamsOnly = true
+				cur.ips = nil
+			} else {
+				for _, v := range vals {
+					if strings.TrimSpace(v) == "none" {
+						return nil, fmt.Errorf("line %d: ips in [%s]: \"none\" stands alone for streams-only peers and cannot be combined with addresses", lineNum, cur.name)
+					}
+				}
+				cur.ips = vals
+			}
 			cur.hasIPs = true
+		case "to":
+			if cur.hasTo {
+				return nil, fmt.Errorf("line %d: duplicate to in [%s]", lineNum, cur.name)
+			}
+			val, err := parseScalarValue(rhs)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: to: %w", lineNum, err)
+			}
+			cur.to = strings.TrimSpace(val)
+			cur.hasTo = true
 		case "refuse":
 			if cur.hasRefuse {
 				return nil, fmt.Errorf("line %d: duplicate refuse in [%s]", lineNum, cur.name)
@@ -163,7 +189,7 @@ func Parse(data []byte) ([]Peer, error) {
 			cur.refuse = strings.TrimSpace(val)
 			cur.hasRefuse = true
 		default:
-			return nil, fmt.Errorf("line %d: unknown key %q in [%s] (allowed: password, ips, refuse)", lineNum, key, cur.name)
+			return nil, fmt.Errorf("line %d: unknown key %q in [%s] (allowed: password, ips, refuse, to)", lineNum, key, cur.name)
 		}
 	}
 
@@ -176,17 +202,37 @@ func Parse(data []byte) ([]Peer, error) {
 
 	out := make([]Peer, 0, len(sections))
 	for _, s := range sections {
+		if s.to != "" && s.hasIPs {
+			return nil, fmt.Errorf("peer [%s] forwards to mesh node %q and must not set ips", s.name, s.to)
+		}
 		out = append(out, Peer{
-			Name:     s.name,
-			Password: s.password,
-			IPs:      s.ips,
-			Refuse:   s.refuse,
+			Name:        s.name,
+			Password:    s.password,
+			IPs:         s.ips,
+			StreamsOnly: s.streamsOnly,
+			To:          s.to,
+			Refuse:      s.refuse,
 		})
 	}
 	if err := ValidateList(out, ""); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+func parseIPsValue(raw string) ([]string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, errors.New("missing value")
+	}
+	if s[0] == '[' {
+		return parseStringList(s)
+	}
+	val, err := parseScalarValue(s)
+	if err != nil {
+		return nil, err
+	}
+	return []string{val}, nil
 }
 
 func ValidateList(list []Peer, serverTunCIDR string) error {
@@ -240,10 +286,31 @@ func ValidateList(list []Peer, serverTunCIDR string) error {
 		if strings.ContainsAny(p.Refuse, "\r\n\x00") {
 			return fmt.Errorf("peer [%s] refuse reason contains control characters", p.Name)
 		}
+		if p.To != "" {
+			if p.To != strings.TrimSpace(p.To) || strings.ContainsAny(p.To, "\r\n\x00") {
+				return fmt.Errorf("peer [%s] to target %q contains invalid whitespace or control characters", p.Name, p.To)
+			}
+			if err := config.ValidateMeshNodeName(p.To); err != nil {
+				return fmt.Errorf("peer [%s] to: %w", p.Name, err)
+			}
+			if len(p.IPs) > 0 || p.StreamsOnly {
+				return fmt.Errorf("peer [%s] forwards to mesh node %q and must not set ips or streams_only", p.Name, p.To)
+			}
+			continue
+		}
+		if p.StreamsOnly {
+			if len(p.IPs) > 0 {
+				return fmt.Errorf("peer [%s] is streams-only (ips = \"none\") and must not specify IP addresses", p.Name)
+			}
+			continue
+		}
 		if len(p.IPs) == 0 {
-			return fmt.Errorf("peer [%s] must have at least one IP or CIDR", p.Name)
+			return fmt.Errorf("peer [%s] must have at least one IP or CIDR, ips = \"none\", or a mesh 'to' target", p.Name)
 		}
 		for _, rawIP := range p.IPs {
+			if strings.TrimSpace(rawIP) == "none" {
+				return fmt.Errorf("peer [%s]: \"none\" stands alone for streams-only peers and cannot be combined with addresses", p.Name)
+			}
 			pfx, _, err := ParseIPOrPrefix(rawIP)
 			if err != nil {
 				return fmt.Errorf("peer [%s]: %w", p.Name, err)
@@ -279,17 +346,26 @@ func Render(list []Peer) ([]byte, error) {
 		b.WriteString(strconv.Quote(p.Password))
 		b.WriteByte('\n')
 
-		quotedIPs := make([]string, 0, len(p.IPs))
-		for _, raw := range p.IPs {
-			_, normalized, err := ParseIPOrPrefix(raw)
-			if err != nil {
-				return nil, err
+		switch {
+		case p.To != "":
+			b.WriteString("to = ")
+			b.WriteString(strconv.Quote(p.To))
+			b.WriteByte('\n')
+		case p.StreamsOnly:
+			b.WriteString("ips = \"none\"\n")
+		default:
+			quotedIPs := make([]string, 0, len(p.IPs))
+			for _, raw := range p.IPs {
+				_, normalized, err := ParseIPOrPrefix(raw)
+				if err != nil {
+					return nil, err
+				}
+				quotedIPs = append(quotedIPs, strconv.Quote(normalized))
 			}
-			quotedIPs = append(quotedIPs, strconv.Quote(normalized))
+			b.WriteString("ips = [")
+			b.WriteString(strings.Join(quotedIPs, ", "))
+			b.WriteString("]\n")
 		}
-		b.WriteString("ips = [")
-		b.WriteString(strings.Join(quotedIPs, ", "))
-		b.WriteString("]\n")
 		if reason := strings.TrimSpace(p.Refuse); reason != "" {
 			b.WriteString("refuse = ")
 			b.WriteString(strconv.Quote(reason))
@@ -307,9 +383,11 @@ type Store struct {
 }
 
 type AddOptions struct {
-	Name     string
-	Password string
-	IPs      []string
+	Name        string
+	Password    string
+	IPs         []string
+	StreamsOnly bool
+	To          string
 }
 
 func (s *Store) serverCIDRs() string {
@@ -409,6 +487,41 @@ func (s *Store) Add(opts AddOptions) (Peer, error) {
 			}
 		}
 
+		to := strings.TrimSpace(opts.To)
+		if to != "" {
+			if len(opts.IPs) > 0 || opts.StreamsOnly {
+				return fmt.Errorf("peer [%s]: --to cannot be combined with --ips or --streams-only", opts.Name)
+			}
+			if verr := config.ValidateMeshNodeName(to); verr != nil {
+				return fmt.Errorf("peer [%s] to: %w", opts.Name, verr)
+			}
+			created = Peer{
+				Name:     opts.Name,
+				Password: pw,
+				To:       to,
+			}
+			list = append(list, created)
+			return s.writeUnlocked(list)
+		}
+
+		streamsOnly := opts.StreamsOnly
+		if len(opts.IPs) == 1 && strings.TrimSpace(opts.IPs[0]) == "none" {
+			streamsOnly = true
+			opts.IPs = nil
+		}
+		if streamsOnly {
+			if len(opts.IPs) > 0 {
+				return fmt.Errorf("peer [%s]: streams-only (ips = \"none\") cannot be combined with explicit IPs", opts.Name)
+			}
+			created = Peer{
+				Name:        opts.Name,
+				Password:    pw,
+				StreamsOnly: true,
+			}
+			list = append(list, created)
+			return s.writeUnlocked(list)
+		}
+
 		ips := opts.IPs
 		if len(ips) == 0 {
 			allocated, aerr := s.allocateNextIPs(list)
@@ -419,6 +532,9 @@ func (s *Store) Add(opts AddOptions) (Peer, error) {
 		} else {
 			normalized := make([]string, 0, len(ips))
 			for _, raw := range ips {
+				if strings.TrimSpace(raw) == "none" {
+					return fmt.Errorf("peer [%s]: \"none\" stands alone for streams-only peers and cannot be combined with addresses", opts.Name)
+				}
 				_, norm, perr := ParseIPOrPrefix(raw)
 				if perr != nil {
 					return perr

@@ -346,16 +346,20 @@ func cmdUsers(args []string, stdout, stderr io.Writer) int {
 	registerAPIFlags(fs, &af)
 
 	var (
-		nodeTags   string
-		ips        string
-		reason     string
-		noSync     bool
-		transport  string
-		quotaBytes uint64
-		expiresAt  string
+		nodeTags    string
+		ips         string
+		streamsOnly bool
+		toNode      string
+		reason      string
+		noSync      bool
+		transport   string
+		quotaBytes  uint64
+		expiresAt   string
 	)
 	fs.StringVar(&nodeTags, "tags", "", "comma-separated authorized node tags")
 	fs.StringVar(&ips, "ips", "", "comma-separated explicit peer IPs")
+	fs.BoolVar(&streamsOnly, "streams-only", false, "emit ips = \"none\" (streams-only peer without TUN IP)")
+	fs.StringVar(&toNode, "to", "", "mesh destination node name for relay forwarding (mutually exclusive with --ips and --streams-only)")
 	fs.StringVar(&reason, "reason", "disabled", "refuse reason when disabling user")
 	fs.BoolVar(&noSync, "no-sync", false, "rotate password in control plane without syncing nodes")
 	fs.StringVar(&transport, "transport", "", "transport override for links")
@@ -383,7 +387,13 @@ func cmdUsers(args []string, stdout, stderr io.Writer) int {
 			return writeJSON(stdout, users)
 		}
 		for _, u := range users {
-			fmt.Fprintf(stdout, "%-16s enabled=%-5v tags=%s\n", u.Name, u.Enabled, strings.Join(u.NodeTags, ","))
+			extra := ""
+			if u.To != "" {
+				extra = " to=" + u.To
+			} else if u.StreamsOnly {
+				extra = " streams_only=true"
+			}
+			fmt.Fprintf(stdout, "%-16s enabled=%-5v tags=%s%s\n", u.Name, u.Enabled, strings.Join(u.NodeTags, ","), extra)
 		}
 		return 0
 	case "add":
@@ -403,6 +413,8 @@ func cmdUsers(args []string, stdout, stderr io.Writer) int {
 		created, cerr := cli.CreateUser(ctx, service.CreateUserRequest{
 			Name:              fs.Arg(0),
 			IPs:               splitCSV(ips),
+			StreamsOnly:       streamsOnly,
+			To:                strings.TrimSpace(toNode),
 			NodeTags:          splitCSV(nodeTags),
 			TrafficQuotaBytes: quotaBytes,
 			ExpiresAt:         parsedExp,

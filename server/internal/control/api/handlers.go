@@ -293,6 +293,26 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			}
 			req.IPs = ips
 			req.HasIPs = true
+		case "streams_only":
+			var so bool
+			if err := json.Unmarshal(v, &so); err != nil {
+				writeAPIError(w, http.StatusBadRequest, "invalid streams_only field")
+				return
+			}
+			req.StreamsOnly = &so
+		case "to":
+			trimmed := strings.TrimSpace(string(v))
+			if trimmed == "null" {
+				empty := ""
+				req.To = &empty
+			} else {
+				var to string
+				if err := json.Unmarshal(v, &to); err != nil {
+					writeAPIError(w, http.StatusBadRequest, "invalid to field")
+					return
+				}
+				req.To = &to
+			}
 		case "node_tags":
 			var tags []string
 			if err := json.Unmarshal(v, &tags); err != nil {

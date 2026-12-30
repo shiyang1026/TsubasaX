@@ -260,4 +260,18 @@ func TestRenderUserPeerIPsAndStructuredLogging(t *testing.T) {
 	uUnbound, err := url.Parse(renderedUnbound.Links[0].URI)
 	require.NoError(t, err)
 	require.Empty(t, uUnbound.Query().Get("ip"))
+
+	// Streams-only user renders normally without ip= query.
+	streamUser := model.User{Name: "stream-u", Password: "stream-pw", StreamsOnly: true, Enabled: true}
+	renderedStream, err := Render(nodes[:1], streamUser, RenderOptions{Logger: logger})
+	require.NoError(t, err)
+	require.Len(t, renderedStream.Links, 1)
+	require.Empty(t, renderedStream.Links[0].IP)
+
+	// Mesh relay user with to= cannot issue direct entry subscription links.
+	relayUser := model.User{Name: "to-rome", Password: "relay-pw", To: "rome", Enabled: true}
+	_, err = Render(nodes[:1], relayUser, RenderOptions{Logger: logger})
+	require.ErrorIs(t, err, model.ErrInvalidInput)
+	_, err = BuildNodeURI(nodes[0], relayUser, "")
+	require.ErrorIs(t, err, model.ErrInvalidInput)
 }

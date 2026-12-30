@@ -85,8 +85,12 @@ tsubasax-node status                         # Service, nftables, endpoints, cer
 tsubasax-node doctor                         # Run host, TUN, ip_forward, nftables, cert, and unit checks
 tsubasax-node link --all                     # Print tsubasa:// share URIs for all active peers
 tsubasax-node link --transport tcp           # Force TCP/TLS fallback URI (auto|udp|tcp)
+tsubasax-node link --via-server <entry:port> --via-password <relay-pass> alice
+                                             # On a Mesh exit node, generate a cascading URI via entry relay
 tsubasax-node peers list                     # List peers, assigned TUN IPs, and status
 tsubasax-node peers add iphone               # Add an isolated peer and print its share URI
+tsubasax-node peers add --streams-only alice # Add a streams-only peer (ips = "none", no TUN IP allocated)
+tsubasax-node peers add --to tokyo relay-a   # On a Mesh entry node, add a zero-trust relay peer to exit "tokyo"
 tsubasax-node peers rotate iphone            # Rotate password and reload service
 tsubasax-node peers revoke iphone            # Temporarily block a peer
 tsubasax-node peers restore iphone           # Re-enable a revoked peer
@@ -97,6 +101,10 @@ tsubasax-node upgrade --version <TAG>        # Verify checksums, swap binaries a
 tsubasax-node uninstall                      # Remove units, nftables, sysctl, and tsubasax-node-owned firewall rules
 tsubasax-node uninstall --purge              # Same as above, plus delete /etc/tsubasax-node and /var/lib/tsubasax-node
 ```
+
+Mesh cascading & streams-only peers (`tsubasa-tun v1.313.71+`):
+- `--streams-only` writes `ips = "none"` in `peers.toml` so Wire v2 streams peers do not consume TUN IP addresses (mutually exclusive with `--ips` and `--to`).
+- `--to <mesh-node>` requires `--mesh-dir` on the entry node (mutually exclusive with `--ips` and `--streams-only`). Relay peers are excluded from local AnyTLS fallback and local `link` generation; generate the client URI on the exit node with `tsubasax-node link --via-server <entry-host:port> --via-password <relay-password> <exit-peer>`. Run `tsubasax-node doctor` to check `mesh_relay_peers` consistency.
 
 ### Docker Deployment (`tsubasax-node`)
 
@@ -166,6 +174,8 @@ export TSUBASAX_CONTROL_TOKEN="<admin-or-api-token>"
 
 tsubasax-ctl nodes list
 tsubasax-ctl users list
+tsubasax-ctl users add --streams-only --tags edge alice       # Add a streams-only user (ips = "none")
+tsubasax-ctl users add --to tokyo --tags entry relay-alice    # Add a Mesh relay user forwarding to exit "tokyo"
 tsubasax-ctl tokens api-list
 tsubasax-ctl tokens sub-list
 tsubasax-ctl sync

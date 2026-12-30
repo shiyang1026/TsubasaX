@@ -157,6 +157,9 @@ func BuildNodePeers(node model.Node, users []model.User, existing []peers.Peer, 
 
 	// Pass 1: Reserve explicit user IPs.
 	for i, u := range matched {
+		if u.To != "" || u.StreamsOnly {
+			continue
+		}
 		if len(u.IPs) > 0 {
 			if err := claimIPs(u.IPs); err != nil {
 				return nil, nil, "", fmt.Errorf("node %s user %s explicit ip conflict: %w", node.ID, u.Name, err)
@@ -167,29 +170,32 @@ func BuildNodePeers(node model.Node, users []model.User, existing []peers.Peer, 
 
 	// Pass 2: Preserve valid, non-overlapping IPs already assigned on the remote node.
 	for i, u := range matched {
-		if len(assigned[i]) > 0 {
+		if u.To != "" || u.StreamsOnly || len(assigned[i]) > 0 {
 			continue
 		}
-		if ep, ok := existingByName[u.Name]; ok && len(ep.IPs) > 0 && validIPsInSubnets(ep.IPs, tunCIDR, tunCIDR6, claimed) {
+		if ep, ok := existingByName[u.Name]; ok && ep.To == "" && !ep.StreamsOnly && len(ep.IPs) > 0 && validIPsInSubnets(ep.IPs, tunCIDR, tunCIDR6, claimed) {
 			if err := claimIPs(ep.IPs); err == nil {
 				assigned[i] = slices.Clone(ep.IPs)
 			}
 		}
 	}
 
-	// Pass 3: Allocate conflict-free IPs for new users.
+	// Pass 3: Allocate conflict-free IPs for new users (skipping relay and streams-only peers).
 	out := make([]peers.Peer, 0, len(matched))
 	for i, u := range matched {
-		ips := assigned[i]
-		if len(ips) == 0 {
-			allocated, err := allocateHostIPs(tunCIDR, tunCIDR6, claimed)
-			if err != nil {
-				return nil, nil, "", fmt.Errorf("node %s user %s allocate ip: %w", node.ID, u.Name, err)
+		var ips []string
+		if u.To == "" && !u.StreamsOnly {
+			ips = assigned[i]
+			if len(ips) == 0 {
+				allocated, err := allocateHostIPs(tunCIDR, tunCIDR6, claimed)
+				if err != nil {
+					return nil, nil, "", fmt.Errorf("node %s user %s allocate ip: %w", node.ID, u.Name, err)
+				}
+				if err := claimIPs(allocated); err != nil {
+					return nil, nil, "", err
+				}
+				ips = allocated
 			}
-			if err := claimIPs(allocated); err != nil {
-				return nil, nil, "", err
-			}
-			ips = allocated
 		}
 
 		refuse := ""
@@ -200,10 +206,12 @@ func BuildNodePeers(node model.Node, users []model.User, existing []peers.Peer, 
 			}
 		}
 		out = append(out, peers.Peer{
-			Name:     u.Name,
-			Password: u.Password,
-			IPs:      ips,
-			Refuse:   refuse,
+			Name:        u.Name,
+			Password:    u.Password,
+			IPs:         ips,
+			StreamsOnly: u.StreamsOnly,
+			To:          u.To,
+			Refuse:      refuse,
 		})
 	}
 

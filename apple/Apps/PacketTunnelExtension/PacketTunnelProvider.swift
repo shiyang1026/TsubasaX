@@ -21,9 +21,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private let stateLock = NSLock()
     private let logger = TsubasaXLogging.logger(category: "PacketTunnel")
     private let logBuffer = TsubasaXLogRingBuffer(capacity: 512)
-
     private let containerPaths = TsubasaXContainerPaths.resolve()
-
     private lazy var stateCoordinator = TunnelStateCoordinator(paths: containerPaths)
     private lazy var rollingLogs = TsubasaXRollingLogStore(
         directory: containerPaths.extensionLogsDirectory,
@@ -223,6 +221,7 @@ extension PacketTunnelProvider {
             startMemoryPressureMonitor()
             startMemorySampler()
             let startStats = currentMemoryStats()
+            recordMemorySample(startStats)
             publishStatusSnapshot(state: .connected, footprintBytes: startStats.processFootprint)
             recordLog(
                 level: "info",
@@ -245,13 +244,10 @@ extension PacketTunnelProvider {
     private func startLibtsubasaxCore(profileJSON: String, metadata: SharedRuntimeMetadata) throws {
         try runtime.configure(
             paths: containerPaths,
-            memoryLimitBytes: TsubasaXConstants.extensionMemoryHardLimitBytes
+            memoryLimitBytes: TsubasaXConstants.extensionMemoryHardLimitBytes,
+            crashLogPath: containerPaths.sharedGoCrashLogURL.path
         )
-        let adapter = PlatformInterfaceAdapter(
-            provider: self,
-            metadata: metadata,
-            logBuffer: logBuffer
-        )
+        let adapter = PlatformInterfaceAdapter(provider: self, metadata: metadata, logBuffer: logBuffer)
         var err: NSError?
         guard let boxService = LibtsubasaxNewService(profileJSON, adapter, &err) else {
             throw err ?? CoreBridgeError.coreFailure("创建 libtsubasax 核心实例失败")
@@ -295,6 +291,9 @@ extension PacketTunnelProvider {
             }
             try? handle.close()
         }
+        #if canImport(Libtsubasax)
+        runtime.clearCrashOutput()
+        #endif
 
         let stopStats = currentMemoryStats()
         for (key, value) in memoryContext(from: stopStats) {
@@ -350,18 +349,12 @@ extension PacketTunnelProvider {
     }
 
     private func sampleMemoryFootprint() {
-        let footprint = currentFootprint()
-        stateCoordinator.updateRunningFootprint(footprint)
-        if footprint >= UInt64(TsubasaXConstants.extensionMemoryCriticalBytes) {
-            triggerMemoryReclaim(
-                level: .critical,
-                origin: "footprint_threshold_critical"
-            )
-        } else if footprint >= UInt64(TsubasaXConstants.extensionMemoryWarningBytes) {
-            triggerMemoryReclaim(
-                level: .warning,
-                origin: "footprint_threshold_warning"
-            )
+        let stats = currentMemoryStats()
+        recordMemorySample(stats)
+        if stats.processFootprint >= UInt64(TsubasaXConstants.extensionMemoryCriticalBytes) {
+            triggerMemoryReclaim(level: .critical, origin: "footprint_threshold_critical")
+        } else if stats.processFootprint >= UInt64(TsubasaXConstants.extensionMemoryWarningBytes) {
+            triggerMemoryReclaim(level: .warning, origin: "footprint_threshold_warning")
         }
     }
 
@@ -383,9 +376,10 @@ extension PacketTunnelProvider {
         ) else { return }
         if isCritical { lastCriticalPressureAt = now } else { lastWarningPressureAt = now }
 
+        recordMemorySample(beforeStats)
         currentServiceHandle()?.handleMemoryPressure(level)
         let afterStats = currentMemoryStats()
-        stateCoordinator.updateRunningFootprint(afterStats.processFootprint)
+        recordMemorySample(afterStats)
         var context = memoryAndStorageContext(from: afterStats)
         context["origin"] = origin
         context["level"] = "\(level.rawValue)"
@@ -486,6 +480,13 @@ extension PacketTunnelProvider {
         default:
             logger.info("\(event, privacy: .public): \(formatted, privacy: .public)")
         }
+    }
+
+    private func recordMemorySample(_ stats: MemoryStatsSnapshot) {
+        stateCoordinator.updateRunningMemorySample(
+            footprintBytes: stats.processFootprint,
+            availableMemoryBytes: stats.availableMemory
+        )
     }
 
     private func makeError(code: Int, message: String) -> NSError {

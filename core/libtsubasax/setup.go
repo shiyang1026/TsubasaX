@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
@@ -13,7 +14,6 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/service/oomkiller"
-	"github.com/sagernet/sing/common/memory"
 
 	"github.com/shiyang1026/TsubasaX/core/engine"
 )
@@ -38,6 +38,7 @@ type SetupOptions struct {
 	BasePath         string
 	WorkingPath      string
 	TempPath         string
+	CrashLogPath     string
 	FixAndroidStack  bool
 	MemoryLimitBytes int64
 	GCPercent        int32
@@ -110,6 +111,11 @@ func Setup(options *SetupOptions) error {
 			return fmt.Errorf("create temp path: %w", err)
 		}
 	}
+	if crashLogPath := strings.TrimSpace(options.CrashLogPath); crashLogPath != "" {
+		if err := configureCrashOutput(crashLogPath); err != nil {
+			return err
+		}
+	}
 
 	setupMu.Lock()
 	setupState = runtimeSetup{
@@ -153,6 +159,33 @@ func Setup(options *SetupOptions) error {
 		engine.ApplyRuntimeMemoryPolicy(0, gcPercent, maxProcs)
 	}
 	return nil
+}
+
+func configureCrashOutput(path string) error {
+	cleanPath := filepath.Clean(path)
+	if dir := filepath.Dir(cleanPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return fmt.Errorf("create crash log dir: %w", err)
+		}
+	}
+	f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open crash log file: %w", err)
+	}
+	setErr := debug.SetCrashOutput(f, debug.CrashOptions{})
+	// debug.SetCrashOutput duplicates the file descriptor internally, so closing f immediately avoids fd leaks.
+	closeErr := f.Close()
+	if setErr != nil {
+		return fmt.Errorf("set crash output: %w", setErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close crash log file: %w", closeErr)
+	}
+	return nil
+}
+
+func ClearCrashOutput() {
+	_ = debug.SetCrashOutput(nil, debug.CrashOptions{})
 }
 
 func currentSetup() runtimeSetup {
@@ -246,7 +279,7 @@ func ReadMemoryStats() *MemoryStats {
 		HeapReleased:     clampUint64ToInt64(heapReleased),
 		HeapSys:          clampUint64ToInt64(heapSys),
 		ProcessFootprint: clampUint64ToInt64(processFootprintBytes()),
-		AvailableMemory:  clampUint64ToInt64(memory.Available()),
+		AvailableMemory:  engine.AvailableMemoryBytes(),
 		NumGoroutine:     clampInt32(runtime.NumGoroutine()),
 		GoMaxProcs:       clampInt32(runtime.GOMAXPROCS(0)),
 	}

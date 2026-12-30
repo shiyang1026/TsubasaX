@@ -28,6 +28,9 @@ func TestSitesPersistenceFormatAtomicWriteAndRestartRecovery(t *testing.T) {
 			"203.0.113.10:443":  {443, 8443, 443, 0},
 			"[2001:db8::1]:443": {15300, 443},
 		},
+		Thirds: map[string]string{
+			"203.0.113.10:443": "198.51.100.7",
+		},
 	}
 	require.NoError(t, saveSitesFile(path, initial))
 
@@ -43,6 +46,7 @@ func TestSitesPersistenceFormatAtomicWriteAndRestartRecovery(t *testing.T) {
 	assert.NotContains(t, loaded.Cut, "www.expired.example")
 	assert.Equal(t, []uint16{443, 8443}, loaded.Ports["203.0.113.10:443"])
 	assert.Equal(t, []uint16{15300, 443}, loaded.Ports["[2001:db8::1]:443"])
+	assert.Equal(t, "198.51.100.7", loaded.Thirds["203.0.113.10:443"])
 
 	// Restart recovery: a new relay.Sites instance loads persisted cutoffs and ports.
 	s, err := newPersistentSites(path)

@@ -57,7 +57,7 @@ extension HelperLifecycleManager {
             try Self.runElevatedBashScript(
                 script: script,
                 runtimeDirectory: runtimeDir,
-                prompt: "TsubasaX 需要管理员权限以安装或更新系统后台网络服务（用于 TUN 增强模式）。",
+                prompt: "TsubasaX 需要管理员权限以安装或更新系统后台网络服务（用于 TUN 增强模式与 FakeTCP 原始套接字）。",
                 isUninstall: false
             )
         }.value

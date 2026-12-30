@@ -217,3 +217,43 @@ func TestBuildNodePeersRejectsCarryPasswordCollision(t *testing.T) {
 	_, _, _, err := BuildNodePeers(node, users, nil, "10.9.0.1/24", "")
 	require.ErrorIs(t, err, model.ErrConflict)
 }
+
+func TestBuildNodePeersMeshRelayAndStreamsOnlySkipTUNIP(t *testing.T) {
+	node := model.Node{
+		ID:      "entry-1",
+		Name:    "Entry-1",
+		Enabled: true,
+		TunCIDR: "10.9.0.1/24",
+	}
+	users := []model.User{
+		{Name: "alice-relay", Password: "pw-relay", To: "rome", Enabled: true},
+		{Name: "bob-streams", Password: "pw-streams", StreamsOnly: true, Enabled: true},
+		{Name: "charlie-local", Password: "pw-local", Enabled: true},
+	}
+
+	list, raw, hash, err := BuildNodePeers(node, users, nil, "10.9.0.1/24", "")
+	require.NoError(t, err)
+	require.NotEmpty(t, hash)
+	require.Len(t, list, 3)
+
+	require.Equal(t, "alice-relay", list[0].Name)
+	require.Equal(t, "rome", list[0].To)
+	require.Empty(t, list[0].IPs)
+	require.False(t, list[0].StreamsOnly)
+
+	require.Equal(t, "bob-streams", list[1].Name)
+	require.True(t, list[1].StreamsOnly)
+	require.Empty(t, list[1].IPs)
+	require.Empty(t, list[1].To)
+
+	require.Equal(t, "charlie-local", list[2].Name)
+	require.Equal(t, []string{"10.9.0.2"}, list[2].IPs)
+
+	rawStr := string(raw)
+	require.Contains(t, rawStr, "to = \"rome\"\n")
+	require.Contains(t, rawStr, "ips = \"none\"\n")
+
+	parsed, err := peers.Parse(raw)
+	require.NoError(t, err)
+	require.Equal(t, list, parsed)
+}

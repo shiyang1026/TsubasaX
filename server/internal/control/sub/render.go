@@ -79,9 +79,11 @@ func buildNodeURIWithLogger(n model.Node, user model.User, transportOverride str
 
 	cfg := toNodeConfig(n)
 	sh, err := link.BuildWithOptions(cfg, peers.Peer{
-		Name:     nodeconfig.DefaultPeerName,
-		Password: user.Password,
-		IPs:      user.IPs,
+		Name:        nodeconfig.DefaultPeerName,
+		Password:    user.Password,
+		IPs:         user.IPs,
+		StreamsOnly: user.StreamsOnly,
+		To:          user.To,
 	}, link.BuildOptions{
 		Transport: effectiveTransport,
 		Via:       n.Via,
@@ -161,6 +163,15 @@ func Render(nodes []model.Node, user model.User, opts RenderOptions) (RenderedSu
 			"reason", "user_disabled",
 		)
 		return RenderedSubscription{}, fmt.Errorf("%w: user %q is disabled", model.ErrForbidden, user.Name)
+	}
+	if strings.TrimSpace(user.To) != "" {
+		logger.Warn("subscription render rejected for mesh relay user",
+			logging.KeyEvent, "subscription_render_rejected",
+			"user", user.Name,
+			"to", strings.TrimSpace(user.To),
+			"reason", "mesh_relay_user",
+		)
+		return RenderedSubscription{}, fmt.Errorf("%w: user %q forwards to mesh node %q; issue share links from the destination node with --via-server and --via-password", model.ErrInvalidInput, user.Name, strings.TrimSpace(user.To))
 	}
 
 	sortedNodes := make([]model.Node, 0, len(nodes))

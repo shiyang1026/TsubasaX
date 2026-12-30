@@ -52,6 +52,7 @@ var (
 )
 
 func Plugin() engine.OutboundPlugin {
+	syncLowMemoryBackpressure()
 	return engine.OutboundPlugin{
 		Name:                 Type,
 		Register:             RegisterOutbound,
@@ -165,6 +166,7 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger boxlog.ContextLog
 	}
 	configureSharedRelayHellos(ctx, ob.slogLogger)
 	configureSharedRelaySites(ctx, ob.slogLogger)
+	syncLowMemoryBackpressure()
 	for _, w := range warnings {
 		ob.logWarn("clamped tsubasa option",
 			logging.KeyEvent, "option_clamped",

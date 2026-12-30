@@ -198,6 +198,10 @@ public struct TsubasaXContainerPaths: Sendable {
         sharedRoot.appendingPathComponent("crash-history.json")
     }
 
+    public var sharedGoCrashLogURL: URL {
+        sharedRoot.appendingPathComponent("tsubasax-go-crash.log")
+    }
+
     public var sharedExtensionLogTailURL: URL {
         sharedRoot.appendingPathComponent("ext-log-tail.jsonl")
     }
