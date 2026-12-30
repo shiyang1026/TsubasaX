@@ -45,49 +45,21 @@ extension MacAppState {
         let targetInbound = inboundOverride ?? config.settings.desktopNetwork.inboundMode
         let privilege = resolveAndLogFakeTCPPrivilege(for: targetInbound)
 
+        let hadCachedClient = helperManager.currentActiveClient() != nil
         do {
-            let conn = try await helperManager.ensureClient(preferPrivileged: privilege.preferPrivileged)
+            var conn = try await helperManager.ensureClient(preferPrivileged: privilege.preferPrivileged)
             helperMode = conn.mode
             daemonState = helperManager.queryDaemonState()
 
-            let isDaemon = conn.mode == .privilegedDaemon
-            let baseConfigURL = try renderCoreBaseConfigFile(forPrivilegedDaemon: isDaemon)
-            let ipcInbound = desiredIPCInboundMode(override: targetInbound)
-            let ipcOutbound = IPCOutboundMode(outboundMode: config.settings.outboundMode)
-
-            let existingStatus = try? await conn.client.getStatus()
-            if existingStatus?.coreState == .running {
-                if existingStatus?.inboundMode == ipcInbound {
-                    _ = try await conn.client.restartCore(
-                        configPath: baseConfigURL.path,
-                        workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
-                        tempDir: isDaemon ? nil : paths.userTempDirectory.path
-                    )
-                    if existingStatus?.outboundMode != ipcOutbound {
-                        _ = try? await conn.client.setOutboundMode(ipcOutbound)
-                    }
-                } else {
-                    do {
-                        _ = try await conn.client.stopCore()
-                    } catch let stopErr as TsubasaXIPCClientError where stopErr.isCoreAlreadyStopped {
-                        // Already stopped between status probe and stopCore.
-                    }
-                    _ = try await conn.client.startCore(
-                        configPath: baseConfigURL.path,
-                        workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
-                        tempDir: isDaemon ? nil : paths.userTempDirectory.path,
-                        inboundMode: ipcInbound,
-                        outboundMode: ipcOutbound
-                    )
-                }
-            } else {
-                _ = try await conn.client.startCore(
-                    configPath: baseConfigURL.path,
-                    workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
-                    tempDir: isDaemon ? nil : paths.userTempDirectory.path,
-                    inboundMode: ipcInbound,
-                    outboundMode: ipcOutbound
-                )
+            do {
+                try await executeStartCore(conn: conn, targetInbound: targetInbound)
+            } catch where isRecoverableStaleIPCError(error, hadCachedClient: hadCachedClient) {
+                recordAppLog(level: "warn", message: "检测到后台服务 IPC 连接已失效，正在重建连接并重试启动")
+                await helperManager.disconnectClientOnly()
+                conn = try await helperManager.ensureClient(preferPrivileged: privilege.preferPrivileged)
+                helperMode = conn.mode
+                daemonState = helperManager.queryDaemonState()
+                try await executeStartCore(conn: conn, targetInbound: targetInbound)
             }
 
             try? AtomicFileStore.encodeAndWriteAtomic(config, to: paths.lastGoodConfigURL)
@@ -99,6 +71,65 @@ extension MacAppState {
         } catch {
             await handleStartProxyFailure(error, targetInbound: targetInbound)
             return error
+        }
+    }
+
+    private func executeStartCore(conn: HelperConnection, targetInbound: DesktopInboundMode) async throws {
+        let isDaemon = conn.mode == .privilegedDaemon
+        let baseConfigURL = try renderCoreBaseConfigFile(forPrivilegedDaemon: isDaemon)
+        let ipcInbound = desiredIPCInboundMode(override: targetInbound)
+        let ipcOutbound = IPCOutboundMode(outboundMode: config.settings.outboundMode)
+
+        let existingStatus = try await conn.client.getStatus()
+        if existingStatus.coreState == .starting {
+            return
+        }
+        if existingStatus.coreState == .running {
+            if existingStatus.inboundMode == ipcInbound {
+                _ = try await conn.client.restartCore(
+                    configPath: baseConfigURL.path,
+                    workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
+                    tempDir: isDaemon ? nil : paths.userTempDirectory.path
+                )
+                if existingStatus.outboundMode != ipcOutbound {
+                    _ = try? await conn.client.setOutboundMode(ipcOutbound)
+                }
+            } else {
+                do {
+                    _ = try await conn.client.stopCore()
+                } catch let stopErr as TsubasaXIPCClientError where stopErr.isCoreAlreadyStopped {
+                    // Already stopped between status probe and stopCore.
+                }
+                _ = try await conn.client.startCore(
+                    configPath: baseConfigURL.path,
+                    workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
+                    tempDir: isDaemon ? nil : paths.userTempDirectory.path,
+                    inboundMode: ipcInbound,
+                    outboundMode: ipcOutbound
+                )
+            }
+        } else {
+            _ = try await conn.client.startCore(
+                configPath: baseConfigURL.path,
+                workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
+                tempDir: isDaemon ? nil : paths.userTempDirectory.path,
+                inboundMode: ipcInbound,
+                outboundMode: ipcOutbound
+            )
+        }
+    }
+
+    private func isRecoverableStaleIPCError(_ error: any Error, hadCachedClient: Bool) -> Bool {
+        guard let ipcErr = error as? TsubasaXIPCClientError else {
+            return false
+        }
+        switch ipcErr {
+        case .connectionClosed, .connectionFailed, .ioFailed:
+            return true
+        case .timeout:
+            return hadCachedClient
+        default:
+            return false
         }
     }
 

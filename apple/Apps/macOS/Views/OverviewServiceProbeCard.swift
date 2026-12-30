@@ -64,6 +64,7 @@ struct OverviewServiceProbeCard: View {
 }
 
 private struct ServiceProbeTile: View {
+    private static let slowServiceLatencyThresholdMS = 1500
     @Environment(\.colorScheme) private var scheme
     @State private var isHovered = false
     let item: ServiceProbeResult
@@ -156,7 +157,9 @@ private struct ServiceProbeTile: View {
         case .untested, .checking:
             return MacPalette.tertiaryText(scheme)
         case let .available(latencyMS):
-            return MacPalette.latency(latencyMS, scheme)
+            return latencyMS >= Self.slowServiceLatencyThresholdMS
+                ? MacPalette.warning(scheme)
+                : MacPalette.connected(scheme)
         case .originalsOnly, .regionUnsupported:
             return MacPalette.warning(scheme)
         case .blocked, .failed:

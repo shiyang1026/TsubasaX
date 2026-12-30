@@ -151,6 +151,19 @@ extension AppState {
         }
     }
 
+    // Waits for the PacketTunnel extension to reach `.connected` before a background AppIntent
+    // returns so iOS does not suspend the app while widgets/Control Center still see `.connecting`.
+    func connectAndWaitForWidget(timeoutSeconds: Double = 8.0) async {
+        await connect()
+        guard lifecycleState == .connecting || lifecycleState == .authorizing || lifecycleState == .recovering else {
+            return
+        }
+        syncWidgetSnapshot(forceReload: true)
+        _ = await tunnelClient.waitUntilConnected(timeoutSeconds: timeoutSeconds)
+        clearInitialConnectGraceWindow()
+        handleNEStatusChange(tunnelClient.currentStatus)
+    }
+
     func syncWidgetSnapshot(forceReload: Bool = false) {
         let uploadRate = UInt64(max(0, telemetry.latestTrafficSample?.uploadBytesPerSec ?? 0))
         let downloadRate = UInt64(max(0, telemetry.latestTrafficSample?.downloadBytesPerSec ?? 0))

@@ -96,6 +96,7 @@ targets:
       - package: TsubasaXApple
         product: TsubasaXCoreBridge
       - sdk: UIKit.framework
+      - sdk: WidgetKit.framework
       - framework: ../core/dist/libtsubasax.xcframework
         embed: false
 

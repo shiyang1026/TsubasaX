@@ -3,11 +3,12 @@ import NetworkExtension
 import TsubasaXShared
 
 extension AppState {
-    func handleNEStatusChange(_ neStatus: NEVPNStatus) {
+    func handleNEStatusChange(_ neStatus: NEVPNStatus, fromSystemNotification: Bool = true) {
         let wasActiveOrConnecting = isTunnelActive || lifecycleState == .connecting
             || lifecycleState == .authorizing || lifecycleState == .recovering
         switch neStatus {
         case .connected:
+            clearInitialConnectGraceWindow()
             vpnPermissionDenied = false
             lastErrorMessage = nil
             hasConfiguredVPNProfile = true
@@ -27,6 +28,9 @@ extension AppState {
                 Task { await reconcileSystemOnDemandIfNeeded() }
             }
         case .connecting:
+            if fromSystemNotification {
+                clearInitialConnectGraceWindow()
+            }
             if lifecycleState != .authorizing {
                 lifecycleState = .connecting
             }
@@ -34,17 +38,25 @@ extension AppState {
                 Task { await reconcileSystemOnDemandIfNeeded() }
             }
         case .reasserting:
+            clearInitialConnectGraceWindow()
             lifecycleState = .recovering
             telemetry.pauseDeltaSampling()
             if !isAppInitiatedConnect, !isAppInitiatedDisconnect, !isReconnectingToApplyChanges {
                 Task { await reconcileSystemOnDemandIfNeeded() }
             }
         case .disconnecting:
+            clearInitialConnectGraceWindow()
             telemetry.captureSessionSummaryIfNeeded(startedAt: connectedSince)
             lifecycleState = .disconnecting
             stopPolling()
         case .disconnected, .invalid:
             guard !isConfiguringVPNPreferences else { return }
+            if let pendingAt = awaitingInitialNEConnectingSince,
+               Date().timeIntervalSince(pendingAt) < 1.8
+            {
+                return
+            }
+            clearInitialConnectGraceWindow()
             telemetry.captureSessionSummaryIfNeeded(startedAt: connectedSince)
             lifecycleState = .disconnected
             connectedSince = nil
@@ -69,6 +81,25 @@ extension AppState {
             lifecycleState = .disconnected
             connectedSince = nil
             stopPolling()
+        }
+    }
+
+    func clearInitialConnectGraceWindow() {
+        connectReconcileTask?.cancel()
+        connectReconcileTask = nil
+        awaitingInitialNEConnectingSince = nil
+    }
+
+    func scheduleInitialConnectReconcile() {
+        connectReconcileTask?.cancel()
+        connectReconcileTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, !Task.isCancelled, awaitingInitialNEConnectingSince != nil else { return }
+            awaitingInitialNEConnectingSince = nil
+            let status = tunnelClient.currentStatus
+            if status == .disconnected || status == .invalid {
+                handleNEStatusChange(status)
+            }
         }
     }
 

@@ -28,11 +28,11 @@ struct TsubasaXTunnelControlWidget: ControlWidget {
         ) { snapshot in
             ControlWidgetToggle(
                 "TsubasaX",
-                isOn: snapshot.isConnected,
+                isOn: snapshot.isConnected || snapshot.state == .connecting || snapshot.state == .recovering,
                 action: SetTunnelConnectedIntent()
             ) { isOn in
                 Label(
-                    isOn ? "已连接 · \(snapshot.shortModeLabel)" : "已断开",
+                    isOn ? controlOnLabel(for: snapshot) : "已断开",
                     image: "TsubasaXMark"
                 )
             }
@@ -40,5 +40,12 @@ struct TsubasaXTunnelControlWidget: ControlWidget {
         }
         .displayName("TsubasaX")
         .description("快速开启或关闭 TsubasaX 隧道连接。")
+    }
+
+    private func controlOnLabel(for snapshot: WidgetSnapshot) -> String {
+        if snapshot.state == .connecting || snapshot.state == .recovering {
+            return "连接中"
+        }
+        return "已连接 · \(snapshot.shortModeLabel)"
     }
 }
