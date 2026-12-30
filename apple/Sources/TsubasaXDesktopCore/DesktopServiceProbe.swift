@@ -256,17 +256,19 @@ private extension DesktopServiceProbe {
 
         let start = Date()
         do {
-            let (bytes, response) = try await session.bytes(for: request)
-            let latencyMS = max(1, Int((Date().timeIntervalSince(start) * 1000).rounded()))
-            guard let http = response as? HTTPURLResponse else {
-                return failedResult(for: spec)
-            }
             let bodyLimit = bodyReadLimit(for: spec.kind)
-            let snippet = bodyLimit > 0 ? try await readBoundedUTF8(bytes, maxBytes: bodyLimit) : ""
+            let result = try await executeBoundedRequest(
+                request,
+                using: session,
+                bodyLimit: bodyLimit
+            )
+            let wallLatencyMS = max(1, Int((Date().timeIntervalSince(start) * 1000).rounded()))
+            let latencyMS = result.ttfbMS ?? wallLatencyMS
+            let snippet = bodyLimit > 0 ? decodeBoundedUTF8(result.data) : ""
             let classified = classifyResponse(
                 kind: spec.kind,
-                statusCode: http.statusCode,
-                finalURL: http.url?.absoluteString ?? spec.urlString,
+                statusCode: result.response.statusCode,
+                finalURL: result.response.url?.absoluteString ?? spec.urlString,
                 bodySnippet: snippet,
                 latencyMS: latencyMS
             )
@@ -290,34 +292,46 @@ private extension DesktopServiceProbe {
         }
         var request = URLRequest(url: url, timeoutInterval: probeTimeoutSeconds)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        guard let (bytes, response) = try? await session.bytes(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              let body = try? await readBoundedUTF8(bytes, maxBytes: maxTraceBytes)
+        guard let result = try? await executeBoundedRequest(
+                  request,
+                  using: session,
+                  bodyLimit: maxTraceBytes
+              ),
+              (200..<300).contains(result.response.statusCode)
         else {
             return (nil, nil)
         }
-        return parseCloudflareTrace(body)
+        return parseCloudflareTrace(decodeBoundedUTF8(result.data))
     }
 
-    static func readBoundedUTF8(
-        _ bytes: URLSession.AsyncBytes,
-        maxBytes: Int
-    ) async throws -> String {
-        var buffer = Data()
-        buffer.reserveCapacity(min(maxBytes, 8192))
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count >= maxBytes {
-                break
+    private static func executeBoundedRequest(
+        _ request: URLRequest,
+        using session: URLSession,
+        bodyLimit: Int
+    ) async throws -> BoundedProbeResponse {
+        let delegate = ServiceProbeTaskDelegate(
+            maxRedirects: maxRedirects,
+            bodyLimit: bodyLimit
+        )
+        let task = session.dataTask(with: request)
+        task.delegate = delegate
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.arm(continuation: continuation)
+                task.resume()
             }
+        } onCancel: {
+            task.cancel()
         }
-        if let decoded = String(bytes: buffer, encoding: .utf8) {
+    }
+
+    static func decodeBoundedUTF8(_ data: Data) -> String {
+        if let decoded = String(bytes: data, encoding: .utf8) {
             return decoded
         }
         // A byte-cap cut can split a trailing multi-byte UTF-8 sequence; trim up to 3 bytes to decode cleanly.
-        for trim in 1...min(3, buffer.count) {
-            if let decoded = String(bytes: buffer.dropLast(trim), encoding: .utf8) {
+        for trim in 1...min(3, data.count) {
+            if let decoded = String(bytes: data.dropLast(trim), encoding: .utf8) {
                 return decoded
             }
         }
@@ -374,47 +388,6 @@ private extension DesktopServiceProbe {
         } else {
             cfg.connectionProxyDictionary = [:]
         }
-        let delegate = ServiceProbeRedirectDelegate(maxRedirects: maxRedirects)
-        return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-    }
-}
-
-private final class ServiceProbeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private let maxRedirects: Int
-    private let lock = NSLock()
-    private var countsByTaskID: [Int: Int] = [:]
-
-    init(maxRedirects: Int) {
-        self.maxRedirects = maxRedirects
-    }
-
-    func urlSession(
-        _: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        let taskID = task.taskIdentifier
-        lock.lock()
-        let nextCount = (countsByTaskID[taskID] ?? 0) + 1
-        countsByTaskID[taskID] = nextCount
-        lock.unlock()
-
-        let prevScheme = response.url?.scheme?.lowercased() ?? ""
-        let nextScheme = request.url?.scheme?.lowercased() ?? ""
-        if nextCount > maxRedirects || (prevScheme == "https" && nextScheme != "https") {
-            // Cancel the task so a blocked 3xx redirect never gets classified as a reachable 2xx/3xx response.
-            task.cancel()
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
-    }
-
-    func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError _: (any Error)?) {
-        lock.lock()
-        countsByTaskID.removeValue(forKey: task.taskIdentifier)
-        lock.unlock()
+        return URLSession(configuration: cfg)
     }
 }

@@ -134,6 +134,8 @@ final class AppState {
     let decoder = AtomicFileStore.makeDefaultDecoder()
     var outcomeTracker = TunnelOutcomeTracker()
     var isConfiguringVPNPreferences = false
+    var awaitingInitialNEConnectingSince: Date?
+    var connectReconcileTask: Task<Void, Never>?
     var isAppInitiatedConnect = false
     var isAppInitiatedDisconnect = false
     var isReconnectingToApplyChanges = false
@@ -350,11 +352,15 @@ extension AppState {
         do {
             try await prepareRuntimeFilesForTunnel()
             stateCoordinator.consumeCleanStopMarker()
+            connectReconcileTask?.cancel()
+            connectReconcileTask = nil
             try await tunnelClient.configureAndStart(
                 networkSettings: config.settings.mobileNetwork
             ) { [weak self] in
                 guard let self else { return }
-                // Release preferences guard before startVPNTunnel() so rapid failures are never dropped.
+                // Track brief pre-connecting grace window so an async .disconnected echo from
+                // saveToPreferences() cannot revert the UI before nesessionmanager emits .connecting.
+                awaitingInitialNEConnectingSince = Date()
                 isConfiguringVPNPreferences = false
                 if lifecycleState == .authorizing {
                     lifecycleState = .connecting
@@ -365,16 +371,23 @@ extension AppState {
             let currentStatus = tunnelClient.currentStatus
             let effectiveStatus: NEVPNStatus =
                 (currentStatus == .invalid || currentStatus == .disconnected) ? .connecting : currentStatus
-            handleNEStatusChange(effectiveStatus)
+            if currentStatus == .disconnected || currentStatus == .invalid {
+                scheduleInitialConnectReconcile()
+            } else {
+                awaitingInitialNEConnectingSince = nil
+            }
+            handleNEStatusChange(effectiveStatus, fromSystemNotification: false)
             hasPendingConfigChanges = false
             recordAppLog(level: "info", event: "connect_requested", message: "已提交隧道启动请求")
         } catch TunnelManagerError.permissionDenied {
+            clearInitialConnectGraceWindow()
             vpnPermissionDenied = true
             lifecycleState = .disconnected
             emitHapticIfNeeded(lifecycleState: .disconnected, didFail: true)
             lastErrorMessage = TunnelManagerError.permissionDenied.localizedDescription
             recordAppLog(level: "warn", event: "vpn_permission_denied", message: "用户拒绝 VPN 配置权限")
         } catch {
+            clearInitialConnectGraceWindow()
             lifecycleState = .disconnected
             emitHapticIfNeeded(lifecycleState: .disconnected, didFail: true)
             lastErrorMessage = error.localizedDescription
@@ -383,6 +396,7 @@ extension AppState {
     }
 
     func disconnect(clearPendingChanges: Bool = true, userInitiated: Bool = true) async {
+        clearInitialConnectGraceWindow()
         isAppInitiatedDisconnect = true
         defer { isAppInitiatedDisconnect = false }
         if userInitiated {

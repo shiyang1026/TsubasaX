@@ -72,9 +72,9 @@ struct ToggleTunnelIntent: AppIntent {
             state.syncWidgetSnapshot(forceReload: true)
             return .result(dialog: "已断开代理连接")
         }
-        await state.connect()
+        await state.connectAndWaitForWidget(timeoutSeconds: 8)
         state.syncWidgetSnapshot(forceReload: true)
-        return .result(dialog: "已发起代理连接")
+        return .result(dialog: state.isTunnelActive ? "已开启代理连接" : "已发起代理连接")
     }
     #endif
 }
@@ -118,7 +118,7 @@ struct SetTunnelConnectedIntent: SetValueIntent {
         )
         if value {
             if !state.isTunnelActive {
-                await state.connect()
+                await state.connectAndWaitForWidget(timeoutSeconds: 8)
             }
         } else {
             await state.disconnect()

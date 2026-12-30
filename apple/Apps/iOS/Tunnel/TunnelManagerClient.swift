@@ -85,34 +85,56 @@ final class TunnelManagerClient {
         onWillStartTunnel: (@MainActor () -> Void)? = nil
     ) async throws {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        let activeManager = managers.first(where: { isMatchingManager($0) }) ?? NETunnelProviderManager()
+        let existingManager = managers.first(where: { isMatchingManager($0) })
+        let activeManager = existingManager ?? NETunnelProviderManager()
+        let needsSave = existingManager == nil
+            || !matchesDesiredConfiguration(activeManager, networkSettings: networkSettings)
 
-        let proto = (activeManager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
-        proto.providerBundleIdentifier = tunnelBundleID
-        proto.serverAddress = "TsubasaX"
-        proto.includeAllNetworks = networkSettings.includeAllNetworks
-        proto.excludeLocalNetworks = networkSettings.excludeLocalNetworks
-        proto.excludeAPNs = networkSettings.excludeAPNs
-        proto.excludeCellularServices = networkSettings.excludeCellularServices
+        if needsSave {
+            let proto = (activeManager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
+            proto.providerBundleIdentifier = tunnelBundleID
+            proto.serverAddress = "TsubasaX"
+            proto.includeAllNetworks = networkSettings.includeAllNetworks
+            proto.excludeLocalNetworks = networkSettings.excludeLocalNetworks
+            proto.excludeAPNs = networkSettings.excludeAPNs
+            proto.excludeCellularServices = networkSettings.excludeCellularServices
 
-        activeManager.protocolConfiguration = proto
-        activeManager.localizedDescription = "TsubasaX"
-        activeManager.isEnabled = true
-        applyOnDemand(networkSettings.onDemandEnabled, to: activeManager)
+            activeManager.protocolConfiguration = proto
+            activeManager.localizedDescription = "TsubasaX"
+            activeManager.isEnabled = true
+            applyOnDemand(networkSettings.onDemandEnabled, to: activeManager)
 
-        do {
-            try await activeManager.saveToPreferences()
-            // Reload preferences immediately after first save to avoid iOS NETunnelProviderManager sync bug.
-            try await activeManager.loadFromPreferences()
-        } catch let neErr as NEVPNError where neErr.code == .configurationReadWriteFailed
-            || neErr.code == .configurationDisabled
-        {
-            throw TunnelManagerError.permissionDenied
+            do {
+                try await activeManager.saveToPreferences()
+                // Reload preferences immediately after save to avoid iOS NETunnelProviderManager sync bug.
+                try await activeManager.loadFromPreferences()
+            } catch let neErr as NEVPNError where neErr.code == .configurationReadWriteFailed
+                || neErr.code == .configurationDisabled
+            {
+                throw TunnelManagerError.permissionDenied
+            }
         }
 
         manager = activeManager
         onWillStartTunnel?()
         try activeManager.connection.startVPNTunnel()
+
+        // After saveToPreferences(), nesessionmanager occasionally drops the first startVPNTunnel()
+        // while still committing the updated profile; retry once if status stays disconnected.
+        if needsSave,
+           activeManager.connection.status == .disconnected || activeManager.connection.status == .invalid
+        {
+            for _ in 0..<5 {
+                try? await Task.sleep(for: .milliseconds(50))
+                let status = activeManager.connection.status
+                if status != .disconnected, status != .invalid {
+                    break
+                }
+            }
+            if activeManager.connection.status == .disconnected || activeManager.connection.status == .invalid {
+                try activeManager.connection.startVPNTunnel()
+            }
+        }
     }
 
     func refreshSystemOnDemandState() async -> Bool {
@@ -177,18 +199,6 @@ final class TunnelManagerClient {
             try? await activeManager.loadFromPreferences()
         }
         activeManager.connection.stopVPNTunnel()
-    }
-
-    private func applyOnDemand(_ enabled: Bool, to target: NETunnelProviderManager) {
-        if enabled {
-            let connectRule = NEOnDemandRuleConnect()
-            connectRule.interfaceTypeMatch = .any
-            target.onDemandRules = [connectRule]
-            target.isOnDemandEnabled = true
-        } else {
-            target.onDemandRules = []
-            target.isOnDemandEnabled = false
-        }
     }
 
     func stopAndWait(timeoutSeconds: Double = 5.0) async {
@@ -309,6 +319,48 @@ extension TunnelManagerClient {
         }
     }
 
+    private func matchesDesiredConfiguration(
+        _ target: NETunnelProviderManager,
+        networkSettings: MobileNetworkSettings
+    ) -> Bool {
+        guard target.isEnabled,
+              target.localizedDescription == "TsubasaX",
+              let proto = target.protocolConfiguration as? NETunnelProviderProtocol,
+              proto.providerBundleIdentifier == tunnelBundleID,
+              proto.serverAddress == "TsubasaX",
+              proto.includeAllNetworks == networkSettings.includeAllNetworks,
+              proto.excludeLocalNetworks == networkSettings.excludeLocalNetworks,
+              proto.excludeAPNs == networkSettings.excludeAPNs,
+              proto.excludeCellularServices == networkSettings.excludeCellularServices,
+              target.isOnDemandEnabled == networkSettings.onDemandEnabled
+        else {
+            return false
+        }
+        let rules = target.onDemandRules ?? []
+        if networkSettings.onDemandEnabled {
+            guard rules.count == 1,
+                  let connectRule = rules.first as? NEOnDemandRuleConnect,
+                  connectRule.interfaceTypeMatch == .any
+            else {
+                return false
+            }
+            return true
+        }
+        return rules.isEmpty
+    }
+
+    private func applyOnDemand(_ enabled: Bool, to target: NETunnelProviderManager) {
+        if enabled {
+            let connectRule = NEOnDemandRuleConnect()
+            connectRule.interfaceTypeMatch = .any
+            target.onDemandRules = [connectRule]
+            target.isOnDemandEnabled = true
+        } else {
+            target.onDemandRules = []
+            target.isOnDemandEnabled = false
+        }
+    }
+
     private func isMatchingManager(_ candidate: NETunnelProviderManager) -> Bool {
         guard let proto = candidate.protocolConfiguration as? NETunnelProviderProtocol else {
             return false
@@ -334,129 +386,5 @@ extension TunnelManagerClient {
                 self.onStatusChange?(status)
             }
         }
-    }
-}
-
-private final class IPCResponseGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Data?, any Error>?
-    private var timer: DispatchSourceTimer?
-    private var resolved = false
-
-    func arm(continuation: CheckedContinuation<Data?, any Error>, timeoutSeconds: Double) {
-        lock.lock()
-        if resolved {
-            lock.unlock()
-            continuation.resume(throwing: CancellationError())
-            return
-        }
-        self.continuation = continuation
-        let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        let clamped = max(1.0, timeoutSeconds)
-        source.schedule(deadline: .now() + clamped)
-        source.setEventHandler { [weak self] in
-            self?.resolve(.failure(TunnelManagerError.ipcFailed("扩展服务响应超时")))
-        }
-        timer = source
-        lock.unlock()
-        source.resume()
-    }
-
-    func resolve(_ result: Result<Data?, any Error>) {
-        lock.lock()
-        guard !resolved else {
-            lock.unlock()
-            return
-        }
-        resolved = true
-        let cont = continuation
-        let activeTimer = timer
-        continuation = nil
-        timer = nil
-        lock.unlock()
-        activeTimer?.cancel()
-        cont?.resume(with: result)
-    }
-}
-
-private final class TunnelStatusWaitGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var sawConnecting: Bool
-    private var continuation: CheckedContinuation<TunnelConnectWaitResult, Never>?
-    private var timer: DispatchSourceTimer?
-    private var resolvedValue: TunnelConnectWaitResult?
-
-    init(initialConnecting: Bool) {
-        sawConnecting = initialConnecting
-    }
-
-    func arm(continuation: CheckedContinuation<TunnelConnectWaitResult, Never>, timeoutSeconds: Double) {
-        lock.lock()
-        if let already = resolvedValue {
-            lock.unlock()
-            continuation.resume(returning: already)
-            return
-        }
-        self.continuation = continuation
-        let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        source.schedule(deadline: .now() + max(0.2, timeoutSeconds))
-        source.setEventHandler { [weak self] in
-            self?.resolve(.timedOut)
-        }
-        timer = source
-        lock.unlock()
-        source.resume()
-    }
-
-    @discardableResult
-    func observeStatus(_ status: NEVPNStatus) -> Bool {
-        let outcome: TunnelConnectWaitResult?
-        lock.lock()
-        if resolvedValue != nil {
-            lock.unlock()
-            return true
-        }
-        switch status {
-        case .connected:
-            outcome = .connected
-        case .connecting, .reasserting:
-            sawConnecting = true
-            outcome = nil
-        case .disconnected, .invalid:
-            outcome = sawConnecting ? .failed : nil
-        case .disconnecting:
-            outcome = nil
-        @unknown default:
-            outcome = nil
-        }
-        guard let outcome else {
-            lock.unlock()
-            return false
-        }
-        resolvedValue = outcome
-        let cont = continuation
-        let activeTimer = timer
-        continuation = nil
-        timer = nil
-        lock.unlock()
-        activeTimer?.cancel()
-        cont?.resume(returning: outcome)
-        return true
-    }
-
-    func resolve(_ value: TunnelConnectWaitResult) {
-        lock.lock()
-        guard resolvedValue == nil else {
-            lock.unlock()
-            return
-        }
-        resolvedValue = value
-        let cont = continuation
-        let activeTimer = timer
-        continuation = nil
-        timer = nil
-        lock.unlock()
-        activeTimer?.cancel()
-        cont?.resume(returning: value)
     }
 }

@@ -18,15 +18,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         qos: .userInitiated,
         attributes: .concurrent
     )
+    private let snapshotQueue = DispatchQueue(
+        label: "io.github.shiyang1026.tsubasax.tunnel-snapshot",
+        qos: .utility
+    )
     private let stateLock = NSLock()
     private let logger = TsubasaXLogging.logger(category: "PacketTunnel")
     private let logBuffer = TsubasaXLogRingBuffer(capacity: 512)
-    private let containerPaths = TsubasaXContainerPaths.resolve()
-    private lazy var stateCoordinator = TunnelStateCoordinator(paths: containerPaths)
-    private lazy var rollingLogs = TsubasaXRollingLogStore(
-        directory: containerPaths.extensionLogsDirectory,
-        prefix: "tsubasax-extension"
-    )
+    private let containerPaths: TsubasaXContainerPaths
+    private let stateCoordinator: TunnelStateCoordinator
+    private let widgetSnapshotStore: AppGroupWidgetSnapshotStore
+    private let rollingLogs: TsubasaXRollingLogStore
+
+    override init() {
+        let paths = TsubasaXContainerPaths.resolve()
+        containerPaths = paths
+        stateCoordinator = TunnelStateCoordinator(paths: paths)
+        widgetSnapshotStore = AppGroupWidgetSnapshotStore(paths: paths)
+        rollingLogs = TsubasaXRollingLogStore(
+            directory: paths.extensionLogsDirectory,
+            prefix: "tsubasax-extension"
+        )
+        super.init()
+    }
 
     private var serviceHandle: (any CoreServiceHandle)?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
@@ -123,12 +137,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 logBuffer: logBuffer,
                 onModeChanged: { [weak self] newMode in
                     self?.updateOutboundMode(newMode)
-                    self?.publishStatusSnapshot(state: .connected)
+                    self?.publishStatusSnapshot(state: .connected, requireActiveService: true)
                 },
                 onSelectionChanged: { [weak self] group, outbound in
                     if group == TsubasaXConstants.groupDefault {
                         self?.updateSelectedDefault(outbound)
-                        self?.publishStatusSnapshot(state: .connected)
+                        self?.publishStatusSnapshot(state: .connected, requireActiveService: true)
                     }
                 }
             )
@@ -185,7 +199,7 @@ extension PacketTunnelProvider {
             let msg = decision.summary ?? "短时间内连续异常退出，已触发自动重连熔断"
             recordLog(level: "error", event: "crash_loop_circuit_tripped", message: msg)
             publishStatusSnapshot(state: .disconnected, lastError: msg)
-            completionHandler(makeError(code: 1010, message: msg))
+            completionHandler(PacketTunnelWidgetSync.makeError(code: 1010, message: msg))
             return
         }
 
@@ -227,7 +241,7 @@ extension PacketTunnelProvider {
                 level: "info",
                 event: "tunnel_started",
                 message: "PacketTunnel 已就绪",
-                context: memoryAndStorageContext(from: startStats)
+                context: PacketTunnelWidgetSync.memoryAndStorageContext(from: startStats, paths: containerPaths)
             )
             completionHandler(nil)
         } catch {
@@ -296,7 +310,7 @@ extension PacketTunnelProvider {
         #endif
 
         let stopStats = currentMemoryStats()
-        for (key, value) in memoryContext(from: stopStats) {
+        for (key, value) in PacketTunnelWidgetSync.memoryContext(from: stopStats) {
             stopContext[key] = value
         }
         stopContext["reason_label"] = TunnelProviderStopReason(rawValue: reason.rawValue)?.logLabel ?? "unknown"
@@ -380,7 +394,7 @@ extension PacketTunnelProvider {
         currentServiceHandle()?.handleMemoryPressure(level)
         let afterStats = currentMemoryStats()
         recordMemorySample(afterStats)
-        var context = memoryAndStorageContext(from: afterStats)
+        var context = PacketTunnelWidgetSync.memoryAndStorageContext(from: afterStats, paths: containerPaths)
         context["origin"] = origin
         context["level"] = "\(level.rawValue)"
         context["before"] = ByteRateFormatter.formatBytes(beforeStats.processFootprint)
@@ -404,25 +418,6 @@ extension PacketTunnelProvider {
         #endif
     }
 
-    private func memoryAndStorageContext(from stats: MemoryStatsSnapshot) -> [String: String] {
-        var ctx = memoryContext(from: stats)
-        let storage = ExtensionCacheMaintenance.storageFootprint(paths: containerPaths)
-        ctx.merge(storage.logContext()) { _, new in new }
-        return ctx
-    }
-
-    private func memoryContext(from stats: MemoryStatsSnapshot) -> [String: String] {
-        [
-            "footprint": ByteRateFormatter.formatBytes(stats.processFootprint),
-            "heap_alloc": ByteRateFormatter.formatBytes(stats.heapAlloc),
-            "heap_inuse": ByteRateFormatter.formatBytes(stats.heapInuse),
-            "heap_idle": ByteRateFormatter.formatBytes(stats.heapIdle),
-            "heap_rel": ByteRateFormatter.formatBytes(stats.heapReleased),
-            "avail": ByteRateFormatter.formatBytes(stats.availableMemory),
-            "goroutines": "\(stats.numGoroutine)",
-        ]
-    }
-
     private func currentFootprint() -> UInt64 {
         #if canImport(Libtsubasax)
         return runtime.readProcessFootprint()
@@ -434,17 +429,31 @@ extension PacketTunnelProvider {
     private func publishStatusSnapshot(
         state: ConnectionLifecycleState,
         lastError: String? = nil,
-        footprintBytes: UInt64? = nil
+        footprintBytes: UInt64? = nil,
+        requireActiveService: Bool = false
     ) {
-        stateCoordinator.writeStatusSnapshot(
-            TunnelSharedStatusSnapshot(
-                state: state,
-                outboundMode: readOutboundMode(),
-                selectedDefault: readSelectedDefault(),
-                processFootprintBytes: footprintBytes ?? currentFootprint(),
-                lastError: lastError
+        snapshotQueue.sync {
+            if requireActiveService, currentServiceHandle() == nil {
+                return
+            }
+            let mode = readOutboundMode()
+            let selected = readSelectedDefault()
+            stateCoordinator.writeStatusSnapshot(
+                TunnelSharedStatusSnapshot(
+                    state: state,
+                    outboundMode: mode,
+                    selectedDefault: selected,
+                    processFootprintBytes: footprintBytes ?? currentFootprint(),
+                    lastError: lastError
+                )
             )
-        )
+            PacketTunnelWidgetSync.sync(
+                store: widgetSnapshotStore,
+                state: state,
+                outboundMode: mode,
+                selectedDefault: selected
+            )
+        }
     }
 
     private func recordLog(
@@ -462,16 +471,7 @@ extension PacketTunnelProvider {
         )
         rollingLogs.append(entry)
         // Reuse entry's already-redacted and length-bounded message/context so sensitive keys never leak to OSLog.
-        let suffix: String
-        if entry.context.isEmpty {
-            suffix = ""
-        } else {
-            let pairs = entry.context.keys.sorted().map { key in
-                "\(key)=\(entry.context[key] ?? "")"
-            }
-            suffix = " [" + pairs.joined(separator: " ") + "]"
-        }
-        let formatted = "\(entry.message)\(suffix)"
+        let formatted = PacketTunnelWidgetSync.formattedLogMessage(for: entry)
         switch level {
         case "error", "fatal":
             logger.error("\(event, privacy: .public): \(formatted, privacy: .public)")
@@ -486,14 +486,6 @@ extension PacketTunnelProvider {
         stateCoordinator.updateRunningMemorySample(
             footprintBytes: stats.processFootprint,
             availableMemoryBytes: stats.availableMemory
-        )
-    }
-
-    private func makeError(code: Int, message: String) -> NSError {
-        NSError(
-            domain: "io.github.shiyang1026.tsubasax.packet-tunnel",
-            code: code,
-            userInfo: [NSLocalizedDescriptionKey: message]
         )
     }
 }

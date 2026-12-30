@@ -759,7 +759,13 @@ impl ControllerState {
     }
 
     async fn ensure_helper_available(&mut self) -> Result<HelperStatus, String> {
+        let had_cached_session = self.ipc_session.is_some();
         if let Ok(status) = self.ipc_get_status().await {
+            self.apply_helper_status(status.clone()).await;
+            return Ok(status);
+        }
+        // Retry once on a fresh IPC connection if a stale cached pipe caused the first probe to fail.
+        if had_cached_session && let Ok(status) = self.ipc_get_status().await {
             self.apply_helper_status(status.clone()).await;
             return Ok(status);
         }
@@ -1904,24 +1910,70 @@ impl ControllerState {
         }
     }
 
+    async fn start_core_once(
+        &mut self,
+        path_str: &str,
+        inbound: InboundMode,
+        outbound: OutboundMode,
+    ) -> Result<HelperStatus, tsubasax_ipc::IpcError> {
+        let client = self.ensure_ipc_session().await?;
+        let status = client.get_status().await?;
+        if status.core_state == CoreState::Starting {
+            return Ok(status);
+        }
+        if status.core_state == CoreState::Running {
+            if status.inbound_mode == inbound {
+                let _ = client
+                    .restart_core(path_str.to_string(), None, None, DEFAULT_STOP_GRACE_MS)
+                    .await?;
+                if status.outbound_mode != outbound {
+                    let _ = client.set_outbound_mode(outbound).await;
+                }
+            } else {
+                match client.stop_core(DEFAULT_STOP_GRACE_MS).await {
+                    Ok(_) => {}
+                    Err(tsubasax_ipc::IpcError::Protocol(ref proto))
+                        if is_core_already_stopped_protocol_error(proto) => {}
+                    Err(err) => return Err(err),
+                }
+                let _ = client
+                    .start_core(path_str.to_string(), None, None, inbound, outbound)
+                    .await?;
+            }
+        } else {
+            let _ = client
+                .start_core(path_str.to_string(), None, None, inbound, outbound)
+                .await?;
+        }
+        client.get_status().await
+    }
+
     async fn start_core_for_mesh(&mut self) -> Result<(), String> {
         self.invalidate_delay_tests();
         let cfg = self.current_config();
         let profile_path = self
             .persist_and_render_profile(&cfg)
             .map_err(|err| format!("配置生成失败: {err}"))?;
+        let had_cached_session = self.ipc_session.is_some();
         self.ensure_helper_available().await?;
         let inbound = build_ipc_inbound(&cfg);
         let outbound: OutboundMode = cfg.settings.outbound_mode.into();
         let path_str = profile_path.to_string_lossy().into_owned();
-        let res = match self.ensure_ipc_session().await {
-            Ok(client) => match client
-                .start_core(path_str, None, None, inbound, outbound)
-                .await
-            {
-                Ok(_) => client.get_status().await,
-                Err(err) => Err(err),
-            },
+        let res = match self
+            .start_core_once(&path_str, inbound.clone(), outbound)
+            .await
+        {
+            Ok(status) => Ok(status),
+            Err(err) if is_recoverable_stale_ipc_error(&err, had_cached_session) => {
+                self.push_log(
+                    LogLevel::Warning,
+                    "core",
+                    format!("检测到后台服务 IPC 连接已失效，正在重建连接并重试启动: {err}"),
+                );
+                self.drop_ipc_session();
+                self.ensure_helper_available().await?;
+                self.start_core_once(&path_str, inbound, outbound).await
+            }
             Err(err) => Err(err),
         };
         match res {
@@ -4882,9 +4934,55 @@ pub fn discover_sibling_binary(base_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn is_recoverable_stale_ipc_error(err: &tsubasax_ipc::IpcError, had_cached_session: bool) -> bool {
+    match err {
+        tsubasax_ipc::IpcError::Io(_)
+        | tsubasax_ipc::IpcError::ConnectionClosed
+        | tsubasax_ipc::IpcError::TruncatedFrame => true,
+        tsubasax_ipc::IpcError::Timeout => had_cached_session,
+        _ => false,
+    }
+}
+
+fn is_core_already_stopped_protocol_error(err: &tsubasax_ipc::ProtocolError) -> bool {
+    err.code == tsubasax_ipc::ErrorCode::InvalidState
+        && err.message.to_ascii_lowercase().contains("already stopped")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recoverable_stale_ipc_error_excludes_protocol_failures() {
+        assert!(is_recoverable_stale_ipc_error(
+            &tsubasax_ipc::IpcError::ConnectionClosed,
+            false
+        ));
+        assert!(is_recoverable_stale_ipc_error(
+            &tsubasax_ipc::IpcError::Timeout,
+            true
+        ));
+        assert!(!is_recoverable_stale_ipc_error(
+            &tsubasax_ipc::IpcError::Timeout,
+            false
+        ));
+        assert!(is_recoverable_stale_ipc_error(
+            &tsubasax_ipc::IpcError::TruncatedFrame,
+            false
+        ));
+        assert!(is_recoverable_stale_ipc_error(
+            &tsubasax_ipc::IpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "pipe ended"
+            )),
+            false
+        ));
+        assert!(!is_recoverable_stale_ipc_error(
+            &tsubasax_ipc::IpcError::InvalidPayload("bad config".to_string()),
+            true
+        ));
+    }
 
     #[tokio::test]
     async fn advance_delay_epoch_updates_stored_value_with_zero_receivers() {
