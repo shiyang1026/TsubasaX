@@ -11,7 +11,7 @@ enum HelperRunMode: Equatable {
         case .userMode:
             return "用户态 Helper（免提权）"
         case .privilegedDaemon:
-            return "系统特权服务（支持 TUN）"
+            return "系统特权服务（支持 TUN / FakeTCP）"
         }
     }
 }

@@ -1,6 +1,6 @@
 # AFK-in-RL/yamabiko 及 tsubasa 与 TsubasaX 全维度对比及进度跟踪报告
 
-> 当前已对齐上游基线：`AFK-in-RL/tsubasa v313.33`（Go 模块 `v1.313.33`，commit `58b7241f1b`）与 `AFK-in-RL/yamabiko v313.33`（commit `b1fcffbec8`）；第 1–5 节保留初始 `v1.312.25` 对标基线记录，第 6 节记录 `v313.05` 与 Mesh/加固交付，第 7–8 节记录 `v313.33` 全栈对齐与 iOS 50 MiB Jetsam 内存治理结果。
+> 当前已对齐上游基线：`AFK-in-RL/tsubasa v313.71`（Go 模块 `v1.313.71`，commit `d835a17768`）与 `AFK-in-RL/yamabiko v313.71`（commit `8d7fad26c3`）；第 1–5 节保留初始 `v1.312.25` 对标基线记录，第 6 节记录 `v313.05` 与 Mesh/加固交付，第 7–8 节记录 `v313.33` 全栈对齐与 iOS 50 MiB Jetsam 内存治理结果，第 9 节记录 `v313.71` 对齐交付结果。
 
 ## 0. 进度跟踪总表（GitHub Issues 同步）
 
@@ -351,3 +351,36 @@
 | `BenchmarkTsubasaStreamsThroughputLowMem`（`default_unbounded`） | 桌面非低内存吞吐 | — | `1425 Mbps` | 桌面端非低内存路径零退化 |
 
 - **真机终验目标**：待完整 Xcode 的 macOS Runner 通过 `build-ios.yml` `ad-hoc` 模式产出 Release 签名 `.ipa` 后，在 USB 真机复测“多节点 `transport=auto` 冷启动 + Wi-Fi/5G 切换 + 满速上下行 + 开启 Mesh”四场景，核验 `phys_footprint` 稳态 `< 32 MiB`、峰值 `< 40 MiB` 且不触发 Jetsam 强杀。
+
+---
+
+## 9. `tsubasa v313.71`（`v1.313.71`）与 `yamabiko v313.71` 对齐交付记录
+
+### 9.1 上游基线升级与自动继承能力
+
+- **模块与镜像基线**：`core/go.mod` 与 `deploy/docker/Dockerfile` 将 `github.com/AFK-in-RL/tsubasa` 从 `v1.313.33` 升级至 `v1.313.71`（上游 commit `d835a17768`，对应 `AFK-in-RL/yamabiko v313.71` commit `8d7fad26c3`，Go 版本保持 `1.27.5`）；`server/go.mod` 维持零 `AFK-in-RL/tsubasa` 依赖红线。
+- **自动继承的安全修复**：
+  1. 修复 `<= v313.43` 版本的单包与伪造状态报告 DoS 漏洞；
+  2. 修复服务端 `-out` 转发路径的越权边界问题；
+  3. 修复 FakeTCP 模式下陌生连接分段滞留引发的资源占用问题。
+- **自动继承的性能、内存与传输优化**：
+  1. **内存与乱序优化**：64 项分块乱序重组表与负载下约降低 `1/3` 内存占用；
+  2. **吞吐与协议开销优化**：`2–3x` 批量收发路径、1-RTT 快速握手、ACK 报文缩短 `20 B`、ARM/x86 FEC 硬件加速；
+  3. **抗封锁与切网体验优化**：QUIC 伪装报文长度收敛至 `1250 B` 并扩展至 29 个 Akamai 站点池、`transport=auto` 约 `10 s` 快速切换回落，以及 Windows 单核切网防死锁修复。
+
+### 9.2 全栈对齐交付明细
+
+| 模块范围 | 核心对齐改动 | 关键源码位置 | 验证状态与边界 |
+| :--- | :--- | :--- | :--- |
+| **Go Core (`core/`)：API 适配、`tsubasa/memory.From` 背压与 Go Crash 输出** | 1）升级 `AFK-in-RL/tsubasa` 至 `v1.313.71`：`mesh_endpoint.go` 适配上游 `procmatch.Matcher` 新接口（`Read() (*Table, error)` + `tbl.All()`）；`sites.go` 适配 `relay.SitesKnown.Thirds` 字段（含清洗、条目上限保护与持久化单测）；确认 `darwin && !ios` 下 `internal/faketcp/raw_darwin.go` 编译与 `faketcp`/`faketcp-auto` 接线无平台拦截。<br>2）实时可用内存背压：中立层 `core/engine/memory.go` 新增无锁 `RegisterAvailableMemoryProvider` 与 `AvailableMemoryBytes()`（默认经 `sing/common/memory.Available()` 在 `darwin && cgo` 调用 `os_proc_available_memory()`）；`core/outbound/tsubasa/memory_backpressure.go` 仅在 `with_tsubasa` 边界内、低内存模式且 `AvailableMemoryBytes() > 0` 时幂等注册 `tsubasamemory.From(engine.AvailableMemoryBytes)`（零值或非低内存保持 `From(nil)` 避免触发上游 `7 MiB` `wall` 拒收；未调用 `tsubasamemory.Keep`，保留 `libtsubasax` 的 `GOMEMLIMIT = 32 MiB`、`GOGC = 50`、`GOMAXPROCS = 2`）。<br>3）Go Crash 输出接口：`core/libtsubasax/setup.go` 新增 `SetupOptions.CrashLogPath`（`0600` 创建/截断、`debug.SetCrashOutput` 后立即关闭 fd）与导出函数 `ClearCrashOutput()`，`ReadMemoryStats().AvailableMemory` 同步复用 `engine.AvailableMemoryBytes()`。 | `core/go.mod`、`core/go.sum`、`core/engine/memory.go`、`core/outbound/tsubasa/{memory_backpressure,mesh_endpoint,outbound,sites}.go`、`core/libtsubasax/setup.go` | `gofmt`、`golangci-lint`（标准、低内存与 `!with_tsubasa` 三组标签均 `0 issues`）、双构建标签 `-race` 单元测试及 `!with_tsubasa` 洁净隔离构建通过 |
+| **Apple iOS (`apple/`)：剩余内存低水位追踪与 Go Crash 诊断** | 1）共享崩溃日志路径与脱敏隔离：`TsubasaXContainerPaths` 新增 `sharedGoCrashLogURL`（`tsubasax-go-crash.log`）；`DiagnosticBundleBuilder.shouldExcludeFromDiagnostics` 排除原始崩溃文件，诊断包仅经 `CrashHistoryRecord.lastSummary` 输出脱敏截断摘要。<br>2）低水位与崩溃聚合：`ExtensionSentinel` 向后兼容新增 `minAvailableMemoryBytes` 与 `heldAtMinAvailableBytes`，`updateRunningMemorySample(...)` 采用 `1 MiB` 阶梯防抖落盘；检测到前次异常退出时安全读取上限 `64 KiB` 崩溃输出，经 `TsubasaXLogging.redactText` 与 `DiagnosticBundleBuilder.sanitizePathAndSecrets` 双重脱敏并截断至 `<= 1000` 字符合并入历史摘要后删除源文件；正常停止与重置清理崩溃文件。<br>3）桥接与扩展联动：`CoreRuntimeProvider` 新增 `clearCrashOutput()`，`LiveLibtsubasaxRuntime.configure(..., crashLogPath:)` 对接 `options.crashLogPath`（主 App 离线测速不传 `crashLogPath` 避免误截断扩展日志），`PacketTunnelProvider` 在启动、周期采样、压力回收前后记录低水位，停服时调用 `LibtsubasaxClearCrashOutput()` 并清理共享崩溃文件。 | `apple/Sources/TsubasaXShared/Constants/TsubasaXConstants.swift`、`apple/Sources/TsubasaXShared/Diagnostics/DiagnosticBundleBuilder.swift`、`apple/Sources/TsubasaXShared/IPC/TunnelSnapshotStore.swift`、`apple/Sources/TsubasaXCoreBridge/{CoreBridgeProtocols,CoreSSOTBridge}.swift`、`apple/Apps/SharedLibtsubasax/LiveLibtsubasaxAdapter.swift`、`apple/Apps/PacketTunnelExtension/PacketTunnelProvider.swift`、`apple/Tests/TsubasaXSharedTests/ExtensionMemoryAndCrashDiagnosticsTests.swift` | `swiftformat --lint`、`swiftlint --strict`、`swift build`、iOS `swiftc -parse -swift-version 6` 与独立 Swift 6 运行期断言通过；完整 `swift test` 与 `xcodebuild` 待配备 Xcode 的 macOS Runner 复验 |
+| **Apple macOS (`apple/Apps/macOS/`)：无驱动 FakeTCP 特权编排与界面引导** | 1）新增 `MacFakeTCPRequirement` 识别活跃节点中的 `faketcp` / `faketcp-auto` 传输（`transport = "auto"` 保持 AnyTLS Fallback 语义不变）。<br>2）系统代理模式下存在 `faketcp` / `faketcp-auto` 活跃节点时：若系统特权 `LaunchDaemon` 状态为 `.installed` 或 `.needsUpdate`，自动以 `preferPrivileged: true` 连接或更新特权服务并经 `reloadOrStartCore` / `applyInboundOrStartCore` 衔接核心启动；若未安装特权服务，不阻断普通节点在用户态下的启动与重载，记录 `macos_faketcp_requires_privileged_helper` 结构化告警并在概览页顶部呈现紧凑横幅提供一键「启用特权服务」。<br>3）节点编辑器选择 `faketcp` / `faketcp-auto` 时展示无驱动需 root 特权服务与实验阶段优先 `AUTO` 的说明；同步更新特权服务显示标签与管理员授权提示文案（中/英/日三语一致，未改动 `MacOverviewCharts.swift`）。 | `apple/Apps/macOS/Services/{MacFakeTCPRequirement,HelperLifecycleTypes,HelperLifecycleManager+Elevation}.swift`、`apple/Apps/macOS/State/{MacAppState,MacAppState+Lifecycle}.swift`、`apple/Apps/macOS/Views/{PolicyEditorSheets,OverviewView}.swift` | `swiftformat --lint`、`swiftlint --strict`、`swift build` 与 macOS App 全量 Swift 6 `swiftc -typecheck` 通过 |
+| **Server & Deploy (`server/`、`deploy/`)：`v1.313.71` 镜像与 Mesh `to` 级联转发** | 1）容器升级：`deploy/docker/Dockerfile` 将 `ARG TSUBASA_VERSION` 升级至 `v1.313.71`。<br>2）`peers.toml` 级联与纯流支持：`peers/store.go`、`control/model/{types,validate}.go`、`control/syncer/syncer.go`、`control/{service,api,inventory}` 新增 `to = "<node>"`（校验合法 Mesh 节点名、与 `ips`/`streams_only` 互斥、未启 `--mesh-dir` 时 fail-closed 拒绝）与 `ips = "none"`（`--streams-only`），两类 peer 均不占用本地 TUN IP。<br>3）安全隔离与分享链接：`fallback/server.go` 跳过 `To != ""` 的 Mesh 中转 peer 防止其密码用于入口本地 AnyTLS 直出站（热重载即刻踢断旧会话）；`link/link.go` 与 `control/sub/render.go` 拒绝为中转 peer 生成本地直连链接，支持出口节点经 `--via-server <host:port> --via-password <pass>` 替换 URI Host 并附 `via=` 参数（日志不输出明文密码）；`doctor` 新增 `mesh_relay_peers` 校验；`tsubasax-node` 与 `tsubasax-ctl` 开放 `--to`、`--streams-only`、`--via-server`、`--via-password`。 | `deploy/docker/Dockerfile`、`server/internal/node/peers/store.go`、`server/internal/node/fallback/server.go`、`server/internal/node/link/link.go`、`server/internal/node/app/app.go`、`server/internal/control/{model/types,model/validate,syncer/syncer,service/service,api/handlers,inventory/inventory,sub/render}.go`、`server/cmd/{tsubasax-node,tsubasax-ctl}/main.go` | `gofmt`、`go vet`、`golangci-lint`（`0 issues`）、21 个测试包 `-race` 及 `linux/{amd64,arm64}` 零 `tsubasa` 依赖交叉构建通过；Linux 实机 `tsubasa-tun v1.313.71` 级联流量与 Docker 镜像构建待 Linux Runner 复验 |
+
+### 9.3 明确不引入的上游项及原因
+
+| 上游项（`yamabiko v313.70/71`） | 不引入的架构原因 |
+| :--- | :--- |
+| **Lua 规则引擎重构** | TsubasaX 的路由、分流与规则集体系统一由 `sing-box` 路由引擎、二进制 `.srs` 规则集与 Go Core SSOT 结构化 JSON 规则管理，不引入平行的第二套脚本化分流引擎以避免语义分叉与移动端内存开销。 |
+| **`ask` 交互式连接放行** | 依赖 `yamabiko` 桌面/网关挂起连接并等待人工弹窗审批的闭环，在 iOS 50 MiB Jetsam 沙盒、移动端后台隧道与 `sing-box` 统一路由架构下易造成连接阻塞与跨端交互割裂；TsubasaX 维持声明式规则、规则试算与活跃连接即时干预模型。 |
+| **Linux 桌面面板** | TsubasaX 客户端当前聚焦 macOS（SwiftUI）、iOS（SwiftUI）、Windows（Rust `gpui-kit`）与 Android（Jetpack Compose），Linux 端定位为服务端节点与无头核心；未来若立项 Linux 桌面端将复用现有 Rust `gpui-kit` 与 `tsubasax-helper` 架构。 |

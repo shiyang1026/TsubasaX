@@ -16,6 +16,11 @@ struct OverviewView: View {
         } content: {
             ScrollView {
                 VStack(spacing: 14) {
+                    if appState.shouldShowFakeTCPPrivilegeBanner {
+                        fakeTCPPrivilegeBanner
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                    }
+
                     HStack(alignment: .top, spacing: 14) {
                         statusControlCard
                             .frame(maxHeight: .infinity)
@@ -45,6 +50,10 @@ struct OverviewView: View {
                 .padding(.top, 2)
                 .padding(.bottom, MacLayout.pageBottomPadding)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: showTelemetryDetails)
+                .animation(
+                    reduceMotion ? nil : .snappy(duration: 0.24),
+                    value: appState.shouldShowFakeTCPPrivilegeBanner
+                )
             }
             .scrollIndicators(.automatic)
         }
@@ -109,6 +118,65 @@ struct OverviewView: View {
 }
 
 extension OverviewView {
+    private var fakeTCPPrivilegeBanner: some View {
+        let lang = appState.config.settings.language
+        let fakeTCPCount = appState.fakeTCPActiveNodeNames.count
+        let warningTint = MacPalette.warning(scheme)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        return HStack(spacing: 12) {
+            TsubasaXIconBadge("exclamationmark.triangle.fill", tint: warningTint, size: 28, style: .soft)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(MacFakeTCPRequirement.bannerTitle(language: lang))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(MacPalette.primaryText(scheme))
+                    .lineLimit(1)
+                Text(
+                    MacFakeTCPRequirement.bannerDetail(
+                        language: lang,
+                        nodeCount: fakeTCPCount,
+                        isActive: appState.isActive
+                    )
+                )
+                .font(.system(size: 11.5))
+                .foregroundStyle(MacPalette.secondaryText(scheme))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                Task { await appState.enablePrivilegedServiceAndRetry() }
+            } label: {
+                Text(MacFakeTCPRequirement.bannerActionTitle(language: lang))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(warningTint)
+                    .padding(.horizontal, 11)
+                    .frame(height: 26)
+                    .background(
+                        warningTint.opacity(scheme == .dark ? 0.20 : 0.12),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(warningTint.opacity(0.32), lineWidth: 0.6)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(MacPressableStyle())
+            .disabled(appState.isTransitioning)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MacPalette.cardSurface(scheme), in: shape)
+        .overlay(
+            shape.strokeBorder(warningTint.opacity(scheme == .dark ? 0.36 : 0.28), lineWidth: 0.85)
+        )
+        .shadow(color: scheme == .dark ? .clear : Color.black.opacity(0.03), radius: 6, y: 2)
+    }
+
     private var statusControlCard: some View {
         MacCard(padding: 16) {
             VStack(alignment: .leading, spacing: 14) {

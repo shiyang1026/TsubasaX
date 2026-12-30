@@ -223,3 +223,49 @@ func TestNodeNormalizeAndValidateObfsPrefixDefaultsToEmptyAuto(t *testing.T) {
 	badNode.ObfsPrefix = "http"
 	require.ErrorIs(t, badNode.NormalizeAndValidate(), model.ErrInvalidInput)
 }
+
+func TestUserNormalizeAndValidateMeshRelayAndStreamsOnly(t *testing.T) {
+	relay := model.User{
+		Name:     "to-rome",
+		Password: "relay-password",
+		To:       "  rome  ",
+		Enabled:  true,
+	}
+	require.NoError(t, relay.NormalizeAndValidate())
+	require.Equal(t, "rome", relay.To)
+	require.Equal(t, "rome", relay.View().To)
+
+	streamScalar := model.User{
+		Name:        "stream-a",
+		Password:    "stream-pw-a",
+		StreamsOnly: true,
+		Enabled:     true,
+	}
+	require.NoError(t, streamScalar.NormalizeAndValidate())
+	require.True(t, streamScalar.StreamsOnly)
+	require.True(t, streamScalar.View().StreamsOnly)
+
+	streamViaIPs := model.User{
+		Name:     "stream-b",
+		Password: "stream-pw-b",
+		IPs:      []string{"none"},
+		Enabled:  true,
+	}
+	require.NoError(t, streamViaIPs.NormalizeAndValidate())
+	require.True(t, streamViaIPs.StreamsOnly)
+	require.Empty(t, streamViaIPs.IPs)
+
+	invalidUsers := []model.User{
+		{Name: "bad-to-name", Password: "pw", To: "Rome_01"},
+		{Name: "bad-to-ips", Password: "pw", To: "rome", IPs: []string{"10.9.0.2"}},
+		{Name: "bad-to-streams", Password: "pw", To: "rome", StreamsOnly: true},
+		{Name: "bad-streams-ips", Password: "pw", StreamsOnly: true, IPs: []string{"10.9.0.2"}},
+		{Name: "bad-none-mixed", Password: "pw", IPs: []string{"none", "10.9.0.2"}},
+	}
+	for _, u := range invalidUsers {
+		t.Run(u.Name, func(t *testing.T) {
+			cand := u
+			require.ErrorIs(t, cand.NormalizeAndValidate(), model.ErrInvalidInput)
+		})
+	}
+}

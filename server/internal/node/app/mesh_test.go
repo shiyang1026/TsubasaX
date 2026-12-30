@@ -21,6 +21,8 @@ import (
 
 	"github.com/shiyang1026/TsubasaX/server/internal/node/app"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/config"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/link"
+	"github.com/shiyang1026/TsubasaX/server/internal/node/peers"
 	"github.com/shiyang1026/TsubasaX/server/internal/node/system"
 )
 
@@ -520,4 +522,87 @@ func TestAppMeshNameDerivationAndValidation(t *testing.T) {
 			assert.NotContains(t, err.Error(), "SECRET_INVITE")
 		})
 	}
+}
+
+func TestAppMeshRelayPeersAddLinkAndDoctor(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
+
+	runner := &fakeRunner{ufwActive: true}
+	a, tsBin := newTestApp(t, runner)
+	var logBuf bytes.Buffer
+	a.Logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	// 1. Without MeshDir configured, adding a --to relay peer fails closed.
+	_, err := a.Install(context.Background(), app.InstallOptions{
+		NodeName:   "Entry-NoMesh",
+		DeployMode: config.DeployModeDocker,
+		PublicHost: "203.0.113.10",
+		UDPPort:    443,
+		TCPPort:    0,
+		TsubasaBin: tsBin,
+	})
+	require.NoError(t, err)
+
+	_, _, err = a.PeersAdd(context.Background(), peers.AddOptions{Name: "to-rome", To: "rome"}, true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--mesh-dir")
+
+	// 2. With MeshDir configured, PeersAdd accepts --to without allocating TUN IP or building local URI.
+	meshDir := filepath.Join(a.Paths.StateDir, "mesh")
+	_, err = a.Install(context.Background(), app.InstallOptions{
+		NodeName:              "Entry-Mesh",
+		DeployMode:            config.DeployModeDocker,
+		PublicHost:            "203.0.113.10",
+		UDPPort:               443,
+		TCPPort:               0,
+		TsubasaBin:            tsBin,
+		MeshDir:               meshDir,
+		MeshDirSet:            true,
+		PreserveExistingPeers: true,
+	})
+	require.NoError(t, err)
+
+	relayPeer, sh, err := a.PeersAdd(context.Background(), peers.AddOptions{Name: "to-rome", To: "rome"}, true)
+	require.NoError(t, err)
+	assert.Equal(t, "rome", relayPeer.To)
+	assert.Empty(t, relayPeer.IPs)
+	assert.Empty(t, sh.URI)
+
+	// 3. LinkWithOptions(all=true) skips mesh relay peers while explicit name returns actionable error.
+	logBuf.Reset()
+	allLinks, err := a.LinkWithOptions("", true, link.BuildOptions{})
+	require.NoError(t, err)
+	require.Len(t, allLinks, 1)
+	assert.Equal(t, config.DefaultPeerName, allLinks[0].PeerName)
+	assert.Contains(t, logBuf.String(), `"event":"share_link_skipped_mesh_relay"`)
+
+	_, err = a.LinkWithOptions("to-rome", false, link.BuildOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--via-server")
+
+	// 4. Doctor reports mesh_relay_peers healthy when MeshDir is configured, and unhealthy if removed.
+	findCheck := func(doc app.DoctorReport, name string) (app.DoctorCheck, bool) {
+		for _, c := range doc.Checks {
+			if c.Name == name {
+				return c, true
+			}
+		}
+		return app.DoctorCheck{}, false
+	}
+	docOK := a.Doctor(context.Background())
+	chkOK, ok := findCheck(docOK, "mesh_relay_peers")
+	require.True(t, ok)
+	assert.True(t, chkOK.OK)
+	assert.Contains(t, chkOK.Detail, "to-rome->rome")
+
+	cfg, err := config.Load(a.Paths.NodeJSONPath())
+	require.NoError(t, err)
+	cfg.MeshDir = ""
+	require.NoError(t, config.Save(a.Paths.NodeJSONPath(), cfg))
+
+	docBad := a.Doctor(context.Background())
+	chkBad, ok := findCheck(docBad, "mesh_relay_peers")
+	require.True(t, ok)
+	assert.False(t, chkBad.OK)
+	assert.Contains(t, chkBad.Detail, "mesh_dir is not enabled")
 }

@@ -87,13 +87,14 @@ func configureSharedRelaySites(ctx context.Context, logger *slog.Logger) {
 			"path", targetPath,
 			logging.KeyErr, err,
 		)
-	} else if len(known.Cut) > 0 || len(known.Ports) > 0 {
+	} else if hasSitesKnown(known) {
 		sharedRelaySites.Know(known)
 		logger.Info("loaded persisted relay sites cache",
 			logging.KeyEvent, "sites_cache_loaded",
 			"path", targetPath,
 			"cut_entries", len(known.Cut),
 			"port_servers", len(known.Ports),
+			"thirds_entries", len(known.Thirds),
 		)
 	}
 
@@ -178,13 +179,14 @@ func newPersistentSites(path string) (*relay.Sites, error) {
 		)
 		return s, err
 	}
-	if len(known.Cut) > 0 || len(known.Ports) > 0 {
+	if hasSitesKnown(known) {
 		s.Know(known)
 		logger.Info("loaded persisted relay sites cache",
 			logging.KeyEvent, "sites_cache_loaded",
 			"path", cleanPath,
 			"cut_entries", len(known.Cut),
 			"port_servers", len(known.Ports),
+			"thirds_entries", len(known.Thirds),
 		)
 	}
 	return s, nil
@@ -261,7 +263,42 @@ func sanitizeSitesKnown(in relay.SitesKnown, now time.Time) relay.SitesKnown {
 			out.Ports = portsMap
 		}
 	}
+	if len(in.Thirds) > 0 {
+		type thirdEntry struct {
+			server string
+			local  string
+		}
+		entries := make([]thirdEntry, 0, len(in.Thirds))
+		for rawServer, rawLocal := range in.Thirds {
+			server := strings.TrimSpace(rawServer)
+			local := strings.TrimSpace(rawLocal)
+			if server == "" || local == "" || strings.ContainsAny(server, " \t\r\n\x00") || strings.ContainsAny(local, " \t\r\n\x00") {
+				continue
+			}
+			entries = append(entries, thirdEntry{server: server, local: local})
+		}
+		slices.SortFunc(entries, func(a, b thirdEntry) int {
+			return strings.Compare(a.server, b.server)
+		})
+		thirdsMap := make(map[string]string, min(len(entries), sitesMaxPortsEntries))
+		for _, e := range entries {
+			if _, exists := thirdsMap[e.server]; exists {
+				continue
+			}
+			if len(thirdsMap) >= sitesMaxPortsEntries {
+				break
+			}
+			thirdsMap[e.server] = e.local
+		}
+		if len(thirdsMap) > 0 {
+			out.Thirds = thirdsMap
+		}
+	}
 	return out
+}
+
+func hasSitesKnown(k relay.SitesKnown) bool {
+	return len(k.Cut) > 0 || len(k.Ports) > 0 || len(k.Thirds) > 0
 }
 
 func loadSitesFile(path string) (relay.SitesKnown, error) {

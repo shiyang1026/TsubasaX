@@ -85,8 +85,12 @@ tsubasax-node status                         # 查看 systemd 服务、nftables�
 tsubasax-node doctor                         # 逐项检查配置、TUN、ip_forward、nftables、证书与服务状态
 tsubasax-node link --all                     # 导出全部活跃 peer 的 tsubasa:// 链接
 tsubasax-node link --transport tcp           # 导出强制 TCP/TLS 回落链接（auto|udp|tcp）
+tsubasax-node link --via-server <entry:port> --via-password <relay-pass> alice
+                                             # 在 Mesh 出口节点生成经入口中转的级联链接
 tsubasax-node peers list                     # 列出所有 peer、分配的隧道 IP 与状态
 tsubasax-node peers add iphone               # 新增独立 peer 并输出其专属链接
+tsubasax-node peers add --streams-only alice # 新增纯流 peer（ips = "none"，不分配 TUN IP）
+tsubasax-node peers add --to tokyo relay-a   # 在 Mesh 入口节点新增转发至出口节点 tokyo 的零信任中转 peer
 tsubasax-node peers rotate iphone            # 轮换密码并自动重载服务
 tsubasax-node peers revoke iphone            # 临时吊销指定 peer
 tsubasax-node peers restore iphone           # 恢复已吊销的 peer
@@ -97,6 +101,10 @@ tsubasax-node upgrade --version <TAG>        # 校验哈希并原子替换二进
 tsubasax-node uninstall                      # 卸载服务、nftables、sysctl 及仅由 tsubasax-node 新增的防火墙规则
 tsubasax-node uninstall --purge              # 卸载并清除 /etc/tsubasax-node 与 /var/lib/tsubasax-node
 ```
+
+Mesh 级联转发与纯流 peer（`tsubasa-tun v1.313.71+`）：
+- `--streams-only` 在 `peers.toml` 中输出 `ips = "none"`，使仅使用 Wire v2 Streams 的 peer 不占用本地 TUN IP（与 `--ips`、`--to` 互斥）。
+- `--to <mesh-node>` 要求入口节点已启用 `--mesh-dir`（与 `--ips`、`--streams-only` 互斥）。中转 peer 不会进入本地 AnyTLS 回落鉴权，入口节点亦拒绝为其生成本地直连链接；请在对应出口节点执行 `tsubasax-node link --via-server <entry-host:port> --via-password <relay-password> <exit-peer>` 签发客户端链接，并可通过 `tsubasax-node doctor` 的 `mesh_relay_peers` 检查项核验一致性。
 
 ### Docker 部署（`tsubasax-node`）
 
@@ -166,6 +174,8 @@ export TSUBASAX_CONTROL_TOKEN="<admin-or-api-token>"
 
 tsubasax-ctl nodes list
 tsubasax-ctl users list
+tsubasax-ctl users add --streams-only --tags edge alice       # 新增纯流用户（ips = "none"）
+tsubasax-ctl users add --to tokyo --tags entry relay-alice    # 新增经入口转发至 Mesh 出口 tokyo 的中转用户
 tsubasax-ctl tokens api-list
 tsubasax-ctl tokens sub-list
 tsubasax-ctl sync

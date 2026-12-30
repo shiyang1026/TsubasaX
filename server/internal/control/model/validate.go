@@ -517,6 +517,29 @@ func (u *User) NormalizeAndValidate() error {
 	}
 	u.NodeTags = tags
 
+	u.To = strings.TrimSpace(u.To)
+	if u.To != "" {
+		if err := nodeconfig.ValidateMeshNodeName(u.To); err != nil {
+			return fmt.Errorf("%w: user %q to: %w", ErrInvalidInput, u.Name, err)
+		}
+		if len(u.IPs) > 0 || u.StreamsOnly {
+			return fmt.Errorf("%w: user %q cannot set ips or streams_only when to=%q is configured", ErrInvalidInput, u.Name, u.To)
+		}
+		return nil
+	}
+
+	if len(u.IPs) == 1 && strings.EqualFold(strings.TrimSpace(u.IPs[0]), "none") {
+		u.StreamsOnly = true
+		u.IPs = nil
+	}
+
+	if u.StreamsOnly {
+		if len(u.IPs) > 0 {
+			return fmt.Errorf("%w: user %q cannot set ips when streams_only is true", ErrInvalidInput, u.Name)
+		}
+		return nil
+	}
+
 	if len(u.IPs) > 0 {
 		normalized := make([]string, 0, len(u.IPs))
 		for _, raw := range u.IPs {

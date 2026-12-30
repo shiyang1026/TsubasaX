@@ -320,3 +320,99 @@ func TestBuildShareLinkPeerIPAndStructuredLogging(t *testing.T) {
 		assert.NotContains(t, logBuf.String(), "pw-mixed-secret")
 	})
 }
+
+func TestBuildShareLinkMeshViaServerAndRelayPeer(t *testing.T) {
+	cfg := config.DefaultNodeConfig()
+	cfg.NodeName = "Rome-Exit"
+	cfg.PublicHost = "198.51.100.50"
+	cfg.UDPPort = 443
+	cfg.TCPPort = 0
+	cfg.TLSMode = config.TLSModeNone
+	cfg.Obfs = false
+	cfg.Look = config.LookQUIC
+
+	exitPeer := peers.Peer{
+		Name:     "alice",
+		Password: "exit-secret-password",
+		IPs:      []string{"10.9.0.2"},
+	}
+
+	t.Run("via-server overrides URI host with entry node while keeping exit password and via query", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+		got, err := link.BuildWithOptions(cfg, exitPeer, link.BuildOptions{
+			Via:       "entry-relay-secret",
+			ViaServer: "203.0.113.8:8443",
+			Logger:    logger,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "203.0.113.8:8443", got.ViaServer)
+
+		u, err := url.Parse(got.URI)
+		require.NoError(t, err)
+		assert.Equal(t, "exit-secret-password", u.User.Username())
+		assert.Equal(t, "203.0.113.8:8443", u.Host)
+		assert.Equal(t, "entry-relay-secret", u.Query().Get("via"))
+		assert.Equal(t, "quic", u.Query().Get("look"))
+		assert.Contains(t, logBuf.String(), `"via_server":"203.0.113.8:8443"`)
+		assert.Contains(t, logBuf.String(), `"has_via":true`)
+		assert.NotContains(t, logBuf.String(), "entry-relay-secret")
+		assert.NotContains(t, logBuf.String(), "exit-secret-password")
+	})
+
+	t.Run("ipv6 via-server is canonicalized", func(t *testing.T) {
+		got, err := link.BuildWithOptions(cfg, exitPeer, link.BuildOptions{
+			Via:       "entry-relay-secret",
+			ViaServer: "[2001:0db8::1]:443",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "[2001:db8::1]:443", got.ViaServer)
+		u, err := url.Parse(got.URI)
+		require.NoError(t, err)
+		assert.Equal(t, "[2001:db8::1]:443", u.Host)
+	})
+
+	t.Run("via-server validation errors", func(t *testing.T) {
+		_, err := link.BuildWithOptions(cfg, exitPeer, link.BuildOptions{
+			ViaServer: "203.0.113.8:443",
+		})
+		require.Error(t, err)
+
+		for _, bad := range []string{"203.0.113.8", ":443", "203.0.113.8:0", "203.0.113.8:70000", "bad host:443"} {
+			_, err = link.BuildWithOptions(cfg, exitPeer, link.BuildOptions{
+				Via:       "entry-relay-secret",
+				ViaServer: bad,
+			})
+			require.Error(t, err, "expected error for via_server %q", bad)
+		}
+	})
+
+	t.Run("relay peer with to rejects local share link and guides exit node issuance", func(t *testing.T) {
+		relayPeer := peers.Peer{
+			Name:     "to-rome",
+			Password: "relay-password",
+			To:       "rome",
+		}
+		_, err := link.BuildWithOptions(cfg, relayPeer, link.BuildOptions{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "rome")
+		assert.Contains(t, err.Error(), "--via-server")
+		assert.Contains(t, err.Error(), "--via-password")
+		assert.NotContains(t, err.Error(), "relay-password")
+	})
+
+	t.Run("streams-only peer emits valid link without ip parameter", func(t *testing.T) {
+		streamPeer := peers.Peer{
+			Name:        "stream-only",
+			Password:    "stream-pw",
+			StreamsOnly: true,
+		}
+		got, err := link.BuildWithOptions(cfg, streamPeer, link.BuildOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, got.IP)
+		u, err := url.Parse(got.URI)
+		require.NoError(t, err)
+		assert.False(t, u.Query().Has("ip"))
+	})
+}

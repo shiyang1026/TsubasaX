@@ -26,6 +26,7 @@ type ShareLink struct {
 	Hello     string   `json:"hello,omitempty"`
 	IP        string   `json:"ip,omitempty"`
 	Via       string   `json:"via,omitempty"`
+	ViaServer string   `json:"via_server,omitempty"`
 	Also      []string `json:"also,omitempty"`
 	HopRange  string   `json:"hop_range,omitempty"`
 }
@@ -33,6 +34,7 @@ type ShareLink struct {
 type BuildOptions struct {
 	Transport string
 	Via       string
+	ViaServer string
 	Also      []string
 	PeerIPs   []string
 	Logger    *slog.Logger
@@ -49,10 +51,26 @@ func BuildWithOptions(cfg config.NodeConfig, peer peers.Peer, opts BuildOptions)
 	if strings.TrimSpace(peer.Password) == "" {
 		return ShareLink{}, fmt.Errorf("peer %q has empty password", peer.Name)
 	}
+	if toNode := strings.TrimSpace(peer.To); toNode != "" {
+		entryAddr := net.JoinHostPort(cfg.PublicHost, strconv.Itoa(int(cfg.UDPPort)))
+		return ShareLink{}, fmt.Errorf("peer %q forwards to mesh node %q; generate the client link on %q with --via-server %s --via-password <relay-peer-password>", peer.Name, toNode, toNode, entryAddr)
+	}
 
 	via := opts.Via
 	if via != "" && (strings.ContainsAny(via, "\r\n\x00") || via != strings.TrimSpace(via)) {
 		return ShareLink{}, fmt.Errorf("invalid via password")
+	}
+	viaServer := strings.TrimSpace(opts.ViaServer)
+	var viaHostPort string
+	if viaServer != "" {
+		if via == "" {
+			return ShareLink{}, fmt.Errorf("via-server requires via-password")
+		}
+		var verr error
+		viaHostPort, verr = canonicalizeViaServer(viaServer)
+		if verr != nil {
+			return ShareLink{}, verr
+		}
 	}
 
 	rawAlso := opts.Also
@@ -208,10 +226,15 @@ func BuildWithOptions(cfg config.NodeConfig, peer peers.Peer, opts BuildOptions)
 		q.Set("also", strings.Join(also, ","))
 	}
 
+	targetHost := net.JoinHostPort(cfg.PublicHost, strconv.Itoa(int(port)))
+	if viaHostPort != "" {
+		targetHost = viaHostPort
+	}
+
 	u := url.URL{
 		Scheme:   "tsubasa",
 		User:     url.User(peer.Password),
-		Host:     net.JoinHostPort(cfg.PublicHost, strconv.Itoa(int(port))),
+		Host:     targetHost,
 		RawQuery: q.Encode(),
 		Fragment: frag,
 	}
@@ -225,6 +248,7 @@ func BuildWithOptions(cfg config.NodeConfig, peer peers.Peer, opts BuildOptions)
 		"hello", hello,
 		"ip", ipParam,
 		"has_via", via != "",
+		"via_server", viaHostPort,
 		"also_count", len(also),
 	)
 
@@ -240,9 +264,37 @@ func BuildWithOptions(cfg config.NodeConfig, peer peers.Peer, opts BuildOptions)
 		Hello:     hello,
 		IP:        ipParam,
 		Via:       via,
+		ViaServer: viaHostPort,
 		Also:      also,
 		HopRange:  cfg.HopRange.String(),
 	}, nil
+}
+
+func canonicalizeViaServer(raw string) (string, error) {
+	if strings.ContainsAny(raw, " \t\r\n\x00/@?#") {
+		return "", fmt.Errorf("invalid via-server %q: contains disallowed characters", raw)
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid via-server %q: expected host:port (%w)", raw, err)
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", fmt.Errorf("invalid via-server %q: host must not be empty", raw)
+	}
+	if addr, aerr := netip.ParseAddr(host); aerr == nil {
+		if addr.Zone() != "" {
+			return "", fmt.Errorf("invalid via-server %q: zoned IP address is not allowed", raw)
+		}
+		host = addr.Unmap().String()
+	} else if derr := config.ValidateDomain(host); derr != nil {
+		return "", fmt.Errorf("invalid via-server %q: %w", raw, derr)
+	}
+	port, perr := strconv.Atoi(strings.TrimSpace(portStr))
+	if perr != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid via-server %q: port must be within 1..65535", raw)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
 // resolvePeerIPParam formats up to one IPv4 and one IPv6 peer tunnel address

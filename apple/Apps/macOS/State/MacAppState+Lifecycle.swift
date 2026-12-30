@@ -43,10 +43,10 @@ extension MacAppState {
         defer { isTransitioning = false }
 
         let targetInbound = inboundOverride ?? config.settings.desktopNetwork.inboundMode
-        let needsPrivilege = targetInbound == .tun
+        let privilege = resolveAndLogFakeTCPPrivilege(for: targetInbound)
 
         do {
-            let conn = try await helperManager.ensureClient(preferPrivileged: needsPrivilege)
+            let conn = try await helperManager.ensureClient(preferPrivileged: privilege.preferPrivileged)
             helperMode = conn.mode
             daemonState = helperManager.queryDaemonState()
 
@@ -184,10 +184,13 @@ extension MacAppState {
         defer { isTransitioning = false }
 
         do {
-            let conn = try await helperManager.ensureClient(preferPrivileged: newMode == .tun)
-            _ = try renderCoreBaseConfigFile(forPrivilegedDaemon: conn.mode == .privilegedDaemon)
+            let privilege = resolveAndLogFakeTCPPrivilege(for: newMode)
+            let conn = try await helperManager.ensureClient(preferPrivileged: privilege.preferPrivileged)
+            helperMode = conn.mode
+            daemonState = helperManager.queryDaemonState()
+            let baseURL = try renderCoreBaseConfigFile(forPrivilegedDaemon: conn.mode == .privilegedDaemon)
             let ipcInbound = desiredIPCInboundMode(override: newMode)
-            _ = try await conn.client.setInboundMode(ipcInbound)
+            try await applyInboundOrStartCore(conn: conn, configPath: baseURL.path, inboundMode: ipcInbound)
             await syncFromHelperStatus(client: conn.client)
             let toastMsg = switch newMode {
             case .tun: "已切换至 TUN 增强模式"
@@ -229,9 +232,17 @@ extension MacAppState {
             return MacLifecycleGuardError.transitioning
         }
         do {
-            let conn = try await helperManager.ensureClient(preferPrivileged: activeInboundMode == .tun)
+            let targetInbound = activeInboundMode
+            let privilege = resolveAndLogFakeTCPPrivilege(for: targetInbound)
+            let conn = try await helperManager.ensureClient(preferPrivileged: privilege.preferPrivileged)
+            helperMode = conn.mode
+            daemonState = helperManager.queryDaemonState()
             let baseURL = try renderCoreBaseConfigFile(forPrivilegedDaemon: conn.mode == .privilegedDaemon)
-            _ = try await conn.client.reloadConfig(configPath: baseURL.path)
+            try await reloadOrStartCore(
+                conn: conn,
+                configPath: baseURL.path,
+                inboundMode: desiredIPCInboundMode(override: targetInbound)
+            )
             await syncFromHelperStatus(client: conn.client)
             showToast("配置已生效", style: .success)
             return nil
@@ -245,13 +256,16 @@ extension MacAppState {
         guard isActive, !isTransitioning else { return }
         do {
             let targetInbound = activeInboundMode
-            let conn = try await helperManager.ensureClient(preferPrivileged: targetInbound == .tun)
+            let privilege = resolveAndLogFakeTCPPrivilege(for: targetInbound)
+            let conn = try await helperManager.ensureClient(preferPrivileged: privilege.preferPrivileged)
+            helperMode = conn.mode
+            daemonState = helperManager.queryDaemonState()
             let baseURL = try renderCoreBaseConfigFile(forPrivilegedDaemon: conn.mode == .privilegedDaemon)
             let desiredInbound = desiredIPCInboundMode(override: targetInbound)
             if helperStatus?.inboundMode != desiredInbound {
-                _ = try await conn.client.setInboundMode(desiredInbound)
+                try await applyInboundOrStartCore(conn: conn, configPath: baseURL.path, inboundMode: desiredInbound)
             } else {
-                _ = try await conn.client.reloadConfig(configPath: baseURL.path)
+                try await reloadOrStartCore(conn: conn, configPath: baseURL.path, inboundMode: desiredInbound)
             }
             await syncFromHelperStatus(client: conn.client)
             showToast("网络设置已生效", style: .success)
@@ -373,5 +387,66 @@ extension MacAppState {
             return active
         }
         return await helperManager.probeExistingHelperIfAvailable()?.client
+    }
+
+    private func resolveAndLogFakeTCPPrivilege(
+        for targetInbound: DesktopInboundMode
+    ) -> MacFakeTCPPrivilegeDecision {
+        let currentDaemonState = helperManager.queryDaemonState()
+        daemonState = currentDaemonState
+        let decision = MacFakeTCPRequirement.resolvePrivilege(
+            nodes: config.activeNodes,
+            inboundMode: targetInbound,
+            daemonState: currentDaemonState
+        )
+        if decision.needsPrivilegedServiceSetup {
+            let nodeList = decision.fakeTCPNodeNames.joined(separator: ", ")
+            recordAppLog(
+                level: "warn",
+                message: "配置包含 FakeTCP 节点（\(nodeList)），系统特权服务未安装；将以用户态继续启动，FakeTCP 节点需启用特权服务",
+                event: "macos_faketcp_requires_privileged_helper"
+            )
+        }
+        return decision
+    }
+
+    private func reloadOrStartCore(
+        conn: HelperConnection,
+        configPath: String,
+        inboundMode: IPCInboundMode
+    ) async throws {
+        let status = try? await conn.client.getStatus()
+        if status?.coreState == .running {
+            _ = try await conn.client.reloadConfig(configPath: configPath)
+            return
+        }
+        let isDaemon = conn.mode == .privilegedDaemon
+        _ = try await conn.client.startCore(
+            configPath: configPath,
+            workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
+            tempDir: isDaemon ? nil : paths.userTempDirectory.path,
+            inboundMode: inboundMode,
+            outboundMode: IPCOutboundMode(outboundMode: config.settings.outboundMode)
+        )
+    }
+
+    private func applyInboundOrStartCore(
+        conn: HelperConnection,
+        configPath: String,
+        inboundMode: IPCInboundMode
+    ) async throws {
+        let status = try? await conn.client.getStatus()
+        if status?.coreState == .running {
+            _ = try await conn.client.setInboundMode(inboundMode)
+            return
+        }
+        let isDaemon = conn.mode == .privilegedDaemon
+        _ = try await conn.client.startCore(
+            configPath: configPath,
+            workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
+            tempDir: isDaemon ? nil : paths.userTempDirectory.path,
+            inboundMode: inboundMode,
+            outboundMode: IPCOutboundMode(outboundMode: config.settings.outboundMode)
+        )
     }
 }

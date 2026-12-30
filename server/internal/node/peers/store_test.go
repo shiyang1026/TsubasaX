@@ -177,6 +177,9 @@ refuse = "trailing-slash\\" # comment right after escaped backslash
 func FuzzParsePeersTOML(f *testing.F) {
 	f.Add([]byte("[default]\npassword = \"secret\"\nips = [\"10.9.0.2\"]\n"))
 	f.Add([]byte("[a]\npassword = \"p\"\nips = [\"10.9.0.2\", \"fd09::2\"]\nrefuse = \"lost\"\n"))
+	f.Add([]byte("[to-rome]\npassword = \"relay-pw\"\nto = \"rome\"\n"))
+	f.Add([]byte("[streams]\npassword = \"stream-pw\"\nips = \"none\"\n"))
+	f.Add([]byte("[streams-list]\npassword = \"stream-pw2\"\nips = [\"none\"]\n"))
 	f.Add([]byte("broken = ["))
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		parsed, err := peers.Parse(raw)
@@ -195,4 +198,108 @@ func FuzzParsePeersTOML(f *testing.F) {
 			t.Fatalf("peer count mismatch after round-trip: %d vs %d", len(reparsed), len(parsed))
 		}
 	})
+}
+
+func TestParseRenderAndStoreMeshRelayAndStreamsOnly(t *testing.T) {
+	body := `
+[relay-rome]
+password = "relay-password-1"
+to = "rome"
+
+[stream-scalar]
+password = "stream-password-1"
+ips = "none"
+
+[stream-list]
+password = "stream-password-2"
+ips = ["none"]
+
+[normal]
+password = "normal-password-1"
+ips = ["10.9.0.2"]
+`
+	parsed, err := peers.Parse([]byte(body))
+	require.NoError(t, err)
+	require.Len(t, parsed, 4)
+
+	assert.Equal(t, "rome", parsed[0].To)
+	assert.Empty(t, parsed[0].IPs)
+	assert.False(t, parsed[0].StreamsOnly)
+
+	assert.True(t, parsed[1].StreamsOnly)
+	assert.Empty(t, parsed[1].IPs)
+	assert.Empty(t, parsed[1].To)
+
+	assert.True(t, parsed[2].StreamsOnly)
+	assert.Empty(t, parsed[2].IPs)
+	assert.Empty(t, parsed[2].To)
+
+	assert.Equal(t, []string{"10.9.0.2"}, parsed[3].IPs)
+	assert.False(t, parsed[3].StreamsOnly)
+
+	rendered, err := peers.Render(parsed)
+	require.NoError(t, err)
+	renderedStr := string(rendered)
+	assert.Contains(t, renderedStr, "[relay-rome]\npassword = \"relay-password-1\"\nto = \"rome\"\n")
+	assert.Contains(t, renderedStr, "[stream-scalar]\npassword = \"stream-password-1\"\nips = \"none\"\n")
+	assert.Contains(t, renderedStr, "[stream-list]\npassword = \"stream-password-2\"\nips = \"none\"\n")
+
+	reparsed, err := peers.Parse(rendered)
+	require.NoError(t, err)
+	assert.Equal(t, parsed, reparsed)
+
+	invalidCases := []struct {
+		name string
+		body string
+	}{
+		{name: "to and ips together", body: "[a]\npassword = \"x\"\nto = \"rome\"\nips = [\"10.9.0.2\"]\n"},
+		{name: "to and ips none together", body: "[a]\npassword = \"x\"\nto = \"rome\"\nips = \"none\"\n"},
+		{name: "to invalid mesh node name", body: "[a]\npassword = \"x\"\nto = \"Rome_01\"\n"},
+		{name: "to empty string", body: "[a]\npassword = \"x\"\nto = \"\"\n"},
+		{name: "none mixed with ip", body: "[a]\npassword = \"x\"\nips = [\"none\", \"10.9.0.2\"]\n"},
+		{name: "invalid scalar ips", body: "[a]\npassword = \"x\"\nips = \"not-an-ip\"\n"},
+		{name: "empty scalar ips", body: "[a]\npassword = \"x\"\nips = \"\"\n"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, perr := peers.Parse([]byte(tc.body))
+			require.Error(t, perr)
+		})
+	}
+
+	dir := t.TempDir()
+	store := &peers.Store{
+		Path:          filepath.Join(dir, "peers.toml"),
+		LockPath:      filepath.Join(dir, "peers.lock"),
+		ServerTunCIDR: "10.9.0.1/24",
+	}
+
+	relayPeer, err := store.Add(peers.AddOptions{Name: "to-rome", To: "rome"})
+	require.NoError(t, err)
+	assert.Equal(t, "rome", relayPeer.To)
+	assert.Empty(t, relayPeer.IPs)
+	assert.False(t, relayPeer.StreamsOnly)
+
+	streamPeer, err := store.Add(peers.AddOptions{Name: "stream-a", StreamsOnly: true})
+	require.NoError(t, err)
+	assert.True(t, streamPeer.StreamsOnly)
+	assert.Empty(t, streamPeer.IPs)
+
+	streamByIPs, err := store.Add(peers.AddOptions{Name: "stream-b", IPs: []string{"none"}})
+	require.NoError(t, err)
+	assert.True(t, streamByIPs.StreamsOnly)
+	assert.Empty(t, streamByIPs.IPs)
+
+	normalPeer, err := store.Add(peers.AddOptions{Name: "normal"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.9.0.2"}, normalPeer.IPs)
+
+	_, err = store.Add(peers.AddOptions{Name: "bad-to-ips", To: "rome", IPs: []string{"10.9.0.9"}})
+	require.Error(t, err)
+	_, err = store.Add(peers.AddOptions{Name: "bad-to-streams", To: "rome", StreamsOnly: true})
+	require.Error(t, err)
+	_, err = store.Add(peers.AddOptions{Name: "bad-streams-ips", StreamsOnly: true, IPs: []string{"10.9.0.9"}})
+	require.Error(t, err)
+	_, err = store.Add(peers.AddOptions{Name: "bad-to-name", To: "Invalid_Name"})
+	require.Error(t, err)
 }

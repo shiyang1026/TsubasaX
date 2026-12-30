@@ -1,7 +1,9 @@
 package libtsubasax
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"testing"
 
@@ -68,6 +70,52 @@ func TestSetupAndCheckConfigContracts(t *testing.T) {
 	}`
 	require.Error(t, CheckConfig(trimmedCfg))
 	require.Error(t, CheckConfig(""))
+}
+
+func TestSetupCrashOutputAndClear(t *testing.T) {
+	saveAndRestoreRuntime(t)
+	t.Cleanup(ClearCrashOutput)
+
+	base := t.TempDir()
+	crashPath := filepath.Join(base, "nested", "tsubasax-go-crash.log")
+	require.NoError(t, Setup(&SetupOptions{
+		BasePath:     base,
+		WorkingPath:  filepath.Join(base, "work"),
+		TempPath:     filepath.Join(base, "tmp"),
+		CrashLogPath: crashPath,
+	}))
+
+	info, err := os.Stat(crashPath)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), info.Size())
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	}
+
+	// Re-running Setup truncates previous crash output file cleanly.
+	require.NoError(t, os.WriteFile(crashPath, []byte("stale-crash-data"), 0o600))
+	require.NoError(t, Setup(&SetupOptions{
+		BasePath:     base,
+		WorkingPath:  filepath.Join(base, "work"),
+		TempPath:     filepath.Join(base, "tmp"),
+		CrashLogPath: crashPath,
+	}))
+	data, err := os.ReadFile(crashPath)
+	require.NoError(t, err)
+	assert.Empty(t, data)
+
+	ClearCrashOutput()
+	require.NoError(t, os.Remove(crashPath))
+
+	// Invalid crash path (parent is a regular file) must fail cleanly.
+	blockingFile := filepath.Join(base, "not-a-dir")
+	require.NoError(t, os.WriteFile(blockingFile, []byte("x"), 0o600))
+	require.Error(t, Setup(&SetupOptions{
+		BasePath:     base,
+		WorkingPath:  filepath.Join(base, "work"),
+		TempPath:     filepath.Join(base, "tmp"),
+		CrashLogPath: filepath.Join(blockingFile, "crash.log"),
+	}))
 }
 
 func TestBoxServiceLifecycle(t *testing.T) {

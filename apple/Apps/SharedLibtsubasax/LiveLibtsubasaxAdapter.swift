@@ -8,13 +8,20 @@ import Libtsubasax
 public final class LiveLibtsubasaxRuntime: CoreRuntimeProvider, @unchecked Sendable {
     public init() {}
 
-    public func configure(paths: TsubasaXContainerPaths, memoryLimitBytes: Int64? = nil) throws {
+    public func configure(
+        paths: TsubasaXContainerPaths,
+        memoryLimitBytes: Int64? = nil,
+        crashLogPath: String? = nil
+    ) throws {
         let options = LibtsubasaxSetupOptions()
         options.basePath = paths.privateRoot.path
         options.workingPath = paths.extensionWorkingDirectory.path
         options.tempPath = paths.extensionTempDirectory.path
         if let memoryLimitBytes {
             options.memoryLimitBytes = memoryLimitBytes
+        }
+        if let crashLogPath, !crashLogPath.isEmpty {
+            options.crashLogPath = crashLogPath
         }
         var err: NSError?
         guard LibtsubasaxSetup(options, &err) else {
@@ -191,6 +198,10 @@ public final class LiveLibtsubasaxRuntime: CoreRuntimeProvider, @unchecked Senda
 
     public func freeOSMemory() {
         LibtsubasaxFreeOSMemory()
+    }
+
+    public func clearCrashOutput() {
+        LibtsubasaxClearCrashOutput()
     }
 }
 

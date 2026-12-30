@@ -221,6 +221,17 @@ struct ManualNodeEditorSheet: View {
                             Text(item.uppercased()).tag(item)
                         }
                     }
+                    if MacFakeTCPRequirement.isFakeTCPTransport(transport) {
+                        let privilegedReady = appState.helperMode == .privilegedDaemon
+                            || MacFakeTCPRequirement.isDaemonInstalled(appState.daemonState)
+                        TsubasaXInlineNoticeRow(
+                            style: .warning,
+                            message: MacFakeTCPRequirement.editorNotice(
+                                language: appState.config.settings.language,
+                                privilegedReady: privilegedReady
+                            )
+                        )
+                    }
                 }
 
                 advancedConfigSection

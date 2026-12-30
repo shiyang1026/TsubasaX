@@ -349,6 +349,8 @@ type CreateUserRequest struct {
 	Name              string    `json:"name"`
 	Password          string    `json:"password,omitempty"`
 	IPs               []string  `json:"ips,omitempty"`
+	StreamsOnly       bool      `json:"streams_only,omitempty"`
+	To                string    `json:"to,omitempty"`
 	Enabled           *bool     `json:"enabled,omitempty"`
 	RefuseReason      string    `json:"refuse_reason,omitempty"`
 	NodeTags          []string  `json:"node_tags,omitempty"`
@@ -378,6 +380,8 @@ func (s *Service) CreateUser(req CreateUserRequest) (model.UserView, error) {
 		Name:              req.Name,
 		Password:          pw,
 		IPs:               req.IPs,
+		StreamsOnly:       req.StreamsOnly,
+		To:                req.To,
 		Enabled:           enabled,
 		RefuseReason:      req.RefuseReason,
 		NodeTags:          req.NodeTags,
@@ -408,6 +412,8 @@ func (s *Service) CreateUser(req CreateUserRequest) (model.UserView, error) {
 
 type UpdateUserRequest struct {
 	IPs               []string   `json:"ips,omitempty"`
+	StreamsOnly       *bool      `json:"streams_only,omitempty"`
+	To                *string    `json:"to,omitempty"`
 	Enabled           *bool      `json:"enabled,omitempty"`
 	RefuseReason      *string    `json:"refuse_reason,omitempty"`
 	NodeTags          []string   `json:"node_tags,omitempty"`
@@ -439,6 +445,12 @@ func (s *Service) UpdateUser(name string, req UpdateUserRequest) (model.UserView
 		}
 		if req.HasIPs {
 			u.IPs = req.IPs
+		}
+		if req.StreamsOnly != nil {
+			u.StreamsOnly = *req.StreamsOnly
+		}
+		if req.To != nil {
+			u.To = *req.To
 		}
 		if req.HasNodeTags {
 			u.NodeTags = req.NodeTags

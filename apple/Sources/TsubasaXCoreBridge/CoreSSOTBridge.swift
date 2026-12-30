@@ -259,6 +259,12 @@ public struct LibtsubasaxDirectSSOTRuntime: CoreRuntimeProvider {
         LibtsubasaxFreeOSMemory()
         #endif
     }
+
+    public func clearCrashOutput() {
+        #if canImport(Libtsubasax)
+        LibtsubasaxClearCrashOutput()
+        #endif
+    }
 }
 
 public enum CoreSSOTBridge {

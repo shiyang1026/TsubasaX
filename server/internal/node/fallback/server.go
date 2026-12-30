@@ -186,8 +186,15 @@ func (s *Server) ReloadPeers() (int, error) {
 	}
 	users := make([]anytls.User, 0, len(list))
 	validHashes := make(map[[32]byte]string, len(list))
+	skippedRelay := 0
 	for _, p := range list {
 		if p.Revoked() {
+			continue
+		}
+		// Never admit zero-trust Mesh relay peers (to = "<node>") into the entry node's
+		// local AnyTLS fallback outbound; those passwords only unlock forwarding into Mesh.
+		if strings.TrimSpace(p.To) != "" {
+			skippedRelay++
 			continue
 		}
 		users = append(users, anytls.User{
@@ -233,6 +240,7 @@ func (s *Server) ReloadPeers() (int, error) {
 	s.logger.Info("loaded anytls fallback peers",
 		logging.KeyEvent, "fallback_peers_reloaded",
 		"active_peers", len(users),
+		"skipped_relay_peers", skippedRelay,
 		"total_peers", len(list),
 		"disconnected_sessions", len(toClose),
 	)
