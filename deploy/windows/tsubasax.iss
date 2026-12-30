@@ -1,9 +1,9 @@
 #define MyAppName "TsubasaX"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "1.0.0"
 #endif
 #ifndef MyNumericVersion
-  #define MyNumericVersion "0.1.0.0"
+  #define MyNumericVersion "1.0.0.0"
 #endif
 #ifndef MyWithTsubasa
   #define MyWithTsubasa "1"
