@@ -56,16 +56,36 @@ extension MacAppState {
 
     func refreshOverviewSnapshotOnce() async {
         guard let client = controlClient else { return }
-        if let history = try? await client.fetchTrafficHistory() {
+        let expectedCredentials = client.credentials
+        let meshEnabled = config.settings.mesh.enabled
+
+        async let historyTask = try? client.fetchTrafficHistory()
+        async let groupsTask = try? client.fetchGroups()
+        async let telemetryTask = try? client.fetchTsubasaTelemetry()
+        async let connsTask = try? client.fetchConnections()
+        async let rulesetsTask = try? client.fetchRulesets()
+        async let meshTask: Void = refreshMeshOverviewIfEnabled(meshEnabled)
+
+        let (history, fetchedGroups, telemetryList, conns, rs, _) = await (
+            historyTask,
+            groupsTask,
+            telemetryTask,
+            connsTask,
+            rulesetsTask,
+            meshTask
+        )
+        guard !Task.isCancelled, controlClient?.credentials == expectedCredentials else { return }
+
+        if let history {
             telemetryStore.hydrate(from: history)
         }
-        if let fetchedGroups = try? await client.fetchGroups() {
+        if let fetchedGroups {
             groups = fetchedGroups
         }
-        if let telemetryList = try? await client.fetchTsubasaTelemetry() {
+        if let telemetryList {
             applyTsubasaTelemetryList(telemetryList)
         }
-        if let conns = try? await client.fetchConnections() {
+        if let conns {
             telemetryStore.updateConnectionTotals(
                 download: conns.downloadTotal,
                 upload: conns.uploadTotal,
@@ -75,12 +95,14 @@ extension MacAppState {
                 connectionsStore.apply(snapshot: conns)
             }
         }
-        if let rs = try? await client.fetchRulesets() {
+        if let rs {
             rulesets = rs.rulesets
         }
-        if config.settings.mesh.enabled {
-            await refreshMeshStatus(silent: true)
-        }
+    }
+
+    private func refreshMeshOverviewIfEnabled(_ enabled: Bool) async {
+        guard enabled else { return }
+        await refreshMeshStatus(silent: true)
     }
 
     func refreshControlCredentialsAndOverview() async {

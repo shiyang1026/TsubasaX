@@ -229,6 +229,9 @@ extension MacAppState {
                 )
             }
         }
+        if !outcome.removedNodeIDs.isEmpty || !outcome.credentialsToStore.isEmpty {
+            bumpNodeSecretsRevision()
+        }
         config = outcome.config
         persistConfig()
         scheduleSubscriptionAutoRefresh()

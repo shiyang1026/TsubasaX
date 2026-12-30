@@ -20,64 +20,6 @@ struct ManualNodeDraft {
 }
 
 extension AppState {
-    func prepareRuntimeFilesForTunnel() async throws {
-        await ensureBaselineRulesetsAsync()
-        try await ensureAllActiveNodesHaveDerivedPSK()
-
-        var nodeSecrets: [UUID: NodeSecretCredentials] = [:]
-        for node in config.activeNodes {
-            let pass = keychain.getSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: node.id)) ?? ""
-            let via = keychain.getSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: node.id)) ?? ""
-            if !pass.isEmpty || !via.isEmpty {
-                nodeSecrets[node.id] = NodeSecretCredentials(password: pass, viaPassword: via)
-            }
-        }
-
-        paths.ensureMeshStateDirectory()
-
-        // Use relative "cache.db" so sing-box resolves it inside the extension's private working directory
-        // instead of the main app's sandbox container (which the extension cannot access).
-        let renderOptions = ProfileRenderOptions(
-            isIOS: true,
-            cacheFilePath: "cache.db",
-            rulesetDirectory: paths.sharedRulesetsDirectory.path,
-            meshStateDirectory: paths.sharedMeshStateDirectory.path,
-            nodeSecrets: nodeSecrets
-        )
-        let rendered = try CoreSSOTBridge.generateProfile(
-            config: config,
-            options: renderOptions,
-            runtime: coreRuntime
-        )
-
-        let runtime = coreRuntime
-        let jsonToCheck = rendered.json
-        try await Task.detached(priority: .userInitiated) {
-            try runtime.checkConfig(jsonToCheck)
-        }.value
-
-        let net = config.settings.mobileNetwork
-        let meta = SharedRuntimeMetadata(
-            outboundMode: config.settings.outboundMode,
-            enableIPv6: config.settings.dns.enableIPv6,
-            conservativeMTU: net.conservativeMTU,
-            includeAllNetworks: net.includeAllNetworks,
-            excludeLocalNetworks: net.excludeLocalNetworks,
-            excludeAPNs: net.excludeAPNs,
-            excludeCellularServices: net.excludeCellularServices,
-            serverHosts: rendered.serverHosts,
-            tunIPv4: net.tunIPv4Address,
-            tunIPv6: net.tunIPv6Address,
-            meshEnabled: config.settings.mesh.enabled
-        )
-
-        guard let profileData = rendered.json.data(using: .utf8) else {
-            throw ProfileGeneratorError.serializationFailed
-        }
-        try AtomicFileStore.writeAtomic(profileData, to: paths.sharedRuntimeProfileURL)
-        try AtomicFileStore.encodeAndWriteAtomic(meta, to: paths.sharedRuntimeMetaURL)
-    }
-
     func addManualNode(_ draft: ManualNodeDraft) async throws {
         let normalizedServer = try TsubasaURIParser.normalizeHostPortStrict(draft.server)
         let normalizedPin = try TsubasaURIParser.normalizeTLSPin(draft.pin)
@@ -236,6 +178,10 @@ extension AppState {
                 keychain.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: oldID))
                 keychain.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: oldID))
             }
+            if !staleNodeIDs.isEmpty {
+                bumpNodeSecretsRevision()
+            }
+            scheduleRuntimeProfilePrerender()
             recordAppLog(
                 level: "info",
                 event: "subscription_refreshed",
@@ -256,6 +202,7 @@ extension AppState {
         config.nodes.removeAll { $0.id == id }
         keychain.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: id))
         keychain.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id))
+        bumpNodeSecretsRevision()
         config.disableOrphanedUserRules()
         syncSelectedDefaultMember()
         saveConfig(requiresReconnect: true)
@@ -266,6 +213,7 @@ extension AppState {
             keychain.deleteSecret(account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: node.id))
             keychain.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: node.id))
         }
+        bumpNodeSecretsRevision()
         config.nodes.removeAll { $0.subscriptionID == id }
         config.subscriptions.removeAll { $0.id == id }
         config.disableOrphanedUserRules()
@@ -382,6 +330,7 @@ extension AppState {
     }
 
     func storeDerivedSecrets(_ derivedNodes: [DerivedNodePair]) {
+        guard !derivedNodes.isEmpty else { return }
         for pair in derivedNodes {
             try? keychain.setSecret(
                 pair.password,
@@ -394,6 +343,7 @@ extension AppState {
                 )
             }
         }
+        bumpNodeSecretsRevision()
     }
 
     func deriveNodesOffMainActor(
@@ -452,6 +402,6 @@ extension AppState {
         }.value
 
         NodePSKDerivationPlanner.apply(updates, to: &config.nodes)
-        saveConfig()
+        saveConfig(schedulePrerender: false)
     }
 }

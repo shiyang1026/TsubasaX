@@ -29,6 +29,7 @@ extension MacAppState {
 
     func enablePrivilegedServiceAndRetry() async {
         guard !isTransitioning else { return }
+        cancelPostStartSync()
         isTransitioning = true
         let wasRunning = isActive
         do {
@@ -58,6 +59,7 @@ extension MacAppState {
     }
 
     func removePrivilegedService() async {
+        cancelPostStartSync()
         stopAllLiveSubscriptions()
         do {
             try await helperManager.removePrivilegedService()
@@ -85,6 +87,7 @@ extension MacAppState {
     }
 
     func elevateAndSwitchToTUN(previousMode: DesktopInboundMode) async {
+        cancelPostStartSync()
         isTransitioning = true
         do {
             let conn = try await helperManager.ensureClient(preferPrivileged: true)

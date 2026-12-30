@@ -400,6 +400,8 @@ extension AppState {
         hasPendingConfigChanges = false
         showVPNAuthorizationSheet = false
         pendingVPNAuthorizationPrompt = false
+        cancelPendingRuntimePrerender()
+        bumpNodeSecretsRevision()
         crashHistory = CrashHistoryRecord()
         vpnPermissionDenied = false
         lastErrorMessage = nil

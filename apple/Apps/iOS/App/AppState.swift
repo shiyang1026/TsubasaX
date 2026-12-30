@@ -144,6 +144,10 @@ final class AppState {
     var offlineProbeTask: Task<Void, Never>?
     var lastSyncedWidgetSnapshot: WidgetStatusSnapshot?
     var lastWidgetReloadAt: Date?
+    var nodeSecretsRevision: UInt64 = 0
+    var runtimePrepareGeneration: UInt64 = 0
+    var lastPreparedRuntimeFingerprint: String?
+    var runtimePrerenderTask: Task<Void, Never>?
     var isForeground = true
     private var didBootstrap = false
     var lastDueRefreshCheckAt = Date.distantPast
@@ -282,6 +286,7 @@ final class AppState {
             startPollingIfNeeded()
         }
         await refreshDueSubscriptionsAndRulesetsIfNeeded()
+        scheduleRuntimeProfilePrerender()
     }
 
     func handleScenePhaseChange(_ phase: ScenePhase) {
@@ -459,12 +464,15 @@ extension AppState {
         }
     }
 
-    func saveConfig(requiresReconnect: Bool = false) {
+    func saveConfig(requiresReconnect: Bool = false, schedulePrerender: Bool = true) {
         if requiresReconnect, isTunnelActive {
             hasPendingConfigChanges = true
         }
         do {
             try configStore.save(config)
+            if schedulePrerender {
+                scheduleRuntimeProfilePrerender()
+            }
         } catch {
             lastErrorMessage = "保存配置失败：\(error.localizedDescription)"
         }

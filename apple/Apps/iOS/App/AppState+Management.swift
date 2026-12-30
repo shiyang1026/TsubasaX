@@ -143,13 +143,20 @@ extension AppState {
         )
 
         guard let curIdx = config.nodes.firstIndex(where: { $0.id == id }) else { return }
+        var didMutateSecrets = false
         if !trimmedPass.isEmpty, trimmedPass != existingPass {
             try? keychain.setSecret(trimmedPass, account: TsubasaXKeychainStore.nodePasswordAccount(nodeID: id))
+            didMutateSecrets = true
         }
         if draft.clearVia {
             keychain.deleteSecret(account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id))
+            didMutateSecrets = true
         } else if !trimmedVia.isEmpty, trimmedVia != existingVia {
             try? keychain.setSecret(trimmedVia, account: TsubasaXKeychainStore.nodeViaPasswordAccount(nodeID: id))
+            didMutateSecrets = true
+        }
+        if didMutateSecrets {
+            bumpNodeSecretsRevision()
         }
 
         let oldName = config.nodes[curIdx].name

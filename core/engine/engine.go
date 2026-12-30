@@ -25,6 +25,7 @@ import (
 	boxlog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 
@@ -35,6 +36,12 @@ import (
 )
 
 var Version = "dev"
+
+const (
+	defaultPostStartReclaimDelay  = 350 * time.Millisecond
+	defaultStartupPrewarmTimeout  = 8 * time.Second
+	maxStartupPrewarmResolveDepth = 8
+)
 
 type (
 	OutboundPlugin       = registry.OutboundPlugin
@@ -77,29 +84,31 @@ const (
 )
 
 type Instance struct {
-	mu               sync.Mutex
-	opWG             sync.WaitGroup
-	box              *box.Box
-	runCtx           context.Context
-	cancel           context.CancelFunc
-	controlAPI       *controlapi.Runtime
-	trafficHistory   *trafficHistoryRing
-	trafficMgr       *trafficcontrol.Manager
-	clashMode        *clashmode.Manager
-	dnsDecisions     *dnsDecisionRing
-	routeRef         *instanceRouteRef
-	dnsRuleOpts      []option.DNSRule
-	dnsFinalServer   string
-	dnsTryMu         sync.Mutex
-	dnsTryRules      []adapter.DNSRule
-	dnsTryReady      bool
-	dnsTryClosed     bool
-	postStartReclaim func()
-	extraPlugins     []OutboundPlugin
-	state            instanceState
-	startDone        chan struct{}
-	closeDone        chan struct{}
-	closeErr         error
+	mu                    sync.Mutex
+	opWG                  sync.WaitGroup
+	box                   *box.Box
+	runCtx                context.Context
+	cancel                context.CancelFunc
+	controlAPI            *controlapi.Runtime
+	trafficHistory        *trafficHistoryRing
+	trafficMgr            *trafficcontrol.Manager
+	clashMode             *clashmode.Manager
+	dnsDecisions          *dnsDecisionRing
+	routeRef              *instanceRouteRef
+	dnsRuleOpts           []option.DNSRule
+	dnsFinalServer        string
+	dnsTryMu              sync.Mutex
+	dnsTryRules           []adapter.DNSRule
+	dnsTryReady           bool
+	dnsTryClosed          bool
+	postStartReclaim      func()
+	postStartReclaimDelay time.Duration
+	startupPrewarmTimeout time.Duration
+	extraPlugins          []OutboundPlugin
+	state                 instanceState
+	startDone             chan struct{}
+	closeDone             chan struct{}
+	closeErr              error
 }
 
 func RegisterPlugin(plugin OutboundPlugin) error {
@@ -423,13 +432,24 @@ func (i *Instance) Start() error {
 		if i.state == stateStarting {
 			i.state = stateStarted
 			reclaim := i.postStartReclaim
+			runCtx := i.runCtx
+			startAsyncReclaim := IsLowMemory() && reclaim != nil
+			if startAsyncReclaim {
+				i.opWG.Add(1)
+			}
+			var prewarmTarget tsubasaxgroup.Prewarmer
+			if b != nil && runCtx != nil && (i.clashMode == nil || !strings.EqualFold(strings.TrimSpace(i.clashMode.Mode()), "direct")) {
+				prewarmTarget = resolveStartupPrewarmTarget(b.Outbound())
+			}
+			if prewarmTarget != nil {
+				i.opWG.Add(1)
+			}
 			i.mu.Unlock()
-			if IsLowMemory() {
-				if reclaim != nil {
-					reclaim()
-				}
-			} else {
-				i.initDNSDryRunRules()
+			if startAsyncReclaim {
+				go i.runAsyncPostStartReclaim(runCtx, reclaim)
+			}
+			if prewarmTarget != nil {
+				go i.runAsyncStartupPrewarm(runCtx, prewarmTarget)
 			}
 			return nil
 		}
@@ -446,6 +466,75 @@ func (i *Instance) Start() error {
 		i.mu.Unlock()
 		return errors.New("core instance already closed")
 	}
+}
+
+func (i *Instance) runAsyncPostStartReclaim(runCtx context.Context, reclaim func()) {
+	defer i.opWG.Done()
+	delay := i.postStartReclaimDelay
+	if delay <= 0 {
+		delay = defaultPostStartReclaimDelay
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-runCtx.Done():
+		return
+	case <-timer.C:
+	}
+	if runCtx.Err() != nil {
+		return
+	}
+	reclaim()
+}
+
+func (i *Instance) runAsyncStartupPrewarm(runCtx context.Context, target tsubasaxgroup.Prewarmer) {
+	defer i.opWG.Done()
+	if runCtx.Err() != nil || target == nil {
+		return
+	}
+	timeout := i.startupPrewarmTimeout
+	if timeout <= 0 {
+		timeout = defaultStartupPrewarmTimeout
+	}
+	prewarmCtx, cancel := context.WithTimeout(runCtx, timeout)
+	defer cancel()
+	_ = target.Prewarm(prewarmCtx)
+}
+
+func resolveStartupPrewarmTarget(mgr adapter.OutboundManager) tsubasaxgroup.Prewarmer {
+	if mgr == nil {
+		return nil
+	}
+	cur := mgr.Default()
+	if cur == nil {
+		return nil
+	}
+	visited := make(map[string]struct{}, 4)
+	for range maxStartupPrewarmResolveDepth {
+		if cur == nil || cur.Type() == C.TypeDirect || cur.Type() == C.TypeBlock {
+			return nil
+		}
+		if pw, ok := cur.(tsubasaxgroup.Prewarmer); ok {
+			return pw
+		}
+		grp, isGrp := cur.(adapter.OutboundGroup)
+		if !isGrp {
+			return nil
+		}
+		tag := cur.Tag()
+		if tag != "" {
+			if _, seen := visited[tag]; seen {
+				return nil
+			}
+			visited[tag] = struct{}{}
+		}
+		next := grp.Selected(N.NetworkTCP)
+		if next == nil || next == cur {
+			return nil
+		}
+		cur = next
+	}
+	return nil
 }
 
 func (i *Instance) Close() error {

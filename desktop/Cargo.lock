@@ -7628,10 +7628,15 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "tsubasax-helper"
 version = "0.1.0"
 dependencies = [
+ "core-foundation",
+ "core-foundation-sys",
  "getrandom 0.4.4",
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
+ "system-configuration",
+ "system-configuration-sys",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

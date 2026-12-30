@@ -128,6 +128,9 @@ final class MacAppState {
     var toastDismissTask: Task<Void, Never>?
     var credentialRefreshTask: Task<Void, Never>?
     var subscriptionRefreshTask: Task<Void, Never>?
+    var postStartSyncTask: Task<Void, Never>?
+    var nodeSecretsRevision: UInt64 = 0
+    var cachedRenderedCoreConfig: CachedRenderedCoreConfig?
     var subscriptionLastAttemptAt: [UUID: Date] = [:]
     var shutdownTask: Task<Void, Never>?
     var pathMonitor: NWPathMonitor?
@@ -408,27 +411,53 @@ extension MacAppState {
         return (secrets, missingNodes)
     }
 
+    func bumpNodeSecretsRevision() {
+        nodeSecretsRevision &+= 1
+        cachedRenderedCoreConfig = nil
+    }
+
     func renderCoreBaseConfigFile(forPrivilegedDaemon: Bool) throws -> URL {
         paths.ensureDirectoriesExist()
-        let collected = collectActiveNodeSecrets()
-        if !collected.missingNodes.isEmpty {
-            throw MacConfigValidationError.missingNodeCredentials(collected.missingNodes)
-        }
         // Keep root daemon cache.db inside helper's root-owned workdir so dropping back to
         // unprivileged user-mode never encounters root-owned cache files under ~/Library/Caches.
         let cachePath = forPrivilegedDaemon ? "cache.db" : paths.userCacheDBURL.path
-        let rendered = try CoreSSOTBridge.generateProfile(
+        let fingerprint = RuntimeProfileFingerprint.macOSFingerprint(
             config: config,
-            options: ProfileRenderOptions(
-                isIOS: false,
-                cacheFilePath: cachePath,
-                rulesetDirectory: nil,
-                meshStateDirectory: paths.meshStateDirectory.path,
-                nodeSecrets: collected.secrets
-            ),
-            runtime: ssotRuntime
+            nodeSecretsRevision: nodeSecretsRevision,
+            forPrivilegedDaemon: forPrivilegedDaemon,
+            cacheFilePath: cachePath,
+            meshStateDirectory: paths.meshStateDirectory.path
         )
-        try AtomicFileStore.writeAtomic(Data(rendered.json.utf8), to: paths.coreBaseConfigURL)
+        let configData: Data
+        if let cached = cachedRenderedCoreConfig,
+           cached.fingerprint == fingerprint,
+           cached.forPrivilegedDaemon == forPrivilegedDaemon
+        {
+            configData = cached.jsonData
+        } else {
+            let collected = collectActiveNodeSecrets()
+            if !collected.missingNodes.isEmpty {
+                throw MacConfigValidationError.missingNodeCredentials(collected.missingNodes)
+            }
+            let rendered = try CoreSSOTBridge.generateProfile(
+                config: config,
+                options: ProfileRenderOptions(
+                    isIOS: false,
+                    cacheFilePath: cachePath,
+                    rulesetDirectory: nil,
+                    meshStateDirectory: paths.meshStateDirectory.path,
+                    nodeSecrets: collected.secrets
+                ),
+                runtime: ssotRuntime
+            )
+            configData = Data(rendered.json.utf8)
+            cachedRenderedCoreConfig = CachedRenderedCoreConfig(
+                fingerprint: fingerprint,
+                forPrivilegedDaemon: forPrivilegedDaemon,
+                jsonData: configData
+            )
+        }
+        try AtomicFileStore.writeAtomic(configData, to: paths.coreBaseConfigURL)
         try? FileManager.default.setAttributes(
             [.posixPermissions: NSNumber(value: 0o600)],
             ofItemAtPath: paths.coreBaseConfigURL.path

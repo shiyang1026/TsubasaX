@@ -63,10 +63,16 @@ extension MacAppState {
             }
 
             try? AtomicFileStore.encodeAndWriteAtomic(config, to: paths.lastGoodConfigURL)
+            lifecycleState = .connected
             connectedSince = Date()
-            await syncFromHelperStatus(client: conn.client)
             recordAppLog(level: "info", message: "代理已启动（模式：\(targetInbound.rawValue)）")
             showToast("代理已启动", style: .success)
+            let activeClient = conn.client
+            cancelPostStartSync()
+            postStartSyncTask = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                await syncFromHelperStatus(client: activeClient)
+            }
             return nil
         } catch {
             await handleStartProxyFailure(error, targetInbound: targetInbound)
@@ -100,22 +106,10 @@ extension MacAppState {
                 } catch let stopErr as TsubasaXIPCClientError where stopErr.isCoreAlreadyStopped {
                     // Already stopped between status probe and stopCore.
                 }
-                _ = try await conn.client.startCore(
-                    configPath: baseConfigURL.path,
-                    workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
-                    tempDir: isDaemon ? nil : paths.userTempDirectory.path,
-                    inboundMode: ipcInbound,
-                    outboundMode: ipcOutbound
-                )
+                try await startCoreForConnection(conn, configPath: baseConfigURL.path, inboundMode: ipcInbound)
             }
         } else {
-            _ = try await conn.client.startCore(
-                configPath: baseConfigURL.path,
-                workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
-                tempDir: isDaemon ? nil : paths.userTempDirectory.path,
-                inboundMode: ipcInbound,
-                outboundMode: ipcOutbound
-            )
+            try await startCoreForConnection(conn, configPath: baseConfigURL.path, inboundMode: ipcInbound)
         }
     }
 
@@ -164,6 +158,7 @@ extension MacAppState {
         lifecycleState = .disconnecting
         defer { isTransitioning = false }
 
+        cancelPostStartSync()
         stopAllLiveSubscriptions()
         if let client = await resolveLiveHelperClient() {
             do {
@@ -205,6 +200,7 @@ extension MacAppState {
         persistConfig()
 
         guard isActive, !isTransitioning else { return }
+        cancelPostStartSync()
 
         if newMode == .tun, helperMode != .privilegedDaemon {
             await elevateAndSwitchToTUN(previousMode: previousMode)
@@ -262,6 +258,7 @@ extension MacAppState {
         guard !isTransitioning else {
             return MacLifecycleGuardError.transitioning
         }
+        cancelPostStartSync()
         do {
             let targetInbound = activeInboundMode
             let privilege = resolveAndLogFakeTCPPrivilege(for: targetInbound)
@@ -285,6 +282,7 @@ extension MacAppState {
 
     func reapplyInboundSettingsIfActive() async {
         guard isActive, !isTransitioning else { return }
+        cancelPostStartSync()
         do {
             let targetInbound = activeInboundMode
             let privilege = resolveAndLogFakeTCPPrivilege(for: targetInbound)
@@ -358,6 +356,7 @@ extension MacAppState {
             guard let self else { return }
             credentialRefreshTask?.cancel()
             credentialRefreshTask = nil
+            cancelPostStartSync()
             cancelSubscriptionAutoRefresh()
             stopAllLiveSubscriptions()
             pathMonitor?.cancel()
@@ -377,17 +376,23 @@ extension MacAppState {
     func syncFromHelperStatus(client: TsubasaXIPCClient) async -> HelperStatus? {
         do {
             let status = try await client.getStatus()
+            guard !Task.isCancelled else { return nil }
             helperStatus = status
             if let mixed = status.resolvedMixedAddr, !mixed.isEmpty {
                 resolvedMixedAddr = mixed
             }
             switch status.coreState {
             case .running:
+                guard !Task.isCancelled, lifecycleState != .disconnecting else { return nil }
                 lifecycleState = .connected
                 if connectedSince == nil {
                     connectedSince = Date()
                 }
-                if let creds = try? await client.getControlAPICredentials(), controlClient?.credentials != creds {
+                let creds = try? await client.getControlAPICredentials()
+                guard !Task.isCancelled, lifecycleState != .disconnected, lifecycleState != .disconnecting else {
+                    return nil
+                }
+                if let creds, controlClient?.credentials != creds {
                     stopAllLiveSubscriptions()
                     controlClient = try? ControlAPIClient(credentials: creds)
                 }
@@ -411,6 +416,11 @@ extension MacAppState {
             recordAppLog(level: "warn", message: "同步 Helper 状态失败：\(error.localizedDescription)")
             return nil
         }
+    }
+
+    func cancelPostStartSync() {
+        postStartSyncTask?.cancel()
+        postStartSyncTask = nil
     }
 
     private func resolveLiveHelperClient() async -> TsubasaXIPCClient? {
@@ -451,14 +461,7 @@ extension MacAppState {
             _ = try await conn.client.reloadConfig(configPath: configPath)
             return
         }
-        let isDaemon = conn.mode == .privilegedDaemon
-        _ = try await conn.client.startCore(
-            configPath: configPath,
-            workingDir: isDaemon ? nil : paths.userWorkDirectory.path,
-            tempDir: isDaemon ? nil : paths.userTempDirectory.path,
-            inboundMode: inboundMode,
-            outboundMode: IPCOutboundMode(outboundMode: config.settings.outboundMode)
-        )
+        try await startCoreForConnection(conn, configPath: configPath, inboundMode: inboundMode)
     }
 
     private func applyInboundOrStartCore(
@@ -471,6 +474,14 @@ extension MacAppState {
             _ = try await conn.client.setInboundMode(inboundMode)
             return
         }
+        try await startCoreForConnection(conn, configPath: configPath, inboundMode: inboundMode)
+    }
+
+    private func startCoreForConnection(
+        _ conn: HelperConnection,
+        configPath: String,
+        inboundMode: IPCInboundMode
+    ) async throws {
         let isDaemon = conn.mode == .privilegedDaemon
         _ = try await conn.client.startCore(
             configPath: configPath,
