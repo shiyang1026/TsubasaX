@@ -25,7 +25,10 @@ const (
 	sitesFileMode        = 0o600
 	sitesDirMode         = 0o700
 	sitesCutMaxAge       = 24 * time.Hour
+	sitesFarMaxAge       = 7 * 24 * time.Hour
 	sitesMaxPortsEntries = 256
+	sitesMaxFarCuts      = 32
+	sitesMaxFarNames     = 64
 )
 
 var (
@@ -95,6 +98,7 @@ func configureSharedRelaySites(ctx context.Context, logger *slog.Logger) {
 			"cut_entries", len(known.Cut),
 			"port_servers", len(known.Ports),
 			"thirds_entries", len(known.Thirds),
+			"far_entries", len(known.Far),
 		)
 	}
 
@@ -187,6 +191,7 @@ func newPersistentSites(path string) (*relay.Sites, error) {
 			"cut_entries", len(known.Cut),
 			"port_servers", len(known.Ports),
 			"thirds_entries", len(known.Thirds),
+			"far_entries", len(known.Far),
 		)
 	}
 	return s, nil
@@ -294,11 +299,114 @@ func sanitizeSitesKnown(in relay.SitesKnown, now time.Time) relay.SitesKnown {
 			out.Thirds = thirdsMap
 		}
 	}
+	if len(in.Far) > 0 {
+		type farEntry struct {
+			key string
+			val relay.Far
+		}
+		entries := make([]farEntry, 0, len(in.Far))
+		for rawKey, rawFar := range in.Far {
+			key := strings.TrimSpace(rawKey)
+			if key == "" || strings.ContainsAny(key, "\r\n\x00") {
+				continue
+			}
+			cleanedFar, keep := sanitizeFarEntry(rawFar, now)
+			if !keep {
+				continue
+			}
+			entries = append(entries, farEntry{key: key, val: cleanedFar})
+		}
+		slices.SortFunc(entries, func(a, b farEntry) int {
+			return strings.Compare(a.key, b.key)
+		})
+		farMap := make(map[string]relay.Far, min(len(entries), sitesMaxPortsEntries))
+		for _, e := range entries {
+			if _, exists := farMap[e.key]; exists {
+				continue
+			}
+			if len(farMap) >= sitesMaxPortsEntries {
+				break
+			}
+			farMap[e.key] = e.val
+		}
+		if len(farMap) > 0 {
+			out.Far = farMap
+		}
+	}
+	return out
+}
+
+func sanitizeFarEntry(in relay.Far, now time.Time) (relay.Far, bool) {
+	var out relay.Far
+	if !in.At.IsZero() && now.Sub(in.At) <= sitesFarMaxAge {
+		out.At = in.At.UTC()
+	}
+	if len(in.Cuts) > 0 && !out.At.IsZero() {
+		cuts := make([]int, 0, min(len(in.Cuts), sitesMaxFarCuts))
+		for _, c := range in.Cuts {
+			if c <= 0 {
+				continue
+			}
+			cuts = append(cuts, c)
+		}
+		if len(cuts) > sitesMaxFarCuts {
+			cuts = cuts[len(cuts)-sitesMaxFarCuts:]
+		}
+		if len(cuts) > 0 {
+			out.Cuts = cuts
+		}
+	}
+	out.On = sanitizeFarNames(in.On, now)
+	out.Off = sanitizeFarNames(in.Off, now)
+	return out, len(out.Cuts) > 0 || len(out.On) > 0 || len(out.Off) > 0
+}
+
+func sanitizeFarNames(in map[string]time.Time, now time.Time) map[string]time.Time {
+	if len(in) == 0 {
+		return nil
+	}
+	type nameTime struct {
+		name string
+		at   time.Time
+	}
+	items := make([]nameTime, 0, len(in))
+	for rawName, at := range in {
+		name := strings.TrimSpace(rawName)
+		if name == "" || strings.ContainsAny(name, " \t\r\n\x00") {
+			continue
+		}
+		if at.IsZero() || now.Sub(at) > sitesFarMaxAge {
+			continue
+		}
+		items = append(items, nameTime{name: name, at: at.UTC()})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	slices.SortFunc(items, func(a, b nameTime) int {
+		if a.at.After(b.at) {
+			return -1
+		}
+		if a.at.Before(b.at) {
+			return 1
+		}
+		return strings.Compare(a.name, b.name)
+	})
+	out := make(map[string]time.Time, min(len(items), sitesMaxFarNames))
+	for _, it := range items {
+		if _, exists := out[it.name]; exists {
+			continue
+		}
+		if len(out) >= sitesMaxFarNames {
+			break
+		}
+		out[it.name] = it.at
+	}
 	return out
 }
 
 func hasSitesKnown(k relay.SitesKnown) bool {
-	return len(k.Cut) > 0 || len(k.Ports) > 0 || len(k.Thirds) > 0
+	return len(k.Cut) > 0 || len(k.Ports) > 0 || len(k.Thirds) > 0 || len(k.Far) > 0
 }
 
 func loadSitesFile(path string) (relay.SitesKnown, error) {

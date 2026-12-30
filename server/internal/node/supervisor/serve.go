@@ -267,8 +267,8 @@ func Run(ctx context.Context, opts Options) error {
 			"udp_flood_guard", applyRes.UDPFloodGuardActive,
 			"free_port_fallback", applyRes.FreePortFallbackActive,
 			"open_nat", applyRes.OpenNATActive,
-			"lent_dynamic", applyRes.LentDynamicActive,
-			"lent_static", applyRes.LentStaticActive,
+			"source_port_isolation", applyRes.SourcePortIsolationActive,
+			"confused_tcp_guard", applyRes.ConfusedTCPGuardActive,
 			"degraded_features", applyRes.DegradedFeatures,
 		)
 		defer func() {

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/shiyang1026/TsubasaX/pkg/logging"
@@ -21,55 +22,65 @@ const (
 	FakeTCPSYNSetSize    = 65535
 	FakeTCPSYNSetTimeout = "1m"
 
-	// Upstream tsubasa netcfg/serverrules.go stranger mark and rate limits.
-	StrangerMarkHex       = "0x233300"
-	UDPStrangerRateLimit  = "1000/second"
-	UDPStrangerRateBurst  = 2000
-	UDPStrangersRateLimit = "10000/second"
-	UDPStrangersRateBurst = 10000
-	UDPStrangerSetSize    = 16384
-	UDPStrangerSetTimeout = "10s"
+	// Per-source and aggregate new-UDP ingress rate limits for non-delegated hosts.
+	UDPIngressPerIPRate   = "250/second"
+	UDPIngressPerIPBurst  = 500
+	UDPIngressGlobalRate  = "5000/second"
+	UDPIngressGlobalBurst = 5000
+	UDPIngressSetSize     = 32768
+	UDPIngressSetTimeout  = "30s"
 
-	FreePortSetSize    = 4096
-	FreePortSetTimeout = "1m"
+	// RFC 4787 Endpoint-Independent Mapping (Full-Cone UDP NAT) table parameters.
+	EIMMapSize       = 32768
+	EIMMapTimeout    = "3m"
+	EIMInboundRate   = "2000/second"
+	EIMInboundBurst  = 2000
+	EIMMapPriority   = "dstnat + 5"
+	EIMLearnPriority = "srcnat + 10"
 
-	OpenNATMapSize    = 65535
-	OpenNATMapTimeout = "2h"
-
-	// Upstream tsubasa netcfg/lent.go CVE-2021-3773 source-port isolation defaults
-	// and relay/freeports.go SparePorts range (10000-32767).
-	LentHostsSetSize    = 65535
-	DefaultSysPortFirst = 32768
-	DefaultSysPortLast  = 60999
-	SparePortFirst      = 10000
-	SparePortLast       = 32767
+	// Default IANA dynamic/private ephemeral range for isolated NAT egress ports.
+	DefaultNATPortPoolLo      uint16 = 49152
+	DefaultNATPortPoolHi      uint16 = 65000
+	DelegatedReservedUDPFloor uint16 = 32768
+	MinNATPortPoolSize               = 256
 )
 
+type portInterval struct {
+	start uint16
+	end   uint16
+}
+
+func (p portInterval) width() int {
+	if p.end < p.start {
+		return 0
+	}
+	return int(p.end) - int(p.start) + 1
+}
+
 type NFTablesRenderOptions struct {
-	DisableUDPFloodGuard    bool
-	DisableFreePortFallback bool
-	DisableOpenNAT          bool
-	DisableLentDynamic      bool
-	SystemPortRange         [2]int
-	Logger                  *slog.Logger
+	DisableUDPFloodGuard       bool
+	DisableOpenNAT             bool
+	DisableSourcePortIsolation bool
+	DisableConfusedTCPGuard    bool
+	SystemPortRange            [2]uint16
+	Logger                     *slog.Logger
 }
 
 type NFTablesApplyResult struct {
-	FirewallDelegated      bool
-	UDPFloodGuardActive    bool
-	FreePortFallbackActive bool
-	OpenNATActive          bool
-	LentDynamicActive      bool
-	LentStaticActive       bool
-	DegradedFeatures       []string
+	FirewallDelegated         bool
+	UDPFloodGuardActive       bool
+	FreePortFallbackActive    bool
+	OpenNATActive             bool
+	SourcePortIsolationActive bool
+	ConfusedTCPGuardActive    bool
+	DegradedFeatures          []string
 }
 
 type NFTablesFeaturesStatus struct {
-	HasUDPFloodGuard    bool
-	HasFreePortFallback bool
-	HasOpenNAT          bool
-	HasLentDynamic      bool
-	HasLentStatic       bool
+	HasUDPFloodGuard       bool
+	HasOpenNAT             bool
+	HasSourcePortIsolation bool
+	HasConfusedTCPGuard    bool
 }
 
 type TsubasaFirewallStatus struct {
@@ -110,19 +121,11 @@ func RenderNFTablesWithOptions(cfg config.NodeConfig, opts NFTablesRenderOptions
 	udpIngressPorts := collectUDPIngressPorts(cfg)
 	delegatedFirewall := cfg.DelegatesHostFirewall()
 	udpFloodActive := !delegatedFirewall && cfg.EffectiveUDPFloodGuard() && !opts.DisableUDPFloodGuard && len(udpListenPorts) > 0
-	freePortActive := false
 	openNATActive := cfg.OpenNAT && !opts.DisableOpenNAT
-	needsStrangerChain := udpFloodActive || freePortActive || openNATActive
 
-	ownPorts := collectServerOwnPorts(cfg)
-	sysFirst, sysLast := resolveSystemPortRange(opts.SystemPortRange)
-	if delegatedFirewall && sysFirst <= SparePortLast && sysLast > SparePortLast {
-		// Keep remapped ephemeral ports clear of tsubasa-tun's SparePorts range (10000-32767).
-		sysFirst = SparePortLast + 1
-	}
-	lentFirst, lentLast := computeLentPortRange(sysFirst, sysLast, ownPorts)
-	lentDynamicActive := !opts.DisableLentDynamic && lentLast >= lentFirst
-	lentStaticActive := !lentDynamicActive && (len(ownPorts) > 0 || delegatedFirewall) && lentLast >= lentFirst
+	natPool, hasSafePool := resolveSourcePortPool(cfg, delegatedFirewall, opts.SystemPortRange)
+	sourcePortIsolationActive := !opts.DisableSourcePortIsolation && hasSafePool
+	confusedTCPGuardActive := !opts.DisableConfusedTCPGuard
 
 	var b strings.Builder
 	b.WriteString("#!/usr/sbin/nft -f\n")
@@ -131,12 +134,8 @@ func RenderNFTablesWithOptions(cfg config.NodeConfig, opts NFTablesRenderOptions
 	fmt.Fprintf(&b, "delete table inet %s\n\n", NFTTableName)
 	fmt.Fprintf(&b, "table inet %s {\n", NFTTableName)
 
-	if needsStrangerChain {
-		writeUDPStrangerChain(&b)
-	}
-
 	if udpFloodActive {
-		writeUDPFloodGuardChains(&b, udpIngressPorts, udpListenPorts)
+		writeUDPIngressGuard(&b, udpIngressPorts)
 	}
 
 	if cfg.HopRange.Enabled() {
@@ -153,28 +152,21 @@ func RenderNFTablesWithOptions(cfg config.NodeConfig, opts NFTablesRenderOptions
 	}
 
 	if openNATActive {
-		writeOpenNATRules(&b, cfg, v4Net, v6Net)
-	}
-
-	if lentDynamicActive {
-		writeLentDynamicRules(&b, cfg, v4Net, v6Net, ownPorts, lentFirst, lentLast, delegatedFirewall)
+		writeEIMNATRules(&b, cfg, v4Net, v6Net, udpIngressPorts)
 	}
 
 	b.WriteString("    chain postrouting {\n")
 	b.WriteString("        type nat hook postrouting priority srcnat; policy accept;\n")
-	if lentStaticActive {
-		writeLentStaticRules(&b, cfg, v4Net, v6Net, ownPorts, lentFirst, lentLast, delegatedFirewall)
+	outMatch := formatExternalOutMatch(cfg)
+	if sourcePortIsolationActive {
+		fmt.Fprintf(&b, "        ip saddr %s %s meta l4proto { tcp, udp } masquerade to :%d-%d\n", v4Net, outMatch, natPool.start, natPool.end)
+		if v6Net != "" {
+			fmt.Fprintf(&b, "        ip6 saddr %s %s meta l4proto { tcp, udp } masquerade to :%d-%d\n", v6Net, outMatch, natPool.start, natPool.end)
+		}
 	}
-	if ext := strings.TrimSpace(cfg.ExternalInterface); ext != "" {
-		fmt.Fprintf(&b, "        ip saddr %s oifname %q masquerade\n", v4Net, ext)
-		if v6Net != "" {
-			fmt.Fprintf(&b, "        ip6 saddr %s oifname %q masquerade\n", v6Net, ext)
-		}
-	} else {
-		fmt.Fprintf(&b, "        ip saddr %s oifname != %q masquerade\n", v4Net, cfg.TunName)
-		if v6Net != "" {
-			fmt.Fprintf(&b, "        ip6 saddr %s oifname != %q masquerade\n", v6Net, cfg.TunName)
-		}
+	fmt.Fprintf(&b, "        ip saddr %s %s masquerade\n", v4Net, outMatch)
+	if v6Net != "" {
+		fmt.Fprintf(&b, "        ip6 saddr %s %s masquerade\n", v6Net, outMatch)
 	}
 	b.WriteString("    }\n\n")
 
@@ -183,13 +175,18 @@ func RenderNFTablesWithOptions(cfg config.NodeConfig, opts NFTablesRenderOptions
 	fmt.Fprintf(&b, "        iifname %q accept\n", cfg.TunName)
 	fmt.Fprintf(&b, "        oifname %q ct state established,related accept\n", cfg.TunName)
 	if openNATActive {
+		fmt.Fprintf(&b, "        oifname %q ct state new ct status dnat limit rate over %s burst %d packets counter drop\n",
+			cfg.TunName, EIMInboundRate, EIMInboundBurst)
 		fmt.Fprintf(&b, "        oifname %q ct status dnat accept\n", cfg.TunName)
 	}
 	b.WriteString("    }\n")
 
+	if confusedTCPGuardActive {
+		writeConfusedTCPGuard(&b)
+	}
+
 	// Bound per-source-IP new TCP SYN rate on FakeTCP ports so unauthenticated scanners
-	// cannot exhaust upstream sitestack's concurrent flow cap; established FakeTCP data
-	// segments (PSH+ACK) are unaffected because only pure SYN packets are matched.
+	// cannot exhaust concurrent TCP flow capacity while leaving established traffic untouched.
 	if cfg.WireUsesFakeTCP() {
 		portSpec := cfg.UDPPortDisplay()
 		b.WriteString("\n")
@@ -223,10 +220,10 @@ func RenderNFTablesWithOptions(cfg config.NodeConfig, opts NFTablesRenderOptions
 			"table", NFTTableName,
 			"firewall_delegated", delegatedFirewall,
 			"udp_flood_guard", udpFloodActive,
-			"free_port_fallback", freePortActive,
+			"free_port_fallback", delegatedFirewall,
 			"open_nat", openNATActive,
-			"lent_dynamic", lentDynamicActive,
-			"lent_static", lentStaticActive,
+			"source_port_isolation", sourcePortIsolationActive,
+			"confused_tcp_guard", confusedTCPGuardActive,
 			"faketcp_syn_limit", cfg.WireUsesFakeTCP(),
 			"hop_range", cfg.HopRange.String(),
 		)
@@ -234,274 +231,207 @@ func RenderNFTablesWithOptions(cfg config.NodeConfig, opts NFTablesRenderOptions
 	return b.String(), nil
 }
 
-func writeUDPStrangerChain(b *strings.Builder) {
-	b.WriteString("    set udp_stranger_seen4 {\n")
-	b.WriteString("        type ipv4_addr\n")
-	fmt.Fprintf(b, "        size %d\n", UDPStrangerSetSize)
-	b.WriteString("        flags dynamic, timeout\n")
-	fmt.Fprintf(b, "        timeout %s\n", UDPStrangerSetTimeout)
-	b.WriteString("    }\n\n")
-
-	b.WriteString("    set udp_stranger_seen6 {\n")
-	b.WriteString("        type ipv6_addr\n")
-	fmt.Fprintf(b, "        size %d\n", UDPStrangerSetSize)
-	b.WriteString("        flags dynamic, timeout\n")
-	fmt.Fprintf(b, "        timeout %s\n", UDPStrangerSetTimeout)
-	b.WriteString("    }\n\n")
-
-	b.WriteString("    chain udp_stranger {\n")
-	fmt.Fprintf(b, "        update @udp_stranger_seen4 { ip saddr limit rate over %s burst %d packets } counter drop\n",
-		UDPStrangerRateLimit, UDPStrangerRateBurst)
-	fmt.Fprintf(b, "        update @udp_stranger_seen6 { ip6 saddr and ffff:ffff:ffff:ffff:: limit rate over %s burst %d packets } counter drop\n",
-		UDPStrangerRateLimit, UDPStrangerRateBurst)
-	fmt.Fprintf(b, "        limit rate over %s burst %d packets counter drop\n",
-		UDPStrangersRateLimit, UDPStrangersRateBurst)
-	b.WriteString("    }\n\n")
+func formatExternalOutMatch(cfg config.NodeConfig) string {
+	if ext := strings.TrimSpace(cfg.ExternalInterface); ext != "" {
+		return fmt.Sprintf("oifname %q", ext)
+	}
+	return fmt.Sprintf("oifname != %q", cfg.TunName)
 }
 
-// writeUDPFloodGuardChains rate-limits unestablished UDP packets from unknown senders
-// while leaving established sessions untouched; under a look, replies marked with
-// StrangerMark (0x233300) keep the flow tagged as stranger so probes cannot bypass limits.
-func writeUDPFloodGuardChains(b *strings.Builder, ingressPorts, listenPorts []string) {
+func formatExternalInMatch(cfg config.NodeConfig) string {
+	if ext := strings.TrimSpace(cfg.ExternalInterface); ext != "" {
+		return fmt.Sprintf("iifname %q", ext)
+	}
+	return fmt.Sprintf("iifname != { \"lo\", %q }", cfg.TunName)
+}
+
+// writeUDPIngressGuard caps unestablished UDP packet rates hitting local server
+// UDP ports while leaving established conntrack sessions unaffected.
+func writeUDPIngressGuard(b *strings.Builder, ingressPorts []string) {
 	ingressExpr := formatNFTPortExpr(ingressPorts)
-	listenExpr := formatNFTPortExpr(listenPorts)
 
-	b.WriteString("    chain udp_flood_in {\n")
-	b.WriteString("        type filter hook prerouting priority -150; policy accept;\n")
-	fmt.Fprintf(b, "        ct state new udp dport %s fib daddr type local jump udp_stranger\n", ingressExpr)
-	fmt.Fprintf(b, "        ct mark %s jump udp_stranger\n", StrangerMarkHex)
+	b.WriteString("    set udp_rate_v4 {\n")
+	b.WriteString("        type ipv4_addr\n")
+	fmt.Fprintf(b, "        size %d\n", UDPIngressSetSize)
+	b.WriteString("        flags dynamic, timeout\n")
+	fmt.Fprintf(b, "        timeout %s\n", UDPIngressSetTimeout)
 	b.WriteString("    }\n\n")
 
-	b.WriteString("    chain udp_flood_out {\n")
-	b.WriteString("        type filter hook output priority 0; policy accept;\n")
-	fmt.Fprintf(b, "        meta mark %s udp sport %s ct original proto-dst != %s drop\n", StrangerMarkHex, listenExpr, listenExpr)
-	fmt.Fprintf(b, "        meta mark %s udp sport %s ct mark set meta mark\n", StrangerMarkHex, listenExpr)
-	b.WriteString("    }\n\n")
-}
-
-// writeLentDynamicRules prevents tunnel clients from masquerading out through
-// server, host service, or delegated SparePorts (10000-32767) ports (CVE-2021-3773),
-// matching upstream netcfg/lent.go. Only the first packet of each conntrack flow
-// traverses these NAT hooks.
-func writeLentDynamicRules(b *strings.Builder, cfg config.NodeConfig, v4Net, v6Net string, ownPorts []uint16, first, last int, protectSpareRange bool) {
-	b.WriteString("    set lent_hosts {\n")
-	b.WriteString("        type inet_proto . inet_service\n")
-	fmt.Fprintf(b, "        size %d\n", LentHostsSetSize)
-	b.WriteString("        flags dynamic\n")
-	if len(ownPorts) > 0 {
-		elems := make([]string, 0, len(ownPorts)*2)
-		for _, p := range ownPorts {
-			elems = append(elems, fmt.Sprintf("udp . %d", p), fmt.Sprintf("tcp . %d", p))
-		}
-		fmt.Fprintf(b, "        elements = { %s }\n", strings.Join(elems, ", "))
-	}
+	b.WriteString("    set udp_rate_v6 {\n")
+	b.WriteString("        type ipv6_addr\n")
+	fmt.Fprintf(b, "        size %d\n", UDPIngressSetSize)
+	b.WriteString("        flags dynamic, timeout\n")
+	fmt.Fprintf(b, "        timeout %s\n", UDPIngressSetTimeout)
 	b.WriteString("    }\n\n")
 
-	b.WriteString("    chain lent_asked {\n")
-	b.WriteString("        type nat hook prerouting priority -94; policy accept;\n")
-	b.WriteString("        meta l4proto != { tcp, udp } return\n")
+	b.WriteString("    chain udp_ingress_guard {\n")
+	b.WriteString("        type filter hook prerouting priority mangle; policy accept;\n")
+	b.WriteString("        meta l4proto != udp return\n")
+	fmt.Fprintf(b, "        ct state != new return\n")
+	fmt.Fprintf(b, "        udp dport != %s return\n", ingressExpr)
 	b.WriteString("        fib daddr type != local return\n")
-	b.WriteString("        socket transparent { 0, 1 } add @lent_hosts { meta l4proto . th dport }\n")
+	fmt.Fprintf(b, "        meta nfproto ipv4 update @udp_rate_v4 { ip saddr limit rate over %s burst %d packets } counter drop\n",
+		UDPIngressPerIPRate, UDPIngressPerIPBurst)
+	fmt.Fprintf(b, "        meta nfproto ipv6 update @udp_rate_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over %s burst %d packets } counter drop\n",
+		UDPIngressPerIPRate, UDPIngressPerIPBurst)
+	fmt.Fprintf(b, "        limit rate over %s burst %d packets counter drop\n",
+		UDPIngressGlobalRate, UDPIngressGlobalBurst)
+	b.WriteString("    }\n\n")
+}
+
+// writeConfusedTCPGuard drops forged non-loopback IPv4 ICMP error packets quoting
+// Linux's internal LOOPBACK4_IPV6 placeholder (127.0.0.6, 0x7f000006) as the inner
+// source address (RFC 792 8-byte ICMP header + 12-byte inner IPv4 saddr offset = @th,160,32),
+// mitigating CVE-2026-157840 across all host TCP/UDP services.
+func writeConfusedTCPGuard(b *strings.Builder) {
+	b.WriteString("\n")
+	b.WriteString("    chain host_icmp_guard {\n")
+	b.WriteString("        type filter hook input priority filter; policy accept;\n")
+	b.WriteString("        iifname != \"lo\" meta nfproto ipv4 icmp type { destination-unreachable, source-quench, redirect, time-exceeded, parameter-problem } @th,160,32 0x7f000006 counter drop\n")
+	b.WriteString("    }\n")
+}
+
+// writeEIMNATRules emits RFC 4787 Endpoint-Independent (Full-Cone) UDP NAT rules
+// using standard nftables concatenated dynamic maps (address . port).
+func writeEIMNATRules(b *strings.Builder, cfg config.NodeConfig, v4Net, v6Net string, ownUDPPorts []string) {
+	b.WriteString("    map eim_udp_v4 {\n")
+	b.WriteString("        type inet_service : ipv4_addr . inet_service\n")
+	fmt.Fprintf(b, "        size %d\n", EIMMapSize)
+	b.WriteString("        flags dynamic, timeout\n")
+	fmt.Fprintf(b, "        timeout %s\n", EIMMapTimeout)
 	b.WriteString("    }\n\n")
 
-	outMatch := fmt.Sprintf("oifname != %q", cfg.TunName)
-	if ext := strings.TrimSpace(cfg.ExternalInterface); ext != "" {
-		outMatch = fmt.Sprintf("oifname %q", ext)
-	}
-
-	b.WriteString("    chain lent_lends {\n")
-	b.WriteString("        type nat hook postrouting priority 99; policy accept;\n")
-	b.WriteString("        meta l4proto != { tcp, udp } return\n")
-	if protectSpareRange {
-		// tsubasa-tun draws unbound SparePorts from 10000-32767 when firewall=true,
-		// so socket transparent in lent_asked cannot observe them; guard the range explicitly.
-		fmt.Fprintf(b, "        ip saddr %s %s udp sport %d-%d masquerade to :%d-%d\n", v4Net, outMatch, SparePortFirst, SparePortLast, first, last)
-		if v6Net != "" {
-			fmt.Fprintf(b, "        ip6 saddr %s %s udp sport %d-%d masquerade to :%d-%d\n", v6Net, outMatch, SparePortFirst, SparePortLast, first, last)
-		}
-	}
-	b.WriteString("        meta l4proto . th sport != @lent_hosts return\n")
-	fmt.Fprintf(b, "        ip saddr %s %s meta l4proto { tcp, udp } masquerade to :%d-%d\n", v4Net, outMatch, first, last)
 	if v6Net != "" {
-		fmt.Fprintf(b, "        ip6 saddr %s %s meta l4proto { tcp, udp } masquerade to :%d-%d\n", v6Net, outMatch, first, last)
+		b.WriteString("    map eim_udp_v6 {\n")
+		b.WriteString("        type inet_service : ipv6_addr . inet_service\n")
+		fmt.Fprintf(b, "        size %d\n", EIMMapSize)
+		b.WriteString("        flags dynamic, timeout\n")
+		fmt.Fprintf(b, "        timeout %s\n", EIMMapTimeout)
+		b.WriteString("    }\n\n")
+	}
+
+	outMatch := formatExternalOutMatch(cfg)
+	inMatch := formatExternalInMatch(cfg)
+
+	b.WriteString("    chain eim_nat_learn {\n")
+	fmt.Fprintf(b, "        type filter hook postrouting priority %s; policy accept;\n", EIMLearnPriority)
+	b.WriteString("        meta l4proto != udp return\n")
+	fmt.Fprintf(b, "        meta nfproto ipv4 %s ct status snat ct original ip saddr %s update @eim_udp_v4 { udp sport : ct original ip saddr . ct original proto-src }\n", outMatch, v4Net)
+	if v6Net != "" {
+		fmt.Fprintf(b, "        meta nfproto ipv6 %s ct status snat ct original ip6 saddr %s update @eim_udp_v6 { udp sport : ct original ip6 saddr . ct original proto-src }\n", outMatch, v6Net)
+	}
+	b.WriteString("    }\n\n")
+
+	b.WriteString("    chain eim_nat_inbound {\n")
+	fmt.Fprintf(b, "        type nat hook prerouting priority %s; policy accept;\n", EIMMapPriority)
+	b.WriteString("        meta l4proto != udp return\n")
+	if len(ownUDPPorts) > 0 {
+		fmt.Fprintf(b, "        udp dport %s return\n", formatNFTPortExpr(ownUDPPorts))
+	}
+	fmt.Fprintf(b, "        meta nfproto ipv4 %s fib daddr type local dnat ip to udp dport map @eim_udp_v4\n", inMatch)
+	if v6Net != "" {
+		fmt.Fprintf(b, "        meta nfproto ipv6 %s fib daddr type local dnat ip6 to udp dport map @eim_udp_v6\n", inMatch)
 	}
 	b.WriteString("    }\n\n")
 }
 
-// writeLentStaticRules provides kernel-portable CVE-2021-3773 protection for the
-// server's own listening ports (and delegated SparePorts range) when nft_socket
-// is unavailable, matching upstream netcfg/hostnet.go gatewayNftRules.
-func writeLentStaticRules(b *strings.Builder, cfg config.NodeConfig, v4Net, v6Net string, ownPorts []uint16, first, last int, protectSpareRange bool) {
-	outMatch := fmt.Sprintf("oifname != %q", cfg.TunName)
-	if ext := strings.TrimSpace(cfg.ExternalInterface); ext != "" {
-		outMatch = fmt.Sprintf("oifname %q", ext)
-	}
-	if protectSpareRange {
-		fmt.Fprintf(b, "        ip saddr %s %s udp sport %d-%d masquerade to :%d-%d\n", v4Net, outMatch, SparePortFirst, SparePortLast, first, last)
-		if v6Net != "" {
-			fmt.Fprintf(b, "        ip6 saddr %s %s udp sport %d-%d masquerade to :%d-%d\n", v6Net, outMatch, SparePortFirst, SparePortLast, first, last)
-		}
-	}
-	runs := formatPortRuns(ownPorts)
-	if len(runs) == 0 {
-		return
-	}
-	portSet := "{ " + strings.Join(runs, ", ") + " }"
-	for _, proto := range []string{"udp", "tcp"} {
-		fmt.Fprintf(b, "        ip saddr %s %s %s sport %s masquerade to :%d-%d\n", v4Net, outMatch, proto, portSet, first, last)
-		if v6Net != "" {
-			fmt.Fprintf(b, "        ip6 saddr %s %s %s sport %s masquerade to :%d-%d\n", v6Net, outMatch, proto, portSet, first, last)
-		}
-	}
+func HasSourcePortIsolationPool(cfg config.NodeConfig) bool {
+	_, ok := resolveSourcePortPool(cfg, cfg.DelegatesHostFirewall(), [2]uint16{})
+	return ok
 }
 
-func collectServerOwnPorts(cfg config.NodeConfig) []uint16 {
-	var ports []uint16
+func resolveSourcePortPool(cfg config.NodeConfig, delegatedFirewall bool, override [2]uint16) (portInterval, bool) {
+	basePool := readKernelEphemeralPool(override)
+	reservedSpans := collectReservedPortIntervals(cfg, delegatedFirewall)
+	return selectLargestFreeInterval(basePool, reservedSpans)
+}
+
+func readKernelEphemeralPool(override [2]uint16) portInterval {
+	if override[0] >= 1024 && override[0] < override[1] {
+		return portInterval{start: override[0], end: override[1]}
+	}
+	if raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		fields := strings.Fields(string(raw))
+		if len(fields) >= 2 {
+			lo, errLo := strconv.ParseUint(fields[0], 10, 16)
+			hi, errHi := strconv.ParseUint(fields[1], 10, 16)
+			if errLo == nil && errHi == nil && lo >= 1024 && lo < hi {
+				return portInterval{start: uint16(lo), end: uint16(hi)}
+			}
+		}
+	}
+	return portInterval{start: DefaultNATPortPoolLo, end: DefaultNATPortPoolHi}
+}
+
+func collectReservedPortIntervals(cfg config.NodeConfig, delegatedFirewall bool) []portInterval {
+	var spans []portInterval
 	if cfg.UDPPort > 0 {
 		end := cfg.EffectiveUDPPortEnd()
-		for p := cfg.UDPPort; ; p++ {
-			ports = append(ports, p)
-			if p == end {
-				break
-			}
+		if end >= cfg.UDPPort {
+			spans = append(spans, portInterval{start: cfg.UDPPort, end: end})
 		}
 	}
 	if cfg.TCPPort > 0 {
-		ports = append(ports, cfg.TCPPort)
+		spans = append(spans, portInterval{start: cfg.TCPPort, end: cfg.TCPPort})
 	}
-	if first, last, ok := cfg.CarryPorts(); ok {
-		for p := first; ; p++ {
-			ports = append(ports, p)
-			if p == last {
-				break
-			}
-		}
+	if cfg.HopRange.Enabled() && cfg.HopRange.End >= cfg.HopRange.Start {
+		spans = append(spans, portInterval{start: cfg.HopRange.Start, end: cfg.HopRange.End})
 	}
-	slices.Sort(ports)
-	return slices.Compact(ports)
+	if lo, hi, ok := cfg.CarryPorts(); ok && hi >= lo {
+		spans = append(spans, portInterval{start: lo, end: hi})
+	}
+	if delegatedFirewall {
+		// Keep masqueraded egress ports clear of lower ephemeral ports when host firewall is delegated.
+		spans = append(spans, portInterval{start: 1024, end: DelegatedReservedUDPFloor - 1})
+	}
+	return spans
 }
 
-func resolveSystemPortRange(override [2]int) (first, last int) {
-	if override[0] > 0 && override[0] < override[1] && override[1] < 65535 {
-		return override[0], override[1]
+// selectLargestFreeInterval subtracts all reserved spans from pool and returns
+// the widest contiguous port interval available for NAT egress masquerading.
+func selectLargestFreeInterval(pool portInterval, reserved []portInterval) (portInterval, bool) {
+	if pool.width() < MinNATPortPoolSize {
+		return portInterval{}, false
 	}
-	first, last = DefaultSysPortFirst, DefaultSysPortLast
-	if raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
-		var a, z int
-		if n, _ := fmt.Sscan(string(raw), &a, &z); n == 2 && a > 0 && a < z && z < 65535 {
-			return a, z
-		}
-	}
-	return first, last
-}
-
-// computeLentPortRange picks the widest contiguous range inside [first, last]
-// that excludes every port in own (matching upstream netcfg.lentPorts).
-func computeLentPortRange(first, last int, own []uint16) (from, to int) {
-	from, to = first, first-1
-	at := first
-	sorted := slices.Clone(own)
-	slices.Sort(sorted)
-	sorted = slices.Compact(sorted)
-	for _, p := range sorted {
-		pi := int(p)
-		if pi < first {
+	available := []portInterval{pool}
+	for _, cut := range reserved {
+		if cut.width() == 0 {
 			continue
 		}
-		if pi > last+1 {
-			break
+		next := make([]portInterval, 0, len(available)+1)
+		for _, iv := range available {
+			if cut.end < iv.start || cut.start > iv.end {
+				next = append(next, iv)
+				continue
+			}
+			if cut.start > iv.start {
+				next = append(next, portInterval{start: iv.start, end: cut.start - 1})
+			}
+			if cut.end < iv.end {
+				next = append(next, portInterval{start: cut.end + 1, end: iv.end})
+			}
 		}
-		if pi-at > to-from+1 {
-			from, to = at, pi-1
+		available = next
+		if len(available) == 0 {
+			return portInterval{}, false
 		}
-		at = pi + 1
 	}
-	if (last+1)-at > to-from+1 {
-		from, to = at, last
-	}
-	return from, to
-}
-
-func formatPortRuns(ports []uint16) []string {
-	if len(ports) == 0 {
-		return nil
-	}
-	sorted := slices.Compact(slices.Sorted(slices.Values(ports)))
-	var runs []string
-	for i := 0; i < len(sorted); {
-		j := i + 1
-		for j < len(sorted) && sorted[j] == sorted[j-1]+1 {
-			j++
+	best := slices.MaxFunc(available, func(a, b portInterval) int {
+		if diff := a.width() - b.width(); diff != 0 {
+			return diff
 		}
-		if j-i > 1 {
-			runs = append(runs, fmt.Sprintf("%d-%d", sorted[i], sorted[j-1]))
-		} else {
-			runs = append(runs, fmt.Sprintf("%d", sorted[i]))
+		if a.start < b.start {
+			return 1
 		}
-		i = j
+		if a.start > b.start {
+			return -1
+		}
+		return 0
+	})
+	if best.width() < MinNATPortPoolSize {
+		return portInterval{}, false
 	}
-	return runs
-}
-
-// writeOpenNATRules emits Endpoint-Independent (Full-Cone) UDP NAT maps matching
-// upstream netcfg/opennat.go (separate address and port maps for nft 1.0.9 IPv6 compatibility).
-func writeOpenNATRules(b *strings.Builder, cfg config.NodeConfig, v4Net, v6Net string) {
-	writeMaps := func(fam, addrType string) {
-		fmt.Fprintf(b, "    map open_nat_%s_who {\n", fam)
-		fmt.Fprintf(b, "        type inet_service : %s\n", addrType)
-		fmt.Fprintf(b, "        size %d\n", OpenNATMapSize)
-		b.WriteString("        flags dynamic, timeout\n")
-		fmt.Fprintf(b, "        timeout %s\n", OpenNATMapTimeout)
-		b.WriteString("    }\n\n")
-
-		fmt.Fprintf(b, "    map open_nat_%s_port {\n", fam)
-		b.WriteString("        type inet_service : inet_service\n")
-		fmt.Fprintf(b, "        size %d\n", OpenNATMapSize)
-		b.WriteString("        flags dynamic, timeout\n")
-		fmt.Fprintf(b, "        timeout %s\n", OpenNATMapTimeout)
-		b.WriteString("    }\n\n")
-	}
-
-	writeMaps("ip", "ipv4_addr")
-	if v6Net != "" {
-		writeMaps("ip6", "ipv6_addr")
-	}
-
-	ext := strings.TrimSpace(cfg.ExternalInterface)
-	outMatch := fmt.Sprintf("oifname != %q", cfg.TunName)
-	inReturn := fmt.Sprintf("iifname { \"lo\", %q } return", cfg.TunName)
-	if ext != "" {
-		outMatch = fmt.Sprintf("oifname %q", ext)
-		inReturn = fmt.Sprintf("iifname != %q return", ext)
-	}
-
-	b.WriteString("    chain open_nat_goes {\n")
-	b.WriteString("        type filter hook postrouting priority 110; policy accept;\n")
-	b.WriteString("        ct state != new accept\n")
-	fmt.Fprintf(b, "        ip daddr %s ct status dnat jump udp_stranger\n", v4Net)
-	if v6Net != "" {
-		fmt.Fprintf(b, "        ip6 daddr %s ct status dnat jump udp_stranger\n", v6Net)
-	}
-	b.WriteString("        ct status confirmed accept\n")
-	fmt.Fprintf(b, "        %s meta l4proto udp ct original ip saddr %s delete @open_nat_ip_who { udp sport : ct original ip saddr } add @open_nat_ip_who { udp sport : ct original ip saddr }\n", outMatch, v4Net)
-	fmt.Fprintf(b, "        %s meta l4proto udp ct original ip saddr %s delete @open_nat_ip_port { udp sport : ct original proto-src } add @open_nat_ip_port { udp sport : ct original proto-src }\n", outMatch, v4Net)
-	if v6Net != "" {
-		fmt.Fprintf(b, "        %s meta l4proto udp ct original ip6 saddr %s delete @open_nat_ip6_who { udp sport : ct original ip6 saddr } add @open_nat_ip6_who { udp sport : ct original ip6 saddr }\n", outMatch, v6Net)
-		fmt.Fprintf(b, "        %s meta l4proto udp ct original ip6 saddr %s delete @open_nat_ip6_port { udp sport : ct original proto-src } add @open_nat_ip6_port { udp sport : ct original proto-src }\n", outMatch, v6Net)
-	}
-	b.WriteString("    }\n\n")
-
-	b.WriteString("    chain open_nat_comes {\n")
-	b.WriteString("        type nat hook prerouting priority -95; policy accept;\n")
-	b.WriteString("        meta l4proto != udp return\n")
-	fmt.Fprintf(b, "        %s\n", inReturn)
-	b.WriteString("        fib daddr type != local return\n")
-	b.WriteString("        socket transparent { 0, 1 } return\n")
-	b.WriteString("        dnat ip to udp dport map @open_nat_ip_who : udp dport map @open_nat_ip_port\n")
-	if v6Net != "" {
-		b.WriteString("        dnat ip6 to udp dport map @open_nat_ip6_who : udp dport map @open_nat_ip6_port\n")
-	}
-	b.WriteString("    }\n\n")
+	return best, true
 }
 
 func collectUDPListenPorts(cfg config.NodeConfig) []string {
@@ -545,8 +475,9 @@ func ApplyNFTables(ctx context.Context, runner system.Runner, filePath string) e
 }
 
 // ApplyNFTablesWithFallback validates and applies nftables rules for cfg, progressively
-// degrading optional kernel-dependent features (lent_port_guard -> open_nat -> udp_flood_guard)
-// when an older Linux kernel or nftables version lacks nft_socket or dynamic maps.
+// degrading optional kernel-dependent features (open_nat -> source_port_isolation ->
+// confused_tcp_guard -> udp_flood_guard) when an older Linux kernel or nftables version
+// lacks concatenated dynamic maps, raw payload offsets, or meters.
 func ApplyNFTablesWithFallback(
 	ctx context.Context,
 	runner system.Runner,
@@ -559,16 +490,17 @@ func ApplyNFTablesWithFallback(
 	}
 	delegated := cfg.DelegatesHostFirewall()
 	hasUDPListen := len(collectUDPListenPorts(cfg)) > 0
-	hasOwnPorts := len(collectServerOwnPorts(cfg)) > 0
+	_, hasSafePool := resolveSourcePortPool(cfg, delegated, [2]uint16{})
 
 	err := ApplyNFTables(ctx, runner, filePath)
 	if err == nil {
 		return NFTablesApplyResult{
-			FirewallDelegated:      delegated,
-			UDPFloodGuardActive:    !delegated && cfg.EffectiveUDPFloodGuard() && hasUDPListen,
-			FreePortFallbackActive: delegated,
-			OpenNATActive:          cfg.OpenNAT,
-			LentDynamicActive:      true,
+			FirewallDelegated:         delegated,
+			UDPFloodGuardActive:       !delegated && cfg.EffectiveUDPFloodGuard() && hasUDPListen,
+			FreePortFallbackActive:    delegated,
+			OpenNATActive:             cfg.OpenNAT,
+			SourcePortIsolationActive: hasSafePool,
+			ConfusedTCPGuardActive:    true,
 		}, nil
 	}
 	if isNFTPermissionError(err) {
@@ -591,14 +523,19 @@ func ApplyNFTablesWithFallback(
 	}
 	steps := []degradeStep{
 		{
-			name:    "lent_port_guard",
-			enabled: func() bool { return !opts.DisableLentDynamic },
-			apply:   func(o *NFTablesRenderOptions) { o.DisableLentDynamic = true },
-		},
-		{
 			name:    "open_nat",
 			enabled: func() bool { return cfg.OpenNAT && !opts.DisableOpenNAT },
 			apply:   func(o *NFTablesRenderOptions) { o.DisableOpenNAT = true },
+		},
+		{
+			name:    "source_port_isolation",
+			enabled: func() bool { return hasSafePool && !opts.DisableSourcePortIsolation },
+			apply:   func(o *NFTablesRenderOptions) { o.DisableSourcePortIsolation = true },
+		},
+		{
+			name:    "confused_tcp_guard",
+			enabled: func() bool { return !opts.DisableConfusedTCPGuard },
+			apply:   func(o *NFTablesRenderOptions) { o.DisableConfusedTCPGuard = true },
 		},
 		{
 			name: "udp_flood_guard",
@@ -631,13 +568,13 @@ func ApplyNFTablesWithFallback(
 		aerr := ApplyNFTables(ctx, runner, filePath)
 		if aerr == nil {
 			return NFTablesApplyResult{
-				FirewallDelegated:      delegated,
-				UDPFloodGuardActive:    !delegated && cfg.EffectiveUDPFloodGuard() && !opts.DisableUDPFloodGuard && hasUDPListen,
-				FreePortFallbackActive: delegated,
-				OpenNATActive:          cfg.OpenNAT && !opts.DisableOpenNAT,
-				LentDynamicActive:      !opts.DisableLentDynamic,
-				LentStaticActive:       opts.DisableLentDynamic && (hasOwnPorts || delegated),
-				DegradedFeatures:       degraded,
+				FirewallDelegated:         delegated,
+				UDPFloodGuardActive:       !delegated && cfg.EffectiveUDPFloodGuard() && !opts.DisableUDPFloodGuard && hasUDPListen,
+				FreePortFallbackActive:    delegated,
+				OpenNATActive:             cfg.OpenNAT && !opts.DisableOpenNAT,
+				SourcePortIsolationActive: hasSafePool && !opts.DisableSourcePortIsolation,
+				ConfusedTCPGuardActive:    !opts.DisableConfusedTCPGuard,
+				DegradedFeatures:          degraded,
 			}, nil
 		}
 		lastErr = aerr
@@ -672,14 +609,11 @@ func InspectNFTablesFeatures(ctx context.Context, runner system.Runner) (NFTable
 		return NFTablesFeaturesStatus{}, false, err
 	}
 	out := res.Stdout
-	hasLentDynamic := strings.Contains(out, "chain lent_lends")
-	hasLentStatic := !hasLentDynamic && strings.Contains(out, "masquerade to :")
 	return NFTablesFeaturesStatus{
-		HasUDPFloodGuard:    strings.Contains(out, "chain udp_flood_in"),
-		HasFreePortFallback: strings.Contains(out, "chain free_port_fallback"),
-		HasOpenNAT:          strings.Contains(out, "chain open_nat_comes"),
-		HasLentDynamic:      hasLentDynamic,
-		HasLentStatic:       hasLentStatic,
+		HasUDPFloodGuard:       strings.Contains(out, "chain udp_ingress_guard"),
+		HasOpenNAT:             strings.Contains(out, "chain eim_nat_inbound"),
+		HasSourcePortIsolation: strings.Contains(out, "masquerade to :"),
+		HasConfusedTCPGuard:    strings.Contains(out, "chain host_icmp_guard"),
 	}, true, nil
 }
 

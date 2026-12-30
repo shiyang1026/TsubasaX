@@ -272,5 +272,24 @@ func TestResolveOptionsWiresV312RelayCapabilities(t *testing.T) {
 		assert.Equal(t, "tls", cfgTLS.Look)
 		assert.Empty(t, cfgTLS.LookName)
 		assert.Same(t, sharedRelaySites, cfgTLS.Sites)
+		assert.False(t, cfgTLS.NoRenew)
+
+		renewOff := false
+		rcMulti, _, err := resolveOptions(Options{
+			Server:     "198.51.100.10:443",
+			PSK:        pskHex,
+			Look:       "quic",
+			SNI:        "a.example.org, b.example.org",
+			RenewFlows: &renewOff,
+		})
+		require.NoError(t, err)
+		cfgMulti := rcMulti.buildRelayConfig(pskBytes, rcMulti.relayTransport(), nil)
+		assert.Equal(t, "a.example.org, b.example.org", cfgMulti.LookName)
+		assert.True(t, cfgMulti.NoRenew)
+		if isLowMemoryMode() {
+			assert.NotNil(t, cfgMulti.StreamRoom)
+		} else {
+			assert.Nil(t, cfgMulti.StreamRoom)
+		}
 	})
 }

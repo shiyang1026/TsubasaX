@@ -120,6 +120,7 @@ struct PolicyGroupSummaryCard: View {
                     .accessibilityHidden(true)
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var groupIconAppearance: (symbol: String, tint: Color) {

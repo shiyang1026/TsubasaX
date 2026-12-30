@@ -975,3 +975,33 @@ func TestProfileAndroidRouteAndTUNContract(t *testing.T) {
 		TempDir:    t.TempDir(),
 	}))
 }
+
+func TestAutoTransportWithMultiLookNameUsesFirstSNIForAnyTLS(t *testing.T) {
+	raw, err := profile.Build(profile.Config{
+		Platform: profile.PlatformDesktop,
+		Nodes: []profile.NodeOutbound{
+			{
+				Tag: "Edge-MultiLook",
+				Raw: json.RawMessage(`{"type":"tsubasa","tag":"Edge-MultiLook","server":"198.51.100.10:443","password":"secret","transport":"auto","look":"quic","sni":"a.example.org, b.example.org"}`),
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc))
+
+	var primarySNI, anytlsSNI string
+	for _, item := range doc["outbounds"].([]any) {
+		ob := item.(map[string]any)
+		switch ob["tag"] {
+		case "Edge-MultiLook::tsubasa":
+			primarySNI, _ = ob["sni"].(string)
+		case "Edge-MultiLook::anytls":
+			tlsCfg := ob["tls"].(map[string]any)
+			anytlsSNI, _ = tlsCfg["server_name"].(string)
+		}
+	}
+	assert.Equal(t, "a.example.org, b.example.org", primarySNI)
+	assert.Equal(t, "a.example.org", anytlsSNI)
+}

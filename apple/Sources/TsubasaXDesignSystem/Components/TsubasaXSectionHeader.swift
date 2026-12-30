@@ -43,13 +43,11 @@ public struct TsubasaXSectionActionButton: View {
             }
             .foregroundStyle(isDisabled ? .secondary : TsubasaXPalette.brand(for: colorScheme))
             .padding(.horizontal, title == nil ? 0 : 10)
-            .frame(minWidth: 44, minHeight: 44, alignment: title == nil ? .trailing : .center)
-            .contentShape(Rectangle())
+            .frame(minWidth: 32, minHeight: 32, alignment: title == nil ? .trailing : .center)
+            .contentShape(Rectangle().inset(by: -6))
         }
         .buttonStyle(TsubasaXCardPressButtonStyle())
         .disabled(isLoading || isDisabled)
-        .padding(.vertical, -10)
-        .padding(.trailing, title == nil ? -8 : 0)
         .accessibilityLabel(accessibilityLabelText)
     }
 }

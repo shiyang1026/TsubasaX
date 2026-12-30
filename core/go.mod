@@ -3,7 +3,7 @@ module github.com/shiyang1026/TsubasaX/core
 go 1.27.5
 
 require (
-	github.com/AFK-in-RL/tsubasa v1.313.71
+	github.com/AFK-in-RL/tsubasa v1.313.90
 	github.com/Microsoft/go-winio v0.6.4
 	github.com/anytls/sing-anytls v0.0.11
 	github.com/gofrs/uuid/v5 v5.5.1

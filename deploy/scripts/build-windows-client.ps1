@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.0.1",
     [string]$OutDir = "dist",
     [switch]$WithoutTsubasa,
     [switch]$SkipCoreBuild,
@@ -62,7 +62,7 @@ function Resolve-NumericVersion {
         }
         return "$($parsed.Major).$($parsed.Minor).$build.0"
     }
-    return "1.0.0.0"
+    return "1.0.1.0"
 }
 
 function Find-Iscc {

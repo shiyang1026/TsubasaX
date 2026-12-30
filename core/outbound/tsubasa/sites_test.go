@@ -31,6 +31,23 @@ func TestSitesPersistenceFormatAtomicWriteAndRestartRecovery(t *testing.T) {
 		Thirds: map[string]string{
 			"203.0.113.10:443": "198.51.100.7",
 		},
+		Far: map[string]relay.Far{
+			"203.0.113.10|udp|quic": {
+				Cuts: []int{24, 25, 0, -1},
+				At:   now.Add(-5 * time.Minute),
+				On: map[string]time.Time{
+					"good.example.org":    now.Add(-3 * time.Minute),
+					"expired.example.org": now.Add(-8 * 24 * time.Hour),
+				},
+				Off: map[string]time.Time{
+					"cut.example.org": now.Add(-4 * time.Minute),
+				},
+			},
+			"stale.server|udp|quic": {
+				Cuts: []int{20},
+				At:   now.Add(-8 * 24 * time.Hour),
+			},
+		},
 	}
 	require.NoError(t, saveSitesFile(path, initial))
 
@@ -47,6 +64,12 @@ func TestSitesPersistenceFormatAtomicWriteAndRestartRecovery(t *testing.T) {
 	assert.Equal(t, []uint16{443, 8443}, loaded.Ports["203.0.113.10:443"])
 	assert.Equal(t, []uint16{15300, 443}, loaded.Ports["[2001:db8::1]:443"])
 	assert.Equal(t, "198.51.100.7", loaded.Thirds["203.0.113.10:443"])
+	require.Contains(t, loaded.Far, "203.0.113.10|udp|quic")
+	assert.NotContains(t, loaded.Far, "stale.server|udp|quic")
+	assert.Equal(t, []int{24, 25}, loaded.Far["203.0.113.10|udp|quic"].Cuts)
+	assert.Contains(t, loaded.Far["203.0.113.10|udp|quic"].On, "good.example.org")
+	assert.NotContains(t, loaded.Far["203.0.113.10|udp|quic"].On, "expired.example.org")
+	assert.Contains(t, loaded.Far["203.0.113.10|udp|quic"].Off, "cut.example.org")
 
 	// Restart recovery: a new relay.Sites instance loads persisted cutoffs and ports.
 	s, err := newPersistentSites(path)

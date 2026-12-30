@@ -2083,12 +2083,17 @@ func (a *App) appendNFTablesFeaturesDoctorCheck(
 	wantOpenNAT := cfg.OpenNAT
 
 	var active, missing []string
-	if status.HasLentDynamic {
-		active = append(active, "lent_port_guard")
-	} else if status.HasLentStatic {
-		active = append(active, "lent_port_guard(static)")
+	if netops.HasSourcePortIsolationPool(cfg) {
+		if status.HasSourcePortIsolation {
+			active = append(active, "source_port_isolation")
+		} else {
+			missing = append(missing, "source_port_isolation")
+		}
+	}
+	if status.HasConfusedTCPGuard {
+		active = append(active, "confused_tcp_guard")
 	} else {
-		missing = append(missing, "lent_port_guard")
+		missing = append(missing, "confused_tcp_guard")
 	}
 	if wantFlood {
 		if status.HasUDPFloodGuard {
@@ -2122,7 +2127,7 @@ func (a *App) appendNFTablesFeaturesDoctorCheck(
 		}
 	}
 	if len(missing) > 0 {
-		add("nftables_features", true, fmt.Sprintf("warning: configured nftables feature(s) [%s] not active in table inet %s / delegated tsubasa table (host kernel/nftables may lack nft_socket or dynamic maps, or ruleset/service needs reload)", strings.Join(missing, ", "), netops.NFTTableName))
+		add("nftables_features", true, fmt.Sprintf("warning: configured nftables feature(s) [%s] not active in table inet %s / delegated tsubasa table (host kernel/nftables may lack dynamic maps or masquerade port ranges, or ruleset/service needs reload)", strings.Join(missing, ", "), netops.NFTTableName))
 		return
 	}
 	add("nftables_features", true, fmt.Sprintf("active features: %s", strings.Join(active, ", ")))

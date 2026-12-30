@@ -6,7 +6,7 @@ extension AppState {
     nonisolated static let maxBackupFileBytes = 4 * 1024 * 1024
 
     func exportConfigBackup(mode: CoreSSOTBackupExportMode) async throws -> URL {
-        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1"
         var secrets: [UUID: NodeSecretCredentials] = [:]
         if mode == .withCredentials {
             for node in config.nodes where node.subscriptionID == nil {
