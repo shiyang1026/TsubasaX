@@ -279,8 +279,8 @@ function Confirm-WingetManifestSet {
     if ($i["InstallerType"] -cne "inno") {
         throw "Installer manifest InstallerType must be 'inno', got '$($i['InstallerType'])'."
     }
-    if ($i["Scope"] -cne "user") {
-        throw "Installer manifest Scope must be 'user', got '$($i['Scope'])'."
+    if ($i["Scope"] -cne "machine") {
+        throw "Installer manifest Scope must be 'machine', got '$($i['Scope'])'."
     }
     if ($i["UpgradeBehavior"] -cne "install") {
         throw "Installer manifest UpgradeBehavior must be 'install'."

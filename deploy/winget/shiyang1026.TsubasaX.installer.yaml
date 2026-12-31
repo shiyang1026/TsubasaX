@@ -2,7 +2,7 @@
 PackageIdentifier: shiyang1026.TsubasaX
 PackageVersion: {{VERSION}}
 InstallerType: inno
-Scope: user
+Scope: machine
 InstallModes:
 - interactive
 InstallerSwitches:

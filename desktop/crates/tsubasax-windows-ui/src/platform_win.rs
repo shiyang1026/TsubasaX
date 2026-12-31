@@ -8,7 +8,7 @@ use tray_icon::menu::{
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tsubasax_ipc::Endpoint;
 use winreg::RegKey;
-use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
 use crate::model::{GROUP_DEFAULT, UiInboundMode, UiOutboundMode};
 use crate::runtime::{RuntimeSnapshot, discover_sibling_binary};
@@ -114,6 +114,32 @@ pub fn set_launch_at_startup(enabled: bool, silent: bool) -> Result<(), String> 
     Ok(())
 }
 
+/// Refreshes an existing `HKCU\...\Run\TsubasaX` auto-start entry to point to `app_exe`
+/// while preserving any `--minimized` flag (no-op if auto-start was not enabled).
+pub(crate) fn update_launch_at_startup_target(app_exe: &Path) -> Result<(), String> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(run_key) = hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_READ | KEY_WRITE) else {
+        return Ok(());
+    };
+    let Ok(existing) = run_key.get_value::<String, _>(RUN_VALUE_NAME) else {
+        return Ok(());
+    };
+    let trimmed = existing.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let keep_minimized = trimmed.contains("--minimized");
+    let updated = if keep_minimized {
+        format!("\"{}\" --minimized", app_exe.display())
+    } else {
+        format!("\"{}\"", app_exe.display())
+    };
+    run_key
+        .set_value(RUN_VALUE_NAME, &updated)
+        .map_err(|err| format!("更新开机自启目标路径失败: {err}"))?;
+    Ok(())
+}
+
 #[must_use]
 pub fn query_helper_service_state() -> HelperServiceState {
     let sc_exe = system32_binary("sc.exe");
@@ -133,6 +159,25 @@ pub fn query_helper_service_state() -> HelperServiceState {
     } else {
         HelperServiceState::Stopped
     }
+}
+
+/// Returns `true` only when `TsubasaXHelper` is completely `STOPPED` or not installed,
+/// distinguishing `STOP_PENDING` / `START_PENDING` from a settled stopped state.
+#[must_use]
+pub(crate) fn is_helper_service_stopped_or_absent() -> bool {
+    let sc_exe = system32_binary("sc.exe");
+    let Ok(output) = Command::new(sc_exe)
+        .args(["query", SERVICE_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.contains("STOPPED")
 }
 
 #[must_use]
@@ -217,11 +262,113 @@ pub(crate) fn elevate_uninstall_helper_service_at(helper_bin: Option<&Path>) -> 
     if let Some(bin) = helper_bin
         && bin.is_file()
     {
-        return run_elevated_process(bin, &["--uninstall-service".to_string()]);
+        return run_maybe_elevated_process(bin, &["--uninstall-service".to_string()]);
     }
     let sc_exe = system32_binary("sc.exe");
-    let _ = run_elevated_process(&sc_exe, &["stop".to_string(), SERVICE_NAME.to_string()]);
-    run_elevated_process(&sc_exe, &["delete".to_string(), SERVICE_NAME.to_string()])
+    let _ = run_maybe_elevated_process(&sc_exe, &["stop".to_string(), SERVICE_NAME.to_string()]);
+    run_maybe_elevated_process(&sc_exe, &["delete".to_string(), SERVICE_NAME.to_string()])
+}
+
+#[must_use]
+pub(crate) fn is_process_elevated() -> bool {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            KEY_WRITE,
+        )
+        .is_ok()
+}
+
+pub(crate) fn run_maybe_elevated_process(exe: &Path, args: &[String]) -> Result<(), String> {
+    if is_process_elevated() {
+        let output = Command::new(exe)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|err| format!("执行管理员操作失败 ({}): {err}", exe.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "管理员操作未完成（退出码 {:?}）{}",
+                output.status.code(),
+                if stderr.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", stderr.trim())
+                }
+            ));
+        }
+        return Ok(());
+    }
+    run_elevated_process(exe, args)
+}
+
+pub(crate) fn spawn_elevated_process_detached(exe: &Path, args: &[String]) -> Result<(), String> {
+    let ps_exe = system32_binary(r"WindowsPowerShell\v1.0\powershell.exe");
+    let arg_line = build_win32_arg_line(args);
+    let script = r"
+$ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrEmpty($env:TSUBASAX_ELEVATE_ARG_LINE)) {
+    $null = Start-Process -FilePath $env:TSUBASAX_ELEVATE_EXE -Verb RunAs -PassThru
+} else {
+    $null = Start-Process -FilePath $env:TSUBASAX_ELEVATE_EXE -ArgumentList $env:TSUBASAX_ELEVATE_ARG_LINE -Verb RunAs -PassThru
+}
+";
+    let output = Command::new(ps_exe)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("TSUBASAX_ELEVATE_EXE", exe)
+        .env("TSUBASAX_ELEVATE_ARG_LINE", arg_line)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|err| format!("启动 UAC 提权流程失败: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "管理员提权授权未通过（退出码 {:?}）{}",
+            output.status.code(),
+            if stderr.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr.trim())
+            }
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn launch_de_elevated(app_exe: &Path) -> Result<(), String> {
+    if is_process_elevated() {
+        let root = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let explorer = root.join("explorer.exe");
+        if explorer.is_file() {
+            return Command::new(explorer)
+                .arg(app_exe)
+                .spawn()
+                .map(|_| ())
+                .map_err(|err| {
+                    format!(
+                        "无法通过 Explorer 降权启动 TsubasaX ({}): {err}",
+                        app_exe.display()
+                    )
+                });
+        }
+    }
+    let mut cmd = Command::new(app_exe);
+    if let Some(parent) = app_exe.parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|err| format!("无法启动 TsubasaX ({}): {err}", app_exe.display()))
 }
 
 /// Quotes a single Windows command-line argument according to Win32 `CommandLineToArgvW` rules.
@@ -278,7 +425,11 @@ pub(crate) fn run_elevated_process(exe: &Path, args: &[String]) -> Result<(), St
     let arg_line = build_win32_arg_line(args);
     let script = r"
 $ErrorActionPreference = 'Stop'
-$proc = Start-Process -FilePath $env:TSUBASAX_ELEVATE_EXE -ArgumentList $env:TSUBASAX_ELEVATE_ARG_LINE -Verb RunAs -PassThru -Wait
+if ([string]::IsNullOrEmpty($env:TSUBASAX_ELEVATE_ARG_LINE)) {
+    $proc = Start-Process -FilePath $env:TSUBASAX_ELEVATE_EXE -Verb RunAs -PassThru -Wait
+} else {
+    $proc = Start-Process -FilePath $env:TSUBASAX_ELEVATE_EXE -ArgumentList $env:TSUBASAX_ELEVATE_ARG_LINE -Verb RunAs -PassThru -Wait
+}
 exit $proc.ExitCode
 ";
     let output = Command::new(ps_exe)

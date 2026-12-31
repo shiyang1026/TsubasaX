@@ -22,8 +22,9 @@ use gpui_kit::{
 use crate::model::ThemePreference;
 use crate::setup_engine::{
     InstallError, InstallOptions, InstallProgress, InstallReceipt, UninstallOptions,
-    UninstallReport, WizardMode, default_per_user_install_dir, discover_default_payload_dir,
-    launch_installed_app, paths_equivalent, read_registered_install_location, run_safe_uninstall,
+    UninstallReport, WizardMode, default_install_dir, discover_default_payload_dir,
+    launch_installed_app, paths_equivalent, read_registered_install_location,
+    resolve_initial_install_dir, run_elevated_install_via_worker, run_safe_uninstall,
     run_transactional_install, schedule_temp_self_delete, target_supports_privileged_service,
     validate_install_path_and_ownership, validate_uninstall_target,
 };
@@ -69,6 +70,7 @@ pub struct SetupWizardView {
     path_error: Option<String>,
     create_desktop_shortcut: bool,
     install_helper_service: bool,
+    last_path_supported_service: bool,
     launch_after_install: bool,
     remove_user_data: bool,
     details_expanded: bool,
@@ -91,11 +93,19 @@ impl SetupWizardView {
         } else {
             read_registered_install_location()
         };
-        let initial_dir = config
-            .install_dir
-            .clone()
-            .or_else(|| registered_location.clone())
-            .unwrap_or_else(default_per_user_install_dir);
+        let initial_dir = match config.mode {
+            WizardMode::Install => resolve_initial_install_dir(
+                config.install_dir.as_deref(),
+                registered_location.as_deref(),
+            ),
+            WizardMode::Uninstall => config
+                .install_dir
+                .clone()
+                .or_else(|| registered_location.clone())
+                .unwrap_or_else(default_install_dir),
+        };
+        let default_install_service =
+            config.mode == WizardMode::Install && target_supports_privileged_service(&initial_dir);
 
         let path_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -129,7 +139,8 @@ impl SetupWizardView {
             path_expanded: false,
             path_error: None,
             create_desktop_shortcut: true,
-            install_helper_service: false,
+            install_helper_service: default_install_service,
+            last_path_supported_service: default_install_service,
             launch_after_install: true,
             remove_user_data: false,
             details_expanded: false,
@@ -254,9 +265,13 @@ impl SetupWizardView {
             WizardMode::Uninstall => validate_uninstall_target(&PathBuf::from(&raw)).err(),
         };
         let target = PathBuf::from(raw.trim());
-        if !target_supports_privileged_service(&target) {
+        let supports_service = target_supports_privileged_service(&target);
+        if !supports_service {
             self.install_helper_service = false;
+        } else if !self.last_path_supported_service {
+            self.install_helper_service = true;
         }
+        self.last_path_supported_service = supports_service;
     }
 
     fn pick_install_folder(window: &mut Window, cx: &mut Context<Self>) {
@@ -317,17 +332,30 @@ impl SetupWizardView {
         let target_dir = self.current_target_path(cx);
         let allow_service =
             self.install_helper_service && target_supports_privileged_service(&target_dir);
+        let needs_elevation = !self.config.sandbox_mode
+            && target_supports_privileged_service(&target_dir)
+            && !crate::platform_win::is_process_elevated();
         let opts = InstallOptions {
             payload_dir,
             target_dir,
             create_desktop_shortcut: self.create_desktop_shortcut,
             install_helper_service: allow_service,
             sandbox_mode: self.config.sandbox_mode,
+            skip_user_shell_registration: needs_elevation,
+            legacy_install_dir: self.registered_location.clone(),
+            user_data_dir: crate::storage::AppPaths::resolve_default()
+                .ok()
+                .filter(|p| !p.portable)
+                .map(|p| p.data_dir),
         };
 
         self.phase = WizardPhase::Installing;
         self.progress_percent = 3;
-        self.progress_message = "正在准备安装…".to_string();
+        self.progress_message = if needs_elevation {
+            "正在请求管理员权限…".to_string()
+        } else {
+            "正在准备安装…".to_string()
+        };
         if let Ok(mut guard) = self.shared.lock() {
             *guard = SharedProgress {
                 percent: 3,
@@ -340,14 +368,19 @@ impl SetupWizardView {
         let shared = Arc::clone(&self.shared);
         std::thread::spawn(move || {
             let shared_cb = Arc::clone(&shared);
-            let res = run_transactional_install(&opts, move |p: InstallProgress| {
+            let progress_cb = move |p: InstallProgress| {
                 if let Ok(mut guard) = shared_cb.lock() {
                     if p.percent > guard.percent {
                         guard.percent = p.percent;
                     }
                     guard.message = p.message;
                 }
-            });
+            };
+            let res = if needs_elevation {
+                run_elevated_install_via_worker(&opts, progress_cb)
+            } else {
+                run_transactional_install(&opts, progress_cb)
+            };
             if let Ok(mut guard) = shared.lock() {
                 guard.install_result = Some(res);
             }
@@ -575,17 +608,35 @@ impl SetupWizardView {
                 );
             controls = controls.child(path_box);
         } else {
-            controls = controls.child(
-                Button::new("wizard-expand-path")
-                    .ghost()
-                    .with_size(Size::Small)
-                    .icon(LucideIcon::FolderOpen)
-                    .label("选择安装位置")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.path_expanded = true;
-                        cx.notify();
-                    })),
-            );
+            let summary = if can_register_service {
+                format!(
+                    "将安装至 {}（自动注册 TUN 特权服务，需管理员授权）",
+                    target.display()
+                )
+            } else {
+                format!(
+                    "将安装至 {}（仅系统代理，启用 TUN 需安装至 Program Files）",
+                    target.display()
+                )
+            };
+            controls = controls
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(summary),
+                )
+                .child(
+                    Button::new("wizard-expand-path")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .icon(LucideIcon::FolderOpen)
+                        .label("更改安装位置与选项")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.path_expanded = true;
+                            cx.notify();
+                        })),
+                );
             if let Some(err) = &self.path_error {
                 controls = controls.child(
                     div()

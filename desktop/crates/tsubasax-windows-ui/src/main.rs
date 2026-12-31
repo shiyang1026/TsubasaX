@@ -10,7 +10,9 @@ use tsubasax_ipc::Endpoint;
 use tsubasax_logging::FileRotationConfig;
 use tsubasax_windows_ui::app::run_shell_with_options;
 use tsubasax_windows_ui::model::ThemePreference;
-use tsubasax_windows_ui::setup_engine::{InPlaceUpdateOptions, WizardMode};
+use tsubasax_windows_ui::setup_engine::{
+    ElevatedInstallOutcome, InPlaceUpdateOptions, InstallOptions, WizardMode,
+};
 use tsubasax_windows_ui::storage::AppPaths;
 
 #[allow(clippy::struct_excessive_bools)]
@@ -18,7 +20,14 @@ struct CliArgs {
     endpoint: Endpoint,
     minimized: bool,
     wizard_mode: Option<WizardMode>,
+    apply_install: bool,
     apply_update: bool,
+    install_helper_service: bool,
+    create_desktop_shortcut: bool,
+    skip_user_shell_registration: bool,
+    result_file: Option<PathBuf>,
+    legacy_dir: Option<PathBuf>,
+    user_data_dir: Option<PathBuf>,
     new_version: Option<String>,
     wait_pid: Option<u32>,
     open_url: Option<String>,
@@ -31,23 +40,45 @@ struct CliArgs {
     help: bool,
 }
 
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self {
+            endpoint: Endpoint::default_local(),
+            minimized: false,
+            wizard_mode: None,
+            apply_install: false,
+            apply_update: false,
+            install_helper_service: false,
+            create_desktop_shortcut: true,
+            skip_user_shell_registration: false,
+            result_file: None,
+            legacy_dir: None,
+            user_data_dir: None,
+            new_version: None,
+            wait_pid: None,
+            open_url: None,
+            payload_dir: None,
+            install_dir: None,
+            sandbox: false,
+            cleanup_self: false,
+            theme: ThemePreference::System,
+            theme_raw: None,
+            help: false,
+        }
+    }
+}
+
+fn next_arg_value(
+    iter: &mut impl Iterator<Item = String>,
+    flag: &str,
+    expectation: &str,
+) -> Result<String, String> {
+    iter.next()
+        .ok_or_else(|| format!("{flag} requires {expectation}"))
+}
+
 fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
-    let mut cli = CliArgs {
-        endpoint: Endpoint::default_local(),
-        minimized: false,
-        wizard_mode: None,
-        apply_update: false,
-        new_version: None,
-        wait_pid: None,
-        open_url: None,
-        payload_dir: None,
-        install_dir: None,
-        sandbox: false,
-        cleanup_self: false,
-        theme: ThemePreference::System,
-        theme_raw: None,
-        help: false,
-    };
+    let mut cli = CliArgs::default();
     let mut iter = args;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -58,52 +89,67 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
             "--minimized" => cli.minimized = true,
             "--install-wizard" => cli.wizard_mode = Some(WizardMode::Install),
             "--uninstall-wizard" => cli.wizard_mode = Some(WizardMode::Uninstall),
+            "--apply-install" => cli.apply_install = true,
             "--apply-update" => cli.apply_update = true,
+            "--install-helper-service" => cli.install_helper_service = true,
+            "--no-desktop-shortcut" => cli.create_desktop_shortcut = false,
+            "--skip-user-shell-registration" => cli.skip_user_shell_registration = true,
             "--sandbox" => cli.sandbox = true,
             "--cleanup-self" => cli.cleanup_self = true,
+            "--result-file" => {
+                cli.result_file = Some(PathBuf::from(next_arg_value(
+                    &mut iter,
+                    "--result-file",
+                    "a path",
+                )?));
+            }
+            "--legacy-dir" => {
+                cli.legacy_dir = Some(PathBuf::from(next_arg_value(
+                    &mut iter,
+                    "--legacy-dir",
+                    "a path",
+                )?));
+            }
+            "--user-data-dir" => {
+                cli.user_data_dir = Some(PathBuf::from(next_arg_value(
+                    &mut iter,
+                    "--user-data-dir",
+                    "a path",
+                )?));
+            }
             "--wait-pid" => {
-                let Some(raw) = iter.next() else {
-                    return Err("--wait-pid requires a numeric PID".to_string());
-                };
+                let raw = next_arg_value(&mut iter, "--wait-pid", "a numeric PID")?;
                 let pid = raw
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --wait-pid value: {raw}"))?;
                 cli.wait_pid = Some(pid);
             }
             "--new-version" => {
-                let Some(raw) = iter.next() else {
-                    return Err("--new-version requires a value".to_string());
-                };
-                cli.new_version = Some(raw);
+                cli.new_version = Some(next_arg_value(&mut iter, "--new-version", "a value")?);
             }
             "--open-url" => {
-                let Some(raw) = iter.next() else {
-                    return Err("--open-url requires a URL".to_string());
-                };
-                cli.open_url = Some(raw);
+                cli.open_url = Some(next_arg_value(&mut iter, "--open-url", "a URL")?);
             }
             "--endpoint" => {
-                let Some(raw) = iter.next() else {
-                    return Err("--endpoint requires a value".to_string());
-                };
+                let raw = next_arg_value(&mut iter, "--endpoint", "a value")?;
                 cli.endpoint = Endpoint::from_raw(&raw).map_err(|err| err.to_string())?;
             }
             "--payload-dir" => {
-                let Some(raw) = iter.next() else {
-                    return Err("--payload-dir requires a value".to_string());
-                };
-                cli.payload_dir = Some(PathBuf::from(raw));
+                cli.payload_dir = Some(PathBuf::from(next_arg_value(
+                    &mut iter,
+                    "--payload-dir",
+                    "a value",
+                )?));
             }
             "--install-dir" => {
-                let Some(raw) = iter.next() else {
-                    return Err("--install-dir requires a value".to_string());
-                };
-                cli.install_dir = Some(PathBuf::from(raw));
+                cli.install_dir = Some(PathBuf::from(next_arg_value(
+                    &mut iter,
+                    "--install-dir",
+                    "a value",
+                )?));
             }
             "--theme" => {
-                let Some(raw) = iter.next() else {
-                    return Err("--theme requires auto|light|dark".to_string());
-                };
+                let raw = next_arg_value(&mut iter, "--theme", "auto|light|dark")?;
                 cli.theme = match raw.to_ascii_lowercase().as_str() {
                     "auto" | "system" => ThemePreference::System,
                     "light" => ThemePreference::Light,
@@ -119,6 +165,44 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
         }
     }
     Ok(cli)
+}
+
+fn run_apply_install_cli(cli: &CliArgs) -> ExitCode {
+    let Some(payload_dir) = cli.payload_dir.clone() else {
+        eprintln!("--apply-install requires --payload-dir");
+        return ExitCode::from(2);
+    };
+    let Some(target_dir) = cli.install_dir.clone() else {
+        eprintln!("--apply-install requires --install-dir");
+        return ExitCode::from(2);
+    };
+    let opts = InstallOptions {
+        payload_dir,
+        target_dir,
+        create_desktop_shortcut: cli.create_desktop_shortcut,
+        install_helper_service: cli.install_helper_service,
+        sandbox_mode: cli.sandbox,
+        skip_user_shell_registration: cli.skip_user_shell_registration,
+        legacy_install_dir: cli.legacy_dir.clone(),
+        user_data_dir: cli.user_data_dir.clone(),
+    };
+    let result = tsubasax_windows_ui::setup_engine::run_transactional_install(&opts, |_| {});
+    let outcome = match &result {
+        Ok(receipt) => ElevatedInstallOutcome::Ok(receipt.clone()),
+        Err(err) => ElevatedInstallOutcome::Err(err.clone()),
+    };
+    if let Some(result_file) = &cli.result_file
+        && let Ok(serialized) = serde_json::to_string(&outcome)
+    {
+        let _ = std::fs::write(result_file, serialized);
+    }
+    match result {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{}", err.format_report());
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_apply_update_cli(cli: &CliArgs) -> ExitCode {
@@ -169,6 +253,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if cli.apply_install {
+        return run_apply_install_cli(&cli);
+    }
+
     if cli.apply_update {
         return run_apply_update_cli(&cli);
     }
@@ -183,25 +271,24 @@ fn main() -> ExitCode {
     if let Some(mode) = cli.wizard_mode {
         #[cfg(target_os = "windows")]
         {
-            if mode == WizardMode::Uninstall
-                && !cli.cleanup_self
-                && let Some(dir) = cli
+            if mode == WizardMode::Uninstall && !cli.cleanup_self {
+                let dir = cli
                     .install_dir
                     .clone()
                     .or_else(tsubasax_windows_ui::setup_engine::read_registered_install_location)
-                    .or_else(|| {
-                        Some(tsubasax_windows_ui::setup_engine::default_per_user_install_dir())
-                    })
-                && matches!(
-                    tsubasax_windows_ui::setup_engine::relaunch_uninstaller_from_temp_if_needed(
-                        &dir,
-                        cli.sandbox,
-                        cli.theme_raw.as_deref(),
-                    ),
-                    Ok(true)
-                )
-            {
-                return ExitCode::SUCCESS;
+                    .unwrap_or_else(tsubasax_windows_ui::setup_engine::default_install_dir);
+                match tsubasax_windows_ui::setup_engine::relaunch_uninstaller_from_temp_if_needed(
+                    &dir,
+                    cli.sandbox,
+                    cli.theme_raw.as_deref(),
+                ) {
+                    Ok(true) => return ExitCode::SUCCESS,
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!("failed to launch elevated uninstaller: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             let _ = cli.theme_raw;
             tsubasax_windows_ui::app::run_setup_wizard(

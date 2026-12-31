@@ -4,6 +4,7 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -49,6 +50,7 @@ pub struct InstallProgress {
     pub message: String,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
     pub payload_dir: PathBuf,
@@ -56,15 +58,24 @@ pub struct InstallOptions {
     pub create_desktop_shortcut: bool,
     pub install_helper_service: bool,
     pub sandbox_mode: bool,
+    pub skip_user_shell_registration: bool,
+    pub legacy_install_dir: Option<PathBuf>,
+    pub user_data_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallReceipt {
     pub install_dir: PathBuf,
     pub app_exe: PathBuf,
     pub upgraded: bool,
     pub files_installed: usize,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ElevatedInstallOutcome {
+    Ok(InstallReceipt),
+    Err(InstallError),
 }
 
 #[derive(Debug, Clone)]
@@ -108,7 +119,7 @@ pub struct InPlaceUpdateReceipt {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallError {
     pub summary: String,
     pub detail: String,
@@ -199,6 +210,60 @@ pub fn default_per_user_install_dir() -> PathBuf {
 }
 
 #[must_use]
+pub fn default_program_files_install_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            return PathBuf::from(pf).join("TsubasaX");
+        }
+        PathBuf::from(r"C:\Program Files\TsubasaX")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        default_per_user_install_dir()
+    }
+}
+
+#[must_use]
+pub fn default_install_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        default_program_files_install_dir()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        default_per_user_install_dir()
+    }
+}
+
+#[must_use]
+pub fn resolve_initial_install_dir(explicit: Option<&Path>, registered: Option<&Path>) -> PathBuf {
+    resolve_initial_install_dir_with(
+        explicit,
+        registered,
+        target_supports_privileged_service,
+        default_install_dir,
+    )
+}
+
+fn resolve_initial_install_dir_with(
+    explicit: Option<&Path>,
+    registered: Option<&Path>,
+    supports_service: impl Fn(&Path) -> bool,
+    fallback_default: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir.to_path_buf();
+    }
+    if let Some(dir) = registered
+        && supports_service(dir)
+    {
+        return dir.to_path_buf();
+    }
+    fallback_default()
+}
+
+#[must_use]
 pub fn discover_default_payload_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -213,19 +278,22 @@ pub fn read_registered_install_location() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         use winreg::RegKey;
-        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let key = hkcu
-            .open_subkey_with_flags(UNINSTALL_SUBKEY, KEY_READ)
-            .ok()?;
-        let raw: String = key.get_value("InstallLocation").ok()?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(trimmed))
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            let root = RegKey::predef(hive);
+            let Ok(key) = root.open_subkey_with_flags(UNINSTALL_SUBKEY, KEY_READ) else {
+                continue;
+            };
+            let Ok(raw) = key.get_value::<String, _>("InstallLocation") else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
         }
+        None
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -469,27 +537,53 @@ pub fn run_transactional_install(
 
     emit(60, "正在替换安装目录…");
     let mut warnings = Vec::new();
+    let legacy_dir = opts
+        .legacy_install_dir
+        .as_deref()
+        .or(registered.as_deref())
+        .filter(|old| {
+            validate_install_path(&old.to_string_lossy()).is_ok()
+                && !paths_equivalent(old, &target)
+                && !is_path_within(&opts.payload_dir, old)
+                && !is_path_within(old, &target)
+                && !is_path_within(&target, old)
+                && old.join(APP_UI_EXE).is_file()
+                && old.join(APP_HELPER_EXE).is_file()
+                && !is_portable_directory(old)
+        })
+        .map(Path::to_path_buf);
+
     let target_exists = target.exists();
-    let upgraded = target.join(APP_UI_EXE).is_file();
-    if target_exists {
-        if upgraded {
-            if !opts.sandbox_mode {
-                graceful_stop_core_via_ipc();
-            }
+    let upgraded = target.join(APP_UI_EXE).is_file() || legacy_dir.is_some();
+    let mut helper_service_stopped = false;
+    if !opts.sandbox_mode {
+        if target.join(APP_UI_EXE).is_file() || legacy_dir.is_some() {
+            graceful_stop_core_via_ipc();
+        }
+        if target_exists && target_supports_privileged_service(&target) {
+            helper_service_stopped = stop_helper_service_if_running(&mut warnings);
+        }
+        if target_exists {
             stop_processes_in_dir(&target);
         }
-        if let Err(err) = rename_with_windows_retry(&target, &backup_dir) {
-            let _ = remove_dir_safe(&stage_dir);
-            return Err(InstallError {
-                summary: "无法替换原安装目录，可能有程序正在占用。".to_string(),
-                detail: format!(
-                    "将原目录 {} 移至备份 {} 失败: {err}。请先退出正在运行的 TsubasaX 后重试。",
-                    target.display(),
-                    backup_dir.display()
-                ),
-                backup_dir: None,
-            });
+        if let Some(old) = &legacy_dir {
+            stop_processes_in_dir(old);
         }
+    }
+    if target_exists && let Err(err) = rename_with_windows_retry(&target, &backup_dir) {
+        let _ = remove_dir_safe(&stage_dir);
+        if helper_service_stopped {
+            restart_helper_service(&mut warnings);
+        }
+        return Err(InstallError {
+            summary: "无法替换原安装目录，可能有程序正在占用。".to_string(),
+            detail: format!(
+                "将原目录 {} 移至备份 {} 失败: {err}。请先退出正在运行的 TsubasaX 后重试。",
+                target.display(),
+                backup_dir.display()
+            ),
+            backup_dir: None,
+        });
     }
 
     if let Err(err) = rename_with_windows_retry(&stage_dir, &target) {
@@ -497,6 +591,9 @@ pub fn run_transactional_install(
         let mut retained_backup = None;
         if target_exists && rename_with_windows_retry(&backup_dir, &target).is_err() {
             retained_backup = Some(backup_dir.clone());
+        }
+        if helper_service_stopped {
+            restart_helper_service(&mut warnings);
         }
         return Err(InstallError {
             summary: if retained_backup.is_some() {
@@ -520,19 +617,21 @@ pub fn run_transactional_install(
             if let Err(err) = register_windows_uninstall_entry(&target, payload_bytes) {
                 warnings.push(format!("写入系统已安装应用登记失败: {err}"));
             }
-            if let Err(err) = register_url_schemes(&target.join(APP_UI_EXE)) {
-                warnings.push(format!(
-                    "注册 URL 协议 (tsubasa:// / tsubasax://) 失败: {err}"
+            if !opts.skip_user_shell_registration {
+                warnings.extend(register_current_user_shell_entries(
+                    &target,
+                    opts.create_desktop_shortcut,
                 ));
-            }
-            if let Err(err) = create_windows_shortcuts(&target, opts.create_desktop_shortcut) {
-                warnings.push(format!("创建快捷方式失败: {err}"));
             }
             if opts.install_helper_service {
                 emit(86, "正在通过管理员授权注册 TsubasaXHelper 特权服务…");
-                if let Err(err) = install_helper_service_from_dir(&target) {
+                if let Err(err) =
+                    install_helper_service_from_dir(&target, opts.user_data_dir.as_deref())
+                {
                     warnings.push(format!("特权服务未注册（可稍后在应用设置内安装）: {err}"));
                 }
+            } else if helper_service_stopped {
+                restart_helper_service(&mut warnings);
             }
         }
     }
@@ -543,6 +642,16 @@ pub fn run_transactional_install(
             "旧版本备份目录暂未完全清理（{} 个文件被占用）: {}",
             blocked.len(),
             backup_dir.display()
+        ));
+    }
+    if !opts.sandbox_mode
+        && let Some(old) = &legacy_dir
+        && let Err(blocked) = remove_dir_safe(old)
+    {
+        warnings.push(format!(
+            "旧版用户目录安装残留暂未完全清理（{} 个文件被占用）: {}",
+            blocked.len(),
+            old.display()
         ));
     }
 
@@ -910,15 +1019,33 @@ fn recover_after_update_failure(helper_service_stopped: bool, relaunch: bool, ap
     }
 }
 
+fn is_windows_temp_dir_chain(dir: &Path) -> bool {
+    let lower = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    lower.contains(r"\appdata\local\temp\") || lower.ends_with(r"\appdata\local\temp")
+}
+
 fn cleanup_temp_update_staging(payload_dir: &Path, warnings: &mut Vec<String>) {
     let staging_root = std::env::temp_dir().join("tsubasax-updates");
-    if !is_path_within(payload_dir, &staging_root) {
+    let dir_to_remove = if is_path_within(payload_dir, &staging_root) {
+        payload_dir
+            .parent()
+            .filter(|p| !paths_equivalent(p, &staging_root) && is_path_within(p, &staging_root))
+            .unwrap_or(payload_dir)
+    } else if let Some(version_dir) = payload_dir.parent()
+        && let Some(updates_root) = version_dir.parent()
+        && updates_root
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("tsubasax-updates"))
+        && is_windows_temp_dir_chain(updates_root)
+    {
+        // Support over-the-shoulder UAC where the invoking user's %TEMP% differs from admin's %TEMP%.
+        version_dir
+    } else {
         return;
-    }
-    let dir_to_remove = payload_dir
-        .parent()
-        .filter(|p| !paths_equivalent(p, &staging_root) && is_path_within(p, &staging_root))
-        .unwrap_or(payload_dir);
+    };
     if let Err(blocked) = remove_dir_safe(dir_to_remove) {
         warnings.push(format!(
             "更新暂存目录未完全清理（{} 个文件被占用）: {}",
@@ -933,9 +1060,7 @@ fn stop_helper_service_if_running(warnings: &mut Vec<String>) -> bool {
     {
         use std::os::windows::process::CommandExt as _;
 
-        if crate::platform_win::query_helper_service_state()
-            != crate::platform_win::HelperServiceState::Running
-        {
+        if crate::platform_win::is_helper_service_stopped_or_absent() {
             return false;
         }
         let sc_exe = crate::platform_win::system32_binary("sc.exe");
@@ -945,16 +1070,18 @@ fn stop_helper_service_if_running(warnings: &mut Vec<String>) -> bool {
             .status()
             .is_ok_and(|s| s.success());
         if !direct_ok {
+            if crate::platform_win::is_process_elevated() {
+                warnings.push("停止 TsubasaXHelper 特权服务失败".to_string());
+                return false;
+            }
             let args = vec!["stop".to_string(), "TsubasaXHelper".to_string()];
             if let Err(err) = crate::platform_win::run_elevated_process(&sc_exe, &args) {
                 warnings.push(format!("停止 TsubasaXHelper 特权服务失败: {err}"));
                 return false;
             }
         }
-        for _ in 0..40 {
-            if crate::platform_win::query_helper_service_state()
-                != crate::platform_win::HelperServiceState::Running
-            {
+        for _ in 0..50 {
+            if crate::platform_win::is_helper_service_stopped_or_absent() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -980,6 +1107,10 @@ fn restart_helper_service(warnings: &mut Vec<String>) {
             .status()
             .is_ok_and(|s| s.success());
         if !direct_ok {
+            if crate::platform_win::is_process_elevated() {
+                warnings.push("重启 TsubasaXHelper 特权服务失败".to_string());
+                return;
+            }
             let args = vec!["start".to_string(), "TsubasaXHelper".to_string()];
             if let Err(err) = crate::platform_win::run_elevated_process(&sc_exe, &args) {
                 warnings.push(format!("重启 TsubasaXHelper 特权服务失败: {err}"));
@@ -1005,25 +1136,130 @@ pub fn relaunch_updater_from_temp(
     fs::copy(&current_exe, &temp_exe)
         .map_err(|err| format!("无法复制临时更新程序至 {}: {err}", temp_exe.display()))?;
 
-    let mut cmd = std::process::Command::new(&temp_exe);
-    cmd.arg("--apply-update")
-        .arg("--payload-dir")
-        .arg(payload_dir)
-        .arg("--install-dir")
-        .arg(target_dir)
-        .arg("--wait-pid")
-        .arg(current_pid.to_string())
-        .arg("--cleanup-self");
+    let mut args = vec![
+        "--apply-update".to_string(),
+        "--payload-dir".to_string(),
+        payload_dir.to_string_lossy().into_owned(),
+        "--install-dir".to_string(),
+        target_dir.to_string_lossy().into_owned(),
+        "--wait-pid".to_string(),
+        current_pid.to_string(),
+        "--cleanup-self".to_string(),
+    ];
     if let Some(version) = new_version.map(str::trim).filter(|v| !v.is_empty()) {
-        cmd.arg("--new-version").arg(version);
+        args.push("--new-version".to_string());
+        args.push(version.to_string());
     }
-    cmd.spawn()
-        .map_err(|err| format!("启动临时更新进程失败: {err}"))?;
-    Ok(())
+
+    let spawn_res = if target_supports_privileged_service(target_dir)
+        && !crate::platform_win::is_process_elevated()
+    {
+        crate::platform_win::spawn_elevated_process_detached(&temp_exe, &args)
+    } else {
+        std::process::Command::new(&temp_exe)
+            .args(&args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("启动临时更新进程失败: {err}"))
+    };
+    if spawn_res.is_err() {
+        let _ = fs::remove_file(&temp_exe);
+    }
+    spawn_res
 }
 
-/// If the current executable resides inside `install_dir`, copies itself to `%TEMP%`
-/// and spawns the temporary copy so `install_dir` can be deleted without self-locking.
+/// Launches an elevated headless `--apply-install` worker so an unelevated GPUI setup
+/// wizard can install into `Program Files` with a single UAC prompt while preserving
+/// current-user shortcuts, URL schemes, and non-elevated app launch afterwards.
+#[cfg(target_os = "windows")]
+pub fn run_elevated_install_via_worker(
+    opts: &InstallOptions,
+    on_progress: impl Fn(InstallProgress),
+) -> Result<InstallReceipt, InstallError> {
+    let emit = |percent: u8, msg: &str| {
+        on_progress(InstallProgress {
+            percent,
+            message: msg.to_string(),
+        });
+    };
+
+    emit(10, "正在请求管理员权限以安装至受保护目录…");
+    let current_exe = std::env::current_exe().map_err(|err| InstallError {
+        summary: "无法定位安装程序路径。".to_string(),
+        detail: err.to_string(),
+        backup_dir: None,
+    })?;
+    let result_file = std::env::temp_dir().join(format!(
+        "tsubasax-install-result-{}.json",
+        Uuid::new_v4().simple()
+    ));
+    // Pre-create with the invoking standard user's ownership so over-the-shoulder UAC
+    // still lets the unelevated wizard read and remove the file afterwards.
+    let _ = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&result_file);
+
+    let mut args = vec![
+        "--apply-install".to_string(),
+        "--payload-dir".to_string(),
+        opts.payload_dir.to_string_lossy().into_owned(),
+        "--install-dir".to_string(),
+        opts.target_dir.to_string_lossy().into_owned(),
+        "--skip-user-shell-registration".to_string(),
+        "--result-file".to_string(),
+        result_file.to_string_lossy().into_owned(),
+    ];
+    if opts.install_helper_service {
+        args.push("--install-helper-service".to_string());
+    }
+    if !opts.create_desktop_shortcut {
+        args.push("--no-desktop-shortcut".to_string());
+    }
+    if let Some(legacy) = &opts.legacy_install_dir {
+        args.push("--legacy-dir".to_string());
+        args.push(legacy.to_string_lossy().into_owned());
+    }
+    if let Some(data_dir) = &opts.user_data_dir {
+        args.push("--user-data-dir".to_string());
+        args.push(data_dir.to_string_lossy().into_owned());
+    }
+
+    emit(35, "等待管理员授权并写入 Program Files…");
+    let run_res = crate::platform_win::run_elevated_process(&current_exe, &args);
+    let parsed = fs::read_to_string(&result_file)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ElevatedInstallOutcome>(&raw).ok());
+    let _ = fs::remove_file(&result_file);
+
+    match (run_res, parsed) {
+        (_, Some(ElevatedInstallOutcome::Ok(mut receipt))) => {
+            emit(92, "正在创建当前用户快捷方式与协议关联…");
+            receipt.warnings.extend(register_current_user_shell_entries(
+                &receipt.install_dir,
+                opts.create_desktop_shortcut,
+            ));
+            emit(100, "安装已完成");
+            Ok(receipt)
+        }
+        (_, Some(ElevatedInstallOutcome::Err(err))) => Err(err),
+        (Ok(()), None) => Err(InstallError {
+            summary: "提权安装子进程未返回安装结果。".to_string(),
+            detail: format!("未找到或无法解析结果文件: {}", result_file.display()),
+            backup_dir: None,
+        }),
+        (Err(err), None) => Err(InstallError {
+            summary: "需要管理员授权才能安装到 Program Files。".to_string(),
+            detail: err,
+            backup_dir: None,
+        }),
+    }
+}
+
+/// If the current executable resides inside `install_dir`, or if uninstalling from a
+/// protected `Program Files` directory requires UAC elevation, copies itself to `%TEMP%`
+/// and spawns the temporary copy (elevated when needed) so `install_dir` can be removed
+/// cleanly without self-locking or permission failures.
 #[cfg(target_os = "windows")]
 pub fn relaunch_uninstaller_from_temp_if_needed(
     install_dir: &Path,
@@ -1032,7 +1268,10 @@ pub fn relaunch_uninstaller_from_temp_if_needed(
 ) -> Result<bool, String> {
     let current_exe =
         std::env::current_exe().map_err(|err| format!("无法获取当前程序路径: {err}"))?;
-    if !is_path_within(&current_exe, install_dir) {
+    let needs_elevation = !sandbox_mode
+        && target_supports_privileged_service(install_dir)
+        && !crate::platform_win::is_process_elevated();
+    if !is_path_within(&current_exe, install_dir) && !needs_elevation {
         return Ok(false);
     }
 
@@ -1041,20 +1280,33 @@ pub fn relaunch_uninstaller_from_temp_if_needed(
     fs::copy(&current_exe, &temp_exe)
         .map_err(|err| format!("无法复制临时卸载程序至 {}: {err}", temp_exe.display()))?;
 
-    let mut cmd = std::process::Command::new(&temp_exe);
-    cmd.arg("--uninstall-wizard")
-        .arg("--install-dir")
-        .arg(install_dir)
-        .arg("--cleanup-self");
+    let mut args = vec![
+        "--uninstall-wizard".to_string(),
+        "--install-dir".to_string(),
+        install_dir.to_string_lossy().into_owned(),
+        "--cleanup-self".to_string(),
+    ];
     if sandbox_mode {
-        cmd.arg("--sandbox");
+        args.push("--sandbox".to_string());
     }
     if let Some(theme) = theme_arg {
-        cmd.arg("--theme").arg(theme);
+        args.push("--theme".to_string());
+        args.push(theme.to_string());
     }
-    cmd.spawn()
-        .map_err(|err| format!("启动临时卸载向导失败: {err}"))?;
-    Ok(true)
+
+    let spawn_res = if needs_elevation {
+        crate::platform_win::spawn_elevated_process_detached(&temp_exe, &args)
+    } else {
+        std::process::Command::new(&temp_exe)
+            .args(&args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("启动临时卸载向导失败: {err}"))
+    };
+    if spawn_res.is_err() {
+        let _ = fs::remove_file(&temp_exe);
+    }
+    spawn_res.map(|()| true)
 }
 
 #[cfg(target_os = "windows")]
@@ -1069,7 +1321,9 @@ pub fn schedule_temp_self_delete() {
     };
     let allowed_prefix =
         name.starts_with("tsubasax-uninstall-") || name.starts_with("tsubasax-updater-");
-    if !allowed_prefix || !is_path_within(&exe, &std::env::temp_dir()) {
+    let in_temp_dir = is_path_within(&exe, &std::env::temp_dir())
+        || exe.parent().is_some_and(is_windows_temp_dir_chain);
+    if !allowed_prefix || !in_temp_dir {
         return;
     }
     let cmd_exe = crate::platform_win::system32_binary("cmd.exe");
@@ -1084,13 +1338,20 @@ pub fn schedule_temp_self_delete() {
 }
 
 pub fn launch_installed_app(app_exe: &Path) -> Result<(), String> {
-    let mut cmd = std::process::Command::new(app_exe);
-    if let Some(parent) = app_exe.parent() {
-        cmd.current_dir(parent);
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform_win::launch_de_elevated(app_exe)
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|err| format!("无法启动 TsubasaX ({}): {err}", app_exe.display()))
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = std::process::Command::new(app_exe);
+        if let Some(parent) = app_exe.parent() {
+            cmd.current_dir(parent);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|err| format!("无法启动 TsubasaX ({}): {err}", app_exe.display()))
+    }
 }
 
 #[must_use]
@@ -1502,10 +1763,15 @@ Get-CimInstance Win32_Process -Filter "Name='tsubasax-windows-ui.exe' OR Name='t
 #[cfg(target_os = "windows")]
 fn register_windows_uninstall_entry(target_dir: &Path, payload_bytes: u64) -> Result<(), String> {
     use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE};
 
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _) = hkcu
+    let machine_wide = target_supports_privileged_service(target_dir);
+    let root = RegKey::predef(if machine_wide {
+        HKEY_LOCAL_MACHINE
+    } else {
+        HKEY_CURRENT_USER
+    });
+    let (key, _) = root
         .create_subkey_with_flags(UNINSTALL_SUBKEY, KEY_WRITE)
         .map_err(|err| err.to_string())?;
     let exe_path = target_dir.join(APP_UI_EXE);
@@ -1539,16 +1805,58 @@ fn register_windows_uninstall_entry(target_dir: &Path, payload_bytes: u64) -> Re
         .map_err(|err| err.to_string())?;
     key.set_value("NoRepair", &1u32)
         .map_err(|err| err.to_string())?;
+
+    if machine_wide {
+        let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(UNINSTALL_SUBKEY);
+    }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn register_current_user_shell_entries(
+    target_dir: &Path,
+    create_desktop_shortcut: bool,
+) -> Vec<String> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let mut warnings = Vec::new();
+    let app_exe = target_dir.join(APP_UI_EXE);
+    if let Err(err) = register_url_schemes(&app_exe) {
+        warnings.push(format!(
+            "注册 URL 协议 (tsubasa:// / tsubasax://) 失败: {err}"
+        ));
+    }
+    if let Err(err) = create_windows_shortcuts(target_dir, create_desktop_shortcut) {
+        warnings.push(format!("创建快捷方式失败: {err}"));
+    }
+    if let Err(err) = crate::platform_win::update_launch_at_startup_target(&app_exe) {
+        warnings.push(format!("刷新开机自启路径失败: {err}"));
+    }
+    if target_supports_privileged_service(target_dir) {
+        let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(UNINSTALL_SUBKEY);
+    }
+    warnings
 }
 
 #[cfg(target_os = "windows")]
 fn remove_windows_uninstall_entry(report: &mut UninstallReport) {
     use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    if hkcu.delete_subkey_all(UNINSTALL_SUBKEY).is_ok() {
+    if RegKey::predef(HKEY_LOCAL_MACHINE)
+        .delete_subkey_all(UNINSTALL_SUBKEY)
+        .is_ok()
+    {
+        report
+            .removed_items
+            .push("系统已安装应用登记项 (HKLM\\...\\Uninstall\\TsubasaX)".to_string());
+    }
+    if RegKey::predef(HKEY_CURRENT_USER)
+        .delete_subkey_all(UNINSTALL_SUBKEY)
+        .is_ok()
+    {
         report
             .removed_items
             .push("系统已安装应用登记项 (HKCU\\...\\Uninstall\\TsubasaX)".to_string());
@@ -1660,7 +1968,10 @@ fn remove_windows_shortcuts(report: &mut UninstallReport) {
 }
 
 #[cfg(target_os = "windows")]
-fn install_helper_service_from_dir(target_dir: &Path) -> Result<(), String> {
+fn install_helper_service_from_dir(
+    target_dir: &Path,
+    invoking_user_data_dir: Option<&Path>,
+) -> Result<(), String> {
     let helper_exe = target_dir.join(APP_HELPER_EXE);
     let core_exe = target_dir.join(APP_CORE_EXE);
     if !helper_exe.is_file() || !core_exe.is_file() {
@@ -1678,8 +1989,10 @@ fn install_helper_service_from_dir(target_dir: &Path) -> Result<(), String> {
     let profiles_dir = crate::platform_win::service_profiles_dir();
     let _ = fs::create_dir_all(&state_dir);
     let _ = fs::create_dir_all(&profiles_dir);
-    let args = vec![
+    let mut args = vec![
         "--install-service".to_string(),
+        "--endpoint".to_string(),
+        tsubasax_ipc::Endpoint::default_local().to_string(),
         "--core-binary".to_string(),
         core_exe.to_string_lossy().into_owned(),
         "--state-dir".to_string(),
@@ -1688,10 +2001,20 @@ fn install_helper_service_from_dir(target_dir: &Path) -> Result<(), String> {
         state_dir.to_string_lossy().into_owned(),
         "--allowed-root".to_string(),
         profiles_dir.to_string_lossy().into_owned(),
-        "--ui-crash-policy".to_string(),
-        "rollback:5".to_string(),
     ];
-    crate::platform_win::run_elevated_process(&helper_exe, &args)
+    let resolved_user_data = invoking_user_data_dir.map(Path::to_path_buf).or_else(|| {
+        crate::storage::AppPaths::resolve_default()
+            .ok()
+            .filter(|p| !p.portable)
+            .map(|p| p.data_dir)
+    });
+    if let Some(data_dir) = resolved_user_data {
+        args.push("--allowed-root".to_string());
+        args.push(data_dir.to_string_lossy().into_owned());
+    }
+    args.push("--ui-crash-policy".to_string());
+    args.push("rollback:5".to_string());
+    crate::platform_win::run_maybe_elevated_process(&helper_exe, &args)
 }
 
 fn validate_in_place_update_preflight(
@@ -1938,27 +2261,30 @@ fn update_windows_uninstall_metadata(
     new_version: Option<&str>,
 ) -> Result<(), String> {
     use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(key) = hkcu.open_subkey_with_flags(UNINSTALL_SUBKEY, KEY_READ | KEY_WRITE) else {
-        return Ok(());
-    };
-    if let Ok(registered_loc) = key.get_value::<String, _>("InstallLocation")
-        && !registered_loc.trim().is_empty()
-        && !paths_equivalent(Path::new(registered_loc.trim()), target_dir)
-    {
-        return Ok(());
-    }
     let est_kb = u32::try_from((payload_bytes / 1024).max(1)).unwrap_or(u32::MAX);
     let display_version = new_version
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .unwrap_or(APP_VERSION);
-    key.set_value("DisplayVersion", &display_version)
-        .map_err(|err| err.to_string())?;
-    key.set_value("EstimatedSize", &est_kb)
-        .map_err(|err| err.to_string())?;
+
+    for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let root = RegKey::predef(hive);
+        let Ok(key) = root.open_subkey_with_flags(UNINSTALL_SUBKEY, KEY_READ | KEY_WRITE) else {
+            continue;
+        };
+        if let Ok(registered_loc) = key.get_value::<String, _>("InstallLocation")
+            && !registered_loc.trim().is_empty()
+            && !paths_equivalent(Path::new(registered_loc.trim()), target_dir)
+        {
+            continue;
+        }
+        key.set_value("DisplayVersion", &display_version)
+            .map_err(|err| err.to_string())?;
+        key.set_value("EstimatedSize", &est_kb)
+            .map_err(|err| err.to_string())?;
+    }
     Ok(())
 }
 
@@ -2224,5 +2550,80 @@ mod tests {
             "ui-v2"
         );
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn resolve_initial_install_dir_migrates_legacy_per_user_and_preserves_program_files() {
+        let default_pf = PathBuf::from(r"C:\Program Files\TsubasaX");
+        let custom_pf = PathBuf::from(r"D:\Program Files\TsubasaX");
+        let legacy_user = PathBuf::from(r"C:\Users\alice\AppData\Local\Programs\TsubasaX");
+        let explicit = PathBuf::from(r"E:\Custom\TsubasaX");
+        let is_pf = |p: &Path| p.to_string_lossy().contains("Program Files");
+
+        // Explicit CLI --install-dir always wins.
+        assert_eq!(
+            resolve_initial_install_dir_with(Some(&explicit), Some(&legacy_user), is_pf, || {
+                default_pf.clone()
+            }),
+            explicit
+        );
+        // Already registered in Program Files is preserved.
+        assert_eq!(
+            resolve_initial_install_dir_with(None, Some(&custom_pf), is_pf, || default_pf.clone()),
+            custom_pf
+        );
+        // Legacy per-user registration migrates to Program Files default.
+        assert_eq!(
+            resolve_initial_install_dir_with(None, Some(&legacy_user), is_pf, || default_pf
+                .clone()),
+            default_pf
+        );
+        // Fresh installation defaults to Program Files.
+        assert_eq!(
+            resolve_initial_install_dir_with(None, None, is_pf, || default_pf.clone()),
+            default_pf
+        );
+    }
+
+    #[test]
+    fn elevated_install_outcome_json_round_trips_receipt_and_error() {
+        let ok_outcome = ElevatedInstallOutcome::Ok(InstallReceipt {
+            install_dir: PathBuf::from(r"C:\Program Files\TsubasaX"),
+            app_exe: PathBuf::from(r"C:\Program Files\TsubasaX\tsubasax-windows-ui.exe"),
+            upgraded: true,
+            files_installed: 4,
+            warnings: vec!["sample warning".to_string()],
+        });
+        let raw_ok = must_ok(serde_json::to_string(&ok_outcome), "serialize ok outcome");
+        let parsed_ok: ElevatedInstallOutcome =
+            must_ok(serde_json::from_str(&raw_ok), "deserialize ok outcome");
+        match parsed_ok {
+            ElevatedInstallOutcome::Ok(receipt) => {
+                assert!(receipt.upgraded);
+                assert_eq!(receipt.files_installed, 4);
+                assert_eq!(receipt.warnings, vec!["sample warning".to_string()]);
+            }
+            ElevatedInstallOutcome::Err(err) => panic!("unexpected err: {err:?}"),
+        }
+
+        let err_outcome = ElevatedInstallOutcome::Err(InstallError {
+            summary: "安装失败".to_string(),
+            detail: "access denied".to_string(),
+            backup_dir: Some(PathBuf::from(r"C:\Program Files\TsubasaX.old")),
+        });
+        let raw_err = must_ok(serde_json::to_string(&err_outcome), "serialize err outcome");
+        let parsed_err: ElevatedInstallOutcome =
+            must_ok(serde_json::from_str(&raw_err), "deserialize err outcome");
+        match parsed_err {
+            ElevatedInstallOutcome::Err(err) => {
+                assert_eq!(err.summary, "安装失败");
+                assert_eq!(err.detail, "access denied");
+                assert_eq!(
+                    err.backup_dir,
+                    Some(PathBuf::from(r"C:\Program Files\TsubasaX.old"))
+                );
+            }
+            ElevatedInstallOutcome::Ok(receipt) => panic!("unexpected ok: {receipt:?}"),
+        }
     }
 }

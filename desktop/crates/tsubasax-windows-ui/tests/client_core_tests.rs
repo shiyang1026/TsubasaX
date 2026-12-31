@@ -1444,6 +1444,9 @@ fn setup_engine_validates_paths_and_safety_guards() {
             create_desktop_shortcut: false,
             install_helper_service: false,
             sandbox_mode: true,
+            skip_user_shell_registration: false,
+            legacy_install_dir: None,
+            user_data_dir: None,
         },
         |_| {},
     );
@@ -1451,6 +1454,7 @@ fn setup_engine_validates_paths_and_safety_guards() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn setup_engine_runs_transactional_install_upgrade_and_uninstall() {
     use tsubasax_windows_ui::setup_engine::{
         APP_CORE_EXE, APP_HELPER_EXE, APP_UI_EXE, InstallOptions, UninstallOptions,
@@ -1478,6 +1482,9 @@ fn setup_engine_runs_transactional_install_upgrade_and_uninstall() {
             create_desktop_shortcut: false,
             install_helper_service: false,
             sandbox_mode: true,
+            skip_user_shell_registration: false,
+            legacy_install_dir: None,
+            user_data_dir: None,
         },
         |_| {},
     ) {
@@ -1509,6 +1516,9 @@ fn setup_engine_runs_transactional_install_upgrade_and_uninstall() {
         create_desktop_shortcut: false,
         install_helper_service: false,
         sandbox_mode: true,
+        skip_user_shell_registration: false,
+        legacy_install_dir: None,
+        user_data_dir: None,
     };
     let receipt = match run_transactional_install(&install_opts, |_| {}) {
         Ok(receipt) => receipt,
