@@ -1597,8 +1597,11 @@ impl ControllerState {
                 if expose_local_ports == Some(true)
                     && let Some((net_id, self_name)) = self.snapshot.read().ok().and_then(|s| {
                         let primary = s.mesh_status.primary.as_ref()?;
-                        let name = primary
-                            .self_node()
+                        let self_node = primary.self_node();
+                        if self_node.is_some_and(crate::control_api::MeshPeerNode::is_revoked) {
+                            return None;
+                        }
+                        let name = self_node
                             .map(|n| n.name.trim())
                             .filter(|n| !n.is_empty())
                             .unwrap_or_else(|| primary.self_name.trim());

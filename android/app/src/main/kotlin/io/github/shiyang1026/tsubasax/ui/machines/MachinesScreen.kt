@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -341,10 +342,11 @@ private fun LazyListScope.primaryPeerItems(
     primary: MeshNetworkView,
     onSelectMachine: (SelectedMeshMachine) -> Unit,
 ) {
+    val activeNodes = primary.activeNodes()
     item(key = "primary_header") {
-        MachinesSectionHeader(stringResource(R.string.mesh_my_devices, primary.nodes.size))
+        MachinesSectionHeader(stringResource(R.string.mesh_my_devices, activeNodes.size))
     }
-    items(primary.nodes, key = { "primary_${it.id}" }) { node ->
+    items(activeNodes, key = { "primary_${it.id}" }) { node ->
         val isSelf = node.id == primary.self
         val link = if (isSelf) null else primary.linkFromSelfTo(node.id)
         MachinePeerRow(
@@ -379,7 +381,7 @@ private fun LazyListScope.sharePeerItems(
         MachinesSectionHeader(stringResource(R.string.mesh_received_shares))
     }
     shares.forEach { shareNet ->
-        val remoteNodes = shareNet.nodes.filter { it.id != shareNet.self }
+        val remoteNodes = shareNet.activeNodes().filter { it.id != shareNet.self }
         items(remoteNodes, key = { "share_${shareNet.id}_${it.id}" }) { node ->
             val link = shareNet.linkFromSelfTo(node.id)
             MachinePeerRow(
@@ -466,8 +468,8 @@ private fun MeshTopStatusStrip(
 ) {
     val primary = status.primary
     val totalCount =
-        (primary?.nodes?.size ?: 0) +
-            status.shares.sumOf { share -> share.nodes.count { it.id != share.self } }
+        (primary?.activeNodes()?.size ?: 0) +
+            status.shares.sumOf { share -> share.activeNodes().count { it.id != share.self } }
     val headline =
         primary?.selfName?.takeIf { it.isNotBlank() }?.let { "$it.internal" }
             ?: stringResource(R.string.mesh_guest_mode)
@@ -763,6 +765,16 @@ private fun MachinesSelectedSheetDialog(
         remember(baseSelected, uiState.meshStatus) {
             resolveLiveSelectedMachine(baseSelected, uiState.meshStatus)
         }
+    val selectedUnavailable =
+        remember(baseSelected, uiState.meshStatus, selected) {
+            isSelectedMachineUnavailable(baseSelected, uiState.meshStatus) || selected.node.isRevoked()
+        }
+    LaunchedEffect(selectedUnavailable) {
+        if (selectedUnavailable) {
+            onUpdateModals(modals.copy(selectedMachine = null, modalError = null))
+        }
+    }
+    if (selectedUnavailable) return
     val remoteSnapshot =
         uiState.remoteMachinesByName[selected.node.name] ?: RemoteMachineSnapshot()
     val tempShareLabel = stringResource(R.string.mesh_invite_temp_share)

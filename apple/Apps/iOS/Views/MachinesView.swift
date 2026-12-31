@@ -144,11 +144,12 @@ private extension MachinesView {
     }
 
     func devicesCard(primary: MeshInstanceView, language: AppLanguage) -> some View {
-        TsubasaXSurfaceCard(padding: TsubasaXSpacing.lg) {
+        let activeNodes = primary.activeNodes
+        return TsubasaXSurfaceCard(padding: TsubasaXSpacing.lg) {
             VStack(alignment: .leading, spacing: TsubasaXSpacing.sm) {
                 TsubasaXSectionHeader(
                     "我的设备",
-                    count: primary.nodes.count,
+                    count: activeNodes.count,
                     actionSymbol: "arrow.clockwise",
                     actionAccessibilityLabel: "刷新设备列表",
                     isLoading: appState.isRefreshingMesh,
@@ -156,7 +157,7 @@ private extension MachinesView {
                 )
 
                 VStack(spacing: 0) {
-                    ForEach(Array(primary.nodes.enumerated()), id: \.element.id) { idx, node in
+                    ForEach(Array(activeNodes.enumerated()), id: \.element.id) { idx, node in
                         if idx > 0 { Divider() }
                         NavigationLink {
                             MachineDetailView(instance: primary, node: node).environment(appState)
@@ -200,11 +201,15 @@ private extension MachinesView {
                                 style: .soft
                             )
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(share.nodes.map { $0.displayTitle(language: language) }.joined(separator: ", "))
+                                let activeNodes = share.activeNodes
+                                let shareTitle = activeNodes.isEmpty
+                                    ? "等待对端上线或已失效"
+                                    : activeNodes.map { $0.displayTitle(language: language) }.joined(separator: ", ")
+                                Text(shareTitle)
                                     .font(.subheadline.weight(.medium).monospaced())
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                                Text("24 小时临时访问 · \(String(share.nodes.count)) 台设备")
+                                Text("24 小时临时访问 · \(String(activeNodes.count)) 台设备")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

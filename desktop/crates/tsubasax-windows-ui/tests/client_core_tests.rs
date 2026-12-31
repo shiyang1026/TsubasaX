@@ -3308,6 +3308,7 @@ fn mesh_default_name_rejects_localhost_and_can_manage_requires_in_network() {
         (false, "admit,relay", false, false),
         (true, "admit,invited", false, false),
         (true, "admit,revoked", false, false),
+        (true, "out", false, false),
         (true, "admit,relay", true, false),
         (true, "open,relay", false, false),
     ];
@@ -3332,6 +3333,93 @@ fn mesh_default_name_rejects_localhost_and_can_manage_requires_in_network() {
             "unexpected effective_can_manage for in={is_in}, can={can}, revoked={revoked}"
         );
     }
+}
+
+#[test]
+fn mesh_revoked_out_peers_are_filtered_and_do_not_trigger_awaiting_or_anchor_banner() {
+    use tsubasax_windows_ui::control_api::MeshNetworkView;
+    use tsubasax_windows_ui::presentation::{
+        MeshConnectivityDiagnostic, MeshPeerPresence, classify_mesh_peer_presence,
+        diagnose_mesh_connectivity,
+    };
+
+    let with_revoked_out = r#"{
+        "id": "primary",
+        "in": true,
+        "self": "self-1",
+        "self_name": "win",
+        "nodes": [
+            {
+                "id": "self-1",
+                "name": "win",
+                "can": "open,leave,manage,admit",
+                "inside": "10.0.0.1",
+                "links": [{"to": "peer-1", "name": "iphone", "rtt_ms": 9.0, "via": false}]
+            },
+            {
+                "id": "peer-1",
+                "name": "iphone",
+                "can": "open,leave,manage,admit",
+                "inside": "10.0.0.2"
+            },
+            {
+                "id": "revoked-1",
+                "name": "localhost",
+                "can": "out",
+                "at": ["198.51.100.2:4433"],
+                "signed_at": ["198.51.100.2:4433"],
+                "inside": ""
+            },
+            {
+                "id": "revoked-2",
+                "name": "stale",
+                "can": "open",
+                "revoked": true,
+                "inside": ""
+            }
+        ]
+    }"#;
+    let Ok(net): Result<MeshNetworkView, _> = serde_json::from_str(with_revoked_out) else {
+        panic!("MeshNetworkView with revoked peers decode failed");
+    };
+    let active_ids: Vec<&str> = net.active_nodes().map(|n| n.id.as_str()).collect();
+    assert_eq!(active_ids, vec!["self-1", "peer-1"]);
+    assert!(net.nodes[2].is_revoked());
+    assert!(net.nodes[3].is_revoked());
+    assert!(!net.effective_has_public_anchor());
+    assert_eq!(
+        classify_mesh_peer_presence(&net, &net.nodes[2]),
+        MeshPeerPresence::Offline
+    );
+    assert_eq!(net.effective_pending_peer_count(), 0);
+    assert_eq!(
+        diagnose_mesh_connectivity(&net, true),
+        MeshConnectivityDiagnostic::Healthy
+    );
+
+    let revoked_self = r#"{
+        "id": "primary",
+        "in": true,
+        "self": "self-1",
+        "self_name": "win",
+        "nodes": [
+            {"id": "self-1", "name": "win", "can": "out", "inside": ""},
+            {"id": "peer-1", "name": "iphone", "can": "open,admit", "inside": "10.0.0.2"}
+        ]
+    }"#;
+    let Ok(revoked_self_net): Result<MeshNetworkView, _> = serde_json::from_str(revoked_self)
+    else {
+        panic!("MeshNetworkView with revoked self decode failed");
+    };
+    assert!(!revoked_self_net.effective_can_manage());
+    assert_eq!(
+        diagnose_mesh_connectivity(&revoked_self_net, false),
+        MeshConnectivityDiagnostic::Healthy
+    );
+    assert_eq!(
+        diagnose_mesh_connectivity(&revoked_self_net, true),
+        MeshConnectivityDiagnostic::Healthy
+    );
 }
 
 #[test]

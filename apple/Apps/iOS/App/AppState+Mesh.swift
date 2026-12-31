@@ -30,16 +30,16 @@ extension AppState {
 
     func meshRelayCandidates(forExitName exitName: String) -> [MeshNodeView] {
         guard let primary = meshStatus?.primary else { return [] }
-        if let matched = primary.nodes.first(where: {
+        let activeNodes = primary.activeNodes
+        if let matched = activeNodes.first(where: {
             $0.name.caseInsensitiveCompare(exitName) == .orderedSame || $0.id == exitName
         }) {
             return primary.relayCandidates(for: matched)
         }
-        return primary.nodes.filter { node in
+        return activeNodes.filter { node in
             node.id != primary.selfID
                 && node.name.caseInsensitiveCompare(exitName) != .orderedSame
                 && !node.guest
-                && !node.isRevoked
                 && node.isRelayCapable
         }
     }

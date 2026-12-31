@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/AFK-in-RL/tsubasa/mesh"
+
 	"github.com/shiyang1026/TsubasaX/core/engine"
 	"github.com/shiyang1026/TsubasaX/core/internal/controlapi"
 )
@@ -95,7 +97,11 @@ func WritePrometheusMetrics(w io.Writer, deps engine.ControlDeps) {
 			row.running = 1
 			for _, inst := range snap.instances {
 				st := inst.mesh.State()
-				row.peers += len(st.Nodes)
+				for _, n := range st.Nodes {
+					if n.Cert.Can&(mesh.Revoked|mesh.Invited) == 0 {
+						row.peers++
+					}
+				}
 				row.relayed += st.Handed
 			}
 		}

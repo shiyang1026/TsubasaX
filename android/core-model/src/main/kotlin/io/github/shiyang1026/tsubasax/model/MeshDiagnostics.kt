@@ -22,6 +22,7 @@ object MeshDiagnostics {
         link: MeshPeerLink?,
     ): MeshPeerStatus =
         when {
+            node.isRevoked() -> MeshPeerStatus.OFFLINE
             isSelf -> MeshPeerStatus.SELF
             link != null && link.via -> MeshPeerStatus.ONLINE_RELAY
             link != null -> MeshPeerStatus.ONLINE_DIRECT
@@ -43,6 +44,7 @@ object MeshDiagnostics {
     ): MeshConnectivityDiagnostic {
         val primary = status.primary
         if (primary != null) {
+            if (primary.selfNode()?.isRevoked() == true) return MeshConnectivityDiagnostic.HEALTHY
             val hasAnchor = primary.effectiveHasPublicAnchor()
             if (hasAnchor) return MeshConnectivityDiagnostic.HEALTHY
             val activeRemotePeers = primary.nodes.filter { it.id != primary.self && !it.isRevoked() }

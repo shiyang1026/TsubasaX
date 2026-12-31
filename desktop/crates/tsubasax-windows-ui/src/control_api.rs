@@ -1450,7 +1450,8 @@ impl MeshPeerNode {
 
     #[must_use]
     pub fn is_revoked(&self) -> bool {
-        self.revoked || self.can_has_token("revoked")
+        // Upstream tsubasa/mesh serializes mesh.Revoked as "out".
+        self.revoked || self.can_has_token("out") || self.can_has_token("revoked")
     }
 
     #[must_use]
@@ -1554,6 +1555,10 @@ impl Default for MeshNetworkView {
 }
 
 impl MeshNetworkView {
+    pub fn active_nodes(&self) -> impl Iterator<Item = &MeshPeerNode> {
+        self.nodes.iter().filter(|n| !n.is_revoked())
+    }
+
     #[must_use]
     pub fn self_node(&self) -> Option<&MeshPeerNode> {
         if self.self_id.is_empty() {

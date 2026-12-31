@@ -6,6 +6,7 @@ import UIKit
 struct MachineDetailView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
     let instance: MeshInstanceView
     let node: MeshNodeView
 
@@ -18,6 +19,20 @@ struct MachineDetailView: View {
 
     private var liveNode: MeshNodeView {
         appState.meshStatus?.primary?.nodes.first(where: { $0.id == node.id }) ?? node
+    }
+
+    private var isNodeUnavailable: Bool {
+        guard let status = appState.meshStatus else { return false }
+        guard let primary = status.primary,
+              let matched = primary.nodes.first(where: { $0.id == node.id })
+        else {
+            return true
+        }
+        return matched.isRevoked
+    }
+
+    private var hasPresentedSheet: Bool {
+        showShareSheet || showEditSheet || showRevokeSheet || showExitSheet || showInviteSheet
     }
 
     private var liveInstance: MeshInstanceView {
@@ -113,22 +128,33 @@ struct MachineDetailView: View {
         .sensoryFeedback(.success, trigger: copyFeedbackTick)
         .navigationTitle(current.hasSyncedName ? current.name : current.displayTitle(language: lang))
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showShareSheet) {
+        .sheet(isPresented: $showShareSheet, onDismiss: dismissIfUnavailable) {
             IOSMeshShareSheet(node: current).environment(appState)
         }
-        .sheet(isPresented: $showEditSheet) {
+        .sheet(isPresented: $showEditSheet, onDismiss: dismissIfUnavailable) {
             IOSMeshEditNodeSheet(node: current).environment(appState)
         }
-        .sheet(isPresented: $showRevokeSheet) {
+        .sheet(isPresented: $showRevokeSheet, onDismiss: dismissIfUnavailable) {
             IOSMeshRevokeSheet(node: current).environment(appState)
         }
-        .sheet(isPresented: $showExitSheet) {
+        .sheet(isPresented: $showExitSheet, onDismiss: dismissIfUnavailable) {
             IOSMeshExitSheet(exitName: current.name, existing: existingExit, relayCandidates: relayCandidates)
                 .environment(appState)
         }
-        .sheet(isPresented: $showInviteSheet) {
+        .sheet(isPresented: $showInviteSheet, onDismiss: dismissIfUnavailable) {
             IOSMeshInviteSheet(initialServerRole: false, canManage: currentInstance.canManage)
                 .environment(appState)
+        }
+        .onChange(of: isNodeUnavailable) { _, unavailable in
+            if unavailable, !hasPresentedSheet {
+                dismiss()
+            }
+        }
+    }
+
+    private func dismissIfUnavailable() {
+        if isNodeUnavailable {
+            dismiss()
         }
     }
 

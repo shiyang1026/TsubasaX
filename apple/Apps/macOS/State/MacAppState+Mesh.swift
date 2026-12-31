@@ -13,10 +13,14 @@ private enum MeshThingsLoadTracker {
 extension MacAppState {
     var selectedMeshNode: MeshNodeView? {
         guard let primary = meshStatus?.primary else { return nil }
-        if let id = selectedMeshNodeID, let match = primary.nodes.first(where: { $0.id == id }) {
+        let activeNodes = primary.activeNodes
+        if let id = selectedMeshNodeID, let match = activeNodes.first(where: { $0.id == id }) {
             return match
         }
-        return primary.selfNode ?? primary.nodes.first
+        if let selfNode = primary.selfNode, !selfNode.isRevoked {
+            return selfNode
+        }
+        return activeNodes.first
     }
 
     func meshExitConfig(for node: MeshNodeView) -> MeshExitConfig? {
@@ -28,16 +32,16 @@ extension MacAppState {
 
     func meshRelayCandidates(forExitName exitName: String) -> [MeshNodeView] {
         guard let primary = meshStatus?.primary else { return [] }
-        if let matched = primary.nodes.first(where: {
+        let activeNodes = primary.activeNodes
+        if let matched = activeNodes.first(where: {
             $0.name.caseInsensitiveCompare(exitName) == .orderedSame || $0.id == exitName
         }) {
             return primary.relayCandidates(for: matched)
         }
-        return primary.nodes.filter { node in
+        return activeNodes.filter { node in
             node.id != primary.selfID
                 && node.name.caseInsensitiveCompare(exitName) != .orderedSame
                 && !node.guest
-                && !node.isRevoked
                 && node.isRelayCapable
         }
     }
@@ -124,16 +128,19 @@ extension MacAppState {
             let status = try await client.makeMeshClient().fetchStatus()
             meshStatus = status
             if let primary = status.primary {
-                if selectedMeshNodeID == nil || !primary.nodes.contains(where: { $0.id == selectedMeshNodeID }) {
-                    selectedMeshNodeID = primary.selfID.isEmpty ? primary.nodes.first?.id : primary.selfID
+                let activeNodes = primary.activeNodes
+                if selectedMeshNodeID == nil || !activeNodes.contains(where: { $0.id == selectedMeshNodeID }) {
+                    let activeSelfID = primary.selfNode?.isRevoked == false ? primary.selfID : ""
+                    selectedMeshNodeID = activeSelfID.isEmpty ? activeNodes.first?.id : activeSelfID
                 }
                 if config.settings.mesh.exposeLocalPorts,
-                   let selfName = primary.selfNode?.name,
-                   !selfName.isEmpty,
-                   meshNodeThings[selfName] == nil,
-                   !MeshThingsLoadTracker.inFlightNodes.contains(selfName)
+                   let selfNode = primary.selfNode,
+                   !selfNode.isRevoked,
+                   !selfNode.name.isEmpty,
+                   meshNodeThings[selfNode.name] == nil,
+                   !MeshThingsLoadTracker.inFlightNodes.contains(selfNode.name)
                 {
-                    await loadMeshNodeThings(nodeName: selfName, silent: true)
+                    await loadMeshNodeThings(nodeName: selfNode.name, silent: true)
                 }
             } else {
                 selectedMeshNodeID = nil
@@ -385,12 +392,15 @@ extension MacAppState {
             event: "mesh_setting_updated"
         )
         if isActive { await reloadRunningCoreIfNeeded() }
-        if let selfName = meshStatus?.primary?.selfNode?.name, !selfName.isEmpty {
+        if let selfNode = meshStatus?.primary?.selfNode,
+           !selfNode.isRevoked,
+           !selfNode.name.isEmpty
+        {
             if enabled {
-                await loadMeshNodeThings(nodeName: selfName, silent: true)
+                await loadMeshNodeThings(nodeName: selfNode.name, silent: true)
             } else {
-                meshNodeThings.removeValue(forKey: selfName)
-                if loadingMeshThingsNode == selfName { clearMeshThingsLoadingState() }
+                meshNodeThings.removeValue(forKey: selfNode.name)
+                if loadingMeshThingsNode == selfNode.name { clearMeshThingsLoadingState() }
             }
         }
         showToast(enabled ? "已开启本机服务共享" : "已关闭本机服务共享", style: .info)

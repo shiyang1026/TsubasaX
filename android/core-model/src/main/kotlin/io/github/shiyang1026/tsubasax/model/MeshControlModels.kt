@@ -63,6 +63,8 @@ data class MeshNetworkView(
     @SerialName("exits")
     val exits: List<MeshExitSummary> = emptyList(),
 ) {
+    fun activeNodes(): List<MeshPeerNode> = nodes.filterNot { it.isRevoked() }
+
     fun selfNode(): MeshPeerNode? = nodes.firstOrNull { it.id == self }
 
     fun linkFromSelfTo(peerId: String): MeshPeerLink? = selfNode()?.links?.firstOrNull { it.to == peerId }
@@ -85,13 +87,12 @@ data class MeshNetworkView(
         pendingPeerCount ?: nodes.count { it.id != self && !it.isRevoked() && it.isAwaitingSync() }
 
     fun eligibleRelayPeers(target: MeshPeerNode): List<MeshPeerNode> =
-        nodes.filter { peer ->
+        activeNodes().filter { peer ->
             peer.id != self &&
                 peer.id != target.id &&
                 peer.name.isNotBlank() &&
                 peer.name != target.name &&
                 !peer.guest &&
-                !peer.hasCapability("revoked") &&
                 peer.hasCapability("relay")
         }
 }
@@ -124,6 +125,8 @@ data class MeshPeerNode(
     val links: List<MeshPeerLink> = emptyList(),
     @SerialName("guest")
     val guest: Boolean = false,
+    @SerialName("revoked")
+    val revoked: Boolean = false,
     @SerialName("only")
     val only: List<MeshShareGrant> = emptyList(),
 ) {
@@ -136,9 +139,10 @@ data class MeshPeerNode(
 
     fun hasCapability(token: String): Boolean = token.lowercase(Locale.ROOT) in capabilityTokens()
 
-    fun isExitEligible(): Boolean = hasCapability("exit") && !hasCapability("revoked") && !hasCapability("invited")
+    fun isExitEligible(): Boolean = hasCapability("exit") && !isRevoked() && !hasCapability("invited")
 
-    fun isRevoked(): Boolean = hasCapability("revoked")
+    // Upstream tsubasa/mesh serializes mesh.Revoked as "out".
+    fun isRevoked(): Boolean = revoked || hasCapability("out") || hasCapability("revoked")
 
     fun isAwaitingSync(): Boolean = name.isBlank() || inside.isBlank()
 

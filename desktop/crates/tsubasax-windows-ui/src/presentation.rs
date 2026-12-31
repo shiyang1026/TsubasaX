@@ -1106,6 +1106,9 @@ pub fn classify_mesh_peer_presence(
     network: &MeshNetworkView,
     node: &MeshPeerNode,
 ) -> MeshPeerPresence {
+    if node.is_revoked() {
+        return MeshPeerPresence::Offline;
+    }
     if !network.self_id.is_empty() && node.id == network.self_id {
         return MeshPeerPresence::SelfNode;
     }
@@ -1130,6 +1133,9 @@ pub fn diagnose_mesh_connectivity(
     network: &MeshNetworkView,
     enable_dht: bool,
 ) -> MeshConnectivityDiagnostic {
+    if network.self_node().is_some_and(MeshPeerNode::is_revoked) {
+        return MeshConnectivityDiagnostic::Healthy;
+    }
     if network.effective_has_public_anchor() {
         return MeshConnectivityDiagnostic::Healthy;
     }

@@ -148,6 +148,7 @@ public struct MeshNodeView: Codable, Sendable, Equatable, Identifiable {
     public let said: Int64
     public let links: [MeshLinkView]
     public let guest: Bool
+    public let revoked: Bool
     public let only: [MeshGivenGrant]
 
     enum CodingKeys: String, CodingKey {
@@ -164,6 +165,7 @@ public struct MeshNodeView: Codable, Sendable, Equatable, Identifiable {
         case said
         case links
         case guest
+        case revoked
         case only
     }
 
@@ -181,6 +183,7 @@ public struct MeshNodeView: Codable, Sendable, Equatable, Identifiable {
         said: Int64 = 0,
         links: [MeshLinkView] = [],
         guest: Bool = false,
+        revoked: Bool = false,
         only: [MeshGivenGrant] = []
     ) {
         self.id = id
@@ -196,6 +199,7 @@ public struct MeshNodeView: Codable, Sendable, Equatable, Identifiable {
         self.said = said
         self.links = links
         self.guest = guest
+        self.revoked = revoked
         self.only = only
     }
 
@@ -214,6 +218,7 @@ public struct MeshNodeView: Codable, Sendable, Equatable, Identifiable {
         said = try c.decodeIfPresent(Int64.self, forKey: .said) ?? 0
         links = try c.decodeIfPresent([MeshLinkView].self, forKey: .links) ?? []
         guest = try c.decodeIfPresent(Bool.self, forKey: .guest) ?? false
+        revoked = try c.decodeIfPresent(Bool.self, forKey: .revoked) ?? false
         only = try c.decodeIfPresent([MeshGivenGrant].self, forKey: .only) ?? []
     }
 
@@ -242,7 +247,8 @@ public struct MeshNodeView: Codable, Sendable, Equatable, Identifiable {
     }
 
     public var isRevoked: Bool {
-        canTokens.contains("revoked")
+        // Upstream tsubasa/mesh serializes mesh.Revoked as "out".
+        revoked || canTokens.contains("out") || canTokens.contains("revoked")
     }
 }
 
@@ -398,6 +404,10 @@ public struct MeshInstanceView: Codable, Sendable, Equatable, Identifiable {
         pendingPeerCount = try max(0, c.decodeIfPresent(Int.self, forKey: .pendingPeerCount) ?? 0)
     }
 
+    public var activeNodes: [MeshNodeView] {
+        nodes.filter { !$0.isRevoked }
+    }
+
     public var selfNode: MeshNodeView? {
         nodes.first(where: { $0.id == selfID })
     }
@@ -407,11 +417,12 @@ public struct MeshInstanceView: Codable, Sendable, Equatable, Identifiable {
     }
 
     public func relayCandidates(for target: MeshNodeView) -> [MeshNodeView] {
-        nodes.filter { candidate in
+        let targetName = target.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return activeNodes.filter { candidate in
             candidate.id != selfID
                 && candidate.id != target.id
+                && (targetName.isEmpty || candidate.name.caseInsensitiveCompare(targetName) != .orderedSame)
                 && !candidate.guest
-                && !candidate.isRevoked
                 && candidate.isRelayCapable
         }
     }

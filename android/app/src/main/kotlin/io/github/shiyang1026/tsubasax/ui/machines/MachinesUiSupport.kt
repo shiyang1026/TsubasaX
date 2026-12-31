@@ -46,6 +46,23 @@ internal data class MeshModalError(
     }
 }
 
+internal fun isSelectedMachineUnavailable(
+    selected: SelectedMeshMachine,
+    status: MeshStatusResponse?,
+): Boolean {
+    if (status == null) return false
+    val network =
+        if (selected.isShare) {
+            status.shares.firstOrNull { it.id == selected.networkId }
+        } else {
+            status.primary?.takeIf {
+                selected.networkId == TsubasaConstants.MESH_PRIMARY_NETWORK_ID || it.id == selected.networkId
+            }
+        } ?: return true
+    val matched = network.nodes.firstOrNull { it.id == selected.node.id } ?: return true
+    return matched.isRevoked()
+}
+
 internal fun resolveLiveSelectedMachine(
     selected: SelectedMeshMachine,
     status: MeshStatusResponse?,

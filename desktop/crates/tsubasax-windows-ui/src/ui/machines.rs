@@ -463,18 +463,31 @@ fn render_network_list_section(
     let provider_on =
         view.snapshot.config.mesh.expose_local_ports || view.snapshot.mesh_status.provider_mode;
     let mut rows = v_flex().w_full();
+    let active_nodes: Vec<&MeshPeerNode> = network.active_nodes().collect();
+    let resolved_selected = resolve_selected_machine(view);
 
-    for (idx, node) in network.nodes.iter().enumerate() {
+    if active_nodes.is_empty() {
+        rows = rows.child(
+            div()
+                .w_full()
+                .px(px(14.0))
+                .py(px(12.0))
+                .text_size(text_size(TextRole::Caption))
+                .text_color(pal.text_secondary)
+                .child("当前网络暂无活跃设备"),
+        );
+    }
+
+    for (idx, node) in active_nodes.iter().copied().enumerate() {
         let is_self = node.id == network.self_id;
         let selection_key = if node.has_synced_name() {
             node.name.clone()
         } else {
             node.id.clone()
         };
-        let selected = view
-            .selected_machine
+        let selected = resolved_selected
             .as_ref()
-            .is_some_and(|(net_id, key)| net_id == &network.id && key == &selection_key);
+            .is_some_and(|sel| sel.network.id == network.id && sel.node.id == node.id);
         let presence = classify_mesh_peer_presence(network, node);
         let dot_color = peer_presence_color(&presence, &pal);
         let path_text = format_mesh_peer_presence_label(&presence, lang);
@@ -514,7 +527,7 @@ fn render_network_list_section(
         } else {
             row = row.hover(move |s| s.bg(hover_bg));
         }
-        if idx + 1 < network.nodes.len() {
+        if idx + 1 < active_nodes.len() {
             row = row.border_b_1().border_color(pal.separator);
         }
 
@@ -573,7 +586,7 @@ fn render_network_list_section(
             .text_size(text_size(TextRole::Caption))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(pal.text_secondary)
-            .child(format!("{title}（{} 台）", network.nodes.len())),
+            .child(format!("{title}（{} 台）", active_nodes.len())),
     );
 
     v_flex()
@@ -592,8 +605,7 @@ fn render_guest_shares_section(
     for (idx, share) in shares.iter().enumerate() {
         let share_id = share.id.clone();
         let peer_names: Vec<String> = share
-            .nodes
-            .iter()
+            .active_nodes()
             .filter(|n| n.id != share.self_id)
             .map(|n| format!("{}.internal", n.name))
             .collect();
@@ -880,6 +892,64 @@ fn render_inbound_and_discovery_section(
                 })),
         );
 
+    let mut card_rows = v_flex()
+        .w_full()
+        .child(provider_row)
+        .child(discovery_row)
+        .child(remote_manage_row);
+
+    if view.snapshot.mesh_status.primary.is_some() {
+        let leave_row = h_flex()
+            .w_full()
+            .px(px(14.0))
+            .py(px(11.0))
+            .border_t_1()
+            .border_color(pal.separator)
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(text_size(TextRole::Body))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.danger)
+                            .child("退出当前网络"),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_size(TextRole::Caption))
+                            .text_color(pal.text_secondary)
+                            .child("断开组网会话并清除本机关联的网络状态，可随时重新创建或加入"),
+                    ),
+            )
+            .child(
+                Button::new("mesh-settings-leave-primary")
+                    .danger()
+                    .small()
+                    .label("退出当前网络")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let ctrl = this.controller.clone();
+                        this.confirm_action(
+                            "退出当前设备网络？",
+                            "退出后本机将停止组网会话并移除本地网络状态，如需重新加入需使用新邀请码。",
+                            "退出网络",
+                            true,
+                            window,
+                            cx,
+                            move || {
+                                ctrl.send(UiCommand::MeshLeave { id: None });
+                            },
+                        );
+                    })),
+            );
+        card_rows = card_rows.child(leave_row);
+    }
+
     v_flex()
         .w_full()
         .gap(px(6.0))
@@ -890,15 +960,7 @@ fn render_inbound_and_discovery_section(
                 .text_color(pal.text_secondary)
                 .child(t(lang, TextKey::MeshInboundDiscoveryHeader)),
         )
-        .child(
-            grouped_card(cx).child(
-                v_flex()
-                    .w_full()
-                    .child(provider_row)
-                    .child(discovery_row)
-                    .child(remote_manage_row),
-            ),
-        )
+        .child(grouped_card(cx).child(card_rows))
 }
 
 struct SelectedMachine<'a> {
@@ -913,8 +975,7 @@ fn resolve_selected_machine(view: &TsubasaXAppView) -> Option<SelectedMachine<'_
         if let Some(primary) = &mesh.primary
             && &primary.id == net_id
             && let Some(node) = primary
-                .nodes
-                .iter()
+                .active_nodes()
                 .find(|n| &n.name == key || &n.id == key)
         {
             return Some(SelectedMachine {
@@ -925,7 +986,9 @@ fn resolve_selected_machine(view: &TsubasaXAppView) -> Option<SelectedMachine<'_
         }
         for share in &mesh.shares {
             if &share.id == net_id
-                && let Some(node) = share.nodes.iter().find(|n| &n.name == key || &n.id == key)
+                && let Some(node) = share
+                    .active_nodes()
+                    .find(|n| &n.name == key || &n.id == key)
             {
                 return Some(SelectedMachine {
                     network: share,
@@ -936,7 +999,7 @@ fn resolve_selected_machine(view: &TsubasaXAppView) -> Option<SelectedMachine<'_
         }
     }
     mesh.primary.as_ref().and_then(|primary| {
-        primary.nodes.first().map(|node| SelectedMachine {
+        primary.active_nodes().next().map(|node| SelectedMachine {
             network: primary,
             node,
             is_self: node.id == primary.self_id,
@@ -1575,16 +1638,14 @@ fn human_role_summary(node: &MeshPeerNode, is_self: bool) -> String {
 
 fn eligible_relay_peers(network: &MeshNetworkView, target: &MeshPeerNode) -> Vec<String> {
     network
-        .nodes
-        .iter()
+        .active_nodes()
         .filter(|n| {
             n.id != network.self_id
                 && n.id != target.id
                 && !n.name.is_empty()
                 && n.name != target.name
                 && !n.guest
-                && !n.can.contains("revoked")
-                && n.can.contains("relay")
+                && n.can_has_token("relay")
         })
         .map(|n| n.name.clone())
         .collect()

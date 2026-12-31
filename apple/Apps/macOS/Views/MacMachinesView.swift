@@ -170,12 +170,13 @@ struct MacMachinesView: View {
     }
 
     private func primaryMachinesSection(_ instance: MeshInstanceView) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let activeNodes = instance.activeNodes
+        return VStack(alignment: .leading, spacing: 0) {
             sectionHeader(
                 title: "我的设备",
-                trailing: "\(instance.nodes.count) 台"
+                trailing: "\(activeNodes.count) 台"
             )
-            ForEach(Array(instance.nodes.enumerated()), id: \.element.id) { idx, node in
+            ForEach(Array(activeNodes.enumerated()), id: \.element.id) { idx, node in
                 if idx > 0 {
                     rowDivider
                 }
@@ -315,11 +316,15 @@ private extension MacMachinesView {
                 HStack(spacing: 10) {
                     TsubasaXIconBadge("person.2", tint: MacPalette.brand(scheme), size: 28, style: .soft)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(share.nodes.map { $0.displayTitle(language: lang) }.joined(separator: ", "))
+                        let activeNodes = share.activeNodes
+                        let shareTitle = activeNodes.isEmpty
+                            ? "等待对端上线或已失效"
+                            : activeNodes.map { $0.displayTitle(language: lang) }.joined(separator: ", ")
+                        Text(shareTitle)
                             .font(.system(size: 12.5, design: .monospaced))
                             .foregroundStyle(MacPalette.primaryText(scheme))
                             .lineLimit(1)
-                        Text("24 小时临时访问 · \(share.nodes.count) 台设备")
+                        Text("24 小时临时访问 · \(activeNodes.count) 台设备")
                             .font(.system(size: 11))
                             .foregroundStyle(MacPalette.secondaryText(scheme))
                     }

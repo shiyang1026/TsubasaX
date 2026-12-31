@@ -222,9 +222,27 @@ func handleMeshStatus(w http.ResponseWriter, r *http.Request, ep *MeshEndpoint) 
 
 func buildMeshInstanceStatusView(inst *meshInstance) (map[string]any, []meshExitSummary) {
 	st := inst.mesh.State()
+	exits := make([]meshExitSummary, 0)
+	for _, n := range st.Nodes {
+		if n.ID == st.Self {
+			continue
+		}
+		if n.Cert.Can&(mesh.Exit|mesh.Revoked|mesh.Invited) == mesh.Exit && inst.mesh.MayLeaveBy(n.ID) {
+			exits = append(exits, meshExitSummary{
+				ID:            n.ID.String(),
+				Name:          n.Cert.Name,
+				Network:       inst.id,
+				RelayEligible: n.Cert.Can&mesh.Relay != 0,
+			})
+		}
+	}
+	return buildMeshStateStatusView(inst.id, inst.isShare, st, exits), exits
+}
+
+func buildMeshStateStatusView(id string, isShare bool, st relay.MeshState, exits []meshExitSummary) map[string]any {
 	view := st.View()
-	view["id"] = inst.id
-	view["is_share"] = inst.isShare
+	view["id"] = id
+	view["is_share"] = isShare
 	view["in"] = st.In
 	view["late"] = st.Late
 
@@ -239,23 +257,26 @@ func buildMeshInstanceStatusView(inst *meshInstance) (map[string]any, []meshExit
 	}
 	view["inside"] = inside
 
-	exits := make([]meshExitSummary, 0)
+	revokedByID := make(map[string]bool, len(st.Nodes))
 	for _, n := range st.Nodes {
 		if n.ID == st.Self {
 			view["self_name"] = n.Cert.Name
-			continue
 		}
-		if n.Cert.Can&(mesh.Exit|mesh.Revoked|mesh.Invited) == mesh.Exit && inst.mesh.MayLeaveBy(n.ID) {
-			exits = append(exits, meshExitSummary{
-				ID:            n.ID.String(),
-				Name:          n.Cert.Name,
-				Network:       inst.id,
-				RelayEligible: n.Cert.Can&mesh.Relay != 0,
-			})
+		revokedByID[n.ID.String()] = n.Cert.Can&mesh.Revoked != 0
+	}
+	if rawNodes, ok := view["nodes"].([]map[string]any); ok {
+		for _, item := range rawNodes {
+			if nodeID, ok := item["id"].(string); ok {
+				item["revoked"] = revokedByID[nodeID]
+			}
 		}
 	}
+
+	if exits == nil {
+		exits = make([]meshExitSummary, 0)
+	}
 	view["exits"] = exits
-	return view, exits
+	return view
 }
 
 // summarizeMeshStateDiagnostics computes read-only status diagnostics from MeshState.

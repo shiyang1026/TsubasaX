@@ -314,6 +314,9 @@ public extension MeshNodeThing {
 
 public extension MeshInstanceView {
     func presenceState(for node: MeshNodeView) -> MeshNodePresenceState {
+        if node.isRevoked {
+            return .offline
+        }
         if node.id == selfID {
             return .selfDevice
         }
@@ -402,6 +405,9 @@ public extension MeshInstanceView {
     }
 
     func connectivityDiagnostic(enableDHT: Bool) -> MeshConnectivityDiagnostic {
+        if selfNode?.isRevoked == true {
+            return .healthy
+        }
         guard !hasPublicAnchor else {
             return .healthy
         }

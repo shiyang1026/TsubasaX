@@ -374,3 +374,79 @@ func TestSummarizeMeshStateDiagnostics(t *testing.T) {
 		assert.Equal(t, 0, pending2)
 	})
 }
+
+func TestBuildMeshStateStatusViewAnnotatesRevokedFlag(t *testing.T) {
+	selfID := mesh.ID{1}
+	peerActive := mesh.ID{2}
+	peerRevoked := mesh.ID{3}
+
+	st := relay.MeshState{
+		Self: selfID,
+		In:   true,
+		Nodes: []mesh.Node{
+			{
+				ID:   selfID,
+				In:   netip.MustParseAddr("10.0.0.1"),
+				Cert: mesh.Cert{Name: "mac", Can: mesh.Own},
+			},
+			{
+				ID:   peerActive,
+				In:   netip.MustParseAddr("10.0.0.2"),
+				Cert: mesh.Cert{Name: "iphone", Can: mesh.Own},
+			},
+			{
+				ID:   peerRevoked,
+				In:   netip.Addr{},
+				Cert: mesh.Cert{Name: "localhost", Can: mesh.Revoked},
+			},
+		},
+	}
+
+	view := buildMeshStateStatusView("primary", false, st, nil)
+	assert.Equal(t, "mac", view["self_name"])
+	assert.Equal(t, 0, view["pending_peer_count"])
+
+	rawNodes, ok := view["nodes"].([]map[string]any)
+	require.True(t, ok)
+	require.Len(t, rawNodes, 3)
+
+	byID := make(map[string]map[string]any, len(rawNodes))
+	for _, n := range rawNodes {
+		id, _ := n["id"].(string)
+		byID[id] = n
+	}
+
+	assert.Equal(t, false, byID[selfID.String()]["revoked"])
+	assert.Equal(t, false, byID[peerActive.String()]["revoked"])
+	assert.Equal(t, true, byID[peerRevoked.String()]["revoked"])
+	assert.Equal(t, "out", byID[peerRevoked.String()]["can"])
+
+	revokedSelfState := relay.MeshState{
+		Self: selfID,
+		In:   true,
+		Nodes: []mesh.Node{
+			{
+				ID:   selfID,
+				In:   netip.Addr{},
+				Cert: mesh.Cert{Name: "mac", Can: mesh.Revoked},
+			},
+			{
+				ID:   peerActive,
+				In:   netip.MustParseAddr("10.0.0.2"),
+				Cert: mesh.Cert{Name: "iphone", Can: mesh.Own},
+			},
+		},
+	}
+	revokedSelfView := buildMeshStateStatusView("primary", false, revokedSelfState, nil)
+	assert.Equal(t, false, revokedSelfView["can_manage"])
+	assert.Equal(t, 0, revokedSelfView["pending_peer_count"])
+	revokedSelfNodes, ok := revokedSelfView["nodes"].([]map[string]any)
+	require.True(t, ok)
+	require.Len(t, revokedSelfNodes, 2)
+	for _, n := range revokedSelfNodes {
+		if n["id"] == selfID.String() {
+			assert.Equal(t, true, n["revoked"])
+			assert.Equal(t, "out", n["can"])
+		}
+	}
+}
