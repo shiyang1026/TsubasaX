@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -300,4 +301,117 @@ func TestLowMemoryGlobalProbeConcurrencySuppressesStormAndReclaimsSyntheticFallb
 	assert.LessOrEqual(t, peakFlight.Load(), int32(lowMemGlobalProbeLimit), "global concurrent probes must stay <= 1 in low-memory mode")
 	assert.Equal(t, int32(0), activePrimary.idleClosed.Load(), "active logical node primary must keep its session")
 	assert.GreaterOrEqual(t, idlePrimary.idleClosed.Load(), int32(1), "unreferenced synthetic fallback primary must reclaim idle session after probe")
+}
+
+type toggleFailProbeOutbound struct {
+	*probeTrackingOutbound
+	fail atomic.Bool
+}
+
+func (o *toggleFailProbeOutbound) DialContext(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+	if o.fail.Load() {
+		return nil, net.ErrClosed
+	}
+	return o.probeTrackingOutbound.DialContext(ctx, network, dst)
+}
+
+func TestLowMemoryRecoveryProbeRespectsActiveSelectorAndReclaimsIdle(t *testing.T) {
+	withGroupLowMemOverride(t, true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	var inFlight, peakFlight atomic.Int32
+	mkNode := func(tag string) *toggleFailProbeOutbound {
+		return &toggleFailProbeOutbound{
+			probeTrackingOutbound: &probeTrackingOutbound{
+				Adapter:    outbound.NewAdapter("stub", tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
+				inFlight:   &inFlight,
+				peakFlight: &peakFlight,
+			},
+		}
+	}
+
+	activePrimary := mkNode("active-rec::tsubasa")
+	activeBackup := mkNode("active-rec::anytls")
+	idlePrimary := mkNode("idle-rec::tsubasa")
+	idleBackup := mkNode("idle-rec::anytls")
+
+	activePrimary.fail.Store(true)
+	idlePrimary.fail.Store(false)
+
+	items := map[string]adapter.Outbound{
+		activePrimary.Tag(): activePrimary,
+		activeBackup.Tag():  activeBackup,
+		idlePrimary.Tag():   idlePrimary,
+		idleBackup.Tag():    idleBackup,
+	}
+	order := []adapter.Outbound{activePrimary, activeBackup, idlePrimary, idleBackup}
+	mgr := &stubOutMgr{items: items, order: order}
+
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	history := urltest.NewHistoryStorage()
+	history.StoreURLTestHistory(activeBackup.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 20})
+	history.StoreURLTestHistory(idleBackup.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 20})
+	ctx = service.ContextWithPtr(ctx, history)
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, mgr)
+
+	activeFB, err := NewFallback(ctx, nil, log.NewNOPFactory().NewLogger("fb-active-rec"), "active-rec", FallbackOutboundOptions{
+		Outbounds:   []string{activePrimary.Tag(), activeBackup.Tag()},
+		URL:         srv.URL,
+		Interval:    badoption.Duration(2 * time.Second),
+		IdleTimeout: badoption.Duration(10 * time.Second),
+	})
+	require.NoError(t, err)
+	activeFB.(*Fallback).recoveryInitial = 30 * time.Millisecond
+
+	idleFB, err := NewFallback(ctx, nil, log.NewNOPFactory().NewLogger("fb-idle-rec"), "idle-rec", FallbackOutboundOptions{
+		Outbounds:   []string{idlePrimary.Tag(), idleBackup.Tag()},
+		URL:         srv.URL,
+		Interval:    badoption.Duration(2 * time.Second),
+		IdleTimeout: badoption.Duration(10 * time.Second),
+	})
+	require.NoError(t, err)
+	idleFB.(*Fallback).recoveryInitial = 30 * time.Millisecond
+
+	items[activeFB.Tag()] = activeFB
+	items[idleFB.Tag()] = idleFB
+	order = append(order, activeFB, idleFB)
+
+	selRaw, err := NewSelector(ctx, nil, log.NewNOPFactory().NewLogger("sel-rec"), "默认出口", option.SelectorOutboundOptions{
+		Outbounds: []string{activeFB.Tag(), idleFB.Tag()},
+		Default:   activeFB.Tag(),
+	})
+	require.NoError(t, err)
+	items[selRaw.Tag()] = selRaw
+	order = append(order, selRaw)
+	mgr.order = order
+
+	scope := adapter.NewScope(ctx, log.NewNOPFactory().NewLogger("scope-rec"))
+	for _, ob := range []adapter.Outbound{activeFB, idleFB, selRaw} {
+		require.NoError(t, ob.(adapter.Lifecycle).Start(adapter.StartStateStart, scope))
+	}
+	for _, ob := range []adapter.Outbound{activeFB, idleFB, selRaw} {
+		require.NoError(t, ob.(adapter.Lifecycle).Start(adapter.StartStateStarted, scope))
+	}
+	t.Cleanup(func() {
+		assert.NoError(t, scope.Close())
+	})
+
+	// Failed recovery probe on active node must reclaim idle connections on the failed primary;
+	// meanwhile unreferenced idleFB must stay completely silent and remain on idleBackup.
+	require.Eventually(t, func() bool {
+		return activePrimary.idleClosed.Load() >= 1
+	}, time.Second, 15*time.Millisecond)
+	assert.Equal(t, idleBackup.Tag(), idleFB.(*Fallback).Selected(N.NetworkTCP).Tag(), "unreferenced fallback group must not run recovery probes in low-memory mode")
+
+	// Once activePrimary recovers, activeFB switches back automatically while obeying global probe limit = 1.
+	activePrimary.fail.Store(false)
+	require.Eventually(t, func() bool {
+		return activeFB.(*Fallback).Selected(N.NetworkTCP).Tag() == activePrimary.Tag()
+	}, 2*time.Second, 15*time.Millisecond)
+	assert.LessOrEqual(t, peakFlight.Load(), int32(lowMemGlobalProbeLimit))
+	assert.Equal(t, idleBackup.Tag(), idleFB.(*Fallback).Selected(N.NetworkTCP).Tag())
 }

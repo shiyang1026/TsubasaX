@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -486,5 +488,232 @@ func TestLoadBalanceRoundRobinAndConsistentHashing(t *testing.T) {
 			Outbounds: []string{"a", "a"},
 		})
 		require.Error(t, err)
+	})
+}
+
+type sessionAwareFakeOutbound struct {
+	*fakeOutbound
+	activeSession atomic.Bool
+}
+
+func (s *sessionAwareFakeOutbound) HasActiveSession() bool {
+	return s.activeSession.Load()
+}
+
+func TestFallbackCircuitBreakerAndErrorClassification(t *testing.T) {
+	t.Run("target dial error does not count toward circuit breaker or dial backup", func(t *testing.T) {
+		primary := newFakeOutbound("edge::tsubasa", func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+			return nil, group.WrapTargetDialError(syscall.ECONNREFUSED)
+		})
+		backup := newFakeOutbound("edge::anytls", nil)
+		backup.usePipe.Store(true)
+
+		mgr := newFakeOutboundManager(primary, backup)
+		ctx, history := newTestGroupContext(t, mgr)
+		history.StoreURLTestHistory(primary.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 15})
+		logger := log.NewNOPFactory().NewLogger("fb-target-err")
+
+		raw, err := group.NewFallback(ctx, nil, logger, "edge", group.FallbackOutboundOptions{
+			Outbounds:       []string{primary.Tag(), backup.Tag()},
+			FallbackTimeout: badoption.Duration(80 * time.Millisecond),
+		})
+		require.NoError(t, err)
+		fb := raw.(*group.Fallback)
+		scope := adapter.NewScope(ctx, logger)
+		require.NoError(t, fb.Start(adapter.StartStateStart, scope))
+
+		for range 5 {
+			_, dialErr := fb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("198.51.100.10:9999"))
+			require.Error(t, dialErr)
+			assert.True(t, group.IsTargetDialError(dialErr))
+			assert.ErrorIs(t, dialErr, syscall.ECONNREFUSED)
+		}
+
+		assert.Equal(t, int64(5), primary.dialed.Load())
+		assert.Equal(t, int64(0), backup.dialed.Load())
+		assert.Equal(t, primary.Tag(), fb.Selected(N.NetworkTCP).Tag())
+		assert.NotNil(t, history.LoadURLTestHistory(primary.Tag()))
+		assert.Equal(t, uint64(0), fb.FallbackCount())
+	})
+
+	t.Run("transient timeouts fall back per-flow and reset on primary success", func(t *testing.T) {
+		var primaryHang atomic.Bool
+		primary := newFakeOutbound("edge::tsubasa", func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+			if primaryHang.Load() {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		})
+		backup := newFakeOutbound("edge::anytls", nil)
+		backup.usePipe.Store(true)
+
+		mgr := newFakeOutboundManager(primary, backup)
+		ctx, history := newTestGroupContext(t, mgr)
+		history.StoreURLTestHistory(primary.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 20})
+		logger := log.NewNOPFactory().NewLogger("fb-transient")
+
+		raw, err := group.NewFallback(ctx, nil, logger, "edge", group.FallbackOutboundOptions{
+			Outbounds:       []string{primary.Tag(), backup.Tag()},
+			FallbackTimeout: badoption.Duration(40 * time.Millisecond),
+		})
+		require.NoError(t, err)
+		fb := raw.(*group.Fallback)
+		scope := adapter.NewScope(ctx, logger)
+		require.NoError(t, fb.Start(adapter.StartStateStart, scope))
+
+		// Two timeouts stay below default internal threshold (3): served by backup without global demotion.
+		primaryHang.Store(true)
+		for range 2 {
+			conn, derr := fb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:443"))
+			require.NoError(t, derr)
+			_ = conn.Close()
+			assert.Equal(t, primary.Tag(), fb.Selected(N.NetworkTCP).Tag())
+			assert.NotNil(t, history.LoadURLTestHistory(primary.Tag()))
+			assert.Equal(t, uint64(0), fb.FallbackCount())
+		}
+		assert.Equal(t, int64(2), backup.dialed.Load())
+
+		// A successful primary dial resets consecutive failure streak.
+		primaryHang.Store(false)
+		conn, err := fb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:443"))
+		require.NoError(t, err)
+		_ = conn.Close()
+		assert.Equal(t, int64(2), backup.dialed.Load())
+
+		// Two more timeouts still do not trigger global downgrade.
+		primaryHang.Store(true)
+		for range 2 {
+			c, derr := fb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:443"))
+			require.NoError(t, derr)
+			_ = c.Close()
+			assert.Equal(t, primary.Tag(), fb.Selected(N.NetworkTCP).Tag())
+			assert.Equal(t, uint64(0), fb.FallbackCount())
+		}
+
+		// Third consecutive timeout within window trips global downgrade to backup.
+		c, err := fb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:443"))
+		require.NoError(t, err)
+		_ = c.Close()
+		assert.Equal(t, backup.Tag(), fb.Selected(N.NetworkTCP).Tag())
+		assert.Equal(t, backup.Tag(), fb.Selected(N.NetworkUDP).Tag())
+		assert.Nil(t, history.LoadURLTestHistory(primary.Tag()))
+		assert.Equal(t, uint64(1), fb.FallbackCount())
+
+		// Subsequent dial routes directly to backup without probing demoted primary.
+		prevPrimaryDials := primary.dialed.Load()
+		c2, err := fb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:443"))
+		require.NoError(t, err)
+		_ = c2.Close()
+		assert.Equal(t, prevPrimaryDials, primary.dialed.Load())
+	})
+
+	t.Run("cold-start blackholed internal primary fails over immediately while active session is protected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			hasActiveSess   bool
+			wantSelectedTag string
+			wantFBCount     uint64
+		}{
+			{
+				name:            "cold-start blackhole fails over on first attempt",
+				hasActiveSess:   false,
+				wantSelectedTag: "node::anytls",
+				wantFBCount:     1,
+			},
+			{
+				name:            "active session suppresses global downgrade on single timeout",
+				hasActiveSess:   true,
+				wantSelectedTag: "node::tsubasa",
+				wantFBCount:     0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				primary := &sessionAwareFakeOutbound{
+					fakeOutbound: newFakeOutbound("node::tsubasa", func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}),
+				}
+				primary.activeSession.Store(tc.hasActiveSess)
+				backup := newFakeOutbound("node::anytls", nil)
+				backup.usePipe.Store(true)
+
+				mgr := newFakeOutboundManager(primary, backup)
+				ctx, _ := newTestGroupContext(t, mgr)
+				logger := log.NewNOPFactory().NewLogger("fb-session-state")
+
+				raw, err := group.NewFallback(ctx, nil, logger, "node", group.FallbackOutboundOptions{
+					Outbounds:       []string{primary.Tag(), backup.Tag()},
+					FallbackTimeout: badoption.Duration(40 * time.Millisecond),
+				})
+				require.NoError(t, err)
+				fb := raw.(*group.Fallback)
+				scope := adapter.NewScope(ctx, logger)
+				require.NoError(t, fb.Start(adapter.StartStateStart, scope))
+
+				c, err := fb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("127.0.0.1:443"))
+				require.NoError(t, err)
+				_ = c.Close()
+
+				assert.Equal(t, tc.wantSelectedTag, fb.Selected(N.NetworkTCP).Tag())
+				assert.Equal(t, tc.wantFBCount, fb.FallbackCount())
+			})
+		}
+	})
+
+	t.Run("ListenPacket applies target error bypass and consecutive failure threshold", func(t *testing.T) {
+		var returnTargetErr atomic.Bool
+		p1 := &fakePacketOutbound{
+			fakeOutbound: newFakeOutbound("udp::tsubasa", nil),
+			listenFn: func(ctx context.Context, _ M.Socksaddr) (net.PacketConn, error) {
+				if returnTargetErr.Load() {
+					return nil, group.WrapTargetDialError(syscall.EHOSTUNREACH)
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		p2 := &fakePacketOutbound{fakeOutbound: newFakeOutbound("udp::anytls", nil)}
+
+		mgr := newFakeOutboundManager(p1, p2)
+		ctx, history := newTestGroupContext(t, mgr)
+		history.StoreURLTestHistory(p1.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 12})
+		logger := log.NewNOPFactory().NewLogger("fb-udp-cb")
+
+		raw, err := group.NewFallback(ctx, nil, logger, "udp", group.FallbackOutboundOptions{
+			Outbounds:       []string{p1.Tag(), p2.Tag()},
+			FallbackTimeout: badoption.Duration(40 * time.Millisecond),
+		})
+		require.NoError(t, err)
+		fb := raw.(*group.Fallback)
+		scope := adapter.NewScope(ctx, logger)
+		require.NoError(t, fb.Start(adapter.StartStateStart, scope))
+
+		// Target error returns directly without hitting backup or incrementing failure counter.
+		returnTargetErr.Store(true)
+		_, err = fb.ListenPacket(context.Background(), M.ParseSocksaddr("1.1.1.1:53"))
+		require.ErrorIs(t, err, syscall.EHOSTUNREACH)
+		assert.Equal(t, int64(0), p2.listened.Load())
+		assert.Equal(t, uint64(0), fb.FallbackCount())
+
+		// First two tunnel timeouts fall back per-flow only.
+		returnTargetErr.Store(false)
+		for range 2 {
+			pc, lerr := fb.ListenPacket(context.Background(), M.ParseSocksaddr("1.1.1.1:53"))
+			require.NoError(t, lerr)
+			_ = pc.Close()
+			assert.Equal(t, p1.Tag(), fb.Selected(N.NetworkUDP).Tag())
+			assert.Equal(t, uint64(0), fb.FallbackCount())
+		}
+
+		// Third consecutive timeout promotes backup.
+		pc, err := fb.ListenPacket(context.Background(), M.ParseSocksaddr("1.1.1.1:53"))
+		require.NoError(t, err)
+		_ = pc.Close()
+		assert.Equal(t, p2.Tag(), fb.Selected(N.NetworkUDP).Tag())
+		assert.Equal(t, uint64(1), fb.FallbackCount())
 	})
 }

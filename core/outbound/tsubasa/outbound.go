@@ -39,16 +39,19 @@ const (
 	defaultDatagramRecvQueue = 256
 	lowMemDatagramRecvQueue  = 64
 	lowMemCopyBufferMTU      = 16 << 10
+	maxStreamAddressLength   = 255
+	udpStreamAddressOverhead = len("udp:")
 )
 
 var (
-	_ adapter.Outbound                = (*Outbound)(nil)
-	_ adapter.Lifecycle               = (*Outbound)(nil)
-	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
-	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
-	_ tsubasaxgroup.Prewarmer         = (*Outbound)(nil)
-	_ N.ReaderWithMTU                 = (*trackedConn)(nil)
-	_ N.WriterWithMTU                 = (*trackedConn)(nil)
+	_ adapter.Outbound                   = (*Outbound)(nil)
+	_ adapter.Lifecycle                  = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper       = (*Outbound)(nil)
+	_ adapter.InterfaceUpdateListener    = (*Outbound)(nil)
+	_ tsubasaxgroup.Prewarmer            = (*Outbound)(nil)
+	_ tsubasaxgroup.SessionStateProvider = (*Outbound)(nil)
+	_ N.ReaderWithMTU                    = (*trackedConn)(nil)
+	_ N.WriterWithMTU                    = (*trackedConn)(nil)
 )
 
 func Plugin() engine.OutboundPlugin {
@@ -271,6 +274,14 @@ func (o *Outbound) CloseIdleConnections() {
 
 func (o *Outbound) InterfaceUpdated(_ context.Context) {
 	o.resetSessionOnInterfaceChange()
+}
+
+func (o *Outbound) HasActiveSession() bool {
+	o.mu.Lock()
+	sess := o.session
+	closed := o.closed
+	o.mu.Unlock()
+	return !closed && sess != nil && sess.ctx != nil && sess.ctx.Err() == nil
 }
 
 func (o *Outbound) Prewarm(ctx context.Context) error {
@@ -942,39 +953,81 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 			copyMTU = lowMemCopyBufferMTU
 		}
 		if o.cfg.streamsTCP && sess.udpClient != nil && sess.udpClient.StreamsAvailable() {
-			conn, openErr := sess.udpClient.OpenStream(destination.String())
+			destAddr := destination.String()
+			conn, openErr := sess.udpClient.OpenStream(destAddr)
 			if openErr == nil {
 				return o.wrapConn(conn, sess.done(), o.pacer, copyMTU), nil
 			}
 			if !errors.Is(openErr, relay.ErrNoStreams) {
+				if len(destAddr) > maxStreamAddressLength {
+					return nil, tsubasaxgroup.WrapTargetDialError(openErr)
+				}
 				return nil, openErr
 			}
 		}
 		conn, dialErr := sess.originator.DialTCP(ctx, destination)
 		if dialErr != nil {
-			return nil, dialErr
+			return nil, classifyOriginatorDialError(ctx, sess, dialErr)
 		}
 		return o.wrapConn(conn, sess.done(), o.pacer, copyMTU), nil
 
 	case N.NetworkUDP:
 		if o.cfg.udpOverStream && sess.udpClient != nil && sess.udpClient.DatagramsAvailable() {
-			flow, openErr := sess.udpClient.OpenUDP(destination.String())
+			destAddr := destination.String()
+			flow, openErr := sess.udpClient.OpenUDP(destAddr)
 			if openErr == nil {
-				return o.wrapConn(newDatagramConn(flow, destination.String()), sess.done(), nil, 0), nil
+				return o.wrapConn(newDatagramConn(flow, destAddr), sess.done(), nil, 0), nil
 			}
 			if !errors.Is(openErr, relay.ErrNoStreams) {
+				if len(destAddr)+udpStreamAddressOverhead > maxStreamAddressLength {
+					return nil, tsubasaxgroup.WrapTargetDialError(openErr)
+				}
 				return nil, openErr
 			}
 		}
 		conn, dialErr := sess.originator.DialUDP(ctx, destination)
 		if dialErr != nil {
-			return nil, dialErr
+			return nil, classifyOriginatorDialError(ctx, sess, dialErr)
 		}
 		return o.wrapConn(conn, sess.done(), nil, 0), nil
 
 	default:
 		return nil, fmt.Errorf("tsubasa: unsupported network %q", network)
 	}
+}
+
+func classifyOriginatorDialError(ctx context.Context, sess *activeSession, err error) error {
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if sess == nil || (sess.ctx != nil && sess.ctx.Err() != nil) || errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	if isOriginatorTargetError(err) {
+		return tsubasaxgroup.WrapTargetDialError(err)
+	}
+	return err
+}
+
+func isOriginatorTargetError(err error) bool {
+	if errors.Is(err, errEmptyDestination) ||
+		errors.Is(err, errNoTunnelDNSResolver) ||
+		errors.Is(err, errNoTunnelARecord) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && !dnsErr.IsTimeout {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.EHOSTDOWN) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EAFNOSUPPORT)
 }
 
 func (o *Outbound) isHTTP3DowngradeActive(sess *activeSession) bool {

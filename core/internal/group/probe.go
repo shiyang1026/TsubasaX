@@ -42,6 +42,7 @@ const (
 	lowMemProbeConcurrency        = 1
 	lowMemGlobalProbeLimit        = 1
 	lowMemInterfaceThrottleWindow = 3 * time.Second
+	defaultRecoveryInitialBackoff = 15 * time.Second
 )
 
 var (
@@ -67,11 +68,13 @@ func runPostStartReclaim(ctx context.Context) {
 	}
 }
 
-func acquireGlobalProbeSlot(ctx context.Context) bool {
+func acquireGlobalProbeSlot(ctx context.Context, stopCh <-chan struct{}) bool {
 	select {
 	case lowMemGlobalProbeSem <- struct{}{}:
 		return true
 	case <-ctx.Done():
+		return false
+	case <-stopCh:
 		return false
 	}
 }
@@ -196,6 +199,8 @@ type probeScheduler struct {
 	interruptExt     bool
 	onChecked        func() bool
 	isSelected       func(tag string) bool
+	recoveryInitial  time.Duration
+	recoveryTargets  func() []adapter.Outbound
 
 	checking           atomic.Bool
 	started            atomic.Bool
@@ -205,6 +210,12 @@ type probeScheduler struct {
 	access             sync.Mutex
 	ticker             *time.Ticker
 	closeCh            chan struct{}
+
+	recoveryAccess sync.Mutex
+	recoveryStop   chan struct{}
+	recoveryDone   chan struct{}
+	recoveryActive bool
+	recoveryGen    uint64
 }
 
 func newProbeScheduler(
@@ -310,31 +321,106 @@ func (p *probeScheduler) shouldKeepIdle(tag string) bool {
 	return true
 }
 
+func (p *probeScheduler) configureRecovery(initialBackoff time.Duration, targets func() []adapter.Outbound) {
+	p.recoveryAccess.Lock()
+	p.recoveryInitial = initialBackoff
+	p.recoveryTargets = targets
+	p.recoveryAccess.Unlock()
+}
+
+func (p *probeScheduler) initialRecoveryBackoff() time.Duration {
+	initial := p.recoveryInitial
+	if initial <= 0 {
+		initial = defaultRecoveryInitialBackoff
+	}
+	if p.interval > 0 && initial > p.interval {
+		return p.interval
+	}
+	return initial
+}
+
+func (p *probeScheduler) maxRecoveryBackoff() time.Duration {
+	if p.interval > 0 {
+		return p.interval
+	}
+	return C.DefaultURLTestInterval
+}
+
+func (p *probeScheduler) StartRecoveryProbe() {
+	if !p.started.Load() || p.closed.Load() {
+		return
+	}
+	p.recoveryAccess.Lock()
+	targetsFn := p.recoveryTargets
+	if p.closed.Load() || p.recoveryActive || targetsFn == nil {
+		p.recoveryAccess.Unlock()
+		return
+	}
+	if len(targetsFn()) == 0 {
+		p.recoveryAccess.Unlock()
+		return
+	}
+	if isLowMemory() && !isGroupReferencedFromActiveSelectors(p.outbound, p.groupTag) {
+		p.recoveryAccess.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	done := make(chan struct{})
+	p.recoveryGen++
+	gen := p.recoveryGen
+	p.recoveryStop = stopCh
+	p.recoveryDone = done
+	p.recoveryActive = true
+	p.recoveryAccess.Unlock()
+
+	p.logger.Debug("fallback group ", p.groupTag, " started fast recovery probe (initial=", p.initialRecoveryBackoff(), ", cap=", p.maxRecoveryBackoff(), ")")
+	go p.recoveryLoop(gen, stopCh, done, targetsFn)
+}
+
+func (p *probeScheduler) StopRecoveryProbe() {
+	p.recoveryAccess.Lock()
+	stopCh := p.recoveryStop
+	p.recoveryStop = nil
+	p.recoveryDone = nil
+	p.recoveryActive = false
+	p.recoveryAccess.Unlock()
+
+	if stopCh != nil {
+		close(stopCh)
+	}
+}
+
 func (p *probeScheduler) Touch() {
 	if !p.started.Load() {
 		return
 	}
+	var startRecovery bool
 	p.access.Lock()
-	defer p.access.Unlock()
 	if p.closed.Load() {
+		p.access.Unlock()
 		return
 	}
-	if p.ticker != nil {
-		p.lastActive.Store(time.Now())
-		return
+	p.lastActive.Store(time.Now())
+	if p.ticker == nil {
+		ticker := time.NewTicker(p.interval)
+		p.ticker = ticker
+		if p.pause != nil {
+			p.pauseCallback = pause.RegisterTicker(p.pause, ticker, p.interval, nil)
+		}
+		go p.loopCheck(ticker, p.closeCh)
 	}
-	ticker := time.NewTicker(p.interval)
-	p.ticker = ticker
-	if p.pause != nil {
-		p.pauseCallback = pause.RegisterTicker(p.pause, ticker, p.interval, nil)
+	startRecovery = true
+	p.access.Unlock()
+
+	if startRecovery {
+		p.StartRecoveryProbe()
 	}
-	go p.loopCheck(ticker, p.closeCh)
 }
 
 func (p *probeScheduler) Close() error {
 	p.access.Lock()
-	defer p.access.Unlock()
 	if p.closed.Swap(true) {
+		p.access.Unlock()
 		return nil
 	}
 	if p.ticker != nil {
@@ -346,7 +432,176 @@ func (p *probeScheduler) Close() error {
 		}
 	}
 	close(p.closeCh)
+	p.access.Unlock()
+
+	p.recoveryAccess.Lock()
+	stopCh := p.recoveryStop
+	done := p.recoveryDone
+	p.recoveryStop = nil
+	p.recoveryDone = nil
+	p.recoveryActive = false
+	p.recoveryAccess.Unlock()
+
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if done != nil {
+		<-done
+	}
 	return nil
+}
+
+type recoveryWaitResult int
+
+const (
+	recoveryWaitElapsed recoveryWaitResult = iota
+	recoveryWaitPaused
+	recoveryWaitStopped
+)
+
+func (p *probeScheduler) waitForRecoveryDelay(delay time.Duration, stopCh, pauseCh <-chan struct{}) recoveryWaitResult {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return recoveryWaitStopped
+		case <-stopCh:
+			return recoveryWaitStopped
+		case <-p.closeCh:
+			return recoveryWaitStopped
+		case <-pauseCh:
+			if p.pause != nil && p.pause.IsPaused() {
+				return recoveryWaitPaused
+			}
+		case <-timer.C:
+			return recoveryWaitElapsed
+		}
+	}
+}
+
+func (p *probeScheduler) recoveryLoop(gen uint64, stopCh <-chan struct{}, done chan struct{}, targetsFn func() []adapter.Outbound) {
+	defer func() {
+		p.recoveryAccess.Lock()
+		if p.recoveryGen == gen {
+			p.recoveryStop = nil
+			p.recoveryDone = nil
+			p.recoveryActive = false
+		}
+		p.recoveryAccess.Unlock()
+		close(done)
+	}()
+
+	pauseCh := make(chan struct{}, 1)
+	if p.pause != nil {
+		// Non-blocking notify avoids acquiring scheduler locks inside pause.Manager callbacks.
+		cbElem := p.pause.RegisterCallback(func(int) {
+			select {
+			case pauseCh <- struct{}{}:
+			default:
+			}
+		})
+		defer p.pause.UnregisterCallback(cbElem)
+	}
+
+	backoff := p.initialRecoveryBackoff()
+	maxBackoff := p.maxRecoveryBackoff()
+
+	for {
+		if p.ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-stopCh:
+			return
+		case <-p.closeCh:
+			return
+		default:
+		}
+		if len(targetsFn()) == 0 {
+			return
+		}
+		if last := p.lastActive.Load(); !last.IsZero() && time.Since(last) > p.idleTimeout {
+			return
+		}
+		if isLowMemory() && !isGroupReferencedFromActiveSelectors(p.outbound, p.groupTag) {
+			return
+		}
+		if p.pause != nil && p.pause.IsPaused() {
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-stopCh:
+				return
+			case <-p.closeCh:
+				return
+			case <-pauseCh:
+				continue
+			}
+		}
+
+		switch p.waitForRecoveryDelay(backoff, stopCh, pauseCh) {
+		case recoveryWaitStopped:
+			return
+		case recoveryWaitPaused:
+			continue
+		case recoveryWaitElapsed:
+		}
+
+		if p.ctx.Err() != nil || (p.pause != nil && p.pause.IsPaused()) {
+			continue
+		}
+		select {
+		case <-stopCh:
+			return
+		case <-p.closeCh:
+			return
+		default:
+		}
+		if last := p.lastActive.Load(); !last.IsZero() && time.Since(last) > p.idleTimeout {
+			return
+		}
+		if isLowMemory() && !isGroupReferencedFromActiveSelectors(p.outbound, p.groupTag) {
+			return
+		}
+		targets := targetsFn()
+		if len(targets) == 0 {
+			return
+		}
+
+		ran, recovered := p.probeRecoveryTargets(p.ctx, stopCh, targets)
+		if recovered || len(targetsFn()) == 0 {
+			return
+		}
+		if ran && backoff < maxBackoff {
+			backoff = min(backoff*2, maxBackoff)
+		}
+	}
+}
+
+func (p *probeScheduler) probeRecoveryTargets(ctx context.Context, stopCh <-chan struct{}, targets []adapter.Outbound) (ran bool, recovered bool) {
+	if p.checking.Swap(true) {
+		return false, false
+	}
+	defer p.checking.Store(false)
+
+	var (
+		result map[string]uint16
+		probed []adapter.Outbound
+	)
+	if isLowMemory() {
+		result, probed = p.urlTestTargets(ctx, stopCh, targets, lowMemProbeConcurrency, true, true, false)
+	} else {
+		result, probed = p.urlTestTargets(ctx, stopCh, targets, defaultProbeConcurrency, true, false, false)
+	}
+	changed := p.onChecked != nil && p.onChecked()
+	if changed || len(result) > 0 {
+		p.history.NotifyUpdated()
+	}
+	if isLowMemory() && len(probed) > 0 {
+		p.reclaimUnselectedIdle(probed)
+	}
+	return true, changed
 }
 
 func (p *probeScheduler) loopCheck(ticker *time.Ticker, closeCh <-chan struct{}) {
@@ -430,6 +685,10 @@ type probeOutcome struct {
 // urlTestBounded caps concurrent probes and reclaims idle probe sessions on
 // unselected outbounds so multi-node subscriptions never spike memory simultaneously.
 func (p *probeScheduler) urlTestBounded(ctx context.Context, concurrency int, force bool, closeIdleAfterProbe bool) (map[string]uint16, []adapter.Outbound) {
+	return p.urlTestTargets(ctx, nil, p.outbounds, concurrency, force, closeIdleAfterProbe, true)
+}
+
+func (p *probeScheduler) urlTestTargets(ctx context.Context, stopCh <-chan struct{}, targets []adapter.Outbound, concurrency int, force bool, closeIdleAfterProbe bool, notifyAlways bool) (map[string]uint16, []adapter.Outbound) {
 	if concurrency <= 0 {
 		concurrency = defaultProbeConcurrency
 	}
@@ -444,9 +703,9 @@ func (p *probeScheduler) urlTestBounded(ctx context.Context, concurrency int, fo
 		deleted []string
 	)
 
-	var enqueue func(targets []adapter.Outbound)
-	enqueue = func(targets []adapter.Outbound) {
-		for _, detour := range targets {
+	var enqueue func(list []adapter.Outbound)
+	enqueue = func(list []adapter.Outbound) {
+		for _, detour := range list {
 			if detour == nil {
 				continue
 			}
@@ -486,7 +745,7 @@ func (p *probeScheduler) urlTestBounded(ctx context.Context, concurrency int, fo
 			probed = append(probed, target)
 			b.Go(tag, func() (any, error) {
 				if isLowMemory() {
-					if !acquireGlobalProbeSlot(ctx) {
+					if !acquireGlobalProbeSlot(ctx, stopCh) {
 						return nil, nil
 					}
 					defer releaseGlobalProbeSlot()
@@ -510,6 +769,8 @@ func (p *probeScheduler) urlTestBounded(ctx context.Context, concurrency int, fo
 				var outcome probeOutcome
 				select {
 				case outcome = <-resCh:
+				case <-stopCh:
+					return nil, nil
 				case <-testCtx.Done():
 					outcome.err = testCtx.Err()
 				}
@@ -536,7 +797,7 @@ func (p *probeScheduler) urlTestBounded(ctx context.Context, concurrency int, fo
 		}
 	}
 
-	enqueue(p.outbounds)
+	enqueue(targets)
 	_ = b.Wait()
 	p.history.UpdateURLTestHistory(stored, deleted)
 	for _, grp := range groups {
@@ -544,6 +805,8 @@ func (p *probeScheduler) urlTestBounded(ctx context.Context, concurrency int, fo
 			result[grp.Tag()] = grpHistory.Delay
 		}
 	}
-	p.history.NotifyUpdated()
+	if notifyAlways {
+		p.history.NotifyUpdated()
+	}
 	return result, probed
 }

@@ -36,6 +36,46 @@ type FallbackStats interface {
 	FallbackCount() uint64
 }
 
+type SessionStateProvider interface {
+	HasActiveSession() bool
+}
+
+type TargetDialError interface {
+	error
+	IsTargetDialError() bool
+}
+
+type targetDialError struct {
+	err error
+}
+
+func (e *targetDialError) Error() string {
+	return e.err.Error()
+}
+
+func (e *targetDialError) Unwrap() error {
+	return e.err
+}
+
+func (e *targetDialError) IsTargetDialError() bool {
+	return true
+}
+
+func WrapTargetDialError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if IsTargetDialError(err) {
+		return err
+	}
+	return &targetDialError{err: err}
+}
+
+func IsTargetDialError(err error) bool {
+	var targetErr TargetDialError
+	return errors.As(err, &targetErr) && targetErr.IsTargetDialError()
+}
+
 type Prewarmer interface {
 	Prewarm(ctx context.Context) error
 }

@@ -33,7 +33,12 @@ const (
 	originatorResolveTimeout                  = 5 * time.Second
 )
 
-var _ relay.ReadWaker = (*packetOriginator)(nil)
+var (
+	_                      relay.ReadWaker = (*packetOriginator)(nil)
+	errEmptyDestination                    = errors.New("destination address is empty")
+	errNoTunnelDNSResolver                 = errors.New("no tunnel dns resolver configured for domain target")
+	errNoTunnelARecord                     = errors.New("no A record")
+)
 
 type packetOriginator struct {
 	mtu         uint32
@@ -345,20 +350,20 @@ func (o *packetOriginator) resolveAddr(ctx context.Context, dest M.Socksaddr) (n
 		return dest.Addr.Unmap(), nil
 	}
 	if dest.Fqdn == "" {
-		return netip.Addr{}, errors.New("destination address is empty")
+		return netip.Addr{}, errEmptyDestination
 	}
 	if err := o.ensureStarted(); err != nil {
 		return netip.Addr{}, err
 	}
 	if o.resolver == nil {
-		return netip.Addr{}, errors.New("no tunnel dns resolver configured for domain target")
+		return netip.Addr{}, errNoTunnelDNSResolver
 	}
 	ips, err := o.resolver.LookupNetIP(ctx, "ip4", dest.Fqdn)
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("resolve %s through tunnel: %w", dest.Fqdn, err)
 	}
 	if len(ips) == 0 {
-		return netip.Addr{}, fmt.Errorf("resolve %s through tunnel: no A record", dest.Fqdn)
+		return netip.Addr{}, fmt.Errorf("resolve %s through tunnel: %w", dest.Fqdn, errNoTunnelARecord)
 	}
 	return ips[0].Unmap(), nil
 }
