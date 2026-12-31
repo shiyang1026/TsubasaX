@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release tag/version (e.g. v1.0.1)'
+        description: 'Release tag/version (e.g. v1.0.2)'
         required: true
-        default: 'v1.0.1'
+        default: 'v1.0.2'
       without_tsubasa:
         description: 'Build commercial-clean client artifacts without PolyForm-Noncommercial tsubasa'
         type: boolean
@@ -64,7 +64,7 @@ jobs:
           ref_name = os.environ["REF_NAME"].strip()
           input_ver = os.environ.get("INPUT_VERSION", "").strip()
 
-          tag_name = ref_name if event_name == "push" else (input_ver or "v1.0.1")
+          tag_name = ref_name if event_name == "push" else (input_ver or "v1.0.2")
           if not tag_name.startswith("v"):
               tag_name = f"v{tag_name}"
 

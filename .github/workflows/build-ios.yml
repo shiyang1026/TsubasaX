@@ -25,9 +25,9 @@ on:
         required: false
         default: ''
       marketing_version:
-        description: 'CFBundleShortVersionString (e.g. 1.0.1)'
+        description: 'CFBundleShortVersionString (e.g. 1.0.2)'
         required: false
-        default: '1.0.1'
+        default: '1.0.2'
       build_number:
         description: 'CFBundleVersion positive integer (defaults to github.run_number)'
         required: false
@@ -149,7 +149,7 @@ jobs:
           widget_bundle_id = f"{bundle_id}.widgets"
           app_group = (os.environ.get("INPUT_APP_GROUP") or os.environ.get("SECRET_APP_GROUP") or "group.io.github.shiyang1026.tsubasax").strip()
 
-          marketing = (os.environ.get("INPUT_VERSION") or "1.0.1").strip()
+          marketing = (os.environ.get("INPUT_VERSION") or "1.0.2").strip()
           if event_name == "push" and ref_name.startswith("ios-v"):
               tag_ver = ref_name[len("ios-v"):].split("-", 1)[0]
               if tag_ver:
