@@ -24,6 +24,7 @@ jobs:
       apple: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.apple == 'true' }}
       android: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.android == 'true' }}
       workflows: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.workflows == 'true' }}
+      version: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.version == 'true' }}
     steps:
       - name: Checkout repository for push diff
         if: github.event_name == 'push'
@@ -70,6 +71,16 @@ jobs:
             workflows:
               - '.github/workflows/**'
               - '.github/actionlint.yaml'
+            version:
+              - 'VERSION'
+              - 'scripts/version.py'
+              - 'scripts/test_version.py'
+              - 'desktop/Cargo.toml'
+              - 'desktop/Cargo.lock'
+              - 'apple/project.yml'
+              - 'apple/project-macos.yml'
+              - 'android/app/build.gradle.kts'
+              - '.github/workflows/ci.yml'
 
   workflows-lint:
     name: Lint GitHub Actions workflows
@@ -87,6 +98,24 @@ jobs:
           version: '1.7.12'
           shellcheck: true
           pyflakes: false
+
+  version-check:
+    name: Verify synchronized version manifests
+    needs: scope
+    if: needs.scope.outputs.version == 'true'
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'tsubasax-linux-x64' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check cross-platform version consistency and run unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/version.py check
+          python3 -m unittest -v scripts/test_version.py
 
   go-check:
     name: Go lint, test and cross-build
@@ -914,6 +943,7 @@ jobs:
     needs:
       - scope
       - workflows-lint
+      - version-check
       - go-check
       - core-mobile-ios
       - core-mobile-android

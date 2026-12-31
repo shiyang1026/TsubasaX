@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. windows-v0.1.0-alpha.1)'
-        required: true
-        default: 'dev'
+        description: 'Release version or tag override (defaults to windows-v<VERSION> when empty)'
+        required: false
+        default: ''
       without_tsubasa:
         description: 'Build commercial-clean bundle without tsubasa'
         type: boolean
@@ -275,14 +275,23 @@ jobs:
             return $true
           }
 
+          $repoVer = (Get-Content -LiteralPath (Join-Path $PWD 'VERSION') -Raw -Encoding utf8).Trim()
+          if ([string]::IsNullOrWhiteSpace($repoVer)) {
+            throw "VERSION file is empty"
+          }
+
           # workflow_call passes dedicated tag_name input; github.event_name reflects caller event.
           $isWorkflowCall = -not [string]::IsNullOrWhiteSpace($env:INPUT_TAG_NAME)
           $isTagRelease = if ((-not $isWorkflowCall) -and $env:EVENT_NAME -eq 'push' -and $env:REF_NAME.StartsWith('windows-v', [System.StringComparison]::Ordinal)) { 'true' } else { 'false' }
 
           $rawTag = if ($isWorkflowCall) {
             $env:INPUT_TAG_NAME.Trim()
-          } elseif ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:INPUT_VERSION) {
-            $env:INPUT_VERSION.Trim()
+          } elseif ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+              $env:INPUT_VERSION.Trim()
+            } else {
+              "windows-v$repoVer"
+            }
           } else {
             $env:REF_NAME.Trim()
           }

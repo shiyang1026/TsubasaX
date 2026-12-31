@@ -23,9 +23,9 @@ on:
         required: false
         default: 'macos-appcast'
       marketing_version:
-        description: 'CFBundleShortVersionString (e.g. 1.0.2)'
+        description: 'CFBundleShortVersionString override (defaults to VERSION when empty)'
         required: false
-        default: '1.0.2'
+        default: ''
       build_number:
         description: 'CFBundleVersion positive integer (defaults to github.run_number)'
         required: false
@@ -154,6 +154,7 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import os
+          from pathlib import Path
 
           event_name = os.environ["EVENT_NAME"]
           ref_name = os.environ["REF_NAME"]
@@ -162,13 +163,18 @@ jobs:
           is_workflow_call = bool(input_tag_name)
           is_tag_release = (not is_workflow_call) and event_name == "push" and ref_name.startswith("macos-v")
 
+          repo_ver = Path("VERSION").read_text(encoding="utf-8").strip()
+          if not repo_ver:
+              raise SystemExit("ERROR: VERSION file is empty")
+
           has_devid = os.environ.get("HAS_DEVID_CERT", "").lower() == "true"
           default_dist = "developer-id" if ((is_tag_release or is_workflow_call) and has_devid) else "unsigned"
           dist = (os.environ.get("INPUT_DIST") or default_dist).strip()
           bundle_id = (os.environ.get("INPUT_BUNDLE_ID") or "io.github.shiyang1026.tsubasax.macos").strip()
           appcast_tag = (os.environ.get("INPUT_APPCAST_TAG") or "macos-appcast").strip()
-          marketing = (os.environ.get("INPUT_VERSION") or "1.0.2").strip()
-          is_prerelease = False
+          fallback_ver = (os.environ.get("INPUT_VERSION") or repo_ver).strip()
+          is_prerelease = "-" in fallback_ver
+          marketing = fallback_ver.split("-", 1)[0]
           if is_tag_release:
               raw_ver = ref_name[len("macos-v"):]
               is_prerelease = "-" in raw_ver
@@ -176,7 +182,7 @@ jobs:
               if tag_ver:
                   marketing = tag_ver
           elif is_workflow_call:
-              raw_ver = (os.environ.get("INPUT_CALL_VERSION") or input_tag_name or "1.0.2").strip()
+              raw_ver = (os.environ.get("INPUT_CALL_VERSION") or input_tag_name or repo_ver).strip()
               for prefix in ("macos-v", "v"):
                   if raw_ver.startswith(prefix):
                       raw_ver = raw_ver[len(prefix):]

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release tag/version (e.g. v1.0.2)'
-        required: true
-        default: 'v1.0.2'
+        description: 'Release tag/version override (defaults to v<VERSION> when empty)'
+        required: false
+        default: ''
       without_tsubasa:
         description: 'Build commercial-clean client artifacts without PolyForm-Noncommercial tsubasa'
         type: boolean
@@ -44,6 +44,12 @@ jobs:
       publish_release: ${{ steps.resolve.outputs.publish_release }}
       publish_macos_appcast: ${{ steps.resolve.outputs.publish_macos_appcast }}
     steps:
+      - name: Checkout VERSION file
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: VERSION
+          persist-credentials: false
+
       - name: Parse tag and release flags
         id: resolve
         shell: bash
@@ -58,13 +64,17 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import os
+          from pathlib import Path
           import re
 
           event_name = os.environ["EVENT_NAME"]
           ref_name = os.environ["REF_NAME"].strip()
           input_ver = os.environ.get("INPUT_VERSION", "").strip()
+          repo_ver = Path("VERSION").read_text(encoding="utf-8").strip()
+          if not repo_ver:
+              raise SystemExit("ERROR: VERSION file is empty")
 
-          tag_name = ref_name if event_name == "push" else (input_ver or "v1.0.2")
+          tag_name = ref_name if event_name == "push" else (input_ver or f"v{repo_ver}")
           if not tag_name.startswith("v"):
               tag_name = f"v{tag_name}"
 
@@ -206,13 +216,13 @@ jobs:
           out_dir="${RUNNER_TEMP}/publish"
           mkdir -p "$out_dir"
 
-          # Exclude package-manager manifests and unused update metadata from public Release assets
-          # (they remain available in individual workflow artifacts for Winget / Homebrew tap updates).
+          # Exclude package-manager manifests from public Release assets while keeping
+          # in-app update metadata (tsubasax-windows-update.json and tsubasax-android-update.json).
           for sub in android windows macos server; do
             while IFS= read -r -d '' file; do
               base="$(basename "$file")"
               case "$base" in
-                SHA256SUMS|tsubasax.rb|tsubasax-android-update.json|shiyang1026.TsubasaX*.yaml)
+                SHA256SUMS|tsubasax.rb|shiyang1026.TsubasaX*.yaml)
                   continue
                   ;;
               esac

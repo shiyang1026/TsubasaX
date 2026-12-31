@@ -2,7 +2,7 @@
 # TsubasaX — Orthogonal Monorepo Makefile
 #
 # Axes:
-#   1. Scope      : core | desktop | apple | android | server | pkg | deploy | dev
+#   1. Scope      : core | desktop | apple | android | server | pkg | deploy | release | dev
 #   2. Lifecycle  : fmt | fmt-check | lint | test | build | check | clean
 #   3. Parameters : PROFILE=debug|release, PLATFORM=<os/arch>, VERSION=dev,
 #                   IOS_PLATFORMS=ios,iossimulator, IOS_DEST=<xcodebuild dest>,
@@ -61,6 +61,7 @@ XCODEGEN      ?= xcodegen
 XCODEBUILD    ?= xcodebuild
 GRADLEW       ?= ./gradlew
 GRADLE_ARGS   ?= --no-daemon --console=plain
+PYTHON        ?= python3
 NEXTEST       ?= $(shell $(CARGO) nextest --version >/dev/null 2>&1 && echo 1 || echo 0)
 
 ifeq ($(PROFILE),release)
@@ -304,12 +305,22 @@ pkg/test: ## Run Go tests in pkg/
 
 deploy/lint: ## Syntax-check and shellcheck deploy scripts
 	bash -n deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh deploy/scripts/render-homebrew-cask.sh deploy/scripts/sign-macos-app.sh
-	python3 -m py_compile deploy/scripts/build-macos-dmg.py
+	$(PYTHON) -m py_compile deploy/scripts/build-macos-dmg.py scripts/version.py scripts/test_version.py
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck deploy/scripts/install.sh deploy/scripts/build-server-artifacts.sh deploy/scripts/render-homebrew-cask.sh deploy/scripts/sign-macos-app.sh; \
 	else \
 		echo "shellcheck not found; skipped shellcheck lint" >&2; \
 	fi
+
+##@ Release & Version Management
+
+.PHONY: release/check-version release/bump
+release/check-version: ## Verify VERSION matches all native platform manifests
+	$(PYTHON) scripts/version.py check
+
+release/bump: ## Bump VERSION and synchronize all platform manifests (requires VERSION=x.y.z)
+	@test -n "$(VERSION)" && test "$(VERSION)" != "dev" || { echo "VERSION=<semver> is required (example: make release/bump VERSION=1.0.3)" >&2; exit 2; }
+	$(PYTHON) scripts/version.py bump "$(VERSION)"
 
 ##@ Local Dev Self-Test Sandbox ($(DEV_DIR)/)
 
