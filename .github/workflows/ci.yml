@@ -26,6 +26,17 @@ jobs:
       workflows: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.workflows == 'true' }}
       version: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.version == 'true' }}
     steps:
+      - name: Reset stale sparse-checkout state
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d .git ]; then
+            git -c safe.directory="$PWD" config --local --unset-all core.sparseCheckout || true
+            git -c safe.directory="$PWD" config --local --unset-all core.sparseCheckoutCone || true
+            git -c safe.directory="$PWD" config --local --unset-all extensions.worktreeConfig || true
+            rm -f .git/info/sparse-checkout .git/config.worktree
+          fi
+
       - name: Checkout repository for push diff
         if: github.event_name == 'push'
         uses: actions/checkout@v7
@@ -911,7 +922,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          sparse-checkout: android
           persist-credentials: false
 
       - name: Setup OpenJDK
