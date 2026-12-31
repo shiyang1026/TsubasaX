@@ -302,16 +302,22 @@ object AppUpdateResolver {
     ): Pair<SemVer, GitHubReleaseDto>? {
         var best: Pair<SemVer, GitHubReleaseDto>? = null
         for (release in releases) {
-            if (release.draft) continue
-            val semver = parseReleaseTag(release.tagName) ?: continue
-            val isPre = release.prerelease || semver.isPrerelease
-            if (!allowPrerelease && isPre) continue
-            if (!isAllowedGitHubUrl(release.htmlUrl)) continue
-            if (shouldReplaceCandidate(best, semver, release.tagName)) {
-                best = semver to release
+            val candidate = parseEligibleRelease(release, allowPrerelease)
+            if (candidate != null && shouldReplaceCandidate(best, candidate.first, candidate.second.tagName)) {
+                best = candidate
             }
         }
         return best
+    }
+
+    private fun parseEligibleRelease(
+        release: GitHubReleaseDto,
+        allowPrerelease: Boolean,
+    ): Pair<SemVer, GitHubReleaseDto>? {
+        if (release.draft || !isAllowedGitHubUrl(release.htmlUrl)) return null
+        val semver = parseReleaseTag(release.tagName) ?: return null
+        val isPre = release.prerelease || semver.isPrerelease
+        return if (allowPrerelease || !isPre) semver to release else null
     }
 
     fun resolveUpdate(

@@ -188,6 +188,12 @@ public enum GitHubReleaseUpdateSelector {
         return candidates.first
     }
 
+    private struct CandidateRelease {
+        let version: ReleaseSemVer
+        let release: GitHubReleaseRecord
+        let htmlURL: URL
+    }
+
     public static func evaluate(
         releases: [GitHubReleaseRecord],
         currentVersion: String,
@@ -202,7 +208,7 @@ public enum GitHubReleaseUpdateSelector {
         }
 
         let effectiveAllowPre = allowPrerelease || currentSemVer.isPrerelease
-        var best: (version: ReleaseSemVer, release: GitHubReleaseRecord, htmlURL: URL)?
+        var best: CandidateRelease?
 
         for release in releases {
             guard !release.draft,
@@ -216,7 +222,7 @@ public enum GitHubReleaseUpdateSelector {
                 continue
             }
             if shouldReplace(currentBest: best, candidateVersion: semver, candidateTag: release.tagName) {
-                best = (semver, release, htmlURL)
+                best = CandidateRelease(version: semver, release: release, htmlURL: htmlURL)
             }
         }
 
@@ -248,7 +254,7 @@ public enum GitHubReleaseUpdateSelector {
     }
 
     private static func shouldReplace(
-        currentBest: (version: ReleaseSemVer, release: GitHubReleaseRecord, htmlURL: URL)?,
+        currentBest: CandidateRelease?,
         candidateVersion: ReleaseSemVer,
         candidateTag: String
     ) -> Bool {

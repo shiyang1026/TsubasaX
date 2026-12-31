@@ -94,24 +94,27 @@ final class SparkleUpdaterController: NSObject {
         let totalExpected = info.dmgSizeBytes ?? 0
         checkState = .downloading(info: info, receivedBytes: 0, totalBytes: totalExpected)
         let version = AppBundleVersion.shortVersion()
+        let onProgress: @Sendable (Int64, Int64) -> Void = { [weak self] received, total in
+            let target = self
+            Task { @MainActor in
+                guard let target, case .downloading = target.checkState else { return }
+                let effectiveTotal = total > 0 ? total : totalExpected
+                target.checkState = .downloading(
+                    info: info,
+                    receivedBytes: received,
+                    totalBytes: effectiveTotal
+                )
+            }
+        }
         activeDownloadTask = Task { [weak self] in
             defer { self?.activeDownloadTask = nil }
             let downloader = GitHubDMGDownloader()
             do {
                 let downloaded = try await downloader.download(
                     info: info,
-                    userAgentVersion: version
-                ) { received, total in
-                    Task { @MainActor [weak self] in
-                        guard let self, case .downloading = checkState else { return }
-                        let effectiveTotal = total > 0 ? total : totalExpected
-                        checkState = .downloading(
-                            info: info,
-                            receivedBytes: received,
-                            totalBytes: effectiveTotal
-                        )
-                    }
-                }
+                    userAgentVersion: version,
+                    onProgress: onProgress
+                )
                 guard let self, !Task.isCancelled else { return }
                 checkState = .readyToInstall(info: info, downloaded: downloaded)
             } catch is CancellationError {
