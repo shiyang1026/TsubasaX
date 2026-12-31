@@ -23,11 +23,7 @@ struct MachineDetailView: View {
 
     private var isNodeUnavailable: Bool {
         guard let status = appState.meshStatus else { return false }
-        guard let primary = status.primary,
-              let matched = primary.nodes.first(where: { $0.id == node.id })
-        else {
-            return true
-        }
+        guard let matched = status.primary?.nodes.first(where: { $0.id == node.id }) else { return true }
         return matched.isRevoked
     }
 
@@ -142,20 +138,15 @@ struct MachineDetailView: View {
                 .environment(appState)
         }
         .sheet(isPresented: $showInviteSheet, onDismiss: dismissIfUnavailable) {
-            IOSMeshInviteSheet(initialServerRole: false, canManage: currentInstance.canManage)
-                .environment(appState)
+            IOSMeshInviteSheet(initialServerRole: false, canManage: currentInstance.canManage).environment(appState)
         }
         .onChange(of: isNodeUnavailable) { _, unavailable in
-            if unavailable, !hasPresentedSheet {
-                dismiss()
-            }
+            if unavailable, !hasPresentedSheet { dismiss() }
         }
     }
 
     private func dismissIfUnavailable() {
-        if isNodeUnavailable {
-            dismiss()
-        }
+        if isNodeUnavailable { dismiss() }
     }
 
     private func heroCard(

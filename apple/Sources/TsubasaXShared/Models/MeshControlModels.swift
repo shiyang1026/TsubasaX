@@ -253,3 +253,66 @@ public struct MeshLeaveResponse: Codable, Sendable, Equatable {
         self.id = id
     }
 }
+
+public struct MeshControlStatus: Codable, Sendable, Equatable {
+    public let configured: Bool
+    public let endpoint: String?
+    public let running: Bool
+    public let providerMode: Bool
+    public let lowMemory: Bool
+    public let enableDHT: Bool
+    public let primary: MeshInstanceView?
+    public let shares: [MeshInstanceView]
+    public let exits: [MeshExitSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case configured
+        case endpoint
+        case running
+        case providerMode = "provider_mode"
+        case lowMemory = "low_memory"
+        case enableDHT = "enable_dht"
+        case primary
+        case shares
+        case exits
+    }
+
+    public init(
+        configured: Bool = false,
+        endpoint: String? = nil,
+        running: Bool = false,
+        providerMode: Bool = false,
+        lowMemory: Bool = false,
+        enableDHT: Bool = true,
+        primary: MeshInstanceView? = nil,
+        shares: [MeshInstanceView] = [],
+        exits: [MeshExitSummary] = []
+    ) {
+        self.configured = configured
+        self.endpoint = endpoint
+        self.running = running
+        self.providerMode = providerMode
+        self.lowMemory = lowMemory
+        self.enableDHT = enableDHT
+        self.primary = primary
+        self.shares = shares
+        self.exits = exits
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        configured = try c.decodeIfPresent(Bool.self, forKey: .configured) ?? false
+        endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint)
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        providerMode = try c.decodeIfPresent(Bool.self, forKey: .providerMode) ?? false
+        lowMemory = try c.decodeIfPresent(Bool.self, forKey: .lowMemory) ?? false
+        enableDHT = try c.decodeIfPresent(Bool.self, forKey: .enableDHT) ?? true
+        primary = try c.decodeIfPresent(MeshInstanceView.self, forKey: .primary)
+        shares = try c.decodeIfPresent([MeshInstanceView].self, forKey: .shares) ?? []
+        exits = try c.decodeIfPresent([MeshExitSummary].self, forKey: .exits) ?? []
+    }
+
+    public var hasJoinedAnyNetwork: Bool {
+        primary != nil || !shares.isEmpty
+    }
+}

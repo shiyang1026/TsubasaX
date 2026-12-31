@@ -480,25 +480,4 @@ extension MacAppState {
         }
         showToast("已移出出口列表", style: .info)
     }
-
-    private func resolveExitIndex(exitName: String, existingID: UUID?) -> Int? {
-        if let existingID, let idx = config.settings.mesh.exits.firstIndex(where: { $0.id == existingID }) {
-            return idx
-        }
-        return config.settings.mesh.exits.firstIndex {
-            $0.exitNode.caseInsensitiveCompare(exitName) == .orderedSame
-        }
-    }
-
-    private func nextUniqueMeshExitTag(for exitName: String) -> String {
-        let baseTag = "组网 · \(exitName)"
-        let used = config.effectiveOutboundTags()
-        var candidate = baseTag
-        var suffix = 2
-        while used.contains(candidate) {
-            candidate = "\(baseTag) (\(suffix))"
-            suffix += 1
-        }
-        return candidate
-    }
 }
