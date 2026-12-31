@@ -7626,7 +7626,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tsubasax-helper"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "core-foundation",
  "core-foundation-sys",
@@ -7649,7 +7649,7 @@ dependencies = [
 
 [[package]]
 name = "tsubasax-ipc"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "bytes",
  "futures-util",
@@ -7666,7 +7666,7 @@ dependencies = [
 
 [[package]]
 name = "tsubasax-logging"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "tempfile",
  "tracing",
@@ -7676,7 +7676,7 @@ dependencies = [
 
 [[package]]
 name = "tsubasax-windows-ui"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
