@@ -3,6 +3,7 @@ package io.github.shiyang1026.tsubasax.ui.viewmodel
 import io.github.shiyang1026.tsubasax.apps.InstalledAppItem
 import io.github.shiyang1026.tsubasax.logging.TsubasaXLogEntry
 import io.github.shiyang1026.tsubasax.model.AppConfig
+import io.github.shiyang1026.tsubasax.model.AppUpdateCheckState
 import io.github.shiyang1026.tsubasax.model.BackupValidationResult
 import io.github.shiyang1026.tsubasax.model.ConnectionsSnapshot
 import io.github.shiyang1026.tsubasax.model.DnsDecisionsSnapshot
@@ -208,6 +209,7 @@ data class MainUiState(
     val loadingThingsNode: String? = null,
     val nodeThingsError: String? = null,
     val remoteMachinesByName: Map<String, RemoteMachineSnapshot> = emptyMap(),
+    val appUpdateState: AppUpdateCheckState = AppUpdateCheckState.Idle,
     val recoveryBanner: String? = null,
     val snackbarMessage: String? = null,
 ) {

@@ -7,6 +7,7 @@ import io.github.shiyang1026.tsubasax.data.ruleset.RulesetStorageManager
 import io.github.shiyang1026.tsubasax.data.storage.SecureConfigStore
 import io.github.shiyang1026.tsubasax.data.storage.TinkAndroidCryptoStreamProvider
 import io.github.shiyang1026.tsubasax.data.subscription.SubscriptionFetcher
+import io.github.shiyang1026.tsubasax.data.update.AppUpdateFetcher
 import io.github.shiyang1026.tsubasax.logging.RollingFileLogStore
 import io.github.shiyang1026.tsubasax.logging.TsubasaXLogRingBuffer
 import io.github.shiyang1026.tsubasax.model.TsubasaConstants
@@ -51,6 +52,10 @@ class AppContainer(
         SubscriptionFetcher()
     }
 
+    val appUpdateFetcher: AppUpdateFetcher by lazy {
+        AppUpdateFetcher()
+    }
+
     val installedAppRepository: InstalledAppRepository by lazy {
         InstalledAppRepository(appContext)
     }
@@ -64,6 +69,8 @@ class AppContainer(
     }
 
     fun diagnosticsDir(): File = File(appContext.cacheDir, "diagnostics")
+
+    fun updatesDir(): File = File(appContext.cacheDir, "updates")
 
     fun onTrimMemory(level: Int) {
         installedAppRepository.clearIconCache()

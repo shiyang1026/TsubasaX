@@ -170,6 +170,10 @@ final class MacAppState {
         updater.onBeforeInstallUpdate = { [weak self] in
             await self?.prepareForAppUpdate()
         }
+        updater.onBeforeOpenDMGInstaller = { [weak self] in
+            guard let self, isActive else { return }
+            await stopProxy()
+        }
 
         observeLowPowerMode()
         startNetworkPathMonitoring()
@@ -239,10 +243,12 @@ extension MacAppState {
         )
     }
 
+    var appShortVersion: String {
+        AppBundleVersion.shortVersion()
+    }
+
     var appVersionString: String {
-        let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.1"
-        let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
-        return "\(short) (\(build))"
+        AppBundleVersion.displayVersion()
     }
 
     func bootstrapOnLaunch() async {

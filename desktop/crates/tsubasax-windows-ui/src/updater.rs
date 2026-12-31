@@ -24,9 +24,17 @@ use crate::setup_engine::{
 pub const DEFAULT_GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/shiyang1026/TsubasaX/releases?per_page=30";
 pub const UPDATE_MANIFEST_ASSET_NAME: &str = "tsubasax-windows-update.json";
+pub const UNIFIED_RELEASE_TAG_PREFIX: &str = "v";
 pub const RELEASE_TAG_PREFIX: &str = "windows-v";
 pub const UPDATE_PRODUCT_NAME: &str = "tsubasax-windows";
 pub const UPDATE_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+#[must_use]
+pub fn strip_release_tag_prefix(tag_name: &str) -> Option<&str> {
+    tag_name
+        .strip_prefix(UNIFIED_RELEASE_TAG_PREFIX)
+        .or_else(|| tag_name.strip_prefix(RELEASE_TAG_PREFIX))
+}
 
 pub const UPDATE_PAYLOAD_WHITELIST: &[&str] = &[
     APP_UI_EXE,
@@ -374,9 +382,11 @@ pub fn validate_manifest(
             ),
         });
     }
-    let Some(tag_version) = expected_tag.strip_prefix(RELEASE_TAG_PREFIX) else {
+    let Some(tag_version) = strip_release_tag_prefix(expected_tag) else {
         return Err(UpdateError::InvalidManifest {
-            reason: format!("发布标签缺少 {RELEASE_TAG_PREFIX} 前缀: {expected_tag}"),
+            reason: format!(
+                "发布标签缺少 {UNIFIED_RELEASE_TAG_PREFIX} 或 {RELEASE_TAG_PREFIX} 前缀: {expected_tag}"
+            ),
         });
     };
     if manifest.version != tag_version {
@@ -635,7 +645,7 @@ fn select_latest_release(
         if release.draft {
             continue;
         }
-        let Some(raw_ver) = release.tag_name.strip_prefix(RELEASE_TAG_PREFIX) else {
+        let Some(raw_ver) = strip_release_tag_prefix(&release.tag_name) else {
             continue;
         };
         let Ok(semver) = SemVer::parse(raw_ver) else {
@@ -650,7 +660,17 @@ fn select_latest_release(
         if !allow_prerelease && is_pre {
             continue;
         }
-        let should_replace = best.as_ref().is_none_or(|(cur, _)| semver > *cur);
+        let is_unified = release.tag_name.starts_with(UNIFIED_RELEASE_TAG_PREFIX);
+        let should_replace = match best.as_ref() {
+            None => true,
+            Some((cur, cur_release)) => match semver.cmp(cur) {
+                Ordering::Greater => true,
+                Ordering::Equal => {
+                    is_unified && !cur_release.tag_name.starts_with(UNIFIED_RELEASE_TAG_PREFIX)
+                }
+                Ordering::Less => false,
+            },
+        };
         if should_replace {
             best = Some((semver, release));
         }
@@ -1223,12 +1243,17 @@ mod tests {
         buf.into_inner()
     }
 
-    fn sample_manifest(version: &str, zip_name: &str, zip_bytes: &[u8]) -> UpdateManifest {
+    fn sample_manifest_with_tag(
+        tag_name: &str,
+        version: &str,
+        zip_name: &str,
+        zip_bytes: &[u8],
+    ) -> UpdateManifest {
         UpdateManifest {
             schema_version: UPDATE_MANIFEST_SCHEMA_VERSION,
             product: UPDATE_PRODUCT_NAME.to_string(),
             version: version.to_string(),
-            tag_name: format!("{RELEASE_TAG_PREFIX}{version}"),
+            tag_name: tag_name.to_string(),
             prerelease: version.contains('-'),
             published_at: "2026-12-26T05:00:00Z".to_string(),
             minimum_source_version: String::new(),
@@ -1239,6 +1264,15 @@ mod tests {
                 sha256: sha256_hex(zip_bytes),
             }],
         }
+    }
+
+    fn sample_manifest(version: &str, zip_name: &str, zip_bytes: &[u8]) -> UpdateManifest {
+        sample_manifest_with_tag(
+            &format!("{RELEASE_TAG_PREFIX}{version}"),
+            version,
+            zip_name,
+            zip_bytes,
+        )
     }
 
     async fn spawn_mock_http_server<F>(build_routes: F) -> (String, tokio::task::JoinHandle<()>)
@@ -1666,5 +1700,220 @@ mod tests {
             res,
             Err(UpdateError::MissingPayloadFile { ref file_name }) if file_name == APP_CORE_EXE
         ));
+    }
+
+    #[test]
+    fn manifest_validation_accepts_unified_v_tag_and_rejects_mismatched_tags() {
+        let current = must_ok(SemVer::parse("1.0.1"), "current");
+        let zip_bytes = b"unified-zip-content";
+        let unified = sample_manifest_with_tag(
+            "v1.0.2",
+            "1.0.2",
+            "tsubasax-tsubasa-noncommercial-1.0.2-windows-amd64-portable.zip",
+            zip_bytes,
+        );
+        let validated = must_ok(
+            validate_manifest(&unified, "v1.0.2", &current),
+            "validate unified manifest",
+        );
+        assert_eq!(validated.version, must_ok(SemVer::parse("1.0.2"), "1.0.2"));
+        assert!(validated.can_auto_apply);
+
+        let unified_pre = sample_manifest_with_tag(
+            "v1.1.0-rc.1",
+            "1.1.0-rc.1",
+            "tsubasax-tsubasa-noncommercial-1.1.0-rc.1-windows-amd64-portable.zip",
+            zip_bytes,
+        );
+        let validated_pre = must_ok(
+            validate_manifest(&unified_pre, "v1.1.0-rc.1", &current),
+            "validate unified prerelease manifest",
+        );
+        assert!(validated_pre.version.is_prerelease());
+
+        // Cross-tag mismatch (manifest says v1.0.2 while release tag is windows-v1.0.2) must fail.
+        assert!(matches!(
+            validate_manifest(&unified, "windows-v1.0.2", &current),
+            Err(UpdateError::InvalidManifest { .. })
+        ));
+
+        // Other platform tags must be rejected.
+        let android_manifest =
+            sample_manifest_with_tag("android-v1.0.2", "1.0.2", "dummy.zip", zip_bytes);
+        assert!(matches!(
+            validate_manifest(&android_manifest, "android-v1.0.2", &current),
+            Err(UpdateError::InvalidManifest { .. })
+        ));
+    }
+
+    #[test]
+    fn select_latest_release_supports_unified_and_legacy_tags_with_semver_ordering() {
+        let make_release = |tag: &str, draft: bool, prerelease: bool| GitHubRelease {
+            tag_name: tag.to_string(),
+            draft,
+            prerelease,
+            body: None,
+            html_url: format!("https://github.com/shiyang1026/TsubasaX/releases/tag/{tag}"),
+            assets: Vec::new(),
+        };
+
+        // Unified v1.0.2 beats legacy windows-v1.0.1 and ignores other platforms/drafts/prereleases.
+        let selected = select_latest_release(
+            vec![
+                make_release("ios-v9.9.9", false, false),
+                make_release("macos-v8.8.8", false, false),
+                make_release("android-v7.7.7", false, false),
+                make_release("vnot-semver", false, false),
+                make_release("v2.0.0", true, false),
+                make_release("v1.1.0-rc.1", false, true),
+                make_release("windows-v1.0.1", false, false),
+                make_release("v1.0.2", false, false),
+            ],
+            false,
+        );
+        let Some((ver, rel)) = selected else {
+            panic!("should select unified v1.0.2");
+        };
+        assert_eq!(ver, must_ok(SemVer::parse("1.0.2"), "1.0.2"));
+        assert_eq!(rel.tag_name, "v1.0.2");
+
+        // Higher legacy windows-v1.0.3 beats lower unified v1.0.2.
+        let selected_legacy = select_latest_release(
+            vec![
+                make_release("v1.0.2", false, false),
+                make_release("windows-v1.0.3", false, false),
+            ],
+            false,
+        );
+        let Some((ver_legacy, rel_legacy)) = selected_legacy else {
+            panic!("should select windows-v1.0.3");
+        };
+        assert_eq!(ver_legacy, must_ok(SemVer::parse("1.0.3"), "1.0.3"));
+        assert_eq!(rel_legacy.tag_name, "windows-v1.0.3");
+
+        // Identical SemVer prefers unified v* over legacy windows-v* regardless of input order.
+        let legacy_first = select_latest_release(
+            vec![
+                make_release("windows-v1.0.2", false, false),
+                make_release("v1.0.2", false, false),
+            ],
+            false,
+        );
+        let Some((_, legacy_first_winner)) = legacy_first else {
+            panic!("legacy_first should select v1.0.2");
+        };
+        assert_eq!(legacy_first_winner.tag_name, "v1.0.2");
+
+        let unified_first = select_latest_release(
+            vec![
+                make_release("v1.0.2", false, false),
+                make_release("windows-v1.0.2", false, false),
+            ],
+            false,
+        );
+        let Some((_, unified_first_winner)) = unified_first else {
+            panic!("unified_first should select v1.0.2");
+        };
+        assert_eq!(unified_first_winner.tag_name, "v1.0.2");
+    }
+
+    #[tokio::test]
+    async fn unified_v_tag_release_checks_and_validates_end_to_end() {
+        let zip_bytes = build_test_zip(&[
+            TestZipEntry::File(APP_UI_EXE, b"ui-1.0.2"),
+            TestZipEntry::File(APP_HELPER_EXE, b"helper-1.0.2"),
+            TestZipEntry::File(APP_CORE_EXE, b"core-1.0.2"),
+        ]);
+        let zip_name = "tsubasax-tsubasa-noncommercial-1.0.2-windows-amd64-portable.zip";
+        let manifest = sample_manifest_with_tag("v1.0.2", "1.0.2", zip_name, &zip_bytes);
+        let manifest_json = must_ok(serde_json::to_vec(&manifest), "serialize unified manifest");
+
+        let (base_url, server_handle) = spawn_mock_http_server(|base| {
+            let mut routes = HashMap::new();
+            routes.insert(
+                "/manifest-v1.0.2.json".to_string(),
+                (200, "application/json".to_string(), manifest_json),
+            );
+            routes.insert(
+                format!("/{zip_name}"),
+                (
+                    200,
+                    "application/octet-stream".to_string(),
+                    zip_bytes.clone(),
+                ),
+            );
+            let releases = serde_json::json!([
+                {
+                    "tag_name": "windows-v1.0.1",
+                    "draft": false,
+                    "prerelease": false,
+                    "body": "legacy 1.0.1",
+                    "html_url": format!("{base}/releases/windows-v1.0.1"),
+                    "assets": []
+                },
+                {
+                    "tag_name": "v1.0.2",
+                    "draft": false,
+                    "prerelease": false,
+                    "body": "Unified 1.0.2 release",
+                    "html_url": format!("{base}/releases/v1.0.2"),
+                    "assets": [
+                        {
+                            "name": UPDATE_MANIFEST_ASSET_NAME,
+                            "browser_download_url": format!("{base}/manifest-v1.0.2.json"),
+                            "size": 0
+                        },
+                        {
+                            "name": zip_name,
+                            "browser_download_url": format!("{base}/{zip_name}"),
+                            "size": zip_bytes.len()
+                        }
+                    ]
+                }
+            ]);
+            routes.insert(
+                "/releases".to_string(),
+                (
+                    200,
+                    "application/json".to_string(),
+                    must_ok(serde_json::to_vec(&releases), "serialize releases"),
+                ),
+            );
+            routes
+        })
+        .await;
+
+        let releases_url = format!("{base_url}/releases");
+        let outcome = must_ok(
+            check_for_updates_from_url(&releases_url, "1.0.1", false).await,
+            "check unified release",
+        );
+        let UpdateCheckOutcome::Available(info) = outcome else {
+            panic!("expected unified v1.0.2 update");
+        };
+        assert_eq!(info.tag_name, "v1.0.2");
+        assert_eq!(info.version, "1.0.2");
+        assert_eq!(info.asset_name, zip_name);
+        assert!(info.can_auto_apply);
+
+        let stage_dir = must_ok(tempfile::tempdir(), "create unified stage dir");
+        let payload_dir = must_ok(
+            download_and_extract_update(&info, stage_dir.path(), |_, _| {}).await,
+            "download and extract unified update",
+        );
+        assert_eq!(
+            must_ok(fs::read(payload_dir.join(APP_UI_EXE)), "read unified ui"),
+            b"ui-1.0.2"
+        );
+        assert!(payload_dir.join(APP_HELPER_EXE).is_file());
+        assert!(payload_dir.join(APP_CORE_EXE).is_file());
+
+        let up_to_date = must_ok(
+            check_for_updates_from_url(&releases_url, "1.0.2", false).await,
+            "unified up to date",
+        );
+        assert!(matches!(up_to_date, UpdateCheckOutcome::UpToDate { .. }));
+
+        server_handle.abort();
     }
 }

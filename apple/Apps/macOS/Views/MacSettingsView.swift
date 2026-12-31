@@ -352,7 +352,7 @@ struct UpdateSettingsTab: View {
 
     var body: some View {
         Form {
-            Section {
+            Section("关于与更新") {
                 HStack(spacing: 12) {
                     MacBrandIconView(size: 44, cornerRadius: 10)
                         .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
@@ -363,9 +363,7 @@ struct UpdateSettingsTab: View {
                         Text("版本 \(appState.appVersionString) · Apple Silicon")
                             .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(.secondary)
-                        let shortVer = (Bundle.main.object(
-                            forInfoDictionaryKey: "CFBundleShortVersionString"
-                        ) as? String) ?? "1.0.1"
+                        let shortVer = appState.appShortVersion
                         Text("内核 \(shortVer) · Helper \(appState.helperStatus?.helperVersion ?? shortVer)")
                             .font(.system(size: 10.5).monospacedDigit())
                             .foregroundStyle(.tertiary)
@@ -373,14 +371,22 @@ struct UpdateSettingsTab: View {
 
                     Spacer()
 
-                    Button("检查更新") {
+                    Button(appState.updater.isChecking ? "检查中…" : "检查更新") {
                         appState.updater.checkForUpdates()
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(TsubasaXPalette.prominentBrandFill(for: colorScheme))
-                    .disabled(!appState.updater.isConfigured)
+                    .disabled(
+                        !appState.updater.canCheckForUpdates
+                            || appState.updater.isChecking
+                            || appState.updater.isDownloading
+                    )
                 }
                 .padding(.vertical, 4)
+
+                if !appState.updater.isConfigured {
+                    MacUpdateStatusView(appState: appState)
+                }
             }
 
             Section("自动更新") {
@@ -396,17 +402,23 @@ struct UpdateSettingsTab: View {
                     )
                 )
 
-                Toggle(
-                    "在后台下载更新",
-                    isOn: Binding(
-                        get: { appState.config.settings.desktopPreferences.autoDownloadUpdates },
-                        set: { val in
-                            appState.config.settings.desktopPreferences.autoDownloadUpdates = val
-                            appState.updater.automaticallyDownloadsUpdates = val
-                            appState.persistConfig()
-                        }
+                if appState.updater.isConfigured {
+                    Toggle(
+                        "在后台下载更新",
+                        isOn: Binding(
+                            get: { appState.config.settings.desktopPreferences.autoDownloadUpdates },
+                            set: { val in
+                                appState.config.settings.desktopPreferences.autoDownloadUpdates = val
+                                appState.updater.automaticallyDownloadsUpdates = val
+                                appState.persistConfig()
+                            }
+                        )
                     )
-                )
+                } else {
+                    Text("当前为未签名开源构建，通过 GitHub Releases 检查稳定版并支持应用内校验下载 DMG 安装包。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .macSettingsForm()

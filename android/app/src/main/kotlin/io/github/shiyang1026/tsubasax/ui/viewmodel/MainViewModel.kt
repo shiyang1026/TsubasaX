@@ -1,9 +1,11 @@
 package io.github.shiyang1026.tsubasax.ui.viewmodel
 
+import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import io.github.shiyang1026.tsubasax.AppContainer
+import io.github.shiyang1026.tsubasax.BuildConfig
 import io.github.shiyang1026.tsubasax.data.storage.ConfigRecoveryReason
 import io.github.shiyang1026.tsubasax.data.storage.SecureConfigStore
 import io.github.shiyang1026.tsubasax.logging.TsubasaXLogEntry
@@ -92,6 +94,17 @@ class MainViewModel(
             scope = viewModelScope,
             vpnBridge = vpnBridge,
             host = actionHost,
+            ioDispatcher = ioDispatcher,
+        )
+
+    val updateActions: AppUpdateActions =
+        AppUpdateActions(
+            scope = viewModelScope,
+            fetcher = container.appUpdateFetcher,
+            host = actionHost,
+            currentVersion = BuildConfig.VERSION_NAME,
+            supportedAbis = Build.SUPPORTED_ABIS.toList(),
+            updatesDir = container.updatesDir(),
             ioDispatcher = ioDispatcher,
         )
 

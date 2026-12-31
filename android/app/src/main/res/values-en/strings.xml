@@ -143,6 +143,25 @@
     <string name="settings_backup_subtitle">Export redacted or full JSON backup and import after Core validation</string>
     <string name="settings_keep_alive_title">Keep-Alive &amp; Maintenance</string>
     <string name="settings_keep_alive_subtitle">Battery optimization, background guidance, notifications, repair, and licenses</string>
+    <string name="settings_update_section">Version &amp; Updates</string>
+    <string name="settings_update_current_version">Current version v%1$s (%2$d)</string>
+    <string name="settings_update_idle_hint">Check GitHub Releases for the latest stable build</string>
+    <string name="settings_update_check_action">Check Updates</string>
+    <string name="settings_update_checking">Checking…</string>
+    <string name="settings_update_checking_hint">Checking GitHub Releases for updates…</string>
+    <string name="settings_update_up_to_date">Up to date (v%1$s)</string>
+    <string name="settings_update_available">New version available: v%1$s</string>
+    <string name="settings_update_error">Update check failed: %1$s</string>
+    <string name="settings_update_download_apk">Download APK</string>
+    <string name="settings_update_download_and_install">Download &amp; Install</string>
+    <string name="settings_update_downloading">Downloading v%1$s (%2$d%%)…</string>
+    <string name="settings_update_ready_install">v%1$s downloaded and SHA-256 verified</string>
+    <string name="settings_update_install_now">Install Now</string>
+    <string name="settings_update_grant_unknown_sources">Allow TsubasaX to install unknown apps, then return and tap Install Now</string>
+    <string name="settings_update_file_missing">Downloaded APK is missing; please download again</string>
+    <string name="settings_update_install_failed">Unable to open system installer; use Release Page instead</string>
+    <string name="settings_update_open_release">Release Page</string>
+    <string name="settings_update_open_failed">Unable to open download link in browser</string>
 
     <string name="obs_tab_connections">Connections</string>
     <string name="obs_tab_dns_rules">DNS &amp; Rules</string>

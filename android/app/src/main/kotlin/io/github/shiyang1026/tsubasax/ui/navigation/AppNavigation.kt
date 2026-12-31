@@ -383,6 +383,9 @@ private fun TopLevelTabContent(
                 uiState = uiState,
                 onUpdateTheme = viewModel::updateTheme,
                 onUpdateAppLanguage = onUpdateAppLanguage,
+                onCheckForUpdates = viewModel.updateActions::checkForUpdates,
+                onDownloadUpdate = viewModel.updateActions::downloadUpdate,
+                onShowMessage = viewModel::showMessage,
                 onNavigateSub = onNavigateSettingsSub,
                 modifier = modifier,
             )

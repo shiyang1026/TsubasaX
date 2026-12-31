@@ -143,6 +143,25 @@
     <string name="settings_backup_subtitle">匿名化または認証情報付き JSON を出力し、コア検証後に安全に復元</string>
     <string name="settings_keep_alive_title">バックグラウンド維持と保守</string>
     <string name="settings_keep_alive_subtitle">バッテリー最適化除外・通知権限・トンネル修復・ライセンス</string>
+    <string name="settings_update_section">バージョンと更新</string>
+    <string name="settings_update_current_version">現在のバージョン v%1$s (%2$d)</string>
+    <string name="settings_update_idle_hint">GitHub Releases で最新の安定版を確認します</string>
+    <string name="settings_update_check_action">更新を確認</string>
+    <string name="settings_update_checking">確認中…</string>
+    <string name="settings_update_checking_hint">GitHub Releases の最新バージョンを確認中…</string>
+    <string name="settings_update_up_to_date">最新バージョンです（v%1$s）</string>
+    <string name="settings_update_available">新しいバージョン v%1$s が利用可能です</string>
+    <string name="settings_update_error">更新確認に失敗しました: %1$s</string>
+    <string name="settings_update_download_apk">APK をダウンロード</string>
+    <string name="settings_update_download_and_install">ダウンロードしてインストール</string>
+    <string name="settings_update_downloading">v%1$s をダウンロード中（%2$d%%）…</string>
+    <string name="settings_update_ready_install">v%1$s のダウンロードと SHA-256 検証が完了しました</string>
+    <string name="settings_update_install_now">今すぐインストール</string>
+    <string name="settings_update_grant_unknown_sources">不明なアプリのインストールを許可してから戻って「今すぐインストール」を押してください</string>
+    <string name="settings_update_file_missing">APK ファイルが見つかりません。再ダウンロードしてください</string>
+    <string name="settings_update_install_failed">システムインストーラーを起動できません。リリースページから手動で入手してください</string>
+    <string name="settings_update_open_release">リリースページ</string>
+    <string name="settings_update_open_failed">ブラウザでダウンロードリンクを開けません</string>
 
     <string name="obs_tab_connections">接続</string>
     <string name="obs_tab_dns_rules">DNS とルール</string>
