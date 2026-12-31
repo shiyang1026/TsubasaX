@@ -59,7 +59,11 @@ class SemVer(
 
     override fun toString(): String =
         buildString {
-            append(major).append('.').append(minor).append('.').append(patch)
+            append(major)
+                .append('.')
+                .append(minor)
+                .append('.')
+                .append(patch)
             if (prerelease.isNotEmpty()) {
                 append('-').append(prerelease.joinToString("."))
             }
@@ -416,7 +420,9 @@ object AppUpdateResolver {
         if (recommended.isNotEmpty()) {
             manifest.apks[recommended]?.let { return recommended to it }
         }
-        return manifest.apks.entries.firstOrNull()?.let { it.key to it.value }
+        return manifest.apks.entries
+            .firstOrNull()
+            ?.let { it.key to it.value }
     }
 
     private fun resolveFromReleaseAssets(
